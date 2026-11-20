@@ -44,6 +44,24 @@ export interface ProjectSummary {
 	readonly updatedAtMs: number;
 }
 
+export interface HostEntry {
+	readonly hostId: string;
+	readonly name: string;
+	readonly kind: "core" | "executor";
+	readonly endpoint: string;
+	readonly updatedAtMs: number;
+	readonly writerHostId: string;
+	readonly deleted?: boolean;
+}
+
+export interface PreferenceEntry {
+	readonly key: string;
+	readonly valueJson: string;
+	readonly updatedAtMs: number;
+	readonly writerHostId: string;
+	readonly deleted?: boolean;
+}
+
 export interface PendingApprovalView {
 	readonly callId: string;
 	readonly taskId: string;
@@ -88,6 +106,23 @@ export type C1Request =
 			readonly name: string;
 			readonly workspacePath: string;
 	  }
+	| { readonly type: "project.select"; readonly projectId: string }
+	| { readonly type: "hosts.list" }
+	| {
+			readonly type: "hosts.upsert";
+			readonly hostId: string;
+			readonly name: string;
+			readonly kind: "core" | "executor";
+			readonly endpoint: string;
+	  }
+	| { readonly type: "hosts.delete"; readonly hostId: string; readonly confirmed: boolean }
+	| {
+			readonly type: "profile.sync";
+			readonly sourceOwnerId: string;
+			readonly projects: readonly ProjectSummary[];
+			readonly hosts: readonly HostEntry[];
+			readonly preferences: readonly PreferenceEntry[];
+	  }
 	| { readonly type: "credentials.list" }
 	| { readonly type: "credentials.set_api_key"; readonly providerId: string; readonly apiKey: string }
 	| { readonly type: "credentials.delete"; readonly providerId: string; readonly confirmed: boolean }
@@ -129,6 +164,8 @@ export type C1Request =
 	| {
 			readonly type: "transfer.stage";
 			readonly projectId: string;
+			readonly projectName?: string;
+			readonly workspacePath?: string;
 			readonly newEpoch: number;
 			readonly sourceOwnerId: string;
 			readonly sqliteBase64: string;
@@ -159,6 +196,17 @@ export type C1Response =
 			readonly type: "projects.list.ok";
 			readonly activeProjectId: string;
 			readonly projects: readonly ProjectSummary[];
+	  }
+	| {
+			readonly type: "hosts.list.ok";
+			readonly hosts: readonly HostEntry[];
+	  }
+	| {
+			readonly type: "profile.sync.ok";
+			readonly ownerId: string;
+			readonly projects: readonly ProjectSummary[];
+			readonly hosts: readonly HostEntry[];
+			readonly preferences: readonly PreferenceEntry[];
 	  }
 	| {
 			readonly type: "credentials.list.ok";

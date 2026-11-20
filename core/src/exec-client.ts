@@ -1,5 +1,6 @@
+import { type ChildProcess, spawn } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
-import { createConnection, type Socket } from "node:net";
+import { createConnection } from "node:net";
 
 export interface ExecHelloOk {
 	readonly type: "hello_ok";
@@ -49,16 +50,171 @@ export type ExecResponse =
 	| { readonly type: "fs_read_ok"; readonly path: string; readonly content: string }
 	| { readonly type: "error"; readonly code: string; readonly message: string };
 
+interface ExecTransport {
+	readonly writeLine: (line: string) => void;
+	readonly onData: (handler: (chunk: Buffer) => void) => void;
+	readonly onError: (handler: (err: Error) => void) => void;
+	readonly onClose: (handler: () => void) => void;
+	readonly destroy: () => void;
+}
+
+const SAFE_SSH_PART = /^[A-Za-z0-9._-]+$/;
+
+function shellSingleQuote(value: string): string {
+	return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+function openStdioBridge(command: string, args: readonly string[]): ExecTransport {
+	const child: ChildProcess = spawn(command, [...args], {
+		stdio: ["pipe", "pipe", "pipe"],
+	});
+	const stdin = child.stdin;
+	const stdout = child.stdout;
+	const stderr = child.stderr;
+	if (!stdin || !stdout || !stderr) {
+		child.kill("SIGKILL");
+		throw new Error(`Failed to open stdio bridge for ${command}`);
+	}
+	let stderrTail = "";
+	stderr.on("data", (chunk: Buffer) => {
+		stderrTail = (stderrTail + chunk.toString("utf8")).slice(-2048);
+	});
+	let closed = false;
+	const closeHandlers: Array<() => void> = [];
+	const errorHandlers: Array<(err: Error) => void> = [];
+	const emitClose = (): void => {
+		if (closed) return;
+		closed = true;
+		for (const fn of closeHandlers) fn();
+	};
+	child.on("error", (err) => {
+		for (const fn of errorHandlers) fn(err);
+	});
+	child.on("close", (code, signal) => {
+		if (code !== 0 && code !== null && stderrTail.trim().length > 0) {
+			const err = new Error(`execd bridge exited (${code}, signal=${String(signal)}): ${stderrTail.trim()}`);
+			for (const fn of errorHandlers) fn(err);
+		}
+		emitClose();
+	});
+
+	return {
+		writeLine: (line: string) => {
+			if (!stdin.destroyed) {
+				stdin.write(`${line}\n`);
+			}
+		},
+		onData: (handler) => {
+			stdout.on("data", handler);
+		},
+		onError: (handler) => {
+			errorHandlers.push(handler);
+		},
+		onClose: (handler) => {
+			closeHandlers.push(handler);
+		},
+		destroy: () => {
+			if (!stdin.destroyed) stdin.end();
+			if (!child.killed) {
+				try {
+					child.kill("SIGTERM");
+				} catch {
+					// Already exited.
+				}
+			}
+		},
+	};
+}
+
+function openExecTransport(endpoint: string): ExecTransport {
+	if (endpoint.startsWith("ssh://")) {
+		const parsed = new URL(endpoint);
+		const host = parsed.hostname;
+		const user = parsed.username;
+		if (!host || host.startsWith("-") || !SAFE_SSH_PART.test(host)) {
+			throw new Error(`Invalid SSH executor host: ${host}`);
+		}
+		if (user && (user.startsWith("-") || !SAFE_SSH_PART.test(user))) {
+			throw new Error(`Invalid SSH executor user: ${user}`);
+		}
+		const remoteSocket = decodeURIComponent(parsed.pathname);
+		if (!remoteSocket?.startsWith("/")) {
+			throw new Error(`SSH executor URL must include an absolute remote socket path: ${endpoint}`);
+		}
+		const remoteBin = parsed.searchParams.get("bin") ?? "c1-execd";
+		if (remoteBin.startsWith("-") || /[\s;&|`$<>\\]/.test(remoteBin)) {
+			throw new Error(`Invalid remote c1-execd binary path: ${remoteBin}`);
+		}
+		const target = user ? `${user}@${host}` : host;
+		const portArgs = parsed.port ? ["-p", parsed.port] : [];
+		const remoteCmd = `${shellSingleQuote(remoteBin)} attach --socket ${shellSingleQuote(remoteSocket)}`;
+		return openStdioBridge("ssh", [
+			"-T",
+			"-o",
+			"BatchMode=yes",
+			"-o",
+			"ConnectTimeout=10",
+			...portArgs,
+			"--",
+			target,
+			remoteCmd,
+		]);
+	}
+
+	if (endpoint.startsWith("attach://")) {
+		const parsed = new URL(endpoint);
+		const socketPath = decodeURIComponent(parsed.pathname);
+		const bin = parsed.searchParams.get("bin") ?? "c1-execd";
+		if (!socketPath.startsWith("/")) {
+			throw new Error(`attach:// endpoint requires an absolute socket path: ${endpoint}`);
+		}
+		return openStdioBridge(bin, ["attach", "--socket", socketPath]);
+	}
+
+	const unixPath = endpoint.startsWith("unix://") ? endpoint.slice("unix://".length) : endpoint;
+	const sock = createConnection(unixPath);
+	const queued: string[] = [];
+	let connected = false;
+	sock.on("connect", () => {
+		connected = true;
+		for (const line of queued) {
+			if (!sock.destroyed) sock.write(`${line}\n`);
+		}
+		queued.length = 0;
+	});
+	return {
+		writeLine: (line: string) => {
+			if (connected) {
+				if (!sock.destroyed) sock.write(`${line}\n`);
+			} else {
+				queued.push(line);
+			}
+		},
+		onData: (handler) => {
+			sock.on("data", handler);
+		},
+		onError: (handler) => {
+			sock.on("error", handler);
+		},
+		onClose: (handler) => {
+			sock.on("close", handler);
+		},
+		destroy: () => {
+			if (!sock.destroyed) sock.destroy();
+		},
+	};
+}
+
 export function sha256Hex(input: string): string {
 	return createHash("sha256").update(input, "utf8").digest("hex");
 }
 
 export class ExecClient {
-	private readonly socketPath: string;
+	private readonly endpoint: string;
 	private readonly secretBytes: Buffer;
 
-	constructor(socketPath: string, secretHex: string) {
-		this.socketPath = socketPath;
+	constructor(endpoint: string, secretHex: string) {
+		this.endpoint = endpoint;
 		this.secretBytes = Buffer.from(secretHex, "hex");
 	}
 
@@ -208,7 +364,7 @@ export class ExecClient {
 
 	/**
 	 * Streams stdout/stderr chunks starting at `cursor` until `job_done`.
-	 * Aborting `signal` detaches the socket WITHOUT cancelling the remote job.
+	 * Aborting `signal` detaches the transport WITHOUT cancelling the remote job.
 	 */
 	async jobAttach(params: {
 		readonly jobId: string;
@@ -222,14 +378,14 @@ export class ExecClient {
 				reject(params.signal.reason ?? new Error("Aborted"));
 				return;
 			}
-			const sock = createConnection(this.socketPath);
+			const transport = openExecTransport(this.endpoint);
 			let buffer = "";
 			let settled = false;
 			let chain = Promise.resolve();
 
 			const cleanup = (): void => {
 				params.signal?.removeEventListener("abort", onAbort);
-				if (!sock.destroyed) sock.destroy();
+				transport.destroy();
 			};
 
 			const finish = (err: Error | null, job?: ExecJobRecord): void => {
@@ -245,18 +401,7 @@ export class ExecClient {
 			};
 			params.signal?.addEventListener("abort", onAbort, { once: true });
 
-			sock.on("connect", () => {
-				sock.write(
-					`${JSON.stringify({
-						op: "job_attach",
-						job_id: params.jobId,
-						epoch: params.epoch,
-						cursor: params.cursor,
-					})}\n`,
-				);
-			});
-
-			sock.on("data", (chunk: Buffer) => {
+			transport.onData((chunk: Buffer) => {
 				buffer += chunk.toString("utf8");
 				let newlineIdx = buffer.indexOf("\n");
 				while (newlineIdx !== -1) {
@@ -290,34 +435,39 @@ export class ExecClient {
 				}
 			});
 
-			sock.on("error", (err) => finish(err));
-			sock.on("close", () => {
+			transport.onError((err) => finish(err));
+			transport.onClose(() => {
 				if (!settled) {
-					finish(new Error("execd socket closed before job_done"));
+					finish(new Error("execd transport closed before job_done"));
 				}
 			});
+
+			transport.writeLine(
+				JSON.stringify({
+					op: "job_attach",
+					job_id: params.jobId,
+					epoch: params.epoch,
+					cursor: params.cursor,
+				}),
+			);
 		});
 	}
 
 	private requestOnce(payload: Record<string, unknown>): Promise<ExecResponse> {
 		return new Promise<ExecResponse>((resolve, reject) => {
-			const sock: Socket = createConnection(this.socketPath);
+			const transport = openExecTransport(this.endpoint);
 			let buffer = "";
 			let settled = false;
 
 			const finish = (err: Error | null, resp?: ExecResponse): void => {
 				if (settled) return;
 				settled = true;
-				if (!sock.destroyed) sock.destroy();
+				transport.destroy();
 				if (err) reject(err);
 				else if (resp) resolve(resp);
 			};
 
-			sock.on("connect", () => {
-				sock.write(`${JSON.stringify(payload)}\n`);
-			});
-
-			sock.on("data", (chunk: Buffer) => {
+			transport.onData((chunk: Buffer) => {
 				buffer += chunk.toString("utf8");
 				const idx = buffer.indexOf("\n");
 				if (idx === -1) return;
@@ -329,10 +479,12 @@ export class ExecClient {
 				}
 			});
 
-			sock.on("error", (err) => finish(err));
-			sock.on("close", () => {
-				if (!settled) finish(new Error("execd socket closed without response"));
+			transport.onError((err) => finish(err));
+			transport.onClose(() => {
+				if (!settled) finish(new Error("execd transport closed without response"));
 			});
+
+			transport.writeLine(JSON.stringify(payload));
 		});
 	}
 }

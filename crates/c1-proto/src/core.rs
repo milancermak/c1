@@ -70,6 +70,30 @@ pub struct ProjectSummary {
     pub updated_at_ms: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostEntry {
+    pub host_id: String,
+    pub name: String,
+    pub kind: String,
+    pub endpoint: String,
+    pub updated_at_ms: u64,
+    pub writer_host_id: String,
+    #[serde(default)]
+    pub deleted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreferenceEntry {
+    pub key: String,
+    pub value_json: String,
+    pub updated_at_ms: u64,
+    pub writer_host_id: String,
+    #[serde(default)]
+    pub deleted: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingApprovalView {
@@ -145,6 +169,26 @@ pub enum C1Request {
         project_id: Option<String>,
         name: String,
         workspace_path: String,
+    },
+    #[serde(rename = "project.select", rename_all = "camelCase")]
+    ProjectSelect { project_id: String },
+    #[serde(rename = "hosts.list")]
+    HostsList,
+    #[serde(rename = "hosts.upsert", rename_all = "camelCase")]
+    HostsUpsert {
+        host_id: String,
+        name: String,
+        kind: String,
+        endpoint: String,
+    },
+    #[serde(rename = "hosts.delete", rename_all = "camelCase")]
+    HostsDelete { host_id: String, confirmed: bool },
+    #[serde(rename = "profile.sync", rename_all = "camelCase")]
+    ProfileSync {
+        source_owner_id: String,
+        projects: Vec<ProjectSummary>,
+        hosts: Vec<HostEntry>,
+        preferences: Vec<PreferenceEntry>,
     },
     #[serde(rename = "credentials.list")]
     CredentialsList,
@@ -243,6 +287,15 @@ pub enum C1Response {
     ProjectsListOk {
         active_project_id: String,
         projects: Vec<ProjectSummary>,
+    },
+    #[serde(rename = "hosts.list.ok", rename_all = "camelCase")]
+    HostsListOk { hosts: Vec<HostEntry> },
+    #[serde(rename = "profile.sync.ok", rename_all = "camelCase")]
+    ProfileSyncOk {
+        owner_id: String,
+        projects: Vec<ProjectSummary>,
+        hosts: Vec<HostEntry>,
+        preferences: Vec<PreferenceEntry>,
     },
     #[serde(rename = "credentials.list.ok", rename_all = "camelCase")]
     CredentialsListOk {

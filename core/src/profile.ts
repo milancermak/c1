@@ -1,7 +1,7 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { ModelSelection, ProjectSummary } from "./proto/types.js";
+import type { HostEntry, ModelSelection, PreferenceEntry, ProjectSummary } from "./proto/types.js";
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -14,10 +14,21 @@ CREATE TABLE IF NOT EXISTS projects (
 	created_at_ms INTEGER NOT NULL,
 	updated_at_ms INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS hosts (
+	host_id TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	kind TEXT NOT NULL CHECK (kind IN ('core', 'executor')),
+	endpoint TEXT NOT NULL,
+	updated_at_ms INTEGER NOT NULL,
+	writer_host_id TEXT NOT NULL,
+	deleted INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS preferences (
 	key TEXT PRIMARY KEY,
 	value_json TEXT NOT NULL,
-	updated_at_ms INTEGER NOT NULL
+	updated_at_ms INTEGER NOT NULL,
+	writer_host_id TEXT NOT NULL DEFAULT '',
+	deleted INTEGER NOT NULL DEFAULT 0
 );
 `;
 
@@ -30,6 +41,24 @@ interface RawProjectRow {
 	epoch: number;
 	created_at_ms: number;
 	updated_at_ms: number;
+}
+
+interface RawHostRow {
+	host_id: string;
+	name: string;
+	kind: "core" | "executor";
+	endpoint: string;
+	updated_at_ms: number;
+	writer_host_id: string;
+	deleted: number;
+}
+
+interface RawPreferenceRow {
+	key: string;
+	value_json: string;
+	updated_at_ms: number;
+	writer_host_id: string;
+	deleted: number;
 }
 
 function toSummary(row: RawProjectRow): ProjectSummary {
@@ -45,6 +74,40 @@ function toSummary(row: RawProjectRow): ProjectSummary {
 	};
 }
 
+function toHost(row: RawHostRow): HostEntry {
+	return {
+		hostId: row.host_id,
+		name: row.name,
+		kind: row.kind,
+		endpoint: row.endpoint,
+		updatedAtMs: row.updated_at_ms,
+		writerHostId: row.writer_host_id,
+		deleted: row.deleted !== 0,
+	};
+}
+
+function toPreference(row: RawPreferenceRow): PreferenceEntry {
+	return {
+		key: row.key,
+		valueJson: row.value_json,
+		updatedAtMs: row.updated_at_ms,
+		writerHostId: row.writer_host_id,
+		deleted: row.deleted !== 0,
+	};
+}
+
+function lwwWins(
+	incomingUpdatedAtMs: number,
+	incomingWriter: string,
+	existingUpdatedAtMs: number,
+	existingWriter: string,
+): boolean {
+	if (incomingUpdatedAtMs !== existingUpdatedAtMs) {
+		return incomingUpdatedAtMs > existingUpdatedAtMs;
+	}
+	return incomingWriter > existingWriter;
+}
+
 /**
  * Operator-wide profile metadata store (profile.sqlite in OS-native config dir).
  * Never holds API keys, OAuth tokens, or transcripts.
@@ -58,6 +121,18 @@ export class ProfileStore {
 		this.db.exec("PRAGMA journal_mode = WAL");
 		this.db.exec("PRAGMA synchronous = FULL");
 		this.db.exec(SCHEMA_SQL);
+		this.migrateLegacyColumns();
+	}
+
+	private migrateLegacyColumns(): void {
+		const cols = this.db.prepare("PRAGMA table_info(preferences)").all() as unknown as Array<{ name: string }>;
+		const names = new Set(cols.map((c) => c.name));
+		if (!names.has("writer_host_id")) {
+			this.db.exec("ALTER TABLE preferences ADD COLUMN writer_host_id TEXT NOT NULL DEFAULT ''");
+		}
+		if (!names.has("deleted")) {
+			this.db.exec("ALTER TABLE preferences ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0");
+		}
 	}
 
 	listProjects(): ProjectSummary[] {
@@ -85,8 +160,24 @@ export class ProfileStore {
 		readonly ownerId: string;
 		readonly ownerSocket: string;
 		readonly epoch: number;
+		readonly createdAtMs?: number;
+		readonly updatedAtMs?: number;
 	}): ProjectSummary {
 		const now = Date.now();
+		const createdAtMs = project.createdAtMs ?? now;
+		const updatedAtMs = project.updatedAtMs ?? now;
+		const existing = this.getProject(project.projectId);
+		if (existing !== null) {
+			// Strictly monotonic epoch wins for project directory ownership; stale epochs never revert ownership.
+			const incomingWins =
+				project.epoch > existing.epoch ||
+				(project.epoch === existing.epoch &&
+					(updatedAtMs > existing.updatedAtMs ||
+						(updatedAtMs === existing.updatedAtMs && project.ownerId >= existing.ownerId)));
+			if (!incomingWins) {
+				return existing;
+			}
+		}
 		this.db
 			.prepare(
 				`INSERT INTO projects (project_id, name, workspace_path, owner_id, owner_socket, epoch, created_at_ms, updated_at_ms)
@@ -94,9 +185,9 @@ export class ProfileStore {
 				 ON CONFLICT(project_id) DO UPDATE SET
 				   name = excluded.name,
 				   workspace_path = excluded.workspace_path,
-				   owner_id = CASE WHEN excluded.epoch >= projects.epoch THEN excluded.owner_id ELSE projects.owner_id END,
-				   owner_socket = CASE WHEN excluded.epoch >= projects.epoch THEN excluded.owner_socket ELSE projects.owner_socket END,
-				   epoch = MAX(projects.epoch, excluded.epoch),
+				   owner_id = excluded.owner_id,
+				   owner_socket = excluded.owner_socket,
+				   epoch = excluded.epoch,
 				   updated_at_ms = excluded.updated_at_ms`,
 			)
 			.run(
@@ -106,8 +197,8 @@ export class ProfileStore {
 				project.ownerId,
 				project.ownerSocket,
 				project.epoch,
-				now,
-				now,
+				createdAtMs,
+				updatedAtMs,
 			);
 		const stored = this.getProject(project.projectId);
 		if (!stored) throw new Error(`Failed to load project ${project.projectId} after upsert`);
@@ -119,13 +210,126 @@ export class ProfileStore {
 		return Number(res.changes) > 0;
 	}
 
+	listHosts(includeDeleted = false): HostEntry[] {
+		const sql = includeDeleted
+			? "SELECT host_id, name, kind, endpoint, updated_at_ms, writer_host_id, deleted FROM hosts ORDER BY name ASC"
+			: "SELECT host_id, name, kind, endpoint, updated_at_ms, writer_host_id, deleted FROM hosts WHERE deleted = 0 ORDER BY name ASC";
+		const rows = this.db.prepare(sql).all() as unknown as RawHostRow[];
+		return rows.map(toHost);
+	}
+
+	getHost(hostId: string): HostEntry | null {
+		const row = this.db
+			.prepare(
+				"SELECT host_id, name, kind, endpoint, updated_at_ms, writer_host_id, deleted FROM hosts WHERE host_id = ?",
+			)
+			.get(hostId) as unknown as RawHostRow | undefined;
+		return row ? toHost(row) : null;
+	}
+
+	upsertHost(host: {
+		readonly hostId: string;
+		readonly name: string;
+		readonly kind: "core" | "executor";
+		readonly endpoint: string;
+		readonly writerHostId: string;
+		readonly updatedAtMs?: number;
+		readonly deleted?: boolean;
+	}): HostEntry {
+		const updatedAtMs = host.updatedAtMs ?? Date.now();
+		const deleted = host.deleted === true;
+		const existing = this.getHost(host.hostId);
+		if (
+			existing !== null &&
+			!lwwWins(updatedAtMs, host.writerHostId, existing.updatedAtMs, existing.writerHostId) &&
+			!(updatedAtMs === existing.updatedAtMs && host.writerHostId === existing.writerHostId)
+		) {
+			return existing;
+		}
+		this.db
+			.prepare(
+				`INSERT INTO hosts (host_id, name, kind, endpoint, updated_at_ms, writer_host_id, deleted)
+				 VALUES (?, ?, ?, ?, ?, ?, ?)
+				 ON CONFLICT(host_id) DO UPDATE SET
+				   name = excluded.name,
+				   kind = excluded.kind,
+				   endpoint = excluded.endpoint,
+				   updated_at_ms = excluded.updated_at_ms,
+				   writer_host_id = excluded.writer_host_id,
+				   deleted = excluded.deleted`,
+			)
+			.run(host.hostId, host.name, host.kind, host.endpoint, updatedAtMs, host.writerHostId, deleted ? 1 : 0);
+		const stored = this.getHost(host.hostId);
+		if (!stored) throw new Error(`Failed to load host ${host.hostId} after upsert`);
+		return stored;
+	}
+
+	deleteHost(hostId: string, writerHostId: string): boolean {
+		const existing = this.getHost(hostId);
+		if (existing === null || existing.deleted) return false;
+		const updatedAtMs = Math.max(Date.now(), existing.updatedAtMs + 1);
+		this.upsertHost({
+			hostId: existing.hostId,
+			name: existing.name,
+			kind: existing.kind,
+			endpoint: existing.endpoint,
+			writerHostId,
+			updatedAtMs,
+			deleted: true,
+		});
+		return true;
+	}
+
+	listPreferences(includeDeleted = false): PreferenceEntry[] {
+		const sql = includeDeleted
+			? "SELECT key, value_json, updated_at_ms, writer_host_id, deleted FROM preferences ORDER BY key ASC"
+			: "SELECT key, value_json, updated_at_ms, writer_host_id, deleted FROM preferences WHERE deleted = 0 ORDER BY key ASC";
+		const rows = this.db.prepare(sql).all() as unknown as RawPreferenceRow[];
+		return rows.map(toPreference);
+	}
+
+	private getPreference(key: string): PreferenceEntry | null {
+		const row = this.db
+			.prepare("SELECT key, value_json, updated_at_ms, writer_host_id, deleted FROM preferences WHERE key = ?")
+			.get(key) as unknown as RawPreferenceRow | undefined;
+		return row ? toPreference(row) : null;
+	}
+
+	upsertPreference(entry: {
+		readonly key: string;
+		readonly valueJson: string;
+		readonly writerHostId: string;
+		readonly updatedAtMs?: number;
+		readonly deleted?: boolean;
+	}): void {
+		const updatedAtMs = entry.updatedAtMs ?? Date.now();
+		const deleted = entry.deleted === true;
+		const existing = this.getPreference(entry.key);
+		if (
+			existing !== null &&
+			!lwwWins(updatedAtMs, entry.writerHostId, existing.updatedAtMs, existing.writerHostId) &&
+			!(updatedAtMs === existing.updatedAtMs && entry.writerHostId === existing.writerHostId)
+		) {
+			return;
+		}
+		this.db
+			.prepare(
+				`INSERT INTO preferences (key, value_json, updated_at_ms, writer_host_id, deleted)
+				 VALUES (?, ?, ?, ?, ?)
+				 ON CONFLICT(key) DO UPDATE SET
+				   value_json = excluded.value_json,
+				   updated_at_ms = excluded.updated_at_ms,
+				   writer_host_id = excluded.writer_host_id,
+				   deleted = excluded.deleted`,
+			)
+			.run(entry.key, entry.valueJson, updatedAtMs, entry.writerHostId, deleted ? 1 : 0);
+	}
+
 	getDefaultModel(): ModelSelection | null {
-		const row = this.db.prepare("SELECT value_json FROM preferences WHERE key = 'default_model'").get() as
-			| { value_json?: string }
-			| undefined;
-		if (!row?.value_json) return null;
+		const row = this.getPreference("default_model");
+		if (row === null || row.deleted) return null;
 		try {
-			const parsed = JSON.parse(row.value_json) as Partial<ModelSelection>;
+			const parsed = JSON.parse(row.valueJson) as Partial<ModelSelection>;
 			if (typeof parsed.provider === "string" && typeof parsed.modelId === "string") {
 				return { provider: parsed.provider, modelId: parsed.modelId };
 			}
@@ -135,13 +339,67 @@ export class ProfileStore {
 		}
 	}
 
-	setDefaultModel(selection: ModelSelection): void {
-		const now = Date.now();
-		this.db
-			.prepare(
-				"INSERT INTO preferences (key, value_json, updated_at_ms) VALUES ('default_model', ?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms",
-			)
-			.run(JSON.stringify(selection), now);
+	setDefaultModel(selection: ModelSelection, writerHostId = "local"): void {
+		const existing = this.getPreference("default_model");
+		const updatedAtMs = Math.max(Date.now(), (existing?.updatedAtMs ?? 0) + 1);
+		this.upsertPreference({
+			key: "default_model",
+			valueJson: JSON.stringify(selection),
+			writerHostId,
+			updatedAtMs,
+			deleted: false,
+		});
+	}
+
+	/**
+	 * Deterministic conflict-free merge for peer-to-peer `profile.sync`:
+	 * - Projects: strictly highest epoch wins (tie-broken by updatedAtMs, ownerId).
+	 * - Hosts & preferences: LWW with tombstones by (updatedAtMs, writerHostId).
+	 */
+	mergeSync(remote: {
+		readonly projects: readonly ProjectSummary[];
+		readonly hosts: readonly HostEntry[];
+		readonly preferences: readonly PreferenceEntry[];
+	}): {
+		readonly projects: ProjectSummary[];
+		readonly hosts: HostEntry[];
+		readonly preferences: PreferenceEntry[];
+	} {
+		this.db.exec("BEGIN IMMEDIATE");
+		try {
+			for (const proj of remote.projects) {
+				this.upsertProject(proj);
+			}
+			for (const host of remote.hosts) {
+				this.upsertHost({
+					hostId: host.hostId,
+					name: host.name,
+					kind: host.kind,
+					endpoint: host.endpoint,
+					writerHostId: host.writerHostId,
+					updatedAtMs: host.updatedAtMs,
+					...(host.deleted === undefined ? {} : { deleted: host.deleted }),
+				});
+			}
+			for (const pref of remote.preferences) {
+				this.upsertPreference({
+					key: pref.key,
+					valueJson: pref.valueJson,
+					writerHostId: pref.writerHostId,
+					updatedAtMs: pref.updatedAtMs,
+					...(pref.deleted === undefined ? {} : { deleted: pref.deleted }),
+				});
+			}
+			this.db.exec("COMMIT");
+		} catch (err) {
+			this.db.exec("ROLLBACK");
+			throw err;
+		}
+		return {
+			projects: this.listProjects(),
+			hosts: this.listHosts(true),
+			preferences: this.listPreferences(true),
+		};
 	}
 
 	close(): void {

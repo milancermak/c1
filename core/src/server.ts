@@ -51,6 +51,12 @@ import {
 	createC1SecurityGate,
 } from "./security.js";
 
+const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+function isSafeId(id: string): boolean {
+	return SAFE_ID_RE.test(id) && !id.includes("..");
+}
+
 export interface CoreDaemonConfig {
 	readonly socketPath: string;
 	readonly configDir: string;
@@ -67,6 +73,18 @@ export interface CoreDaemonConfig {
 	readonly keychainService?: string;
 	readonly workerUrl?: string | URL;
 	readonly fauxCommand?: string;
+}
+
+interface ProjectSlot {
+	readonly projectId: string;
+	readonly dbPath: string;
+	readonly lock: ProjectLock;
+	authority: AuthorityRecord | null;
+	readOnly: boolean;
+	coreClosing: boolean;
+	harness: HarnessInstance | null;
+	sandbox: CodemodeSandbox | null;
+	stagedMeta?: { readonly name: string; readonly workspacePath: string };
 }
 
 async function sendCoreRequest(socketPath: string, req: C1Request): Promise<C1Response> {
@@ -106,24 +124,21 @@ export class C1CoreDaemon {
 	private readonly config: CoreDaemonConfig;
 	private readonly execClient: ExecClient;
 	private readonly profile: ProfileStore;
-	private readonly lock: ProjectLock;
-	private readonly dbPath: string;
+	private readonly slots = new Map<string, ProjectSlot>();
+	private activeProjectId: string;
 	private server: Server | null = null;
-	private harness: HarnessInstance | null = null;
-	private sandbox: CodemodeSandbox | null = null;
-	private authority: AuthorityRecord | null = null;
-	private readOnly = false;
-	private coreClosing = false;
 	private readonly models: Models;
 	private readonly credentials: CredentialStore;
 	private defaultModel: ModelSelection;
 
 	constructor(config: CoreDaemonConfig) {
+		if (!isSafeId(config.projectId)) {
+			throw new Error(`Invalid projectId: ${config.projectId}`);
+		}
 		this.config = config;
+		this.activeProjectId = config.projectId;
 		this.execClient = new ExecClient(config.execdSocket, config.execdSecret);
 		this.profile = new ProfileStore(join(config.configDir, "profile.sqlite"));
-		this.dbPath = projectDbPath(config.dataDir, config.projectId);
-		this.lock = new ProjectLock(projectLockPath(config.dataDir, config.projectId));
 
 		const credentialStore = config.keychainBin
 			? new KeychainCredentialStore({
@@ -143,19 +158,38 @@ export class C1CoreDaemon {
 		this.defaultModel = config.modelMode === "live" && savedDefault !== null ? savedDefault : built.defaultModel;
 	}
 
+	private getOrCreateSlot(projectId: string): ProjectSlot {
+		const existing = this.slots.get(projectId);
+		if (existing !== undefined) return existing;
+		const dbPath = projectDbPath(this.config.dataDir, projectId);
+		const slot: ProjectSlot = {
+			projectId,
+			dbPath,
+			lock: new ProjectLock(projectLockPath(this.config.dataDir, projectId)),
+			authority: readAuthoritySync(dbPath),
+			readOnly: false,
+			coreClosing: false,
+			harness: null,
+			sandbox: null,
+		};
+		this.slots.set(projectId, slot);
+		return slot;
+	}
+
 	async start(): Promise<void> {
+		const initialSlot = this.getOrCreateSlot(this.config.projectId);
 		if (this.config.mode === "active") {
-			await this.openProjectFromDisk();
+			await this.openSlotFromDisk(initialSlot, true);
 			this.profile.upsertProject({
 				projectId: this.config.projectId,
 				name: this.config.projectName ?? this.config.projectId,
 				workspacePath: this.config.workspacePath ?? process.cwd(),
-				ownerId: this.authority?.movedTo?.ownerId ?? this.config.ownerId,
-				ownerSocket: this.authority?.movedTo?.socket ?? this.config.socketPath,
-				epoch: this.authority?.movedTo?.epoch ?? this.authority?.epoch ?? 1,
+				ownerId: initialSlot.authority?.movedTo?.ownerId ?? this.config.ownerId,
+				ownerSocket: initialSlot.authority?.movedTo?.socket ?? this.config.socketPath,
+				epoch: initialSlot.authority?.movedTo?.epoch ?? initialSlot.authority?.epoch ?? 1,
 			});
 		} else {
-			this.authority = readAuthoritySync(this.dbPath);
+			initialSlot.authority = readAuthoritySync(initialSlot.dbPath);
 		}
 
 		mkdirSync(dirname(this.config.socketPath), { recursive: true, mode: 0o700 });
@@ -174,7 +208,10 @@ export class C1CoreDaemon {
 	}
 
 	async stop(): Promise<void> {
-		await this.closeHarness();
+		for (const slot of this.slots.values()) {
+			await this.closeSlotHarness(slot);
+			slot.lock.release();
+		}
 		if (this.server) {
 			await new Promise<void>((resolve) => this.server?.close(() => resolve()));
 			this.server = null;
@@ -186,70 +223,77 @@ export class C1CoreDaemon {
 				// Best-effort socket removal.
 			}
 		}
-		this.lock.release();
 		this.profile.close();
 	}
 
-	private async openProjectFromDisk(): Promise<void> {
-		const existing = readAuthoritySync(this.dbPath);
+	private async openSlotFromDisk(slot: ProjectSlot, initIfMissing: boolean): Promise<boolean> {
+		if (slot.harness !== null) return true;
+		const existing = readAuthoritySync(slot.dbPath);
+		if (existing === null && !initIfMissing) {
+			return false;
+		}
 		if (existing !== null && existing.state === "fenced") {
-			this.authority = existing;
-			this.readOnly = true;
-			await this.openHarness(true);
-			return;
+			slot.authority = existing;
+			slot.readOnly = true;
+			await this.openSlotHarness(slot, true);
+			return true;
 		}
-		this.lock.acquire(this.config.ownerId);
-		this.authority = initOrReadAuthoritySync(this.dbPath, this.config.projectId, this.config.ownerId, 1);
-		if (this.authority.state === "fenced") {
-			this.lock.release();
-			this.readOnly = true;
-			await this.openHarness(true);
-			return;
+		if (existing !== null && existing.state === "staging") {
+			slot.authority = existing;
+			slot.readOnly = true;
+			return true;
 		}
-		if (this.authority.state === "freezing") {
-			this.readOnly = true;
-			await this.openHarness(true);
-			return;
+		slot.lock.acquire(this.config.ownerId);
+		slot.authority = initOrReadAuthoritySync(slot.dbPath, slot.projectId, this.config.ownerId, 1);
+		if (slot.authority.state === "fenced") {
+			slot.lock.release();
+			slot.readOnly = true;
+			await this.openSlotHarness(slot, true);
+			return true;
 		}
-		this.readOnly = false;
-		await this.openHarness(false);
-		const root = await this.harness?.root(BACKGROUND_CONTEXT, {
+		if (slot.authority.state === "freezing") {
+			slot.readOnly = true;
+			await this.openSlotHarness(slot, true);
+			return true;
+		}
+		slot.readOnly = false;
+		const harness = await this.openSlotHarness(slot, false);
+		const root = await harness.root(BACKGROUND_CONTEXT, {
 			agent: { model: this.defaultModel },
 		});
-		if (root !== undefined) {
-			const agent = await root.agent(BACKGROUND_CONTEXT);
-			if (agent.model === undefined) {
-				await root.configure({ model: this.defaultModel }, BACKGROUND_CONTEXT);
-			}
+		const agent = await root.agent(BACKGROUND_CONTEXT);
+		if (agent.model === undefined) {
+			await root.configure({ model: this.defaultModel }, BACKGROUND_CONTEXT);
 		}
-		this.harness?.resume();
+		harness.resume();
+		return true;
 	}
 
-	private async openHarness(readOnly: boolean): Promise<void> {
-		this.coreClosing = false;
-		const db = await openHardenedProjectDb(this.dbPath, readOnly ? "read-only" : "read-write");
+	private async openSlotHarness(slot: ProjectSlot, readOnly: boolean): Promise<HarnessInstance> {
+		slot.coreClosing = false;
+		const db = await openHardenedProjectDb(slot.dbPath, readOnly ? "read-only" : "read-write");
 		const storage = await SqliteStorage.open(db);
 
 		const sandbox = new CodemodeSandbox({
 			timeoutMs: Number.POSITIVE_INFINITY,
 			...(this.config.workerUrl === undefined ? {} : { workerUrl: this.config.workerUrl }),
 		});
-		this.sandbox = sandbox;
+		slot.sandbox = sandbox;
 
 		const rawRegistry = createRegistry();
 		rawRegistry.install(createCodemodeExtension({ sandbox, models: false }));
 		rawRegistry.install(
 			createExecExtension({
-				projectId: this.config.projectId,
+				projectId: slot.projectId,
 				execClient: this.execClient,
-				getEpoch: () => this.authority?.epoch ?? 1,
-				isCoreClosing: () => this.coreClosing,
+				getEpoch: () => slot.authority?.epoch ?? 1,
+				isCoreClosing: () => slot.coreClosing,
 			}),
 		);
 
 		const gatedRegistry = createC1SecurityGate(rawRegistry, {
-			projectId: this.config.projectId,
-			getEpoch: () => this.authority?.epoch ?? 1,
+			projectId: slot.projectId,
+			getEpoch: () => slot.authority?.epoch ?? 1,
 			getExecutorIdentity: async () => {
 				const h = await this.execClient.hello();
 				return {
@@ -260,7 +304,7 @@ export class C1CoreDaemon {
 			},
 		});
 
-		this.harness = await Harness.open(
+		const harness = await Harness.open(
 			storage,
 			{
 				models: this.models,
@@ -268,7 +312,7 @@ export class C1CoreDaemon {
 				readOnly,
 				onReport: (report) => {
 					process.stderr.write(
-						`[c1-cored:${this.config.ownerId}] harness report: ${JSON.stringify(report, (_k, v) =>
+						`[c1-cored:${this.config.ownerId}:${slot.projectId}] harness report: ${JSON.stringify(report, (_k, v) =>
 							v instanceof Error ? { name: v.name, message: v.message, stack: v.stack } : v,
 						)}\n`,
 					);
@@ -276,47 +320,109 @@ export class C1CoreDaemon {
 			},
 			BACKGROUND_CONTEXT,
 		);
+		slot.harness = harness;
+		return harness;
 	}
 
-	private async closeHarness(): Promise<void> {
-		this.coreClosing = true;
-		if (this.sandbox !== null) {
+	private async closeSlotHarness(slot: ProjectSlot): Promise<void> {
+		slot.coreClosing = true;
+		if (slot.sandbox !== null) {
 			try {
-				await this.sandbox.close();
+				await slot.sandbox.close();
 			} catch {
 				// Ignore sandbox teardown errors during migration/shutdown.
 			}
-			this.sandbox = null;
+			slot.sandbox = null;
 		}
-		if (this.harness !== null) {
-			await this.harness.close(BACKGROUND_CONTEXT);
-			this.harness = null;
+		if (slot.harness !== null) {
+			await slot.harness.close(BACKGROUND_CONTEXT);
+			slot.harness = null;
 		}
 	}
 
-	private assertWritable(projectId: string): C1Response | null {
-		if (projectId !== this.config.projectId) {
-			return { type: "error", code: "unknown_project", message: `Unknown project ${projectId}` };
+	private async resolveSlot(projectId: string): Promise<{ slot: ProjectSlot } | { error: C1Response }> {
+		if (!isSafeId(projectId)) {
+			return { error: { type: "error", code: "invalid_argument", message: `Invalid projectId ${projectId}` } };
 		}
-		if (this.authority === null) {
-			return { type: "error", code: "not_active", message: "Project not loaded on this Core" };
+		const existingSlot = this.slots.get(projectId);
+		if (existingSlot !== undefined) {
+			if (existingSlot.harness === null && existsSync(existingSlot.dbPath)) {
+				await this.openSlotFromDisk(existingSlot, false);
+			}
+			return { slot: existingSlot };
 		}
-		if (this.authority.state === "fenced" && this.authority.movedTo !== undefined) {
+		const dbPath = projectDbPath(this.config.dataDir, projectId);
+		if (existsSync(dbPath)) {
+			const slot = this.getOrCreateSlot(projectId);
+			await this.openSlotFromDisk(slot, false);
+			return { slot };
+		}
+		const fromProfile = this.profile.getProject(projectId);
+		if (fromProfile !== null && fromProfile.ownerId !== this.config.ownerId) {
 			return {
-				type: "project_moved",
-				projectId,
-				movedTo: this.authority.movedTo,
-				message: `Project ${projectId} moved to ${this.authority.movedTo.ownerId} at epoch ${this.authority.movedTo.epoch}`,
+				error: {
+					type: "project_moved",
+					projectId,
+					movedTo: {
+						ownerId: fromProfile.ownerId,
+						socket: fromProfile.ownerSocket,
+						epoch: fromProfile.epoch,
+					},
+					message: `Project ${projectId} is owned by ${fromProfile.ownerId} at epoch ${fromProfile.epoch}`,
+				},
 			};
 		}
-		if (this.authority.state !== "active" || this.readOnly || this.harness === null) {
+		return { error: { type: "error", code: "unknown_project", message: `Unknown project ${projectId}` } };
+	}
+
+	private async resolveWritableSlot(projectId: string): Promise<{ slot: ProjectSlot } | { error: C1Response }> {
+		const resolved = await this.resolveSlot(projectId);
+		if ("error" in resolved) return resolved;
+		const { slot } = resolved;
+		if (slot.authority === null) {
+			return { error: { type: "error", code: "not_active", message: "Project not loaded on this Core" } };
+		}
+		if (slot.authority.state === "fenced" && slot.authority.movedTo !== undefined) {
 			return {
-				type: "error",
-				code: "authority_not_writable",
-				message: `Project authority state is ${this.authority.state} (readOnly=${this.readOnly})`,
+				error: {
+					type: "project_moved",
+					projectId,
+					movedTo: slot.authority.movedTo,
+					message: `Project ${projectId} moved to ${slot.authority.movedTo.ownerId} at epoch ${slot.authority.movedTo.epoch}`,
+				},
 			};
 		}
-		return null;
+		if (slot.authority.state !== "active" || slot.readOnly || slot.harness === null) {
+			return {
+				error: {
+					type: "error",
+					code: "authority_not_writable",
+					message: `Project authority state is ${slot.authority.state} (readOnly=${slot.readOnly})`,
+				},
+			};
+		}
+		return { slot };
+	}
+
+	private async syncProfileWithPeer(peerSocket: string): Promise<void> {
+		try {
+			const resp = await sendCoreRequest(peerSocket, {
+				type: "profile.sync",
+				sourceOwnerId: this.config.ownerId,
+				projects: this.profile.listProjects(),
+				hosts: this.profile.listHosts(true),
+				preferences: this.profile.listPreferences(true),
+			});
+			if (resp.type === "profile.sync.ok") {
+				this.profile.mergeSync({
+					projects: resp.projects,
+					hosts: resp.hosts,
+					preferences: resp.preferences,
+				});
+			}
+		} catch {
+			// Best-effort peer profile sync; handoff receipts remain authoritative.
+		}
 	}
 
 	private handleConnection(socket: Socket): void {
@@ -353,20 +459,22 @@ export class C1CoreDaemon {
 
 	private async handleRequest(req: C1Request): Promise<C1Response> {
 		switch (req.type) {
-			case "hello":
+			case "hello": {
+				const activeSlot = this.slots.get(this.activeProjectId);
 				return {
 					type: "hello.ok",
 					ownerId: this.config.ownerId,
-					projectId: this.config.projectId,
-					authority: this.authority,
+					projectId: this.activeProjectId,
+					authority: activeSlot?.authority ?? null,
 					pid: process.pid,
 					modelMode: this.config.modelMode,
 				};
+			}
 
 			case "projects.list":
 				return {
 					type: "projects.list.ok",
-					activeProjectId: this.config.projectId,
+					activeProjectId: this.activeProjectId,
 					projects: this.profile.listProjects(),
 				};
 
@@ -376,17 +484,96 @@ export class C1CoreDaemon {
 					return { type: "error", code: "invalid_argument", message: "Project name must not be empty" };
 				}
 				const projectId = req.projectId?.trim() || `proj-${randomUUID().slice(0, 8)}`;
-				const dbPath = projectDbPath(this.config.dataDir, projectId);
-				initOrReadAuthoritySync(dbPath, projectId, this.config.ownerId, 1);
+				if (!isSafeId(projectId)) {
+					return { type: "error", code: "invalid_argument", message: `Invalid projectId ${projectId}` };
+				}
+				const slot = this.getOrCreateSlot(projectId);
+				await this.openSlotFromDisk(slot, true);
 				const summary = this.profile.upsertProject({
 					projectId,
 					name,
 					workspacePath: req.workspacePath,
 					ownerId: this.config.ownerId,
 					ownerSocket: this.config.socketPath,
-					epoch: 1,
+					epoch: slot.authority?.epoch ?? 1,
 				});
+				this.activeProjectId = projectId;
 				return { type: "ok", data: { project: summary } };
+			}
+
+			case "project.select": {
+				const resolved = await this.resolveSlot(req.projectId);
+				if ("error" in resolved) return resolved.error;
+				this.activeProjectId = resolved.slot.projectId;
+				return {
+					type: "ok",
+					data: {
+						activeProjectId: this.activeProjectId,
+						authority: resolved.slot.authority,
+						readOnly: resolved.slot.readOnly,
+					},
+				};
+			}
+
+			case "hosts.list":
+				return {
+					type: "hosts.list.ok",
+					hosts: this.profile.listHosts(false),
+				};
+
+			case "hosts.upsert": {
+				const hostId = req.hostId.trim();
+				const name = req.name.trim();
+				const endpoint = req.endpoint.trim();
+				if (!isSafeId(hostId) || name.length === 0 || endpoint.length === 0) {
+					return {
+						type: "error",
+						code: "invalid_argument",
+						message: "hostId, name, and endpoint are required",
+					};
+				}
+				if (req.kind !== "core" && req.kind !== "executor") {
+					return { type: "error", code: "invalid_argument", message: "kind must be core or executor" };
+				}
+				const saved = this.profile.upsertHost({
+					hostId,
+					name,
+					kind: req.kind,
+					endpoint,
+					writerHostId: this.config.ownerId,
+				});
+				return { type: "ok", data: { host: saved } };
+			}
+
+			case "hosts.delete": {
+				if (!req.confirmed) {
+					return {
+						type: "error",
+						code: "confirmation_required",
+						message: "Removing a host requires explicit confirmation",
+					};
+				}
+				const hostId = req.hostId.trim();
+				if (!isSafeId(hostId)) {
+					return { type: "error", code: "invalid_argument", message: "Invalid hostId" };
+				}
+				const deleted = this.profile.deleteHost(hostId, this.config.ownerId);
+				return { type: "ok", data: { hostId, deleted } };
+			}
+
+			case "profile.sync": {
+				const merged = this.profile.mergeSync({
+					projects: req.projects,
+					hosts: req.hosts,
+					preferences: req.preferences,
+				});
+				return {
+					type: "profile.sync.ok",
+					ownerId: this.config.ownerId,
+					projects: merged.projects,
+					hosts: merged.hosts,
+					preferences: merged.preferences,
+				};
 			}
 
 			case "credentials.list": {
@@ -453,8 +640,8 @@ export class C1CoreDaemon {
 			}
 
 			case "agent.set_model": {
-				const denied = this.assertWritable(req.projectId);
-				if (denied !== null) return denied;
+				const resolved = await this.resolveWritableSlot(req.projectId);
+				if ("error" in resolved) return resolved.error;
 				const model = this.models.getModel(req.provider, req.modelId);
 				if (model === undefined) {
 					return {
@@ -464,27 +651,27 @@ export class C1CoreDaemon {
 					};
 				}
 				const selection: ModelSelection = { provider: req.provider, modelId: req.modelId };
-				const root = await this.harness?.root(BACKGROUND_CONTEXT);
+				const root = await resolved.slot.harness?.root(BACKGROUND_CONTEXT);
 				if (root === undefined) {
 					return { type: "error", code: "internal", message: "Missing root conversation" };
 				}
 				await root.configure({ model: selection }, BACKGROUND_CONTEXT);
 				this.defaultModel = selection;
 				if (this.config.modelMode === "live") {
-					this.profile.setDefaultModel(selection);
+					this.profile.setDefaultModel(selection, this.config.ownerId);
 				}
 				return { type: "ok", data: { model: selection } };
 			}
 
 			case "project.status": {
-				if (req.projectId !== this.config.projectId) {
-					return { type: "error", code: "unknown_project", message: `Unknown project ${req.projectId}` };
-				}
-				if (this.harness === null) {
+				const resolved = await this.resolveSlot(req.projectId);
+				if ("error" in resolved) return resolved.error;
+				const { slot } = resolved;
+				if (slot.harness === null) {
 					return {
 						type: "project.status.ok",
-						authority: this.authority,
-						readOnly: this.readOnly,
+						authority: slot.authority,
+						readOnly: slot.readOnly,
 						model: this.defaultModel,
 						draft: "",
 						approvals: [],
@@ -496,12 +683,12 @@ export class C1CoreDaemon {
 						submissions: [],
 					};
 				}
-				const root = await this.harness.conversation(ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+				const root = await slot.harness.conversation(ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
 				if (root === undefined) {
 					return {
 						type: "project.status.ok",
-						authority: this.authority,
-						readOnly: this.readOnly,
+						authority: slot.authority,
+						readOnly: slot.readOnly,
 						model: this.defaultModel,
 						draft: "",
 						approvals: [],
@@ -513,13 +700,13 @@ export class C1CoreDaemon {
 						submissions: [],
 					};
 				}
-				const draftDoc = await this.harness.snapshot(C1DraftDoc, root.id, BACKGROUND_CONTEXT);
-				const approvalsDoc = await this.harness.snapshot(ApprovalsDoc, root.id, BACKGROUND_CONTEXT);
-				const jobsDoc = await this.harness.snapshot(C1JobsDoc, root.id, BACKGROUND_CONTEXT);
-				const liveDoc = await this.harness.snapshot(LiveDoc, root.id, BACKGROUND_CONTEXT);
+				const draftDoc = await slot.harness.snapshot(C1DraftDoc, root.id, BACKGROUND_CONTEXT);
+				const approvalsDoc = await slot.harness.snapshot(ApprovalsDoc, root.id, BACKGROUND_CONTEXT);
+				const jobsDoc = await slot.harness.snapshot(C1JobsDoc, root.id, BACKGROUND_CONTEXT);
+				const liveDoc = await slot.harness.snapshot(LiveDoc, root.id, BACKGROUND_CONTEXT);
 				const agent = await root.agent(BACKGROUND_CONTEXT);
 				const ctxView = await root.context(BACKGROUND_CONTEXT);
-				const inspection = await this.harness.inspect(BACKGROUND_CONTEXT);
+				const inspection = await slot.harness.inspect(BACKGROUND_CONTEXT);
 
 				const approvals: PendingApprovalView[] = Object.values(approvalsDoc?.items ?? {}).map((item) => ({
 					callId: item.callId,
@@ -581,8 +768,8 @@ export class C1CoreDaemon {
 
 				return {
 					type: "project.status.ok",
-					authority: this.authority,
-					readOnly: this.readOnly,
+					authority: slot.authority,
+					readOnly: slot.readOnly,
 					...(agent.model === undefined ? {} : { model: agent.model }),
 					draft: draftDoc?.text ?? "",
 					approvals,
@@ -598,9 +785,9 @@ export class C1CoreDaemon {
 			}
 
 			case "draft.set": {
-				const denied = this.assertWritable(req.projectId);
-				if (denied !== null) return denied;
-				const root = await this.harness?.root(BACKGROUND_CONTEXT);
+				const resolved = await this.resolveWritableSlot(req.projectId);
+				if ("error" in resolved) return resolved.error;
+				const root = await resolved.slot.harness?.root(BACKGROUND_CONTEXT);
 				if (root === undefined) return { type: "error", code: "internal", message: "Missing root conversation" };
 				await root.commit(async (tx) => {
 					const doc = await tx.doc(C1DraftDoc, root.id);
@@ -611,13 +798,12 @@ export class C1CoreDaemon {
 			}
 
 			case "work.submit": {
-				const denied = this.assertWritable(req.projectId);
-				if (denied !== null) return denied;
-				const harness = this.harness;
+				const resolved = await this.resolveWritableSlot(req.projectId);
+				if ("error" in resolved) return resolved.error;
+				const harness = resolved.slot.harness;
 				if (harness === null) return { type: "error", code: "internal", message: "Harness not open" };
 				const root = await harness.root(BACKGROUND_CONTEXT);
 
-				// Atomic draft-to-submission commit: checks draft, clears it, and admits submission in one tx.
 				const submissionId = await root.commit(async (tx) => {
 					const draft = await tx.doc(C1DraftDoc, root.id);
 					const subId = await root.submit(tx, {
@@ -637,8 +823,8 @@ export class C1CoreDaemon {
 			}
 
 			case "work.abort": {
-				const denied = this.assertWritable(req.projectId);
-				if (denied !== null) return denied;
+				const resolved = await this.resolveWritableSlot(req.projectId);
+				if ("error" in resolved) return resolved.error;
 				if (!req.confirmed) {
 					return {
 						type: "error",
@@ -646,7 +832,7 @@ export class C1CoreDaemon {
 						message: "Stopping active work requires explicit confirmation",
 					};
 				}
-				const harness = this.harness;
+				const harness = resolved.slot.harness;
 				if (harness === null) return { type: "error", code: "internal", message: "Harness not open" };
 				const root = await harness.root(BACKGROUND_CONTEXT);
 				await root.abort(BACKGROUND_CONTEXT);
@@ -654,9 +840,10 @@ export class C1CoreDaemon {
 			}
 
 			case "approval.decide": {
-				const denied = this.assertWritable(req.projectId);
-				if (denied !== null) return denied;
-				const harness = this.harness;
+				const resolved = await this.resolveWritableSlot(req.projectId);
+				if ("error" in resolved) return resolved.error;
+				const { slot } = resolved;
+				const harness = slot.harness;
 				if (harness === null) return { type: "error", code: "internal", message: "Harness not open" };
 				const root = await harness.root(BACKGROUND_CONTEXT);
 				const outcome = await root.commit(async (tx) => {
@@ -672,11 +859,11 @@ export class C1CoreDaemon {
 							message: `Refusing approval: scopeDigest mismatch for ${req.callId}`,
 						};
 					}
-					if (entry.epoch !== this.authority?.epoch) {
+					if (entry.epoch !== slot.authority?.epoch) {
 						return {
 							ok: false as const,
 							code: "stale_epoch",
-							message: `Approval entry epoch ${entry.epoch} does not match current epoch ${this.authority?.epoch}`,
+							message: `Approval entry epoch ${entry.epoch} does not match current epoch ${slot.authority?.epoch}`,
 						};
 					}
 					entry.status = req.decision === "approve" ? "approved" : "denied";
@@ -694,9 +881,9 @@ export class C1CoreDaemon {
 			}
 
 			case "agent.set_extensions": {
-				const denied = this.assertWritable(req.projectId);
-				if (denied !== null) return denied;
-				const harness = this.harness;
+				const resolved = await this.resolveWritableSlot(req.projectId);
+				if ("error" in resolved) return resolved.error;
+				const harness = resolved.slot.harness;
 				if (harness === null) return { type: "error", code: "internal", message: "Harness not open" };
 				const root = await harness.root(BACKGROUND_CONTEXT);
 				await root.commit(async (tx) => {
@@ -707,12 +894,12 @@ export class C1CoreDaemon {
 			}
 
 			case "fs.read": {
-				const denied = this.assertWritable(req.projectId);
-				if (denied !== null) return denied;
+				const resolved = await this.resolveWritableSlot(req.projectId);
+				if ("error" in resolved) return resolved.error;
 				const hello = await this.execClient.hello();
 				const content = await this.execClient.fsRead({
 					projectId: req.projectId,
-					epoch: this.authority?.epoch ?? 1,
+					epoch: resolved.slot.authority?.epoch ?? 1,
 					path: req.path,
 					hello,
 				});
@@ -720,19 +907,25 @@ export class C1CoreDaemon {
 			}
 
 			case "project.move": {
-				const denied = this.assertWritable(req.projectId);
-				if (denied !== null) return denied;
-				const current = this.authority;
+				const resolved = await this.resolveWritableSlot(req.projectId);
+				if ("error" in resolved) return resolved.error;
+				const { slot } = resolved;
+				const current = slot.authority;
 				if (current === null) return { type: "error", code: "internal", message: "Missing authority" };
 				const newEpoch = current.epoch + 1;
+				const existingMeta = this.profile.getProject(req.projectId);
+				const projectName = existingMeta?.name ?? this.config.projectName ?? req.projectId;
+				const workspacePath = existingMeta?.workspacePath ?? this.config.workspacePath ?? process.cwd();
 
-				this.authority = updateAuthoritySync(this.dbPath, "freezing");
-				await this.closeHarness();
-				const snapshot = checkpointAndReadSnapshotSync(this.dbPath);
+				slot.authority = updateAuthoritySync(slot.dbPath, "freezing");
+				await this.closeSlotHarness(slot);
+				const snapshot = checkpointAndReadSnapshotSync(slot.dbPath);
 
 				const stageResp = await sendCoreRequest(req.targetSocket, {
 					type: "transfer.stage",
 					projectId: req.projectId,
+					projectName,
+					workspacePath,
 					newEpoch,
 					sourceOwnerId: this.config.ownerId,
 					sqliteBase64: snapshot.bytes.toString("base64"),
@@ -746,7 +939,7 @@ export class C1CoreDaemon {
 					};
 				}
 
-				this.authority = updateAuthoritySync(this.dbPath, "fenced", {
+				slot.authority = updateAuthoritySync(slot.dbPath, "fenced", {
 					movedTo: {
 						ownerId: req.targetOwnerId,
 						socket: req.targetSocket,
@@ -755,15 +948,15 @@ export class C1CoreDaemon {
 				});
 				this.profile.upsertProject({
 					projectId: req.projectId,
-					name: this.config.projectName ?? req.projectId,
-					workspacePath: this.config.workspacePath ?? process.cwd(),
+					name: projectName,
+					workspacePath,
 					ownerId: req.targetOwnerId,
 					ownerSocket: req.targetSocket,
 					epoch: newEpoch,
 				});
-				this.lock.release();
-				this.readOnly = true;
-				await this.openHarness(true);
+				slot.lock.release();
+				slot.readOnly = true;
+				await this.openSlotHarness(slot, true);
 
 				const activateResp = await sendCoreRequest(req.targetSocket, {
 					type: "transfer.activate",
@@ -778,41 +971,52 @@ export class C1CoreDaemon {
 					};
 				}
 
+				await this.syncProfileWithPeer(req.targetSocket);
+
 				return {
 					type: "ok",
 					data: {
 						projectId: req.projectId,
 						previousEpoch: current.epoch,
 						newEpoch,
-						movedTo: this.authority.movedTo,
+						movedTo: slot.authority.movedTo,
 					},
 				};
 			}
 
 			case "transfer.stage": {
-				if (req.projectId !== this.config.projectId) {
-					return { type: "error", code: "unknown_project", message: `Unknown project ${req.projectId}` };
+				if (!isSafeId(req.projectId)) {
+					return { type: "error", code: "invalid_argument", message: `Invalid projectId ${req.projectId}` };
 				}
-				if (this.harness !== null) {
+				const slot = this.getOrCreateSlot(req.projectId);
+				if (slot.harness !== null && !slot.readOnly) {
 					return { type: "error", code: "already_active", message: "Destination Core already has project open" };
 				}
+				if (slot.harness !== null) {
+					await this.closeSlotHarness(slot);
+				}
 				const bytes = Buffer.from(req.sqliteBase64, "base64");
-				this.authority = stageSnapshotSync(
-					this.dbPath,
+				slot.authority = stageSnapshotSync(
+					slot.dbPath,
 					req.projectId,
 					req.newEpoch,
 					this.config.ownerId,
 					bytes,
 					req.sha256,
 				);
-				return { type: "ok", data: { state: this.authority.state, epoch: this.authority.epoch } };
+				slot.stagedMeta = {
+					name: req.projectName ?? this.config.projectName ?? req.projectId,
+					workspacePath: req.workspacePath ?? this.config.workspacePath ?? process.cwd(),
+				};
+				return { type: "ok", data: { state: slot.authority.state, epoch: slot.authority.epoch } };
 			}
 
 			case "transfer.activate": {
-				if (req.projectId !== this.config.projectId) {
-					return { type: "error", code: "unknown_project", message: `Unknown project ${req.projectId}` };
+				if (!isSafeId(req.projectId)) {
+					return { type: "error", code: "invalid_argument", message: `Invalid projectId ${req.projectId}` };
 				}
-				const staged = readAuthoritySync(this.dbPath);
+				const slot = this.getOrCreateSlot(req.projectId);
+				const staged = readAuthoritySync(slot.dbPath);
 				if (staged === null || staged.state !== "staging" || staged.epoch !== req.newEpoch) {
 					return {
 						type: "error",
@@ -820,23 +1024,25 @@ export class C1CoreDaemon {
 						message: `Cannot activate: staged authority is ${JSON.stringify(staged)}, expected staging@${req.newEpoch}`,
 					};
 				}
-				this.lock.acquire(this.config.ownerId);
-				this.authority = updateAuthoritySync(this.dbPath, "active", {
+				slot.lock.acquire(this.config.ownerId);
+				slot.authority = updateAuthoritySync(slot.dbPath, "active", {
 					epoch: req.newEpoch,
 					ownerId: this.config.ownerId,
 				});
+				const meta = slot.stagedMeta;
 				this.profile.upsertProject({
 					projectId: req.projectId,
-					name: this.config.projectName ?? req.projectId,
-					workspacePath: this.config.workspacePath ?? process.cwd(),
+					name: meta?.name ?? this.config.projectName ?? req.projectId,
+					workspacePath: meta?.workspacePath ?? this.config.workspacePath ?? process.cwd(),
 					ownerId: this.config.ownerId,
 					ownerSocket: this.config.socketPath,
 					epoch: req.newEpoch,
 				});
-				this.readOnly = false;
-				await this.openHarness(false);
-				this.harness?.resume();
-				return { type: "ok", data: { state: this.authority.state, epoch: this.authority.epoch } };
+				slot.readOnly = false;
+				this.activeProjectId = req.projectId;
+				await this.openSlotHarness(slot, false);
+				slot.harness?.resume();
+				return { type: "ok", data: { state: slot.authority.state, epoch: slot.authority.epoch } };
 			}
 
 			case "shutdown":

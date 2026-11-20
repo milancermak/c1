@@ -6,13 +6,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use c1_proto::exec::{ExecRequest, ExecResponse, JobState, PROTOCOL_VERSION};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::jobs::{RegistryActor, RegistryCmd, SharedVerifier, read_log_range};
 use crate::security::{TicketVerifier, read_contained_file, resolve_contained_dir, sha256_hex};
+
+enum Mode {
+    Serve(Config),
+    Attach { socket: PathBuf },
+}
 
 struct Config {
     socket: PathBuf,
@@ -22,13 +27,30 @@ struct Config {
     secret: Vec<u8>,
 }
 
-fn parse_args() -> Result<Config, String> {
-    let mut args = std::env::args().skip(1);
+fn parse_args() -> Result<Mode, String> {
+    let mut args = std::env::args().skip(1).peekable();
+    if args.peek().map(String::as_str) == Some("attach") {
+        let _ = args.next();
+        let mut socket = None;
+        while let Some(flag) = args.next() {
+            let value = args
+                .next()
+                .ok_or_else(|| format!("missing value for {flag}"))?;
+            match flag.as_str() {
+                "--socket" => socket = Some(PathBuf::from(value)),
+                other => return Err(format!("unknown attach argument {other}")),
+            }
+        }
+        return Ok(Mode::Attach {
+            socket: socket.ok_or_else(|| "attach requires --socket <path>".to_owned())?,
+        });
+    }
+
     let mut socket = None;
     let mut state_dir = None;
     let mut workspace = None;
     let mut executor_id = None;
-    let mut secret_hex = None;
+    let mut secret_hex = std::env::var("C1_EXECD_SECRET").ok();
 
     while let Some(flag) = args.next() {
         let value = args
@@ -44,16 +66,46 @@ fn parse_args() -> Result<Config, String> {
         }
     }
 
-    let secret = hex::decode(secret_hex.ok_or_else(|| "missing --secret".to_owned())?)
-        .map_err(|_| "--secret must be valid hex".to_owned())?;
+    let secret = hex::decode(
+        secret_hex.ok_or_else(|| "missing --secret (or C1_EXECD_SECRET)".to_owned())?,
+    )
+    .map_err(|_| "--secret must be valid hex".to_owned())?;
 
-    Ok(Config {
+    Ok(Mode::Serve(Config {
         socket: socket.ok_or_else(|| "missing --socket".to_owned())?,
         state_dir: state_dir.ok_or_else(|| "missing --state-dir".to_owned())?,
         workspace: workspace.ok_or_else(|| "missing --workspace".to_owned())?,
         executor_id: executor_id.ok_or_else(|| "missing --executor-id".to_owned())?,
         secret,
-    })
+    }))
+}
+
+async fn bridge_streams<RI, WO, RS, WS>(
+    mut local_in: RI,
+    mut local_out: WO,
+    mut remote_in: RS,
+    mut remote_out: WS,
+) -> std::io::Result<()>
+where
+    RI: AsyncRead + Unpin,
+    WO: AsyncWrite + Unpin,
+    RS: AsyncRead + Unpin,
+    WS: AsyncWrite + Unpin,
+{
+    let to_remote = async {
+        let res = tokio::io::copy(&mut local_in, &mut remote_out).await;
+        let _ = remote_out.shutdown().await;
+        res
+    };
+    let to_local = async {
+        let res = tokio::io::copy(&mut remote_in, &mut local_out).await;
+        let _ = local_out.flush().await;
+        res
+    };
+    let (r1, r2) = tokio::join!(to_remote, to_local);
+    r1?;
+    r2?;
+    Ok(())
 }
 
 async fn send_response(
@@ -411,7 +463,15 @@ async fn handle_client(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let config = parse_args()?;
+    let config = match parse_args()? {
+        Mode::Attach { socket } => {
+            let stream = UnixStream::connect(&socket).await?;
+            let (remote_in, remote_out) = stream.into_split();
+            bridge_streams(tokio::io::stdin(), tokio::io::stdout(), remote_in, remote_out).await?;
+            return Ok(());
+        }
+        Mode::Serve(cfg) => cfg,
+    };
     let workspace_root = Arc::new(std::fs::canonicalize(&config.workspace)?);
     let generation: Arc<str> = Arc::from(Uuid::now_v7().to_string());
     let executor_id: Arc<str> = Arc::from(config.executor_id.clone());
@@ -468,4 +528,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let _ = std::fs::remove_file(&config.socket);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bridge_streams;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn attach_bridge_forwards_bidirectionally_and_exits_on_eof() {
+        let (mut client_w, local_in) = tokio::io::duplex(256);
+        let (local_out, mut client_r) = tokio::io::duplex(256);
+        let (mut daemon_w, remote_in) = tokio::io::duplex(256);
+        let (remote_out, mut daemon_r) = tokio::io::duplex(256);
+
+        let bridge = tokio::spawn(bridge_streams(local_in, local_out, remote_in, remote_out));
+
+        client_w.write_all(b"{\"type\":\"hello\"}\n").await.unwrap();
+        client_w.shutdown().await.unwrap();
+
+        let mut got_req = String::new();
+        daemon_r.read_to_string(&mut got_req).await.unwrap();
+        assert_eq!(got_req, "{\"type\":\"hello\"}\n");
+
+        daemon_w.write_all(b"{\"type\":\"hello.ok\"}\n").await.unwrap();
+        daemon_w.shutdown().await.unwrap();
+
+        let mut got_resp = String::new();
+        client_r.read_to_string(&mut got_resp).await.unwrap();
+        assert_eq!(got_resp, "{\"type\":\"hello.ok\"}\n");
+
+        bridge.await.unwrap().unwrap();
+    }
 }
