@@ -1,21 +1,16 @@
+import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, unlinkSync } from "node:fs";
 import { createConnection, createServer, type Server, type Socket } from "node:net";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import {
-	createModels,
-	fauxAssistantMessage,
-	fauxProvider,
-	fauxToolCall,
-	type Message,
-	type Models,
-} from "@earendil-works/pi-ai";
+import type { CredentialStore, Models } from "@earendil-works/pi-ai";
 import { CodemodeSandbox } from "@earendil-works/pi-codemode";
 import {
 	AgentDoc,
 	createRegistry,
 	Harness,
 	type Harness as HarnessInstance,
+	LiveDoc,
 	ROOT_CONVERSATION_ID,
 } from "@earendil-works/pi-durable";
 import { createCodemodeExtension } from "@earendil-works/pi-durable/codemode";
@@ -31,8 +26,21 @@ import {
 	stageSnapshotSync,
 	updateAuthoritySync,
 } from "./authority.js";
+import { KeychainCredentialStore } from "./credentials.js";
 import { ExecClient } from "./exec-client.js";
-import type { AuthorityRecord, C1Request, C1Response, PendingApprovalView, TrackedJobView } from "./proto/types.js";
+import { buildC1Models, extractMessageText } from "./models.js";
+import { ProfileStore } from "./profile.js";
+import type {
+	AuthorityRecord,
+	C1Request,
+	C1Response,
+	CredentialStatusEntry,
+	LiveToolView,
+	ModelCatalogEntry,
+	ModelSelection,
+	PendingApprovalView,
+	TrackedJobView,
+} from "./proto/types.js";
 import { createExecExtension } from "./remote-job.js";
 import {
 	ApprovalDecisionSignal,
@@ -45,67 +53,20 @@ import {
 
 export interface CoreDaemonConfig {
 	readonly socketPath: string;
+	readonly configDir: string;
 	readonly dataDir: string;
 	readonly ownerId: string;
 	readonly projectId: string;
+	readonly projectName?: string;
+	readonly workspacePath?: string;
 	readonly execdSocket: string;
 	readonly execdSecret: string;
 	readonly mode: "active" | "standby";
+	readonly modelMode: "live" | "faux";
+	readonly keychainBin?: string;
+	readonly keychainService?: string;
 	readonly workerUrl?: string | URL;
 	readonly fauxCommand?: string;
-}
-
-function extractMessageText(message: Message): string {
-	if (typeof message.content === "string") return message.content;
-	if (!Array.isArray(message.content)) return "";
-	const parts: string[] = [];
-	for (const block of message.content) {
-		if (block.type === "text") parts.push(block.text);
-		else if (block.type === "toolCall") parts.push(`[toolCall:${block.name}]`);
-	}
-	return parts.join("\n");
-}
-
-function buildFauxModels(fauxCommand: string): {
-	readonly models: Models;
-	readonly provider: string;
-	readonly modelId: string;
-} {
-	const faux = fauxProvider({
-		provider: "c1-faux",
-		models: [{ id: "faux-1", name: "C1 Faux 1" }],
-		tokensPerSecond: 100_000,
-	});
-	// Stateless response factory so Core 2 (after Core 1 is kill -9'd) seamlessly
-	// finishes turn 2 using only the durable transcript recovered from project.sqlite.
-	const factory = (transcript: { readonly messages: readonly Message[] }) => {
-		const lastMsg = transcript.messages[transcript.messages.length - 1];
-		if (lastMsg?.role === "toolResult") {
-			const text = extractMessageText(lastMsg);
-			return fauxAssistantMessage(`FINAL_SUMMARY:${text}`);
-		}
-		const turnIndex = transcript.messages.length;
-		const userText = lastMsg ? extractMessageText(lastMsg) : "";
-		if (userText.startsWith("DIRECT_EXEC:")) {
-			const cmd = userText.slice("DIRECT_EXEC:".length).trim() || fauxCommand;
-			return fauxAssistantMessage([fauxToolCall("exec_job", { command: cmd }, { id: `call-direct-${turnIndex}` })], {
-				stopReason: "toolUse",
-			});
-		}
-		const cmd = userText.startsWith("CODEMODE_EXEC:") ? userText.slice("CODEMODE_EXEC:".length).trim() : fauxCommand;
-		const script = [
-			`const res = await tools.exec_job({ command: ${JSON.stringify(cmd)} });`,
-			`text("CM_STATUS=" + res.status + ";EXIT=" + res.exitCode + ";OUT=" + res.output.trim());`,
-		].join("\n");
-		return fauxAssistantMessage([fauxToolCall("codemode", { code: script }, { id: `call-cm-${turnIndex}` })], {
-			stopReason: "toolUse",
-		});
-	};
-	faux.setResponses(Array.from({ length: 24 }, () => factory));
-
-	const models = createModels();
-	models.setProvider(faux.provider);
-	return { models, provider: "c1-faux", modelId: "faux-1" };
 }
 
 async function sendCoreRequest(socketPath: string, req: C1Request): Promise<C1Response> {
@@ -144,6 +105,7 @@ async function sendCoreRequest(socketPath: string, req: C1Request): Promise<C1Re
 export class C1CoreDaemon {
 	private readonly config: CoreDaemonConfig;
 	private readonly execClient: ExecClient;
+	private readonly profile: ProfileStore;
 	private readonly lock: ProjectLock;
 	private readonly dbPath: string;
 	private server: Server | null = null;
@@ -152,28 +114,51 @@ export class C1CoreDaemon {
 	private authority: AuthorityRecord | null = null;
 	private readOnly = false;
 	private coreClosing = false;
-	private readonly modelRef: { readonly provider: string; readonly modelId: string };
 	private readonly models: Models;
+	private readonly credentials: CredentialStore;
+	private defaultModel: ModelSelection;
 
 	constructor(config: CoreDaemonConfig) {
 		this.config = config;
 		this.execClient = new ExecClient(config.execdSocket, config.execdSecret);
+		this.profile = new ProfileStore(join(config.configDir, "profile.sqlite"));
 		this.dbPath = projectDbPath(config.dataDir, config.projectId);
 		this.lock = new ProjectLock(projectLockPath(config.dataDir, config.projectId));
-		const built = buildFauxModels(config.fauxCommand ?? "echo hello");
+
+		const credentialStore = config.keychainBin
+			? new KeychainCredentialStore({
+					binaryPath: config.keychainBin,
+					...(config.keychainService === undefined ? {} : { serviceName: config.keychainService }),
+				})
+			: undefined;
+
+		const built = buildC1Models({
+			mode: config.modelMode,
+			...(credentialStore === undefined ? {} : { credentials: credentialStore }),
+			...(config.fauxCommand === undefined ? {} : { fauxCommand: config.fauxCommand }),
+		});
 		this.models = built.models;
-		this.modelRef = { provider: built.provider, modelId: built.modelId };
+		this.credentials = built.credentials;
+		const savedDefault = this.profile.getDefaultModel();
+		this.defaultModel = config.modelMode === "live" && savedDefault !== null ? savedDefault : built.defaultModel;
 	}
 
 	async start(): Promise<void> {
 		if (this.config.mode === "active") {
 			await this.openProjectFromDisk();
+			this.profile.upsertProject({
+				projectId: this.config.projectId,
+				name: this.config.projectName ?? this.config.projectId,
+				workspacePath: this.config.workspacePath ?? process.cwd(),
+				ownerId: this.authority?.movedTo?.ownerId ?? this.config.ownerId,
+				ownerSocket: this.authority?.movedTo?.socket ?? this.config.socketPath,
+				epoch: this.authority?.movedTo?.epoch ?? this.authority?.epoch ?? 1,
+			});
 		} else {
-			// Standby destination Core waits for `transfer.stage` + `transfer.activate`.
 			this.authority = readAuthoritySync(this.dbPath);
 		}
 
-		mkdirSync(dirname(this.config.socketPath), { recursive: true });
+		mkdirSync(dirname(this.config.socketPath), { recursive: true, mode: 0o700 });
 		if (existsSync(this.config.socketPath)) {
 			unlinkSync(this.config.socketPath);
 		}
@@ -202,6 +187,7 @@ export class C1CoreDaemon {
 			}
 		}
 		this.lock.release();
+		this.profile.close();
 	}
 
 	private async openProjectFromDisk(): Promise<void> {
@@ -221,7 +207,6 @@ export class C1CoreDaemon {
 			return;
 		}
 		if (this.authority.state === "freezing") {
-			// Interrupted mid-freeze before fence completed: refuse mutations until resolved.
 			this.readOnly = true;
 			await this.openHarness(true);
 			return;
@@ -229,12 +214,12 @@ export class C1CoreDaemon {
 		this.readOnly = false;
 		await this.openHarness(false);
 		const root = await this.harness?.root(BACKGROUND_CONTEXT, {
-			agent: { model: this.modelRef },
+			agent: { model: this.defaultModel },
 		});
 		if (root !== undefined) {
 			const agent = await root.agent(BACKGROUND_CONTEXT);
 			if (agent.model === undefined) {
-				await root.configure({ model: this.modelRef }, BACKGROUND_CONTEXT);
+				await root.configure({ model: this.defaultModel }, BACKGROUND_CONTEXT);
 			}
 		}
 		this.harness?.resume();
@@ -283,7 +268,9 @@ export class C1CoreDaemon {
 				readOnly,
 				onReport: (report) => {
 					process.stderr.write(
-						`[c1-cored:${this.config.ownerId}] harness report: ${JSON.stringify(report, (_k, v) => (v instanceof Error ? { name: v.name, message: v.message, stack: v.stack } : v))}\n`,
+						`[c1-cored:${this.config.ownerId}] harness report: ${JSON.stringify(report, (_k, v) =>
+							v instanceof Error ? { name: v.name, message: v.message, stack: v.stack } : v,
+						)}\n`,
 					);
 				},
 			},
@@ -373,7 +360,121 @@ export class C1CoreDaemon {
 					projectId: this.config.projectId,
 					authority: this.authority,
 					pid: process.pid,
+					modelMode: this.config.modelMode,
 				};
+
+			case "projects.list":
+				return {
+					type: "projects.list.ok",
+					activeProjectId: this.config.projectId,
+					projects: this.profile.listProjects(),
+				};
+
+			case "projects.create": {
+				const name = req.name.trim();
+				if (name.length === 0) {
+					return { type: "error", code: "invalid_argument", message: "Project name must not be empty" };
+				}
+				const projectId = req.projectId?.trim() || `proj-${randomUUID().slice(0, 8)}`;
+				const dbPath = projectDbPath(this.config.dataDir, projectId);
+				initOrReadAuthoritySync(dbPath, projectId, this.config.ownerId, 1);
+				const summary = this.profile.upsertProject({
+					projectId,
+					name,
+					workspacePath: req.workspacePath,
+					ownerId: this.config.ownerId,
+					ownerSocket: this.config.socketPath,
+					epoch: 1,
+				});
+				return { type: "ok", data: { project: summary } };
+			}
+
+			case "credentials.list": {
+				const stored = await this.credentials.list();
+				const storedByProvider = new Map(stored.map((entry) => [entry.providerId, entry]));
+				const providerIds = new Set<string>([
+					...this.models.getProviders().map((p) => p.id),
+					...stored.map((s) => s.providerId),
+				]);
+				const providers: CredentialStatusEntry[] = [...providerIds].sort().map((providerId) => {
+					const found = storedByProvider.get(providerId);
+					return {
+						providerId,
+						configured: found !== undefined,
+						...(found === undefined ? {} : { credentialType: found.type }),
+					};
+				});
+				return { type: "credentials.list.ok", providers };
+			}
+
+			case "credentials.set_api_key": {
+				const providerId = req.providerId.trim();
+				const apiKey = req.apiKey.trim();
+				if (providerId.length === 0 || apiKey.length === 0) {
+					return { type: "error", code: "invalid_argument", message: "providerId and apiKey are required" };
+				}
+				await this.credentials.modify(providerId, async () => ({
+					type: "api_key",
+					key: apiKey,
+				}));
+				return { type: "ok", data: { providerId, configured: true, credentialType: "api_key" } };
+			}
+
+			case "credentials.delete": {
+				if (!req.confirmed) {
+					return {
+						type: "error",
+						code: "confirmation_required",
+						message: "Removing a stored credential requires explicit confirmation",
+					};
+				}
+				const providerId = req.providerId.trim();
+				if (providerId.length === 0) {
+					return { type: "error", code: "invalid_argument", message: "providerId is required" };
+				}
+				await this.credentials.delete(providerId);
+				return { type: "ok", data: { providerId, configured: false } };
+			}
+
+			case "models.list": {
+				const stored = await this.credentials.list();
+				const configuredSet = new Set(stored.map((s) => s.providerId));
+				const models: ModelCatalogEntry[] = this.models.getModels().map((m) => ({
+					provider: m.provider,
+					modelId: m.id,
+					name: m.name,
+					configured: this.config.modelMode === "faux" ? true : configuredSet.has(m.provider),
+				}));
+				return {
+					type: "models.list.ok",
+					defaultModel: this.defaultModel,
+					models,
+				};
+			}
+
+			case "agent.set_model": {
+				const denied = this.assertWritable(req.projectId);
+				if (denied !== null) return denied;
+				const model = this.models.getModel(req.provider, req.modelId);
+				if (model === undefined) {
+					return {
+						type: "error",
+						code: "unknown_model",
+						message: `Unknown model ${req.provider}/${req.modelId}`,
+					};
+				}
+				const selection: ModelSelection = { provider: req.provider, modelId: req.modelId };
+				const root = await this.harness?.root(BACKGROUND_CONTEXT);
+				if (root === undefined) {
+					return { type: "error", code: "internal", message: "Missing root conversation" };
+				}
+				await root.configure({ model: selection }, BACKGROUND_CONTEXT);
+				this.defaultModel = selection;
+				if (this.config.modelMode === "live") {
+					this.profile.setDefaultModel(selection);
+				}
+				return { type: "ok", data: { model: selection } };
+			}
 
 			case "project.status": {
 				if (req.projectId !== this.config.projectId) {
@@ -384,10 +485,13 @@ export class C1CoreDaemon {
 						type: "project.status.ok",
 						authority: this.authority,
 						readOnly: this.readOnly,
+						model: this.defaultModel,
 						draft: "",
 						approvals: [],
 						jobs: [],
 						messages: [],
+						liveAssistantText: "",
+						liveTools: [],
 						isIdle: true,
 						submissions: [],
 					};
@@ -398,10 +502,13 @@ export class C1CoreDaemon {
 						type: "project.status.ok",
 						authority: this.authority,
 						readOnly: this.readOnly,
+						model: this.defaultModel,
 						draft: "",
 						approvals: [],
 						jobs: [],
 						messages: [],
+						liveAssistantText: "",
+						liveTools: [],
 						isIdle: true,
 						submissions: [],
 					};
@@ -409,6 +516,8 @@ export class C1CoreDaemon {
 				const draftDoc = await this.harness.snapshot(C1DraftDoc, root.id, BACKGROUND_CONTEXT);
 				const approvalsDoc = await this.harness.snapshot(ApprovalsDoc, root.id, BACKGROUND_CONTEXT);
 				const jobsDoc = await this.harness.snapshot(C1JobsDoc, root.id, BACKGROUND_CONTEXT);
+				const liveDoc = await this.harness.snapshot(LiveDoc, root.id, BACKGROUND_CONTEXT);
+				const agent = await root.agent(BACKGROUND_CONTEXT);
 				const ctxView = await root.context(BACKGROUND_CONTEXT);
 				const inspection = await this.harness.inspect(BACKGROUND_CONTEXT);
 
@@ -437,6 +546,30 @@ export class C1CoreDaemon {
 					role: m.role,
 					text: extractMessageText(m),
 				}));
+				const liveAssistantText = liveDoc?.generation?.message
+					? extractMessageText(liveDoc.generation.message as Parameters<typeof extractMessageText>[0])
+					: "";
+				const liveTools: LiveToolView[] = [
+					...(liveDoc?.tools ?? []).map((t) => ({
+						callId: t.callId,
+						name: t.name,
+						status: t.status,
+						output: t.output ?? "",
+					})),
+					...(liveDoc?.nestedTools ?? []).map((t) => ({
+						callId: t.callId,
+						name: t.name,
+						status: t.status,
+						output: t.output ?? "",
+					})),
+				];
+				const runFailure =
+					liveDoc?.runFailure !== undefined
+						? {
+								reason: liveDoc.runFailure.reason,
+								...(liveDoc.runFailure.detail === undefined ? {} : { detail: liveDoc.runFailure.detail }),
+							}
+						: undefined;
 				const submissions = inspection.submissions.map((s) => ({
 					id: String(s.id),
 					...(s.requestId === undefined ? {} : { requestId: s.requestId }),
@@ -450,10 +583,14 @@ export class C1CoreDaemon {
 					type: "project.status.ok",
 					authority: this.authority,
 					readOnly: this.readOnly,
+					...(agent.model === undefined ? {} : { model: agent.model }),
 					draft: draftDoc?.text ?? "",
 					approvals,
 					jobs,
 					messages,
+					liveAssistantText,
+					liveTools,
+					...(runFailure === undefined ? {} : { runFailure }),
 					isIdle: inspection.tasks.length === 0,
 					sleepingTasks,
 					submissions,
@@ -497,6 +634,23 @@ export class C1CoreDaemon {
 				}, BACKGROUND_CONTEXT);
 				harness.resume();
 				return { type: "ok", data: { submissionId: String(submissionId) } };
+			}
+
+			case "work.abort": {
+				const denied = this.assertWritable(req.projectId);
+				if (denied !== null) return denied;
+				if (!req.confirmed) {
+					return {
+						type: "error",
+						code: "confirmation_required",
+						message: "Stopping active work requires explicit confirmation",
+					};
+				}
+				const harness = this.harness;
+				if (harness === null) return { type: "error", code: "internal", message: "Harness not open" };
+				const root = await harness.root(BACKGROUND_CONTEXT);
+				await root.abort(BACKGROUND_CONTEXT);
+				return { type: "ok", data: { aborted: true } };
 			}
 
 			case "approval.decide": {
@@ -545,8 +699,6 @@ export class C1CoreDaemon {
 				const harness = this.harness;
 				if (harness === null) return { type: "error", code: "internal", message: "Harness not open" };
 				const root = await harness.root(BACKGROUND_CONTEXT);
-				// Directly writes raw extension names into AgentDoc to verify C1SecurityGate
-				// still enforces approvals even if a conversation tries to pick a subset of extensions.
 				await root.commit(async (tx) => {
 					const agentDoc = await tx.doc(AgentDoc, root.id);
 					agentDoc.extensions = [...req.extensions];
@@ -574,7 +726,6 @@ export class C1CoreDaemon {
 				if (current === null) return { type: "error", code: "internal", message: "Missing authority" };
 				const newEpoch = current.epoch + 1;
 
-				// Phase 1: Freeze source, detach QuickJS workers + Harness cleanly, checkpoint WAL, stage on destination.
 				this.authority = updateAuthoritySync(this.dbPath, "freezing");
 				await this.closeHarness();
 				const snapshot = checkpointAndReadSnapshotSync(this.dbPath);
@@ -595,7 +746,6 @@ export class C1CoreDaemon {
 					};
 				}
 
-				// Phase 2: Permanently fence source BEFORE destination activates (strict single-writer invariant).
 				this.authority = updateAuthoritySync(this.dbPath, "fenced", {
 					movedTo: {
 						ownerId: req.targetOwnerId,
@@ -603,11 +753,18 @@ export class C1CoreDaemon {
 						epoch: newEpoch,
 					},
 				});
+				this.profile.upsertProject({
+					projectId: req.projectId,
+					name: this.config.projectName ?? req.projectId,
+					workspacePath: this.config.workspacePath ?? process.cwd(),
+					ownerId: req.targetOwnerId,
+					ownerSocket: req.targetSocket,
+					epoch: newEpoch,
+				});
 				this.lock.release();
 				this.readOnly = true;
 				await this.openHarness(true);
 
-				// Phase 3: Activate destination at newEpoch.
 				const activateResp = await sendCoreRequest(req.targetSocket, {
 					type: "transfer.activate",
 					projectId: req.projectId,
@@ -667,6 +824,14 @@ export class C1CoreDaemon {
 				this.authority = updateAuthoritySync(this.dbPath, "active", {
 					epoch: req.newEpoch,
 					ownerId: this.config.ownerId,
+				});
+				this.profile.upsertProject({
+					projectId: req.projectId,
+					name: this.config.projectName ?? req.projectId,
+					workspacePath: this.config.workspacePath ?? process.cwd(),
+					ownerId: this.config.ownerId,
+					ownerSocket: this.config.socketPath,
+					epoch: req.newEpoch,
 				});
 				this.readOnly = false;
 				await this.openHarness(false);

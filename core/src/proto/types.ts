@@ -15,6 +15,35 @@ export interface AuthorityRecord {
 	readonly updatedAtMs: number;
 }
 
+export interface ModelSelection {
+	readonly provider: string;
+	readonly modelId: string;
+}
+
+export interface ModelCatalogEntry {
+	readonly provider: string;
+	readonly modelId: string;
+	readonly name: string;
+	readonly configured: boolean;
+}
+
+export interface CredentialStatusEntry {
+	readonly providerId: string;
+	readonly configured: boolean;
+	readonly credentialType?: "api_key" | "oauth";
+}
+
+export interface ProjectSummary {
+	readonly projectId: string;
+	readonly name: string;
+	readonly workspacePath: string;
+	readonly ownerId: string;
+	readonly ownerSocket: string;
+	readonly epoch: number;
+	readonly createdAtMs: number;
+	readonly updatedAtMs: number;
+}
+
 export interface PendingApprovalView {
 	readonly callId: string;
 	readonly taskId: string;
@@ -38,8 +67,37 @@ export interface TrackedJobView {
 	readonly truncated?: boolean;
 }
 
+export interface LiveToolView {
+	readonly callId: string;
+	readonly name: string;
+	readonly status: string;
+	readonly output: string;
+}
+
+export interface RunFailureView {
+	readonly reason: string;
+	readonly detail?: string;
+}
+
 export type C1Request =
 	| { readonly type: "hello" }
+	| { readonly type: "projects.list" }
+	| {
+			readonly type: "projects.create";
+			readonly projectId?: string;
+			readonly name: string;
+			readonly workspacePath: string;
+	  }
+	| { readonly type: "credentials.list" }
+	| { readonly type: "credentials.set_api_key"; readonly providerId: string; readonly apiKey: string }
+	| { readonly type: "credentials.delete"; readonly providerId: string; readonly confirmed: boolean }
+	| { readonly type: "models.list" }
+	| {
+			readonly type: "agent.set_model";
+			readonly projectId: string;
+			readonly provider: string;
+			readonly modelId: string;
+	  }
 	| { readonly type: "project.status"; readonly projectId: string }
 	| { readonly type: "draft.set"; readonly projectId: string; readonly text: string }
 	| {
@@ -49,6 +107,7 @@ export type C1Request =
 			readonly content: string;
 			readonly expectedDraft?: string;
 	  }
+	| { readonly type: "work.abort"; readonly projectId: string; readonly confirmed: boolean }
 	| {
 			readonly type: "approval.decide";
 			readonly projectId: string;
@@ -94,15 +153,34 @@ export type C1Response =
 			readonly projectId: string;
 			readonly authority: AuthorityRecord | null;
 			readonly pid: number;
+			readonly modelMode: "live" | "faux";
+	  }
+	| {
+			readonly type: "projects.list.ok";
+			readonly activeProjectId: string;
+			readonly projects: readonly ProjectSummary[];
+	  }
+	| {
+			readonly type: "credentials.list.ok";
+			readonly providers: readonly CredentialStatusEntry[];
+	  }
+	| {
+			readonly type: "models.list.ok";
+			readonly defaultModel: ModelSelection;
+			readonly models: readonly ModelCatalogEntry[];
 	  }
 	| {
 			readonly type: "project.status.ok";
 			readonly authority: AuthorityRecord | null;
 			readonly readOnly: boolean;
+			readonly model?: ModelSelection;
 			readonly draft: string;
 			readonly approvals: readonly PendingApprovalView[];
 			readonly jobs: readonly TrackedJobView[];
 			readonly messages: readonly { readonly role: string; readonly text: string }[];
+			readonly liveAssistantText: string;
+			readonly liveTools: readonly LiveToolView[];
+			readonly runFailure?: RunFailureView;
 			readonly isIdle: boolean;
 			readonly sleepingTasks?: readonly string[];
 			readonly submissions: readonly {

@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/c1-proto",
     "crates/c1-execd",
+    "crates/c1-keychain",
 ]
 
 [workspace.package]

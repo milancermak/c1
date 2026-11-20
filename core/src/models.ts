@@ -1,0 +1,102 @@
+import {
+	type CredentialStore,
+	createModels,
+	fauxAssistantMessage,
+	fauxProvider,
+	fauxToolCall,
+	InMemoryCredentialStore,
+	type Message,
+	type Models,
+} from "@earendil-works/pi-ai";
+import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
+import { googleProvider } from "@earendil-works/pi-ai/providers/google";
+import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
+import { openrouterProvider } from "@earendil-works/pi-ai/providers/openrouter";
+import type { ModelSelection } from "./proto/types.js";
+
+export function extractMessageText(message: Message): string {
+	if (typeof message.content === "string") return message.content;
+	if (!Array.isArray(message.content)) return "";
+	const parts: string[] = [];
+	for (const block of message.content) {
+		if (block.type === "text") parts.push(block.text);
+		else if (block.type === "toolCall") parts.push(`[toolCall:${block.name}]`);
+	}
+	return parts.join("\n");
+}
+
+export interface BuiltModels {
+	readonly models: Models;
+	readonly credentials: CredentialStore;
+	readonly defaultModel: ModelSelection;
+	readonly mode: "live" | "faux";
+}
+
+export function buildC1Models(options: {
+	readonly mode: "live" | "faux";
+	readonly credentials?: CredentialStore;
+	readonly fauxCommand?: string;
+}): BuiltModels {
+	const credentials = options.credentials ?? new InMemoryCredentialStore();
+
+	if (options.mode === "faux") {
+		const fauxCommand = options.fauxCommand ?? "echo hello";
+		const faux = fauxProvider({
+			provider: "c1-faux",
+			models: [{ id: "faux-1", name: "C1 Faux 1" }],
+			tokensPerSecond: 100_000,
+		});
+		const factory = (transcript: { readonly messages: readonly Message[] }) => {
+			const lastMsg = transcript.messages[transcript.messages.length - 1];
+			if (lastMsg?.role === "toolResult") {
+				const text = extractMessageText(lastMsg);
+				return fauxAssistantMessage(`FINAL_SUMMARY:${text}`);
+			}
+			const turnIndex = transcript.messages.length;
+			const userText = lastMsg ? extractMessageText(lastMsg) : "";
+			if (userText.startsWith("DIRECT_EXEC:")) {
+				const cmd = userText.slice("DIRECT_EXEC:".length).trim() || fauxCommand;
+				return fauxAssistantMessage([fauxToolCall("exec_job", { command: cmd }, { id: `call-direct-${turnIndex}` })], {
+					stopReason: "toolUse",
+				});
+			}
+			const cmd = userText.startsWith("CODEMODE_EXEC:") ? userText.slice("CODEMODE_EXEC:".length).trim() : fauxCommand;
+			const script = [
+				`const res = await tools.exec_job({ command: ${JSON.stringify(cmd)} });`,
+				`text("CM_STATUS=" + res.status + ";EXIT=" + res.exitCode + ";OUT=" + res.output.trim());`,
+			].join("\n");
+			return fauxAssistantMessage([fauxToolCall("codemode", { code: script }, { id: `call-cm-${turnIndex}` })], {
+				stopReason: "toolUse",
+			});
+		};
+		faux.setResponses(Array.from({ length: 24 }, () => factory));
+
+		const models = createModels({ credentials });
+		models.setProvider(faux.provider);
+		return {
+			models,
+			credentials,
+			defaultModel: { provider: "c1-faux", modelId: "faux-1" },
+			mode: "faux",
+		};
+	}
+
+	const models = createModels({ credentials });
+	models.setProvider(anthropicProvider());
+	models.setProvider(openaiProvider());
+	models.setProvider(googleProvider());
+	models.setProvider(openrouterProvider());
+
+	const firstAnthropic = models.getModels("anthropic")[0];
+	const firstAny = firstAnthropic ?? models.getModels()[0];
+	const defaultModel: ModelSelection = firstAny
+		? { provider: firstAny.provider, modelId: firstAny.id }
+		: { provider: "anthropic", modelId: "claude-sonnet-4-5" };
+
+	return {
+		models,
+		credentials,
+		defaultModel,
+		mode: "live",
+	};
+}

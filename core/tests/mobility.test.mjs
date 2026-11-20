@@ -172,6 +172,7 @@ function startCore(label, { socket, dataDir, ownerId, mode }) {
 		EXECD_SECRET,
 		"--mode",
 		mode,
+		"--faux",
 		"--worker",
 		CORE_WORKER,
 	]);

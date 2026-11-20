@@ -32,6 +32,44 @@ pub struct AuthorityRecord {
     pub updated_at_ms: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelSelection {
+    pub provider: String,
+    pub model_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelCatalogEntry {
+    pub provider: String,
+    pub model_id: String,
+    pub name: String,
+    pub configured: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CredentialStatusEntry {
+    pub provider_id: String,
+    pub configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_type: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectSummary {
+    pub project_id: String,
+    pub name: String,
+    pub workspace_path: String,
+    pub owner_id: String,
+    pub owner_socket: String,
+    pub epoch: u64,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingApprovalView {
@@ -63,6 +101,23 @@ pub struct TrackedJobView {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct LiveToolView {
+    pub call_id: String,
+    pub name: String,
+    pub status: String,
+    pub output: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunFailureView {
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct MessageView {
     pub role: String,
     pub text: String,
@@ -82,6 +137,35 @@ pub struct SubmissionView {
 pub enum C1Request {
     #[serde(rename = "hello")]
     Hello,
+    #[serde(rename = "projects.list")]
+    ProjectsList,
+    #[serde(rename = "projects.create", rename_all = "camelCase")]
+    ProjectsCreate {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_id: Option<String>,
+        name: String,
+        workspace_path: String,
+    },
+    #[serde(rename = "credentials.list")]
+    CredentialsList,
+    #[serde(rename = "credentials.set_api_key", rename_all = "camelCase")]
+    CredentialsSetApiKey {
+        provider_id: String,
+        api_key: String,
+    },
+    #[serde(rename = "credentials.delete", rename_all = "camelCase")]
+    CredentialsDelete {
+        provider_id: String,
+        confirmed: bool,
+    },
+    #[serde(rename = "models.list")]
+    ModelsList,
+    #[serde(rename = "agent.set_model", rename_all = "camelCase")]
+    AgentSetModel {
+        project_id: String,
+        provider: String,
+        model_id: String,
+    },
     #[serde(rename = "project.status", rename_all = "camelCase")]
     ProjectStatus { project_id: String },
     #[serde(rename = "draft.set", rename_all = "camelCase")]
@@ -94,6 +178,8 @@ pub enum C1Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_draft: Option<String>,
     },
+    #[serde(rename = "work.abort", rename_all = "camelCase")]
+    WorkAbort { project_id: String, confirmed: bool },
     #[serde(rename = "approval.decide", rename_all = "camelCase")]
     ApprovalDecide {
         project_id: String,
@@ -118,6 +204,29 @@ pub enum C1Request {
     Shutdown,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectStatusPayload {
+    pub authority: Option<AuthorityRecord>,
+    pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelSelection>,
+    pub draft: String,
+    pub approvals: Vec<PendingApprovalView>,
+    pub jobs: Vec<TrackedJobView>,
+    pub messages: Vec<MessageView>,
+    #[serde(default)]
+    pub live_assistant_text: String,
+    #[serde(default)]
+    pub live_tools: Vec<LiveToolView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_failure: Option<RunFailureView>,
+    pub is_idle: bool,
+    #[serde(default)]
+    pub sleeping_tasks: Vec<String>,
+    pub submissions: Vec<SubmissionView>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum C1Response {
@@ -127,20 +236,25 @@ pub enum C1Response {
         project_id: String,
         authority: Option<AuthorityRecord>,
         pid: u32,
-    },
-    #[serde(rename = "project.status.ok", rename_all = "camelCase")]
-    ProjectStatusOk {
-        authority: Option<AuthorityRecord>,
-        read_only: bool,
-        draft: String,
-        approvals: Vec<PendingApprovalView>,
-        jobs: Vec<TrackedJobView>,
-        messages: Vec<MessageView>,
-        is_idle: bool,
         #[serde(default)]
-        sleeping_tasks: Vec<String>,
-        submissions: Vec<SubmissionView>,
+        model_mode: String,
     },
+    #[serde(rename = "projects.list.ok", rename_all = "camelCase")]
+    ProjectsListOk {
+        active_project_id: String,
+        projects: Vec<ProjectSummary>,
+    },
+    #[serde(rename = "credentials.list.ok", rename_all = "camelCase")]
+    CredentialsListOk {
+        providers: Vec<CredentialStatusEntry>,
+    },
+    #[serde(rename = "models.list.ok", rename_all = "camelCase")]
+    ModelsListOk {
+        default_model: ModelSelection,
+        models: Vec<ModelCatalogEntry>,
+    },
+    #[serde(rename = "project.status.ok")]
+    ProjectStatusOk(Box<ProjectStatusPayload>),
     #[serde(rename = "ok")]
     Ok {
         #[serde(default, skip_serializing_if = "Option::is_none")]
