@@ -1,0 +1,14 @@
+test "main workspace opens with transcript, composer, and keys sheet"
+  clock data
+  expect tree has "app"
+  expect tree has "project-list"
+  expect tree has "transcript"
+  expect tree has "composer"
+  expect tree has "send"
+  tap "settings-btn"
+  clock settle
+  expect tree has "settings-list"
+  expect tree has "api-key-input"
+  tap "settings-close"
+  clock settle
+  expect tree has "composer"

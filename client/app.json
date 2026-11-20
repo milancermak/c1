@@ -1,0 +1,28 @@
+{
+  "name": "C1",
+  "short_name": "C1",
+  "id": "dev.c1.client",
+  "start_url": "/",
+  "display": "standalone",
+  "app": {
+    "id": "dev.c1.client",
+    "name": "C1"
+  },
+  "host": {
+    "macos": {
+      "minimumOS": "15.0",
+      "window": {
+        "width": 1120,
+        "height": 760,
+        "minWidth": 780,
+        "minHeight": 520
+      }
+    }
+  },
+  "rust": {
+    "data": {
+      "crate": "c1-client-data",
+      "type": "c1_client_data::C1Client"
+    }
+  }
+}
