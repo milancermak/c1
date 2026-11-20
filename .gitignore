@@ -1,0 +1,23 @@
+# Local & task-specific work
+scratch/
+
+# Build outputs
+.build/
+dist/
+target/
+node_modules/
+
+# Runtime & database artifacts
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite.bak.*
+*.lock
+*.sock
+
+# Secrets & environment
+.env
+.env.*
+
+# OS clutter
+.DS_Store
