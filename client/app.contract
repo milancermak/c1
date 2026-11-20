@@ -2,12 +2,14 @@ routes nav
   home "/"
     settings "/settings"
     newProject "/new-project"
+    moveProject "/move-project"
 
 shape ProjectRow
   id: string
   name: string
   workspacePath: string
   ownerId: string
+  ownerSocket: string
   epoch: number
   active: bool
 
@@ -30,6 +32,20 @@ shape LiveToolItem
   status: string
   output: string
 
+shape JobItem
+  callId: string
+  jobId: string
+  executorId: string
+  state: string
+  detail: string
+  uncertain: bool
+
+shape HostRow
+  hostId: string
+  name: string
+  kind: string
+  endpoint: string
+
 shape ProviderRow
   providerId: string
   configured: bool
@@ -50,6 +66,8 @@ shape WorkspaceSnapshot
   authorityState: string
   epoch: number
   movedToLabel: string
+  movedToOwner: string
+  movedToSocket: string
   readOnly: bool
   modelLabel: string
   draft: string
@@ -60,6 +78,8 @@ shape WorkspaceSnapshot
   messages: MessageItem[]
   approvals: ApprovalItem[]
   liveTools: LiveToolItem[]
+  jobs: JobItem[]
+  hosts: HostRow[]
   providers: ProviderRow[]
   models: ModelRow[]
 
@@ -75,6 +95,13 @@ component C1App
   state pendingRemoveProvider = ""
   state newProjectName = ""
   state newProjectPath = ""
+  state newHostId = ""
+  state newHostName = ""
+  state newHostEndpoint = ""
+  state pendingMoveHostId = ""
+  state pendingMoveHostName = ""
+  state pendingMoveEndpoint = ""
+  state pendingRemoveHostId = ""
   state actionError = ""
 
   resource workspace = loadWorkspace() as shape WorkspaceSnapshot else empty()
@@ -87,11 +114,22 @@ component C1App
   mutation keyRemoved as shape Ack refreshes workspace then afterKeyRemove
   mutation modelSelected as shape Ack refreshes workspace then afterModelSelect
   mutation projectCreated as shape Ack refreshes workspace then afterProjectCreate
+  mutation projectSelected as shape Ack refreshes workspace then afterProjectSelect
+  mutation coreSwitched as shape Ack refreshes workspace then afterCoreSwitch
+  mutation hostSaved as shape Ack refreshes workspace then afterHostSave
+  mutation hostRemoved as shape Ack refreshes workspace then afterHostRemove
+  mutation projectMoved as shape Ack refreshes workspace then afterProjectMove
 
   derive activeDraft = draftSeeded ? draft : workspace.draft
   derive lastMessageId = match workspace.messages.at(-1) { case some(m) => m.id, case none => "" }
   derive canSend = workspace.connected and not workspace.readOnly and not pending(sent) and activeDraft.trim() != ""
   derive selectedRemoveLabel = pendingRemoveProvider == "" ? "Remove stored API key?" : `Remove ${pendingRemoveProvider} API key?`
+  derive confirmMoveLabel = pendingMoveHostName == "" ? "Move project?" : `Move ${workspace.projectName} to ${pendingMoveHostName}?`
+  derive confirmMoveDetail = pendingMoveEndpoint == "" ? "" : `Destination: ${pendingMoveHostId} (${pendingMoveEndpoint}). Credentials stay host-local.`
+  derive confirmRemoveHostLabel = pendingRemoveHostId == "" ? "Remove peer Core?" : `Remove ${pendingRemoveHostId}?`
+  derive coreHosts = workspace.hosts.filter(h => h.kind == "core")
+  derive visibleJobs = workspace.jobs.filter(j => j.state == "running" or j.uncertain)
+  derive canAddHost = newHostId.trim() != "" and newHostName.trim() != "" and newHostEndpoint.trim() != "" and not pending(hostSaved)
 
   action editDraft(v: string)
     draftSeeded = true
@@ -141,6 +179,29 @@ component C1App
     if err != ""
       actionError = err
 
+  action pickProject(projectId: string, ownerSocket: string)
+    actionError = ""
+    draftSeeded = false
+    draft = ""
+    send projectSelected = selectProject(projectId, ownerSocket)
+
+  action afterProjectSelect
+    let err = match projectSelected { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+
+  action followMoved
+    if workspace.movedToSocket != ""
+      actionError = ""
+      draftSeeded = false
+      draft = ""
+      send coreSwitched = switchCore(workspace.movedToSocket, workspace.projectId)
+
+  action afterCoreSwitch
+    let err = match coreSwitched { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+
   action approveCall(callId: string, digest: string)
     actionError = ""
     send decided = decideApproval(workspace.projectId, callId, "approve", digest)
@@ -161,7 +222,12 @@ component C1App
     actionError = ""
     nav = push(nav, "/new-project")
 
+  action openMoveProject
+    actionError = ""
+    nav = push(nav, "/move-project")
+
   action closeSheet
+    actionError = ""
     nav = back(nav)
 
   action pickProvider(v: string)
@@ -205,6 +271,8 @@ component C1App
   action createProjectAction
     if newProjectName.trim() != "" and newProjectPath.trim() != ""
       actionError = ""
+      draftSeeded = false
+      draft = ""
       send projectCreated = createProject(newProjectName.trim(), newProjectPath.trim())
 
   action afterProjectCreate
@@ -216,6 +284,67 @@ component C1App
       newProjectPath = ""
       nav = back(nav)
 
+  action editHostId(v: string)
+    newHostId = v
+
+  action editHostName(v: string)
+    newHostName = v
+
+  action editHostEndpoint(v: string)
+    newHostEndpoint = v
+
+  action addCoreHost
+    if canAddHost
+      actionError = ""
+      send hostSaved = upsertHost(newHostId.trim(), newHostName.trim(), "core", newHostEndpoint.trim())
+
+  action afterHostSave
+    let err = match hostSaved { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+    else
+      newHostId = ""
+      newHostName = ""
+      newHostEndpoint = ""
+
+  action askRemoveHost(hostId: string)
+    pendingRemoveHostId = hostId
+    showModal("confirm-remove-host")
+
+  action confirmRemoveHost
+    if pendingRemoveHostId != ""
+      actionError = ""
+      send hostRemoved = deleteHost(pendingRemoveHostId)
+      pendingRemoveHostId = ""
+
+  action afterHostRemove
+    let err = match hostRemoved { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+
+  action askMoveTo(hostId: string, hostName: string, endpoint: string)
+    pendingMoveHostId = hostId
+    pendingMoveHostName = hostName
+    pendingMoveEndpoint = endpoint
+    showModal("confirm-move")
+
+  action confirmMoveProject
+    if pendingMoveHostId != "" and pendingMoveEndpoint != ""
+      actionError = ""
+      draftSeeded = false
+      draft = ""
+      send projectMoved = moveProject(workspace.projectId, pendingMoveHostId, pendingMoveEndpoint)
+      pendingMoveHostId = ""
+      pendingMoveHostName = ""
+      pendingMoveEndpoint = ""
+
+  action afterProjectMove
+    let err = match projectMoved { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+    else
+      nav = back(nav)
+
   view
     main navigationKey=`${top(nav).id}` navigationBack="sheet-back" interactive-widget="resizes-content" width="100%" height="100%" background-color="-exact-background" testId="app"
       for e in stack(nav) key=e.id
@@ -224,10 +353,15 @@ component C1App
             header display="flex" flex-direction="row" align-items="center" gap=10 padding="10px 16px" border-bottom="1px solid -exact-separator" background-color="light-dark(#fafafa, #1c1c1e)"
               row flex=1 min-width=0 align-items="baseline" gap=10
                 text (workspace.projectName == "" ? "C1" : workspace.projectName) role="heading" aria-level=1 font="-exact-headline" color="-exact-label" line-clamp=1 testId="project-title"
+                if workspace.ownerId != ""
+                  text `${workspace.ownerId} · e${workspace.epoch}` font="-exact-footnote" color="-exact-secondary-label" font-variant-numeric="tabular-nums" line-clamp=1 testId="owner-badge"
                 text (workspace.modelLabel == "" ? "No model" : workspace.modelLabel) font="-exact-footnote" color="-exact-secondary-label" line-clamp=1 testId="model-label"
-              if workspace.busy
+              if workspace.busy and not workspace.readOnly
                 button commandfor="confirm-stop" command="show-modal" destructive=true buttonStyle="bordered" testId="stop-trigger"
                   text "Stop"
+              if workspace.connected and not workspace.readOnly
+                button press=openMoveProject buttonStyle="bordered" testId="move-project-btn"
+                  text "Move"
               button press=openNewProject buttonStyle="bordered" aria-keyshortcuts="Meta+N" testId="new-project-btn"
                 text "New Project"
               button press=openSettings buttonStyle="bordered" aria-keyshortcuts="Meta+," testId="settings-btn"
@@ -237,15 +371,23 @@ component C1App
               column width="14rem" flex-shrink=0 border-right="1px solid -exact-separator" padding="8px 0" background-color="light-dark(#f4f4f6, #171719)"
                 list id="projects" appearance="none" flex=1 min-height=0 testId="project-list"
                   for p in workspace.projects key=p.id
-                    row padding="7px 10px" gap=8 align-items="center" border-radius=8 margin="2px 8px"
-                      background-color=(p.active ? "light-dark(rgba(0,0,0,0.08), rgba(255,255,255,0.12))" : "transparent") testId=`project-${p.id}`
-                      text p.name flex=1 min-width=0 line-clamp=1 font="-exact-subheadline" color="-exact-label"
-                      text `e${p.epoch}` font="-exact-caption1" color="-exact-secondary-label" font-variant-numeric="tabular-nums"
+                    row padding="2px 8px"
+                      button press=pickProject(p.id, p.ownerSocket) appearance="none" flex=1 min-width=0 padding="7px 10px" border-radius=8
+                        background-color=(p.active ? "light-dark(rgba(0,0,0,0.08), rgba(255,255,255,0.12))" : "transparent")
+                        display="flex" flex-direction="row" align-items="center" gap=8 testId=`project-${p.id}`
+                        column flex=1 min-width=0 gap=1
+                          text p.name line-clamp=1 font="-exact-subheadline" color="-exact-label" text-align="left"
+                          if p.ownerId != workspace.ownerId
+                            text p.ownerId line-clamp=1 font="-exact-caption2" color="-exact-secondary-label" text-align="left"
+                        text `e${p.epoch}` font="-exact-caption1" color="-exact-secondary-label" font-variant-numeric="tabular-nums"
 
               column flex=1 min-width=0 min-height=0 background-color="light-dark(#ffffff, #1e1e20)"
-                if workspace.authorityState == "fenced"
-                  row padding="8px 20px" background-color="light-dark(#fff7ed, #2a1f14)" border-bottom="1px solid -exact-separator" gap=8 align-items="center" testId="fenced-bar"
-                    text `Read-only · Moved to ${workspace.movedToLabel}` font="-exact-footnote" color="-exact-system-orange"
+                if workspace.authorityState == "fenced" or workspace.authorityState == "unreachable"
+                  row padding="8px 20px" background-color="light-dark(#fff7ed, #2a1f14)" border-bottom="1px solid -exact-separator" gap=10 align-items="center" testId="fenced-bar"
+                    text (workspace.authorityState == "fenced" ? `Read-only · Moved to ${workspace.movedToLabel}` : `Offline · Owned by ${workspace.movedToLabel}`) font="-exact-footnote" color="-exact-system-orange" flex=1 min-width=0
+                    if workspace.movedToSocket != ""
+                      button press=followMoved buttonStyle="bordered" testId="follow-moved-btn"
+                        text `Open on ${workspace.movedToOwner}`
 
                 if actionError != ""
                   row padding="8px 20px" border-bottom="1px solid -exact-separator" testId="action-error"
@@ -261,6 +403,16 @@ component C1App
                       else
                         row justify-content="flex-start" width="100%" max-width="48rem" padding="4px 0"
                           text m.text markup="markdown" user-select="text" overflow-wrap="break-word" color="-exact-label" flex=1 min-width=0 testId=`message-${m.id}`
+
+                if visibleJobs.length > 0
+                  column align-items="center" padding="4px 24px" gap=6 testId="tracked-jobs"
+                    for j in visibleJobs key=j.jobId
+                      row width="100%" max-width="48rem" box-sizing="border-box" padding="8px 12px" border-radius=8
+                        background-color=(j.uncertain ? "light-dark(#fef2f2, #2e1a1a)" : "light-dark(#f2f2f5, #252528)")
+                        border=(j.uncertain ? "1px solid -exact-system-red" : "1px solid -exact-separator")
+                        gap=8 align-items="center" testId=`job-${j.jobId}`
+                        text j.executorId font="-exact-footnote" color="-exact-label"
+                        text j.detail flex=1 min-width=0 font="-exact-footnote" color=(j.uncertain ? "-exact-system-red" : "-exact-secondary-label")
 
                 if workspace.liveTools.length > 0
                   column align-items="center" padding="4px 24px" gap=4 testId="live-tools"
@@ -393,3 +545,63 @@ component C1App
                   row gap=8 align-items="center"
                     text "Workspace" width="6rem"
                     input value=newProjectPath input=editProjectPath submit=createProjectAction placeholder="/path/to/workspace" aria-label="Workspace path" testId="new-project-path" flex=1 min-width=0
+
+        if e.name == "moveProject"
+          column navigationKey=`${e.id}` navigationPresentation="modal" position="absolute" inset=0 background-color="-exact-background"
+            header display="flex" flex-direction="row" align-items="center" justify-content="space-between" gap=10 padding="12px 16px" border-bottom="1px solid -exact-separator" background-color="light-dark(#fafafa, #1c1c1e)"
+              button id="sheet-back" press=closeSheet buttonStyle="bordered" testId="move-project-cancel"
+                text "Cancel"
+              text `Move ${workspace.projectName}` role="heading" aria-level=2 font="-exact-headline" color="-exact-label" flex=1 text-align="center"
+              view width=64
+
+            if actionError != ""
+              row padding="8px 16px" border-bottom="1px solid -exact-separator" testId="move-project-error"
+                text actionError font="-exact-footnote" color="-exact-system-red"
+
+            column flex=1 min-height=0 align-items="center"
+              list id="move-project-list" appearance="auto" listStyle="inset-grouped" width="100%" max-width="44rem" flex=1 min-height=0 testId="move-project-list"
+                section
+                  header
+                    text "Destination Core"
+                  if coreHosts.length == 0
+                    row
+                      text "No peer Cores registered" font="-exact-footnote" color="-exact-secondary-label"
+                  for h in coreHosts key=h.hostId
+                    row gap=8 align-items="center" testId=`host-${h.hostId}`
+                      column flex=1 min-width=0
+                        text h.name font="-exact-body"
+                        text `${h.hostId} · ${h.endpoint}` font="-exact-footnote" color="-exact-secondary-label" line-clamp=1
+                      button press=askRemoveHost(h.hostId) buttonStyle="bordered" testId=`remove-host-${h.hostId}`
+                        text "Remove"
+                      button press=askMoveTo(h.hostId, h.name, h.endpoint) appearance="none" padding="6px 12px" border-radius=8 background-color="AccentColor" testId=`move-to-${h.hostId}`
+                        text "Move Here" font="-exact-subheadline" color="#ffffff"
+
+                section
+                  header
+                    text "Add Peer Core"
+                  row gap=8 align-items="center"
+                    text "Host ID" width="6rem"
+                    input value=newHostId input=editHostId placeholder="linux-box" aria-label="Host ID" testId="host-id-input" flex=1 min-width=0
+                  row gap=8 align-items="center"
+                    text "Name" width="6rem"
+                    input value=newHostName input=editHostName placeholder="Linux Box" aria-label="Host name" testId="host-name-input" flex=1 min-width=0
+                  row gap=8 align-items="center"
+                    text "Endpoint" width="6rem"
+                    input value=newHostEndpoint input=editHostEndpoint submit=addCoreHost placeholder="/path/to/peer-core.sock" aria-label="Peer Core endpoint" testId="host-endpoint-input" flex=1 min-width=0
+                  row justify-content="flex-end"
+                    button press=addCoreHost disabled=(not canAddHost) appearance="none" padding="6px 14px" border-radius=8 background-color="AccentColor" opacity=(canAddHost ? 1 : 0.35) testId="add-host-btn"
+                      text "Add Core" font="-exact-subheadline" color="#ffffff"
+
+            dialog id="confirm-move" role="alertdialog" aria-label=confirmMoveLabel
+              text confirmMoveDetail
+              button press=confirmMoveProject commandfor="confirm-move" command="close" testId="confirm-move-ok"
+                text "Move"
+              button commandfor="confirm-move" command="close" testId="confirm-move-cancel"
+                text "Cancel"
+
+            dialog id="confirm-remove-host" role="alertdialog" aria-label=confirmRemoveHostLabel
+              text confirmRemoveHostLabel
+              button press=confirmRemoveHost destructive=true commandfor="confirm-remove-host" command="close" testId="confirm-remove-host-ok"
+                text "Remove"
+              button commandfor="confirm-remove-host" command="close" testId="confirm-remove-host-cancel"
+                text "Cancel"
