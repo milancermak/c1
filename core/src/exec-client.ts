@@ -1,6 +1,8 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { createHash, createHmac } from "node:crypto";
+import { chmodSync, lstatSync, mkdirSync } from "node:fs";
 import { createConnection } from "node:net";
+import { join } from "node:path";
 
 export interface ExecHelloOk {
 	readonly type: "hello_ok";
@@ -50,7 +52,7 @@ export type ExecResponse =
 	| { readonly type: "fs_read_ok"; readonly path: string; readonly content: string }
 	| { readonly type: "error"; readonly code: string; readonly message: string };
 
-interface ExecTransport {
+export interface ExecTransport {
 	readonly writeLine: (line: string) => void;
 	readonly onData: (handler: (chunk: Buffer) => void) => void;
 	readonly onError: (handler: (err: Error) => void) => void;
@@ -62,6 +64,35 @@ const SAFE_SSH_PART = /^[A-Za-z0-9._-]+$/;
 
 function shellSingleQuote(value: string): string {
 	return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+function resolveSshControlArgs(): readonly string[] {
+	if (typeof process.getuid !== "function") return [];
+	const uid = process.getuid();
+	const xdg = process.env.XDG_RUNTIME_DIR;
+	const candidate = xdg && xdg.length <= 45 ? join(xdg, "c1-ssh") : `/tmp/c1-ssh-${uid}`;
+	try {
+		mkdirSync(candidate, { recursive: true, mode: 0o700 });
+		chmodSync(candidate, 0o700);
+		const st = lstatSync(candidate);
+		if (!st.isDirectory() || st.isSymbolicLink() || st.uid !== uid || (st.mode & 0o777) !== 0o700) {
+			return [];
+		}
+		return ["-o", "ControlMaster=auto", "-o", "ControlPersist=30", "-o", `ControlPath=${candidate}/%C`];
+	} catch {
+		return [];
+	}
+}
+
+export function parseSshRemoteSocket(endpoint: string): string | null {
+	if (!endpoint.startsWith("ssh://")) return null;
+	try {
+		const parsed = new URL(endpoint);
+		const remoteSocket = decodeURIComponent(parsed.pathname);
+		return remoteSocket.startsWith("/") ? remoteSocket : null;
+	} catch {
+		return null;
+	}
 }
 
 function openStdioBridge(command: string, args: readonly string[]): ExecTransport {
@@ -115,34 +146,45 @@ function openStdioBridge(command: string, args: readonly string[]): ExecTranspor
 		},
 		destroy: () => {
 			if (!stdin.destroyed) stdin.end();
-			if (!child.killed) {
-				try {
-					child.kill("SIGTERM");
-				} catch {
-					// Already exited.
-				}
+			if (!closed && !child.killed) {
+				const timer = setTimeout(() => {
+					if (!closed && !child.killed) {
+						try {
+							child.kill("SIGTERM");
+						} catch {
+							// Already exited.
+						}
+					}
+				}, 250);
+				timer.unref();
 			}
 		},
 	};
 }
 
-function openExecTransport(endpoint: string): ExecTransport {
+export function openExecTransport(endpoint: string): ExecTransport {
 	if (endpoint.startsWith("ssh://")) {
 		const parsed = new URL(endpoint);
 		const host = parsed.hostname;
 		const user = parsed.username;
 		if (!host || host.startsWith("-") || !SAFE_SSH_PART.test(host)) {
-			throw new Error(`Invalid SSH executor host: ${host}`);
+			throw new Error(`Invalid SSH endpoint host: ${host}`);
 		}
 		if (user && (user.startsWith("-") || !SAFE_SSH_PART.test(user))) {
-			throw new Error(`Invalid SSH executor user: ${user}`);
+			throw new Error(`Invalid SSH endpoint user: ${user}`);
+		}
+		if (parsed.port) {
+			const portNum = Number(parsed.port);
+			if (!/^\d{1,5}$/.test(parsed.port) || portNum < 1 || portNum > 65535) {
+				throw new Error(`Invalid SSH endpoint port: ${parsed.port}`);
+			}
 		}
 		const remoteSocket = decodeURIComponent(parsed.pathname);
-		if (!remoteSocket?.startsWith("/")) {
-			throw new Error(`SSH executor URL must include an absolute remote socket path: ${endpoint}`);
+		if (!remoteSocket?.startsWith("/") || /[\0\r\n]/.test(remoteSocket)) {
+			throw new Error(`SSH endpoint URL must include an absolute remote socket path: ${endpoint}`);
 		}
 		const remoteBin = parsed.searchParams.get("bin") ?? "c1-execd";
-		if (remoteBin.startsWith("-") || /[\s;&|`$<>\\]/.test(remoteBin)) {
+		if (!remoteBin || remoteBin.startsWith("-") || /[\s;&|`$<>\\'"\0\r\n]/.test(remoteBin)) {
 			throw new Error(`Invalid remote c1-execd binary path: ${remoteBin}`);
 		}
 		const target = user ? `${user}@${host}` : host;
@@ -154,6 +196,7 @@ function openExecTransport(endpoint: string): ExecTransport {
 			"BatchMode=yes",
 			"-o",
 			"ConnectTimeout=10",
+			...resolveSshControlArgs(),
 			...portArgs,
 			"--",
 			target,

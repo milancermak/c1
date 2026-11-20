@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 import type { AuthOperationOptions, Credential, CredentialInfo, CredentialStore } from "@earendil-works/pi-ai";
 
 interface KeychainResponse {
@@ -11,6 +12,7 @@ interface KeychainResponse {
 export interface KeychainStoreOptions {
 	readonly binaryPath: string;
 	readonly serviceName?: string;
+	readonly allowInsecureTextualKeyring?: boolean;
 }
 
 /**
@@ -21,12 +23,14 @@ export interface KeychainStoreOptions {
 export class KeychainCredentialStore implements CredentialStore {
 	private readonly binaryPath: string;
 	private readonly serviceName: string | undefined;
+	private readonly allowInsecureTextualKeyring: boolean;
 	private readonly chains = new Map<string, Promise<unknown>>();
 	private readonly cache = new Map<string, Credential | undefined>();
 
 	constructor(options: KeychainStoreOptions) {
 		this.binaryPath = options.binaryPath;
 		this.serviceName = options.serviceName;
+		this.allowInsecureTextualKeyring = options.allowInsecureTextualKeyring === true;
 	}
 
 	async read(providerId: string, options?: AuthOperationOptions): Promise<Credential | undefined> {
@@ -106,9 +110,23 @@ export class KeychainCredentialStore implements CredentialStore {
 				reject(signal.reason ?? new Error("Keychain operation aborted"));
 				return;
 			}
-			const args = this.serviceName ? ["--service", this.serviceName] : [];
+			const args: string[] = [];
+			if (this.serviceName) {
+				args.push("--service", this.serviceName);
+			}
+			if (this.allowInsecureTextualKeyring) {
+				args.push("--allow-insecure-textual-keyring");
+			}
+			const env: NodeJS.ProcessEnv = { ...process.env };
+			if (process.platform === "linux" && !env.DBUS_SESSION_BUS_ADDRESS && typeof process.getuid === "function") {
+				const busPath = `/run/user/${process.getuid()}/bus`;
+				if (existsSync(busPath)) {
+					env.DBUS_SESSION_BUS_ADDRESS = `unix:path=${busPath}`;
+				}
+			}
 			const proc = spawn(this.binaryPath, args, {
 				stdio: ["pipe", "pipe", "pipe"],
+				env,
 			});
 			let stdout = "";
 			let stderr = "";

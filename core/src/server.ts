@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, unlinkSync } from "node:fs";
-import { createConnection, createServer, type Server, type Socket } from "node:net";
+import { createServer, type Server, type Socket } from "node:net";
 import { dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { CredentialStore, Models } from "@earendil-works/pi-ai";
@@ -27,7 +27,7 @@ import {
 	updateAuthoritySync,
 } from "./authority.js";
 import { KeychainCredentialStore } from "./credentials.js";
-import { ExecClient } from "./exec-client.js";
+import { ExecClient, openExecTransport, parseSshRemoteSocket } from "./exec-client.js";
 import { buildC1Models, extractMessageText } from "./models.js";
 import { ProfileStore } from "./profile.js";
 import type {
@@ -71,6 +71,7 @@ export interface CoreDaemonConfig {
 	readonly modelMode: "live" | "faux";
 	readonly keychainBin?: string;
 	readonly keychainService?: string;
+	readonly allowInsecureTextualKeyring?: boolean;
 	readonly workerUrl?: string | URL;
 	readonly fauxCommand?: string;
 }
@@ -87,22 +88,19 @@ interface ProjectSlot {
 	stagedMeta?: { readonly name: string; readonly workspacePath: string };
 }
 
-async function sendCoreRequest(socketPath: string, req: C1Request): Promise<C1Response> {
+async function sendCoreRequest(endpoint: string, req: C1Request): Promise<C1Response> {
 	return new Promise<C1Response>((resolve, reject) => {
-		const sock = createConnection(socketPath);
+		const transport = openExecTransport(endpoint);
 		let buf = "";
 		let settled = false;
 		const finish = (err: Error | null, resp?: C1Response): void => {
 			if (settled) return;
 			settled = true;
-			if (!sock.destroyed) sock.destroy();
+			transport.destroy();
 			if (err) reject(err);
 			else if (resp) resolve(resp);
 		};
-		sock.on("connect", () => {
-			sock.write(`${JSON.stringify(req)}\n`);
-		});
-		sock.on("data", (chunk: Buffer) => {
+		transport.onData((chunk: Buffer) => {
 			buf += chunk.toString("utf8");
 			const idx = buf.indexOf("\n");
 			if (idx === -1) return;
@@ -113,10 +111,11 @@ async function sendCoreRequest(socketPath: string, req: C1Request): Promise<C1Re
 				finish(new Error(`Invalid JSON from peer Core: ${String(err)}`));
 			}
 		});
-		sock.on("error", (err) => finish(err));
-		sock.on("close", () => {
-			if (!settled) finish(new Error("Peer Core socket closed without response"));
+		transport.onError((err) => finish(err));
+		transport.onClose(() => {
+			if (!settled) finish(new Error("Peer Core transport closed without response"));
 		});
+		transport.writeLine(JSON.stringify(req));
 	});
 }
 
@@ -144,6 +143,7 @@ export class C1CoreDaemon {
 			? new KeychainCredentialStore({
 					binaryPath: config.keychainBin,
 					...(config.keychainService === undefined ? {} : { serviceName: config.keychainService }),
+					...(config.allowInsecureTextualKeyring ? { allowInsecureTextualKeyring: true } : {}),
 				})
 			: undefined;
 
@@ -414,8 +414,15 @@ export class C1CoreDaemon {
 				preferences: this.profile.listPreferences(true),
 			});
 			if (resp.type === "profile.sync.ok") {
+				const remoteSocketPath = parseSshRemoteSocket(peerSocket);
+				const projects =
+					remoteSocketPath === null
+						? resp.projects
+						: resp.projects.map((proj) =>
+								proj.ownerSocket === remoteSocketPath ? { ...proj, ownerSocket: peerSocket } : proj,
+							);
 				this.profile.mergeSync({
-					projects: resp.projects,
+					projects,
 					hosts: resp.hosts,
 					preferences: resp.preferences,
 				});

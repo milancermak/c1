@@ -10,7 +10,6 @@
 
 mod rpc;
 
-use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -30,7 +29,7 @@ use shapes::{
 const TOPIC_WORKSPACE: &str = "workspace";
 
 struct PollTarget {
-    socket: PathBuf,
+    endpoint: String,
     project_id: Option<String>,
 }
 
@@ -38,7 +37,7 @@ struct PollTarget {
 pub struct C1Client {
     native: Native,
     poller_tx: Option<mpsc::Sender<PollTarget>>,
-    active_socket: Option<PathBuf>,
+    active_endpoint: Option<String>,
     selected_project_id: Option<String>,
     request_seq: u64,
 }
@@ -46,7 +45,7 @@ pub struct C1Client {
 enum FetchResult {
     Snapshot(Box<WorkspaceSnapshot>),
     Redirect {
-        socket: PathBuf,
+        endpoint: String,
         project_id: String,
     },
 }
@@ -95,23 +94,27 @@ fn summarize_args(args: &serde_json::Value) -> String {
     serde_json::to_string(args).unwrap_or_default()
 }
 
-fn is_core_reachable(socket: &Path) -> bool {
-    socket.exists() && matches!(rpc::send_request(socket, &C1Request::Hello), Ok(C1Response::HelloOk { .. }))
+fn is_core_reachable(endpoint: &str) -> bool {
+    rpc::endpoint_looks_present(endpoint)
+        && matches!(
+            rpc::send_request(endpoint, &C1Request::Hello),
+            Ok(C1Response::HelloOk { .. })
+        )
 }
 
-fn fetch_workspace_once(socket: &Path, requested_project: Option<&str>) -> FetchResult {
+fn fetch_workspace_once(endpoint: &str, requested_project: Option<&str>) -> FetchResult {
     let Ok(C1Response::HelloOk {
         owner_id,
         project_id: hello_project_id,
         authority,
         ..
-    }) = rpc::send_request(socket, &C1Request::Hello)
+    }) = rpc::send_request(endpoint, &C1Request::Hello)
     else {
         return FetchResult::Snapshot(Box::new(empty_snapshot()));
     };
 
     let (active_project_id, raw_projects) =
-        match rpc::send_request(socket, &C1Request::ProjectsList) {
+        match rpc::send_request(endpoint, &C1Request::ProjectsList) {
             Ok(C1Response::ProjectsListOk {
                 active_project_id,
                 projects,
@@ -143,7 +146,7 @@ fn fetch_workspace_once(socket: &Path, requested_project: Option<&str>) -> Fetch
         .map(|p| p.name.clone())
         .unwrap_or_else(|| target_project_id.clone());
 
-    let hosts: Vec<HostRow> = match rpc::send_request(socket, &C1Request::HostsList) {
+    let hosts: Vec<HostRow> = match rpc::send_request(endpoint, &C1Request::HostsList) {
         Ok(C1Response::HostsListOk { hosts }) => hosts
             .into_iter()
             .filter(|h| !h.deleted)
@@ -157,30 +160,30 @@ fn fetch_workspace_once(socket: &Path, requested_project: Option<&str>) -> Fetch
         _ => Vec::new(),
     };
 
-    let providers: Vec<ProviderRow> = match rpc::send_request(socket, &C1Request::CredentialsList) {
-        Ok(C1Response::CredentialsListOk { providers }) => providers
-            .into_iter()
-            .map(|p| ProviderRow {
-                provider_id: p.provider_id,
-                configured: p.configured,
-                credential_type: p.credential_type.unwrap_or_default(),
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
+    let providers: Vec<ProviderRow> =
+        match rpc::send_request(endpoint, &C1Request::CredentialsList) {
+            Ok(C1Response::CredentialsListOk { providers }) => providers
+                .into_iter()
+                .map(|p| ProviderRow {
+                    provider_id: p.provider_id,
+                    configured: p.configured,
+                    credential_type: p.credential_type.unwrap_or_default(),
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
 
     let status_resp = rpc::send_request(
-        socket,
+        endpoint,
         &C1Request::ProjectStatus {
             project_id: target_project_id.clone(),
         },
     );
 
     if let Ok(C1Response::ProjectMoved { moved_to, .. }) = status_resp {
-        let moved_socket = PathBuf::from(&moved_to.socket);
-        if moved_socket != socket && is_core_reachable(&moved_socket) {
+        if moved_to.socket != endpoint && is_core_reachable(&moved_to.socket) {
             return FetchResult::Redirect {
-                socket: moved_socket,
+                endpoint: moved_to.socket,
                 project_id: target_project_id,
             };
         }
@@ -322,7 +325,7 @@ fn fetch_workspace_once(socket: &Path, requested_project: Option<&str>) -> Fetch
         .map(|m| format!("{}/{}", m.provider, m.model_id))
         .unwrap_or_default();
 
-    let models: Vec<ModelRow> = match rpc::send_request(socket, &C1Request::ModelsList) {
+    let models: Vec<ModelRow> = match rpc::send_request(endpoint, &C1Request::ModelsList) {
         Ok(C1Response::ModelsListOk { models, .. }) => models
             .into_iter()
             .take(40)
@@ -445,18 +448,18 @@ fn arg_str<'a>(args: &'a [Value], index: usize, source: &str) -> Result<&'a str,
 }
 
 impl C1Client {
-    fn current_socket(&mut self) -> Option<PathBuf> {
-        if self.active_socket.is_none() {
-            self.active_socket = rpc::resolve_core_socket();
+    fn current_endpoint(&mut self) -> Option<String> {
+        if self.active_endpoint.is_none() {
+            self.active_endpoint = rpc::resolve_core_endpoint();
         }
-        self.active_socket.clone()
+        self.active_endpoint.clone()
     }
 
     fn push_poll_target(&self) {
         if let Some(tx) = &self.poller_tx {
-            if let Some(socket) = &self.active_socket {
+            if let Some(endpoint) = &self.active_endpoint {
                 let _ = tx.send(PollTarget {
-                    socket: socket.clone(),
+                    endpoint: endpoint.clone(),
                     project_id: self.selected_project_id.clone(),
                 });
             }
@@ -468,7 +471,7 @@ impl C1Client {
             self.push_poll_target();
             return;
         }
-        let Some(initial_socket) = self.current_socket() else {
+        let Some(initial_endpoint) = self.current_endpoint() else {
             return;
         };
         let (tx, rx) = mpsc::channel::<PollTarget>();
@@ -478,13 +481,15 @@ impl C1Client {
 
         std::thread::spawn(move || {
             let mut target = PollTarget {
-                socket: initial_socket,
+                endpoint: initial_endpoint,
                 project_id: initial_project,
             };
             let mut last_signature = String::new();
             loop {
                 while let Ok(updated) = rx.try_recv() {
-                    if updated.socket != target.socket || updated.project_id != target.project_id {
+                    if updated.endpoint != target.endpoint
+                        || updated.project_id != target.project_id
+                    {
                         last_signature.clear();
                         target = updated;
                     }
@@ -493,11 +498,11 @@ impl C1Client {
                 if let Ok(C1Response::HelloOk {
                     project_id: hello_proj,
                     ..
-                }) = rpc::send_request(&target.socket, &C1Request::Hello)
+                }) = rpc::send_request(&target.endpoint, &C1Request::Hello)
                 {
                     let proj = target.project_id.clone().unwrap_or(hello_proj);
                     if let Ok(status) = rpc::send_request(
-                        &target.socket,
+                        &target.endpoint,
                         &C1Request::ProjectStatus { project_id: proj },
                     ) {
                         if let C1Response::ProjectStatusOk(ref payload) = status {
@@ -511,7 +516,14 @@ impl C1Client {
                         }
                     }
                 }
-                std::thread::sleep(Duration::from_millis(if busy { 200 } else { 800 }));
+                let delay_ms = if rpc::is_remote_endpoint(&target.endpoint) {
+                    if busy { 350 } else { 1200 }
+                } else if busy {
+                    200
+                } else {
+                    800
+                };
+                std::thread::sleep(Duration::from_millis(delay_ms));
             }
         });
     }
@@ -526,13 +538,13 @@ impl C1Client {
     }
 
     fn fetch_workspace_following_redirects(&mut self) -> WorkspaceSnapshot {
-        let Some(socket) = self.current_socket() else {
+        let Some(endpoint) = self.current_endpoint() else {
             return empty_snapshot();
         };
-        if !socket.exists() {
+        if !rpc::endpoint_looks_present(&endpoint) {
             return empty_snapshot();
         }
-        match fetch_workspace_once(&socket, self.selected_project_id.as_deref()) {
+        match fetch_workspace_once(&endpoint, self.selected_project_id.as_deref()) {
             FetchResult::Snapshot(snap) => {
                 if snap.connected && !snap.project_id.is_empty() {
                     self.selected_project_id = Some(snap.project_id.clone());
@@ -540,13 +552,13 @@ impl C1Client {
                 *snap
             }
             FetchResult::Redirect {
-                socket: new_socket,
+                endpoint: new_endpoint,
                 project_id,
             } => {
-                self.active_socket = Some(new_socket.clone());
+                self.active_endpoint = Some(new_endpoint.clone());
                 self.selected_project_id = Some(project_id.clone());
                 self.push_poll_target();
-                match fetch_workspace_once(&new_socket, Some(&project_id)) {
+                match fetch_workspace_once(&new_endpoint, Some(&project_id)) {
                     FetchResult::Snapshot(snap) => *snap,
                     FetchResult::Redirect { .. } => empty_snapshot(),
                 }
@@ -555,15 +567,15 @@ impl C1Client {
     }
 
     fn dispatch_mutation(&mut self, source: &str, args: &[Value]) -> Result<Value, DataError> {
-        let Some(socket) = self.current_socket() else {
-            return Ok(err_ack("Core socket is not configured"));
+        let Some(endpoint) = self.current_endpoint() else {
+            return Ok(err_ack("Core endpoint is not configured"));
         };
-        self.dispatch_mutation_to(&socket, source, args)
+        self.dispatch_mutation_to(&endpoint, source, args)
     }
 
     fn dispatch_mutation_to(
         &mut self,
-        socket: &Path,
+        endpoint: &str,
         source: &str,
         args: &[Value],
     ) -> Result<Value, DataError> {
@@ -571,37 +583,38 @@ impl C1Client {
             "selectProject" => {
                 let project_id = arg_str(args, 0, source)?.to_owned();
                 let owner_socket = arg_str(args, 1, source)?;
-                let target_sock = if !owner_socket.is_empty()
-                    && Path::new(owner_socket) != socket
-                    && is_core_reachable(Path::new(owner_socket))
+                let target_endpoint = if !owner_socket.is_empty()
+                    && owner_socket != endpoint
+                    && is_core_reachable(owner_socket)
                 {
-                    PathBuf::from(owner_socket)
+                    owner_socket.to_owned()
                 } else {
-                    socket.to_path_buf()
+                    endpoint.to_owned()
                 };
                 match rpc::send_request(
-                    &target_sock,
+                    &target_endpoint,
                     &C1Request::ProjectSelect {
                         project_id: project_id.clone(),
                     },
                 ) {
                     Ok(C1Response::Ok { .. }) => {
-                        self.active_socket = Some(target_sock);
+                        self.active_endpoint = Some(target_endpoint);
                         self.selected_project_id = Some(project_id);
                         self.push_poll_target();
                         self.native.changed(TOPIC_WORKSPACE);
                         return Ok(ok_ack());
                     }
-                    Ok(C1Response::ProjectMoved { moved_to, message, .. }) => {
-                        let moved_sock = PathBuf::from(&moved_to.socket);
-                        if is_core_reachable(&moved_sock) {
+                    Ok(C1Response::ProjectMoved {
+                        moved_to, message, ..
+                    }) => {
+                        if is_core_reachable(&moved_to.socket) {
                             let _ = rpc::send_request(
-                                &moved_sock,
+                                &moved_to.socket,
                                 &C1Request::ProjectSelect {
                                     project_id: project_id.clone(),
                                 },
                             );
-                            self.active_socket = Some(moved_sock);
+                            self.active_endpoint = Some(moved_to.socket);
                             self.selected_project_id = Some(project_id);
                             self.push_poll_target();
                             self.native.changed(TOPIC_WORKSPACE);
@@ -623,21 +636,20 @@ impl C1Client {
                 }
             }
             "switchCore" => {
-                let target_socket = arg_str(args, 0, source)?;
+                let target_endpoint = arg_str(args, 0, source)?;
                 let project_id = arg_str(args, 1, source)?.to_owned();
-                let target_path = PathBuf::from(target_socket);
-                if !is_core_reachable(&target_path) {
+                if !is_core_reachable(target_endpoint) {
                     return Ok(err_ack(format!(
-                        "Destination Core at {target_socket} is unreachable"
+                        "Destination Core at {target_endpoint} is unreachable"
                     )));
                 }
                 let _ = rpc::send_request(
-                    &target_path,
+                    target_endpoint,
                     &C1Request::ProjectSelect {
                         project_id: project_id.clone(),
                     },
                 );
-                self.active_socket = Some(target_path);
+                self.active_endpoint = Some(target_endpoint.to_owned());
                 self.selected_project_id = Some(project_id);
                 self.push_poll_target();
                 self.native.changed(TOPIC_WORKSPACE);
@@ -652,11 +664,10 @@ impl C1Client {
                     target_socket: target_socket.clone(),
                     target_owner_id,
                 };
-                return match rpc::send_request(socket, &req) {
+                return match rpc::send_request(endpoint, &req) {
                     Ok(C1Response::Ok { .. }) => {
-                        let dest_path = PathBuf::from(&target_socket);
-                        if is_core_reachable(&dest_path) {
-                            self.active_socket = Some(dest_path);
+                        if is_core_reachable(&target_socket) {
+                            self.active_endpoint = Some(target_socket);
                         }
                         self.selected_project_id = Some(project_id);
                         self.push_poll_target();
@@ -730,7 +741,7 @@ impl C1Client {
             _ => return Err(DataError::UnknownSource(source.into())),
         };
 
-        let result = match rpc::send_request(socket, &req) {
+        let result = match rpc::send_request(endpoint, &req) {
             Ok(C1Response::Ok { data }) => {
                 if source == "createProject" {
                     if let Some(new_id) = data
@@ -808,9 +819,9 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let sock_path = PathBuf::from(format!("/tmp/c1-client-m2-test-{now}.sock"));
-        let _ = std::fs::remove_file(&sock_path);
-        let listener = UnixListener::bind(&sock_path).unwrap();
+        let sock_str = format!("/tmp/c1-client-m2-test-{now}.sock");
+        let _ = std::fs::remove_file(&sock_str);
+        let listener = UnixListener::bind(&sock_str).unwrap();
 
         let server = std::thread::spawn(move || {
             let mut seen_types = Vec::new();
@@ -856,7 +867,7 @@ mod tests {
             seen_types
         });
 
-        let FetchResult::Snapshot(snapshot) = fetch_workspace_once(&sock_path, None) else {
+        let FetchResult::Snapshot(snapshot) = fetch_workspace_once(&sock_str, None) else {
             return;
         };
         let roundtrip = WorkspaceSnapshot::from_value(&snapshot.to_value()).unwrap();
@@ -872,7 +883,7 @@ mod tests {
             Ack::from_value(
                 &client
                     .dispatch_mutation_to(
-                        &sock_path,
+                        &sock_str,
                         "upsertHost",
                         &[
                             Value::from("linux-2"),
@@ -889,7 +900,7 @@ mod tests {
         assert!(
             Ack::from_value(
                 &client
-                    .dispatch_mutation_to(&sock_path, "deleteHost", &[Value::from("linux-2")])
+                    .dispatch_mutation_to(&sock_str, "deleteHost", &[Value::from("linux-2")])
                     .unwrap(),
             )
             .unwrap()
@@ -898,7 +909,7 @@ mod tests {
         assert!(
             Ack::from_value(
                 &client
-                    .dispatch_mutation_to(&sock_path, "abortWork", &[Value::from("proj-1")])
+                    .dispatch_mutation_to(&sock_str, "abortWork", &[Value::from("proj-1")])
                     .unwrap(),
             )
             .unwrap()
@@ -907,7 +918,7 @@ mod tests {
         assert!(
             Ack::from_value(
                 &client
-                    .dispatch_mutation_to(&sock_path, "deleteApiKey", &[Value::from("anthropic")])
+                    .dispatch_mutation_to(&sock_str, "deleteApiKey", &[Value::from("anthropic")])
                     .unwrap(),
             )
             .unwrap()
@@ -917,7 +928,7 @@ mod tests {
             Ack::from_value(
                 &client
                     .dispatch_mutation_to(
-                        &sock_path,
+                        &sock_str,
                         "selectProject",
                         &[Value::from("proj-1"), Value::from("")],
                     )
@@ -930,7 +941,7 @@ mod tests {
             Ack::from_value(
                 &client
                     .dispatch_mutation_to(
-                        &sock_path,
+                        &sock_str,
                         "moveProject",
                         &[
                             Value::from("proj-1"),
@@ -946,6 +957,6 @@ mod tests {
 
         let seen = server.join().unwrap();
         assert_eq!(seen.len(), 12);
-        let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_file(&sock_str);
     }
 }

@@ -17,16 +17,22 @@ function parseArgs(argv: readonly string[]): {
 	readonly modelMode: "live" | "faux";
 	readonly keychainBin?: string;
 	readonly keychainService?: string;
+	readonly allowInsecureTextualKeyring?: boolean;
 	readonly workerPath?: string;
 } {
 	const paths = resolveC1Paths();
 	const map = new Map<string, string>();
 	let faux = false;
+	let allowInsecureTextualKeyring = false;
 
 	for (let i = 0; i < argv.length; i++) {
 		const arg = argv[i];
 		if (arg === "--faux") {
 			faux = true;
+			continue;
+		}
+		if (arg === "--allow-insecure-textual-keyring") {
+			allowInsecureTextualKeyring = true;
 			continue;
 		}
 		const value = argv[i + 1];
@@ -72,6 +78,7 @@ function parseArgs(argv: readonly string[]): {
 		modelMode: faux ? "faux" : "live",
 		...(keychainBin === undefined ? {} : { keychainBin }),
 		...(keychainService === undefined ? {} : { keychainService }),
+		...(allowInsecureTextualKeyring ? { allowInsecureTextualKeyring } : {}),
 		...(workerPath === undefined ? {} : { workerPath }),
 	};
 }
@@ -93,6 +100,7 @@ async function main(): Promise<void> {
 		modelMode: args.modelMode,
 		...(args.keychainBin === undefined ? {} : { keychainBin: args.keychainBin }),
 		...(args.keychainService === undefined ? {} : { keychainService: args.keychainService }),
+		...(args.allowInsecureTextualKeyring ? { allowInsecureTextualKeyring: true } : {}),
 		...(workerUrl === undefined ? {} : { workerUrl }),
 	});
 	await daemon.start();

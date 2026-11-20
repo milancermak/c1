@@ -587,7 +587,7 @@ component C1App
                     input value=newHostName input=editHostName placeholder="Linux Box" aria-label="Host name" testId="host-name-input" flex=1 min-width=0
                   row gap=8 align-items="center"
                     text "Endpoint" width="6rem"
-                    input value=newHostEndpoint input=editHostEndpoint submit=addCoreHost placeholder="/path/to/peer-core.sock" aria-label="Peer Core endpoint" testId="host-endpoint-input" flex=1 min-width=0
+                    input value=newHostEndpoint input=editHostEndpoint submit=addCoreHost placeholder="ssh://host/path/to/c1-cored.sock" aria-label="Peer Core endpoint" testId="host-endpoint-input" flex=1 min-width=0
                   row justify-content="flex-end"
                     button press=addCoreHost disabled=(not canAddHost) appearance="none" padding="6px 14px" border-radius=8 background-color="AccentColor" opacity=(canAddHost ? 1 : 0.35) testId="add-host-btn"
                       text "Add Core" font="-exact-subheadline" color="#ffffff"
