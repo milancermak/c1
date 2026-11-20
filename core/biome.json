@@ -1,0 +1,68 @@
+{
+	"$schema": "https://biomejs.dev/schemas/2.6.6/schema.json",
+	"linter": {
+		"enabled": true,
+		"rules": {
+			"preset": "recommended",
+			"style": {
+				"noRestrictedImports": {
+					"level": "error",
+					"options": {
+						"paths": {
+							"@earendil-works/chord": "Do not import Chord root runtime; only pi-durable utility subpaths are allowed.",
+							"@earendil-works/chord/http": "Forbidden Chord runtime subpath.",
+							"@earendil-works/chord/workers": "Forbidden Chord runtime subpath.",
+							"@earendil-works/chord/workers/child": "Forbidden Chord runtime subpath.",
+							"@earendil-works/chord/plugins": "Forbidden Chord runtime subpath.",
+							"@earendil-works/chord/plugins/runtime": "Forbidden Chord runtime subpath.",
+							"@earendil-works/chord/app": "Forbidden Chord runtime subpath.",
+							"@earendil-works/chord/app/files": "Forbidden Chord runtime subpath.",
+							"@earendil-works/chord/surfaces": "Forbidden Chord runtime subpath.",
+							"@earendil-works/chord/web": "Forbidden Chord runtime subpath.",
+							"@earendil-works/chord/react": "Forbidden Chord runtime subpath.",
+							"@earendil-works/chord/tui": "Forbidden Chord runtime subpath.",
+							"@earendil-works/chord/tui/launcher": "Forbidden Chord runtime subpath.",
+							"@earendil-works/chord/sync": "Forbidden Chord runtime subpath.",
+							"@earendil-works/chord/compression": "Forbidden Chord runtime subpath.",
+							"@earendil-works/pi-durable/storage/store": "Do not pull Chord StoreStorage into C1 Core; use SQLite storage."
+						}
+					}
+				}
+			}
+		}
+	},
+	"overrides": [
+		{
+			"includes": ["src/proto/**"],
+			"linter": {
+				"rules": {
+					"style": {
+						"noRestrictedImports": {
+							"level": "error",
+							"options": {
+								"patterns": [
+									{
+										"group": [
+											"@earendil-works/pi-durable",
+											"@earendil-works/pi-durable/*",
+											"@earendil-works/pi-ai",
+											"@earendil-works/pi-ai/*",
+											"@earendil-works/pi-codemode",
+											"@earendil-works/pi-codemode/*"
+										],
+										"message": "c1.proto/1 must stay completely free of Pi types so Core remains replaceable."
+									}
+								]
+							}
+						}
+					}
+				}
+			}
+		}
+	],
+	"formatter": {
+		"enabled": true,
+		"indentStyle": "tab",
+		"lineWidth": 120
+	}
+}

@@ -1,0 +1,564 @@
+use std::collections::HashMap;
+use std::io::SeekFrom;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rustix::process::{Pid, Signal, kill_process_group};
+use tokio::fs::{File, OpenOptions};
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::process::Command;
+use tokio::sync::{mpsc, oneshot, watch};
+use uuid::Uuid;
+
+use c1_proto::exec::{JobRecord, JobState};
+
+/// Hard disk spill cap per job so runaway output cannot fill disk or RAM.
+const MAX_SPILL_BYTES: u64 = 64 * 1024 * 1024;
+const READ_CHUNK_BYTES: usize = 16 * 1024;
+
+#[derive(Debug)]
+pub struct JobSubscription {
+    pub log_path: PathBuf,
+    pub progress_rx: watch::Receiver<JobProgress>,
+}
+
+#[derive(Debug, Clone)]
+pub struct JobProgress {
+    pub bytes_written: u64,
+    pub state: JobState,
+}
+
+pub enum RegistryCmd {
+    StartJob {
+        project_id: String,
+        epoch: u64,
+        idempotency_key: String,
+        command: String,
+        cwd: PathBuf,
+        reply: oneshot::Sender<Result<(JobRecord, bool), String>>,
+    },
+    AttachJob {
+        job_id: String,
+        epoch: u64,
+        reply: oneshot::Sender<Result<JobSubscription, String>>,
+    },
+    GetStatus {
+        job_id: String,
+        reply: oneshot::Sender<Result<JobRecord, String>>,
+    },
+    CancelJob {
+        job_id: String,
+        epoch: u64,
+        reply: oneshot::Sender<Result<(JobState, bool), String>>,
+    },
+    InternalBytesWritten {
+        job_id: String,
+        bytes_written: u64,
+        truncated: bool,
+    },
+    InternalExited {
+        job_id: String,
+        exit_code: Option<i32>,
+        signal: Option<i32>,
+    },
+}
+
+struct LiveJob {
+    record: JobRecord,
+    log_path: PathBuf,
+    progress_tx: watch::Sender<JobProgress>,
+}
+
+pub struct RegistryActor {
+    state_dir: PathBuf,
+    logs_dir: PathBuf,
+    generation: String,
+    jobs: HashMap<String, LiveJob>,
+    idempotency: HashMap<(String, String), String>,
+    cmd_tx: mpsc::Sender<RegistryCmd>,
+    cmd_rx: mpsc::Receiver<RegistryCmd>,
+}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+impl RegistryActor {
+    pub fn open(
+        state_dir: PathBuf,
+        generation: String,
+    ) -> Result<(Self, mpsc::Sender<RegistryCmd>), String> {
+        let logs_dir = state_dir.join("logs");
+        std::fs::create_dir_all(&logs_dir)
+            .map_err(|err| format!("failed to create logs dir: {err}"))?;
+
+        let (cmd_tx, cmd_rx) = mpsc::channel(256);
+        let mut jobs = HashMap::new();
+        let mut idempotency = HashMap::new();
+
+        let state_file = state_dir.join("jobs.json");
+        let mut dirty = false;
+        if state_file.exists() {
+            let raw = std::fs::read_to_string(&state_file)
+                .map_err(|err| format!("failed to read jobs.json: {err}"))?;
+            let stored: Vec<JobRecord> = serde_json::from_str(&raw)
+                .map_err(|err| format!("corrupt jobs.json: {err}"))?;
+            for mut record in stored {
+                if matches!(record.state, JobState::Running { .. }) {
+                    // Honest uncertainty: any process left running across an executor crash/restart
+                    // belongs to an older generation and is NEVER silently replayed.
+                    record.state = JobState::LostOnExecutorRestart {
+                        prior_generation: record.generation.clone(),
+                    };
+                    dirty = true;
+                }
+                let log_path = logs_dir.join(format!("{}.log", record.job_id));
+                let (progress_tx, _) = watch::channel(JobProgress {
+                    bytes_written: record.bytes_written,
+                    state: record.state.clone(),
+                });
+                idempotency.insert(
+                    (record.project_id.clone(), record.idempotency_key.clone()),
+                    record.job_id.clone(),
+                );
+                jobs.insert(
+                    record.job_id.clone(),
+                    LiveJob {
+                        record,
+                        log_path,
+                        progress_tx,
+                    },
+                );
+            }
+        }
+
+        let actor = Self {
+            state_dir,
+            logs_dir,
+            generation,
+            jobs,
+            idempotency,
+            cmd_tx: cmd_tx.clone(),
+            cmd_rx,
+        };
+        if dirty {
+            actor.persist_sync()?;
+        }
+        Ok((actor, cmd_tx))
+    }
+
+    pub async fn run(mut self) {
+        while let Some(cmd) = self.cmd_rx.recv().await {
+            match cmd {
+                RegistryCmd::StartJob {
+                    project_id,
+                    epoch,
+                    idempotency_key,
+                    command,
+                    cwd,
+                    reply,
+                } => {
+                    let result = self
+                        .handle_start(project_id, epoch, idempotency_key, command, cwd)
+                        .await;
+                    let _ = reply.send(result);
+                }
+                RegistryCmd::AttachJob {
+                    job_id,
+                    epoch,
+                    reply,
+                } => {
+                    let result = self.handle_attach(&job_id, epoch);
+                    let _ = reply.send(result);
+                }
+                RegistryCmd::GetStatus { job_id, reply } => {
+                    let result = self
+                        .jobs
+                        .get(&job_id)
+                        .map(|entry| entry.record.clone())
+                        .ok_or_else(|| format!("unknown job_id {job_id}"));
+                    let _ = reply.send(result);
+                }
+                RegistryCmd::CancelJob {
+                    job_id,
+                    epoch,
+                    reply,
+                } => {
+                    let result = self.handle_cancel(&job_id, epoch);
+                    let _ = reply.send(result);
+                }
+                RegistryCmd::InternalBytesWritten {
+                    job_id,
+                    bytes_written,
+                    truncated,
+                } => {
+                    if let Some(entry) = self.jobs.get_mut(&job_id) {
+                        entry.record.bytes_written = bytes_written;
+                        entry.record.truncated = truncated;
+                        // `send_replace` updates stored progress even when zero clients are attached yet.
+                        entry.progress_tx.send_replace(JobProgress {
+                            bytes_written,
+                            state: entry.record.state.clone(),
+                        });
+                    }
+                }
+                RegistryCmd::InternalExited {
+                    job_id,
+                    exit_code,
+                    signal,
+                } => {
+                    if let Some(entry) = self.jobs.get_mut(&job_id) {
+                        entry.record.state = JobState::Exited {
+                            exit_code,
+                            signal,
+                            finished_at_ms: now_ms(),
+                        };
+                        entry.progress_tx.send_replace(JobProgress {
+                            bytes_written: entry.record.bytes_written,
+                            state: entry.record.state.clone(),
+                        });
+                        let _ = self.persist_sync();
+                    }
+                }
+            }
+        }
+    }
+
+    async fn handle_start(
+        &mut self,
+        project_id: String,
+        epoch: u64,
+        idempotency_key: String,
+        command: String,
+        cwd: PathBuf,
+    ) -> Result<(JobRecord, bool), String> {
+        let key = (project_id.clone(), idempotency_key.clone());
+        if let Some(existing_id) = self.idempotency.get(&key)
+            && let Some(existing) = self.jobs.get(existing_id)
+        {
+            return Ok((existing.record.clone(), true));
+        }
+
+        let job_id = format!("job_{}", Uuid::now_v7());
+        let log_path = self.logs_dir.join(format!("{job_id}.log"));
+        let log_file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&log_path)
+            .await
+            .map_err(|err| format!("failed to open job log file: {err}"))?;
+
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg(&command)
+            .current_dir(&cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(false)
+            // Safe Rust stdlib setsid/setpgid equivalent: puts child in its own
+            // process group so Core disconnects never SIGHUP it and cancel kills the tree.
+            .process_group(0);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|err| format!("failed to spawn process: {err}"))?;
+        let pid = child
+            .id()
+            .ok_or_else(|| "spawned process had no pid".to_owned())?;
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        let record = JobRecord {
+            job_id: job_id.clone(),
+            project_id: project_id.clone(),
+            idempotency_key: idempotency_key.clone(),
+            generation: self.generation.clone(),
+            owner_epoch: epoch,
+            command,
+            cwd: cwd.display().to_string(),
+            started_at_ms: now_ms(),
+            bytes_written: 0,
+            truncated: false,
+            cancel_requested: false,
+            state: JobState::Running { pid },
+        };
+
+        let (progress_tx, _) = watch::channel(JobProgress {
+            bytes_written: 0,
+            state: record.state.clone(),
+        });
+
+        self.idempotency.insert(key, job_id.clone());
+        self.jobs.insert(
+            job_id.clone(),
+            LiveJob {
+                record: record.clone(),
+                log_path,
+                progress_tx,
+            },
+        );
+        self.persist_sync()?;
+
+        let notify_tx = self.cmd_tx.clone();
+        tokio::spawn(pump_job(job_id, child, stdout, stderr, log_file, notify_tx));
+
+        Ok((record, false))
+    }
+
+    fn handle_attach(&mut self, job_id: &str, epoch: u64) -> Result<JobSubscription, String> {
+        let (updated, subscription) = {
+            let entry = self
+                .jobs
+                .get_mut(job_id)
+                .ok_or_else(|| format!("unknown job_id {job_id}"))?;
+            if epoch < entry.record.owner_epoch {
+                return Err(format!(
+                    "stale epoch {epoch} (current owner epoch is {})",
+                    entry.record.owner_epoch
+                ));
+            }
+            let updated = epoch > entry.record.owner_epoch;
+            if updated {
+                entry.record.owner_epoch = epoch;
+            }
+            (
+                updated,
+                JobSubscription {
+                    log_path: entry.log_path.clone(),
+                    progress_rx: entry.progress_tx.subscribe(),
+                },
+            )
+        };
+        if updated {
+            let _ = self.persist_sync();
+        }
+        Ok(subscription)
+    }
+
+    fn handle_cancel(&mut self, job_id: &str, epoch: u64) -> Result<(JobState, bool), String> {
+        let entry = self
+            .jobs
+            .get_mut(job_id)
+            .ok_or_else(|| format!("unknown job_id {job_id}"))?;
+        if epoch < entry.record.owner_epoch {
+            return Err(format!(
+                "stale epoch {epoch} (current owner epoch is {})",
+                entry.record.owner_epoch
+            ));
+        }
+        entry.record.owner_epoch = epoch;
+        entry.record.cancel_requested = true;
+        let state = entry.record.state.clone();
+        let _ = self.persist_sync();
+
+        if let JobState::Running { pid } = state
+            && let Ok(raw_pid) = i32::try_from(pid)
+            && let Some(pgid) = Pid::from_raw(raw_pid)
+        {
+            let _ = kill_process_group(pgid, Signal::TERM);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let _ = kill_process_group(pgid, Signal::KILL);
+            });
+        }
+        Ok((state, true))
+    }
+
+    fn persist_sync(&self) -> Result<(), String> {
+        let snapshot: Vec<&JobRecord> = self.jobs.values().map(|e| &e.record).collect();
+        let json = serde_json::to_vec_pretty(&snapshot)
+            .map_err(|err| format!("failed to serialize jobs.json: {err}"))?;
+        let tmp_path = self.state_dir.join("jobs.json.tmp");
+        let final_path = self.state_dir.join("jobs.json");
+        {
+            let mut f = std::fs::File::create(&tmp_path)
+                .map_err(|err| format!("failed to create tmp jobs file: {err}"))?;
+            std::io::Write::write_all(&mut f, &json)
+                .map_err(|err| format!("failed to write tmp jobs file: {err}"))?;
+            f.sync_all()
+                .map_err(|err| format!("failed to fsync tmp jobs file: {err}"))?;
+        }
+        std::fs::rename(&tmp_path, &final_path)
+            .map_err(|err| format!("failed to rename jobs.json: {err}"))?;
+        Ok(())
+    }
+}
+
+/// Streams stdout + stderr straight into a bounded disk spill file in fixed 16 KiB chunks,
+/// holding O(1) memory regardless of how much output a command emits.
+async fn pump_job(
+    job_id: String,
+    mut child: tokio::process::Child,
+    stdout: Option<tokio::process::ChildStdout>,
+    stderr: Option<tokio::process::ChildStderr>,
+    mut log_file: File,
+    notify_tx: mpsc::Sender<RegistryCmd>,
+) {
+    let (chunk_tx, mut chunk_rx) = mpsc::channel::<Vec<u8>>(16);
+
+    if let Some(mut out) = stdout {
+        let tx = chunk_tx.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; READ_CHUNK_BYTES];
+            while let Ok(n) = out.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                if tx.send(buf[..n].to_vec()).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    if let Some(mut err_stream) = stderr {
+        let tx = chunk_tx.clone();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; READ_CHUNK_BYTES];
+            while let Ok(n) = err_stream.read(&mut buf).await {
+                if n == 0 {
+                    break;
+                }
+                if tx.send(buf[..n].to_vec()).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+    drop(chunk_tx);
+
+    let mut written: u64 = 0;
+    let mut truncated = false;
+    while let Some(chunk) = chunk_rx.recv().await {
+        if written < MAX_SPILL_BYTES {
+            let remaining = usize::try_from(MAX_SPILL_BYTES - written).unwrap_or(usize::MAX);
+            let slice = if chunk.len() > remaining {
+                truncated = true;
+                &chunk[..remaining]
+            } else {
+                &chunk[..]
+            };
+            if !slice.is_empty() && log_file.write_all(slice).await.is_ok() {
+                let _ = log_file.flush().await;
+                written = written.saturating_add(u64::try_from(slice.len()).unwrap_or(0));
+            }
+        } else {
+            truncated = true;
+        }
+        let _ = notify_tx
+            .send(RegistryCmd::InternalBytesWritten {
+                job_id: job_id.clone(),
+                bytes_written: written,
+                truncated,
+            })
+            .await;
+    }
+
+    let _ = log_file.sync_data().await;
+    let status = child.wait().await.ok();
+    let exit_code = status.and_then(|s| s.code());
+    #[cfg(unix)]
+    let signal = {
+        use std::os::unix::process::ExitStatusExt;
+        status.and_then(|s| s.signal())
+    };
+    #[cfg(not(unix))]
+    let signal = None;
+
+    let _ = notify_tx
+        .send(RegistryCmd::InternalExited {
+            job_id,
+            exit_code,
+            signal,
+        })
+        .await;
+}
+
+pub async fn read_log_range(log_path: &Path, start: u64, end: u64) -> Result<Vec<u8>, String> {
+    if end <= start {
+        return Ok(Vec::new());
+    }
+    let mut file = File::open(log_path)
+        .await
+        .map_err(|err| format!("failed to open job log: {err}"))?;
+    file.seek(SeekFrom::Start(start))
+        .await
+        .map_err(|err| format!("failed to seek job log: {err}"))?;
+    let to_read = usize::try_from(end - start).unwrap_or(READ_CHUNK_BYTES);
+    let mut buf = vec![0u8; to_read];
+    file.read_exact(&mut buf)
+        .await
+        .map_err(|err| format!("failed to read job log: {err}"))?;
+    Ok(buf)
+}
+
+pub type SharedVerifier = Arc<crate::security::TicketVerifier>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn streams_first_chunk_before_sleep_finishes() {
+        let dir = std::env::temp_dir().join(format!("c1-execd-stream-{}", Uuid::now_v7()));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let (actor, tx) = RegistryActor::open(dir.clone(), "gen-1".to_owned()).unwrap();
+        tokio::spawn(actor.run());
+
+        let t0 = std::time::Instant::now();
+        let (rtx, rrx) = oneshot::channel();
+        tx.send(RegistryCmd::StartJob {
+            project_id: "p1".to_owned(),
+            epoch: 1,
+            idempotency_key: "k1".to_owned(),
+            command: "/bin/echo STEP_1_STARTED; sleep 2; /bin/echo STEP_2_DONE".to_owned(),
+            cwd: ws,
+            reply: rtx,
+        })
+        .await
+        .unwrap();
+        let (job, _) = rrx.await.unwrap().unwrap();
+
+        // Wait briefly before attaching so the first chunk arrives while receiver_count() == 0.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let (atx, arx) = oneshot::channel();
+        tx.send(RegistryCmd::AttachJob {
+            job_id: job.job_id.clone(),
+            epoch: 1,
+            reply: atx,
+        })
+        .await
+        .unwrap();
+        let mut sub = arx.await.unwrap().unwrap();
+
+        let mut first_ms = None;
+        loop {
+            let snap = sub.progress_rx.borrow_and_update().clone();
+            if snap.bytes_written > 0 && first_ms.is_none() {
+                first_ms = Some(t0.elapsed().as_millis());
+                let bytes = read_log_range(&sub.log_path, 0, snap.bytes_written).await.unwrap();
+                eprintln!(
+                    "first bytes at {}ms: bytes_written={} data={:?}",
+                    first_ms.unwrap(),
+                    snap.bytes_written,
+                    String::from_utf8_lossy(&bytes)
+                );
+            }
+            if !matches!(snap.state, JobState::Running { .. }) {
+                break;
+            }
+            if sub.progress_rx.changed().await.is_err() {
+                break;
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(first_ms.unwrap_or(9999) < 1000, "first chunk arrived too late: {first_ms:?}ms");
+    }
+}

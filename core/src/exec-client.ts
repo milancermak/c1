@@ -1,0 +1,338 @@
+import { createHash, createHmac } from "node:crypto";
+import { createConnection, type Socket } from "node:net";
+
+export interface ExecHelloOk {
+	readonly type: "hello_ok";
+	readonly protocol: string;
+	readonly executor_id: string;
+	readonly generation: string;
+	readonly workspace_root: string;
+}
+
+export type ExecJobState =
+	| { readonly kind: "running"; readonly pid: number }
+	| {
+			readonly kind: "exited";
+			readonly exit_code: number | null;
+			readonly signal: number | null;
+			readonly finished_at_ms: number;
+	  }
+	| { readonly kind: "lost_on_executor_restart"; readonly prior_generation: string };
+
+export interface ExecJobRecord {
+	readonly job_id: string;
+	readonly project_id: string;
+	readonly idempotency_key: string;
+	readonly owner_epoch: number;
+	readonly generation: string;
+	readonly command: string;
+	readonly cwd: string;
+	readonly started_at_ms: number;
+	readonly bytes_written: number;
+	readonly truncated: boolean;
+	readonly cancel_requested: boolean;
+	readonly state: ExecJobState;
+}
+
+export type ExecResponse =
+	| ExecHelloOk
+	| { readonly type: "job_started"; readonly job: ExecJobRecord; readonly deduplicated: boolean }
+	| { readonly type: "job_chunk"; readonly job_id: string; readonly offset: number; readonly data: string }
+	| { readonly type: "job_done"; readonly job: ExecJobRecord }
+	| { readonly type: "job_status_ok"; readonly job: ExecJobRecord }
+	| {
+			readonly type: "job_cancel_ack";
+			readonly job_id: string;
+			readonly state: ExecJobState;
+			readonly cancel_requested: boolean;
+	  }
+	| { readonly type: "fs_read_ok"; readonly path: string; readonly content: string }
+	| { readonly type: "error"; readonly code: string; readonly message: string };
+
+export function sha256Hex(input: string): string {
+	return createHash("sha256").update(input, "utf8").digest("hex");
+}
+
+export class ExecClient {
+	private readonly socketPath: string;
+	private readonly secretBytes: Buffer;
+
+	constructor(socketPath: string, secretHex: string) {
+		this.socketPath = socketPath;
+		this.secretBytes = Buffer.from(secretHex, "hex");
+	}
+
+	signTicket(params: {
+		readonly executorId: string;
+		readonly generation: string;
+		readonly workspaceRoot: string;
+		readonly projectId: string;
+		readonly epoch: number;
+		readonly action: string;
+		readonly idempotencyKey: string;
+		readonly payloadDigest: string;
+	}): string {
+		const canonical = [
+			"c1.ticket/1",
+			params.projectId,
+			String(params.epoch),
+			params.executorId,
+			params.generation,
+			params.workspaceRoot,
+			params.action,
+			params.idempotencyKey,
+			params.payloadDigest,
+		].join("|");
+		return createHmac("sha256", this.secretBytes).update(canonical, "utf8").digest("hex");
+	}
+
+	async hello(): Promise<ExecHelloOk> {
+		const resp = await this.requestOnce({ op: "hello" });
+		if (resp.type !== "hello_ok") {
+			throw new Error(`Unexpected hello response: ${JSON.stringify(resp)}`);
+		}
+		return resp;
+	}
+
+	async jobStart(params: {
+		readonly projectId: string;
+		readonly epoch: number;
+		readonly idempotencyKey: string;
+		readonly command: string;
+		readonly cwd?: string;
+		readonly hello: ExecHelloOk;
+	}): Promise<{ readonly job: ExecJobRecord; readonly deduplicated: boolean }> {
+		const digest = sha256Hex(`${params.command}|${params.cwd ?? ""}`);
+		const ticket = this.signTicket({
+			executorId: params.hello.executor_id,
+			generation: params.hello.generation,
+			workspaceRoot: params.hello.workspace_root,
+			projectId: params.projectId,
+			epoch: params.epoch,
+			action: "job.start",
+			idempotencyKey: params.idempotencyKey,
+			payloadDigest: digest,
+		});
+		const resp = await this.requestOnce({
+			op: "job_start",
+			project_id: params.projectId,
+			epoch: params.epoch,
+			idempotency_key: params.idempotencyKey,
+			command: params.command,
+			...(params.cwd === undefined ? {} : { cwd: params.cwd }),
+			ticket,
+		});
+		if (resp.type === "error") {
+			throw new Error(`execd job.start failed (${resp.code}): ${resp.message}`);
+		}
+		if (resp.type !== "job_started") {
+			throw new Error(`Unexpected job.start response: ${JSON.stringify(resp)}`);
+		}
+		return { job: resp.job, deduplicated: resp.deduplicated };
+	}
+
+	async jobStatus(jobId: string): Promise<ExecJobRecord> {
+		const resp = await this.requestOnce({ op: "job_status", job_id: jobId });
+		if (resp.type === "error") {
+			throw new Error(`execd job.status failed (${resp.code}): ${resp.message}`);
+		}
+		if (resp.type !== "job_status_ok") {
+			throw new Error(`Unexpected job.status response: ${JSON.stringify(resp)}`);
+		}
+		return resp.job;
+	}
+
+	async jobCancel(params: {
+		readonly projectId: string;
+		readonly epoch: number;
+		readonly jobId: string;
+		readonly idempotencyKey: string;
+		readonly hello: ExecHelloOk;
+	}): Promise<{ readonly state: ExecJobState; readonly cancel_requested: boolean }> {
+		const ticket = this.signTicket({
+			executorId: params.hello.executor_id,
+			generation: params.hello.generation,
+			workspaceRoot: params.hello.workspace_root,
+			projectId: params.projectId,
+			epoch: params.epoch,
+			action: "job.cancel",
+			idempotencyKey: params.idempotencyKey,
+			payloadDigest: sha256Hex(params.jobId),
+		});
+		const resp = await this.requestOnce({
+			op: "job_cancel",
+			job_id: params.jobId,
+			epoch: params.epoch,
+			ticket,
+		});
+		if (resp.type === "error") {
+			throw new Error(`execd job.cancel failed (${resp.code}): ${resp.message}`);
+		}
+		if (resp.type !== "job_cancel_ack") {
+			throw new Error(`Unexpected job.cancel response: ${JSON.stringify(resp)}`);
+		}
+		return { state: resp.state, cancel_requested: resp.cancel_requested };
+	}
+
+	async fsRead(params: {
+		readonly projectId: string;
+		readonly epoch: number;
+		readonly path: string;
+		readonly hello: ExecHelloOk;
+	}): Promise<string> {
+		const ticket = this.signTicket({
+			executorId: params.hello.executor_id,
+			generation: params.hello.generation,
+			workspaceRoot: params.hello.workspace_root,
+			projectId: params.projectId,
+			epoch: params.epoch,
+			action: "fs.read",
+			idempotencyKey: params.path,
+			payloadDigest: sha256Hex(params.path),
+		});
+		const resp = await this.requestOnce({
+			op: "fs_read",
+			project_id: params.projectId,
+			epoch: params.epoch,
+			ticket,
+			path: params.path,
+		});
+		if (resp.type === "error") {
+			throw new Error(`execd fs.read failed (${resp.code}): ${resp.message}`);
+		}
+		if (resp.type !== "fs_read_ok") {
+			throw new Error(`Unexpected fs.read response: ${JSON.stringify(resp)}`);
+		}
+		return resp.content;
+	}
+
+	/**
+	 * Streams stdout/stderr chunks starting at `cursor` until `job_done`.
+	 * Aborting `signal` detaches the socket WITHOUT cancelling the remote job.
+	 */
+	async jobAttach(params: {
+		readonly jobId: string;
+		readonly epoch: number;
+		readonly cursor: number;
+		readonly signal?: AbortSignal;
+		readonly onChunk?: (offset: number, data: string) => void | Promise<void>;
+	}): Promise<ExecJobRecord> {
+		return new Promise<ExecJobRecord>((resolve, reject) => {
+			if (params.signal?.aborted) {
+				reject(params.signal.reason ?? new Error("Aborted"));
+				return;
+			}
+			const sock = createConnection(this.socketPath);
+			let buffer = "";
+			let settled = false;
+			let chain = Promise.resolve();
+
+			const cleanup = (): void => {
+				params.signal?.removeEventListener("abort", onAbort);
+				if (!sock.destroyed) sock.destroy();
+			};
+
+			const finish = (err: Error | null, job?: ExecJobRecord): void => {
+				if (settled) return;
+				settled = true;
+				cleanup();
+				if (err) reject(err);
+				else if (job) resolve(job);
+			};
+
+			const onAbort = (): void => {
+				finish(new Error("Detached from execd attach stream"));
+			};
+			params.signal?.addEventListener("abort", onAbort, { once: true });
+
+			sock.on("connect", () => {
+				sock.write(
+					`${JSON.stringify({
+						op: "job_attach",
+						job_id: params.jobId,
+						epoch: params.epoch,
+						cursor: params.cursor,
+					})}\n`,
+				);
+			});
+
+			sock.on("data", (chunk: Buffer) => {
+				buffer += chunk.toString("utf8");
+				let newlineIdx = buffer.indexOf("\n");
+				while (newlineIdx !== -1) {
+					const line = buffer.slice(0, newlineIdx).trim();
+					buffer = buffer.slice(newlineIdx + 1);
+					newlineIdx = buffer.indexOf("\n");
+					if (!line) continue;
+					let msg: ExecResponse;
+					try {
+						msg = JSON.parse(line) as ExecResponse;
+					} catch (parseErr) {
+						finish(new Error(`Invalid JSON from execd: ${String(parseErr)}`));
+						return;
+					}
+					if (msg.type === "job_chunk") {
+						const captured = msg;
+						chain = chain.then(async () => {
+							await params.onChunk?.(captured.offset, captured.data);
+						});
+					} else if (msg.type === "job_done") {
+						const finalJob = msg.job;
+						chain.then(
+							() => finish(null, finalJob),
+							(err: unknown) => finish(err instanceof Error ? err : new Error(String(err))),
+						);
+						return;
+					} else if (msg.type === "error") {
+						finish(new Error(`execd job_attach error (${msg.code}): ${msg.message}`));
+						return;
+					}
+				}
+			});
+
+			sock.on("error", (err) => finish(err));
+			sock.on("close", () => {
+				if (!settled) {
+					finish(new Error("execd socket closed before job_done"));
+				}
+			});
+		});
+	}
+
+	private requestOnce(payload: Record<string, unknown>): Promise<ExecResponse> {
+		return new Promise<ExecResponse>((resolve, reject) => {
+			const sock: Socket = createConnection(this.socketPath);
+			let buffer = "";
+			let settled = false;
+
+			const finish = (err: Error | null, resp?: ExecResponse): void => {
+				if (settled) return;
+				settled = true;
+				if (!sock.destroyed) sock.destroy();
+				if (err) reject(err);
+				else if (resp) resolve(resp);
+			};
+
+			sock.on("connect", () => {
+				sock.write(`${JSON.stringify(payload)}\n`);
+			});
+
+			sock.on("data", (chunk: Buffer) => {
+				buffer += chunk.toString("utf8");
+				const idx = buffer.indexOf("\n");
+				if (idx === -1) return;
+				const line = buffer.slice(0, idx).trim();
+				try {
+					finish(null, JSON.parse(line) as ExecResponse);
+				} catch (err) {
+					finish(new Error(`Invalid JSON response from execd: ${String(err)}`));
+				}
+			});
+
+			sock.on("error", (err) => finish(err));
+			sock.on("close", () => {
+				if (!settled) finish(new Error("execd socket closed without response"));
+			});
+		});
+	}
+}

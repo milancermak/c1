@@ -1,0 +1,9 @@
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+
+disallowed-types = [
+    { path = "std::sync::Mutex", reason = "Use single-owner actors, channels, or copy-on-write Arc instead of mutex locks." },
+    { path = "std::sync::RwLock", reason = "Use single-owner actors, channels, or copy-on-write Arc instead of rwlocks." },
+    { path = "tokio::sync::Mutex", reason = "Use single-owner actors, channels, or watch/mpsc instead of async mutex locks." },
+    { path = "tokio::sync::RwLock", reason = "Use single-owner actors, channels, or watch/mpsc instead of async rwlocks." },
+]

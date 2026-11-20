@@ -1,0 +1,35 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/c1-proto",
+    "crates/c1-execd",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+
+[workspace.dependencies]
+c1-proto = { path = "crates/c1-proto" }
+hex = "0.4.3"
+hmac = "0.12.1"
+rustix = { version = "1.0.7", features = ["fs", "process"] }
+serde = { version = "1.0.219", features = ["derive"] }
+serde_json = "1.0.140"
+sha2 = "0.10.9"
+tokio = { version = "1.45.0", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+uuid = { version = "1.16.0", features = ["v4", "v7"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+disallowed_types = "deny"

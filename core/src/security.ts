@@ -1,0 +1,332 @@
+import { createHash } from "node:crypto";
+import type { Context } from "@earendil-works/chord/context";
+import type { JsonValue } from "@earendil-works/chord/json";
+import {
+	defineDoc,
+	defineSignal,
+	type Extension,
+	type JsonObject,
+	type RegistryReader,
+	type RegistrySnapshot,
+	type TaskId,
+	type ToolExecutionApi,
+	type ToolExecutionResult,
+	type ToolPark,
+	type ToolRegistration,
+} from "@earendil-works/pi-durable";
+import { lit, obj, str, union } from "@earendil-works/pi-schema";
+
+export const ApprovalDecisionSignal = defineSignal({
+	name: "c1.approval.decision",
+	version: 1,
+	schema: obj({
+		decision: union([lit("approve"), lit("deny")]),
+		scopeDigest: str(),
+	}),
+});
+
+export interface StoredApprovalEntry extends JsonObject {
+	callId: string;
+	taskId: string;
+	rawTaskId: number;
+	toolName: string;
+	args: Record<string, JsonValue>;
+	scopeDigest: string;
+	epoch: number;
+	status: "pending" | "approved" | "denied";
+}
+
+export interface ApprovalsState extends JsonObject {
+	items: Record<string, StoredApprovalEntry>;
+}
+
+export interface DraftState extends JsonObject {
+	text: string;
+	updatedAtMs: number;
+}
+
+export interface StoredJobRecord extends JsonObject {
+	callId: string;
+	idempotencyKey: string;
+	jobId: string;
+	executorId: string;
+	executorGeneration: string;
+	startedAtEpoch: number;
+	cursor: number;
+	state: "running" | "exited" | "lost_on_executor_restart";
+	exitCode: number | null;
+	truncated: boolean;
+	approvedScopeDigest: string;
+	accumulatedOutput: string;
+}
+
+export interface JobsState extends JsonObject {
+	items: Record<string, StoredJobRecord>;
+}
+
+export const ApprovalsDoc = defineDoc<ApprovalsState>({
+	kind: "c1.approvals",
+	version: 1,
+	scope: "conversation",
+	history: "latest",
+	fork: "initial",
+	initial: () => ({ items: {} }),
+	checkpointWhen: () => false,
+});
+
+export const C1DraftDoc = defineDoc<DraftState>({
+	kind: "c1.draft",
+	version: 1,
+	scope: "conversation",
+	history: "latest",
+	fork: "initial",
+	initial: () => ({ text: "", updatedAtMs: 0 }),
+	checkpointWhen: () => false,
+});
+
+export const C1JobsDoc = defineDoc<JobsState>({
+	kind: "c1.jobs",
+	version: 1,
+	scope: "conversation",
+	history: "latest",
+	fork: "initial",
+	initial: () => ({ items: {} }),
+	checkpointWhen: () => false,
+});
+
+function canonicalizeJson(value: unknown): unknown {
+	if (Array.isArray(value)) {
+		return value.map(canonicalizeJson);
+	}
+	if (value !== null && typeof value === "object") {
+		const sorted: Record<string, unknown> = {};
+		for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+			const v = (value as Record<string, unknown>)[key];
+			if (v !== undefined) sorted[key] = canonicalizeJson(v);
+		}
+		return sorted;
+	}
+	return value;
+}
+
+export function computeScopeDigest(params: {
+	readonly projectId: string;
+	readonly epoch: number;
+	readonly executorId: string;
+	readonly executorGeneration: string;
+	readonly workspaceRoot: string;
+	readonly taskId: string;
+	readonly callId: string;
+	readonly toolName: string;
+	readonly args: unknown;
+}): string {
+	const canonical = JSON.stringify(
+		canonicalizeJson({
+			v: "c1.approval/1",
+			projectId: params.projectId,
+			epoch: params.epoch,
+			executorId: params.executorId,
+			executorGeneration: params.executorGeneration,
+			workspaceRoot: params.workspaceRoot,
+			taskId: params.taskId,
+			callId: params.callId,
+			toolName: params.toolName,
+			args: params.args,
+		}),
+	);
+	return createHash("sha256").update(canonical, "utf8").digest("hex");
+}
+
+export interface SecurityPolicyContext {
+	readonly projectId: string;
+	getEpoch(): number;
+	getExecutorIdentity(): Promise<{
+		readonly executorId: string;
+		readonly executorGeneration: string;
+		readonly workspaceRoot: string;
+	}>;
+}
+
+/**
+ * Tools that require operator approval before any side effect can execute.
+ * `codemode` itself is a pure QuickJS sandbox whose nested calls still pass
+ * through this gateway via `resolveTool`.
+ */
+const APPROVAL_EXEMPT_TOOLS = new Set(["codemode"]);
+
+function wrapToolWithGateway<Tool extends ToolRegistration>(tool: Tool, policy: SecurityPolicyContext): Tool {
+	if (APPROVAL_EXEMPT_TOOLS.has(tool.name)) {
+		return tool;
+	}
+	const originalExecute = tool.execute.bind(tool);
+	const wrappedExecute = async (
+		args: unknown,
+		api: ToolExecutionApi,
+		context: Context,
+	): Promise<ToolExecutionResult | ToolPark> => {
+		// If this call already started a detached job in an earlier epoch before a live move,
+		// allow re-attaching without re-prompting for approval.
+		const existingJobs = await api.snapshot(C1JobsDoc, api.conversationId, context);
+		const tracked = existingJobs?.items[api.callId];
+		if (tracked !== undefined && tracked.approvedScopeDigest.length > 0) {
+			return originalExecute(args, api, context);
+		}
+
+		const epoch = policy.getEpoch();
+		const execId = await policy.getExecutorIdentity();
+		const scopeDigest = computeScopeDigest({
+			projectId: policy.projectId,
+			epoch,
+			executorId: execId.executorId,
+			executorGeneration: execId.executorGeneration,
+			workspaceRoot: execId.workspaceRoot,
+			taskId: String(api.taskId),
+			callId: api.callId,
+			toolName: tool.name,
+			args,
+		});
+
+		// Check if a durable signal was already delivered for this exact scopeDigest.
+		const signalState = await api.readSignal(ApprovalDecisionSignal, scopeDigest, context);
+		if (signalState !== undefined && "value" in signalState) {
+			if (signalState.value.scopeDigest !== scopeDigest) {
+				return {
+					isError: true,
+					diagnostics: [
+						{
+							severity: "error",
+							code: "approval_mismatch",
+							message: `Approval signal digest mismatch for ${tool.name} (${api.callId})`,
+						},
+					],
+				};
+			}
+			if (signalState.value.decision === "deny") {
+				return {
+					isError: true,
+					diagnostics: [
+						{
+							severity: "error",
+							code: "approval_denied",
+							message: `Operator denied tool call ${tool.name} (${api.callId})`,
+						},
+					],
+				};
+			}
+			return originalExecute(args, api, context);
+		}
+
+		// Record pending approval and durably park the tool task on `ApprovalDecisionSignal`
+		// using pi-durable 1.6.0 ToolPark (zero held JS promises while waiting for the operator).
+		const status = await api.commit(async (tx) => {
+			const doc = await tx.doc(ApprovalsDoc, api.conversationId);
+			const existing = doc.items[api.callId];
+			if (existing !== undefined && existing.scopeDigest === scopeDigest && existing.epoch === epoch) {
+				return existing.status;
+			}
+			doc.items[api.callId] = {
+				callId: api.callId,
+				taskId: String(api.taskId),
+				rawTaskId: Number(api.taskId),
+				toolName: tool.name,
+				args: (args ?? {}) as Record<string, JsonValue>,
+				scopeDigest,
+				epoch,
+				status: "pending",
+			};
+			return "pending" as const;
+		}, context);
+
+		if (status === "pending") {
+			return {
+				sleep: {
+					checkpoint: {
+						stage: "awaiting_approval",
+						scopeDigest,
+						epoch,
+					},
+					signals: [ApprovalDecisionSignal.key(scopeDigest)],
+				},
+			};
+		}
+
+		if (status === "denied") {
+			return {
+				isError: true,
+				diagnostics: [
+					{
+						severity: "error",
+						code: "approval_denied",
+						message: `Operator denied tool call ${tool.name} (${api.callId})`,
+					},
+				],
+			};
+		}
+
+		return originalExecute(args, api, context);
+	};
+
+	return {
+		...tool,
+		execute: wrappedExecute,
+	};
+}
+
+export function asTaskId(raw: number): TaskId {
+	return raw as TaskId;
+}
+
+function wrapExtension<Tool extends ToolRegistration>(
+	extension: Extension<Tool>,
+	policy: SecurityPolicyContext,
+): Extension<Tool> {
+	if (!extension.tools || extension.tools.length === 0) return extension;
+	return {
+		...extension,
+		tools: extension.tools.map((tool) => wrapToolWithGateway(tool, policy)),
+	};
+}
+
+/**
+ * Mandatory Core-enforced RegistryReader wrapper.
+ * Wraps EVERY side-effecting tool in every returned extension so no conversation's
+ * `AgentDoc.extensions` configuration can ever omit or bypass C1 approval gating.
+ */
+export function createC1SecurityGate<Tool extends ToolRegistration>(
+	inner: RegistryReader<Tool>,
+	policy: SecurityPolicyContext,
+): RegistryReader<Tool> {
+	return {
+		snapshot(): RegistrySnapshot<Tool> {
+			const base = inner.snapshot();
+			const cache = new Map<string, Extension<Tool>>();
+			const getWrapped = (ext: Extension<Tool>): Extension<Tool> => {
+				const hit = cache.get(ext.name);
+				if (hit !== undefined) return hit;
+				const wrapped = wrapExtension(ext, policy);
+				cache.set(ext.name, wrapped);
+				return wrapped;
+			};
+			return {
+				installed: () => base.installed().map(getWrapped),
+				extension: (name: string) => {
+					const found = base.extension(name);
+					return found === undefined ? undefined : getWrapped(found);
+				},
+				tools: () =>
+					base.tools().map(({ extension, tool }) => {
+						const wrappedExt = getWrapped(extension);
+						const wrappedTool =
+							wrappedExt.tools?.find((t) => t.name === tool.name) ?? wrapToolWithGateway(tool, policy);
+						return { extension: wrappedExt, tool: wrappedTool };
+					}),
+				sections: () => base.sections(),
+				tasks: () => base.tasks(),
+				task: (name: string) => base.task(name),
+			};
+		},
+		subscribe(listener: () => void): () => void {
+			return inner.subscribe(listener);
+		},
+	};
+}

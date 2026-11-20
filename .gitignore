@@ -12,7 +12,7 @@ node_modules/
 *.sqlite-wal
 *.sqlite-shm
 *.sqlite.bak.*
-*.lock
+project.lock
 *.sock
 
 # Secrets & environment
