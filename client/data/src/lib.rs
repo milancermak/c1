@@ -142,7 +142,12 @@ fn fetch_workspace_snapshot(socket: &Path) -> WorkspaceSnapshot {
                     .messages
                     .into_iter()
                     .enumerate()
-                    .filter(|(_, m)| m.role == "user" || m.role == "assistant")
+                    .filter(|(_, m)| {
+                        let trimmed = m.text.trim();
+                        (m.role == "user" || m.role == "assistant")
+                            && !trimmed.is_empty()
+                            && !(trimmed.starts_with("[toolCall:") && trimmed.ends_with(']'))
+                    })
                     .map(|(idx, m)| MessageItem {
                         id: format!("m-{idx}"),
                         mine: m.role == "user",
@@ -303,23 +308,24 @@ impl C1Client {
             let mut last_signature = String::new();
             loop {
                 let mut busy = false;
-                if let Ok(resp) = rpc::send_request(&socket, &C1Request::Hello)
-                    && let C1Response::HelloOk { project_id, .. } = resp
-                    && let Ok(status) = rpc::send_request(
+                if let Ok(C1Response::HelloOk { project_id, .. }) =
+                    rpc::send_request(&socket, &C1Request::Hello)
+                {
+                    if let Ok(status) = rpc::send_request(
                         &socket,
                         &C1Request::ProjectStatus {
                             project_id: project_id.clone(),
                         },
-                    )
-                {
-                    if let C1Response::ProjectStatusOk(ref payload) = status {
-                        busy = !payload.is_idle;
-                    }
-                    if let Ok(sig) = serde_json::to_string(&status)
-                        && sig != last_signature
-                    {
-                        last_signature = sig;
-                        native.changed(TOPIC_WORKSPACE);
+                    ) {
+                        if let C1Response::ProjectStatusOk(ref payload) = status {
+                            busy = !payload.is_idle;
+                        }
+                        if let Ok(sig) = serde_json::to_string(&status) {
+                            if sig != last_signature {
+                                last_signature = sig;
+                                native.changed(TOPIC_WORKSPACE);
+                            }
+                        }
                     }
                 }
                 std::thread::sleep(Duration::from_millis(if busy { 200 } else { 1000 }));

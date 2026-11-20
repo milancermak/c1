@@ -6,15 +6,15 @@ use std::time::Duration;
 use c1_proto::core::{C1Request, C1Response};
 
 pub fn resolve_core_socket() -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var("C1_CORE_SOCKET")
-        && !explicit.trim().is_empty()
-    {
-        return Some(PathBuf::from(explicit));
+    if let Ok(explicit) = std::env::var("C1_CORE_SOCKET") {
+        if !explicit.trim().is_empty() {
+            return Some(PathBuf::from(explicit));
+        }
     }
-    if let Ok(run_dir) = std::env::var("C1_RUN_DIR")
-        && !run_dir.trim().is_empty()
-    {
-        return Some(PathBuf::from(run_dir).join("c1-cored.sock"));
+    if let Ok(run_dir) = std::env::var("C1_RUN_DIR") {
+        if !run_dir.trim().is_empty() {
+            return Some(PathBuf::from(run_dir).join("c1-cored.sock"));
+        }
     }
     let home = std::env::var("HOME").ok()?;
     #[cfg(target_os = "macos")]

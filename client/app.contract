@@ -99,6 +99,11 @@ component C1App
     if workspace.connected and not workspace.readOnly
       send draftSaved = saveDraft(workspace.projectId, v)
 
+  action composerKey(k: string, e: KeyboardEvent)
+    if k == "Enter" and not e.shiftKey and not e.altKey
+      preventDefault()
+      submitWork()
+
   action submitWork
     if canSend
       actionError = ""
@@ -212,167 +217,179 @@ component C1App
       nav = back(nav)
 
   view
-    main navigationKey=`${top(nav).id}` navigationBack="sheet-back" interactive-widget="resizes-content" width="100%" height="100%" testId="app"
+    main navigationKey=`${top(nav).id}` navigationBack="sheet-back" interactive-widget="resizes-content" width="100%" height="100%" background-color="-exact-background" testId="app"
       for e in stack(nav) key=e.id
         if e.name == "home"
-          column navigationKey=`${e.id}` navigationScroll="transcript" position="absolute" inset=0
-            header
-              h1 (workspace.projectName == "" ? "C1" : workspace.projectName) testId="project-title"
-              text (workspace.modelLabel == "" ? "No model" : workspace.modelLabel) font="-exact-footnote" color="-exact-secondary-label" testId="model-label"
+          column navigationKey=`${e.id}` navigationScroll="transcript" position="absolute" inset=0 display="flex" flex-direction="column" background-color="-exact-background"
+            header display="flex" flex-direction="row" align-items="center" gap=10 padding="10px 16px" border-bottom="1px solid -exact-separator" background-color="light-dark(#fafafa, #1c1c1e)"
+              row flex=1 min-width=0 align-items="baseline" gap=10
+                text (workspace.projectName == "" ? "C1" : workspace.projectName) role="heading" aria-level=1 font="-exact-headline" color="-exact-label" line-clamp=1 testId="project-title"
+                text (workspace.modelLabel == "" ? "No model" : workspace.modelLabel) font="-exact-footnote" color="-exact-secondary-label" line-clamp=1 testId="model-label"
               if workspace.busy
                 button commandfor="confirm-stop" command="show-modal" destructive=true buttonStyle="bordered" testId="stop-trigger"
                   text "Stop"
-              button press=openNewProject buttonStyle="bordered" testId="new-project-btn"
+              button press=openNewProject buttonStyle="bordered" aria-keyshortcuts="Meta+N" testId="new-project-btn"
                 text "New Project"
-              button press=openSettings buttonStyle="bordered" testId="settings-btn"
+              button press=openSettings buttonStyle="bordered" aria-keyshortcuts="Meta+," testId="settings-btn"
                 text "Keys & Models"
 
             row flex=1 min-height=0 width="100%"
-              column width="14rem" border-right="1px solid -exact-separator" padding="8px 0" background-color="-exact-secondary-background"
+              column width="14rem" flex-shrink=0 border-right="1px solid -exact-separator" padding="8px 0" background-color="light-dark(#f4f4f6, #171719)"
                 list id="projects" appearance="none" flex=1 min-height=0 testId="project-list"
                   for p in workspace.projects key=p.id
-                    row padding="8px 12px" gap=8 align-items="center" border-radius=8 margin="2px 8px"
-                      background-color=(p.active ? "-exact-fill" : "transparent") testId=`project-${p.id}`
-                      text p.name flex=1 font="-exact-body" color="-exact-label"
-                      text `e${p.epoch}` font="-exact-footnote" color="-exact-secondary-label" font-variant-numeric="tabular-nums"
+                    row padding="7px 10px" gap=8 align-items="center" border-radius=8 margin="2px 8px"
+                      background-color=(p.active ? "light-dark(rgba(0,0,0,0.08), rgba(255,255,255,0.12))" : "transparent") testId=`project-${p.id}`
+                      text p.name flex=1 min-width=0 line-clamp=1 font="-exact-subheadline" color="-exact-label"
+                      text `e${p.epoch}` font="-exact-caption1" color="-exact-secondary-label" font-variant-numeric="tabular-nums"
 
-              column flex=1 min-width=0 min-height=0
+              column flex=1 min-width=0 min-height=0 background-color="light-dark(#ffffff, #1e1e20)"
                 if workspace.authorityState == "fenced"
-                  row padding="8px 16px" background-color="-exact-secondary-background" border-bottom="1px solid -exact-separator" gap=8 align-items="center" testId="fenced-bar"
+                  row padding="8px 20px" background-color="light-dark(#fff7ed, #2a1f14)" border-bottom="1px solid -exact-separator" gap=8 align-items="center" testId="fenced-bar"
                     text `Read-only · Moved to ${workspace.movedToLabel}` font="-exact-footnote" color="-exact-system-orange"
 
                 if actionError != ""
-                  row padding="8px 16px" border-bottom="1px solid -exact-separator" testId="action-error"
+                  row padding="8px 20px" border-bottom="1px solid -exact-separator" testId="action-error"
                     text actionError font="-exact-footnote" color="-exact-system-red"
 
-                list id="transcript" appearance="none" virtualized=true scroll-start="end" scrollFollowEnd=true flex=1 min-height=0 testId="transcript"
+                list id="transcript" appearance="none" virtualized=true scroll-start="end" scrollFollowEnd=true flex=1 min-height=0 padding="12px 0" testId="transcript"
                   for m in workspace.messages key=m.id
-                    row justify-content=(m.mine ? "flex-end" : "flex-start") padding="4px 16px"
-                      text m.text padding="8px 12px" border-radius=16 max-width="76%" white-space="pre-wrap" overflow-wrap="break-word"
-                        background-color=(m.mine ? "AccentColor" : "-exact-fill")
-                        color=(m.mine ? "AccentColorText" : "-exact-label")
-                        testId=`message-${m.id}`
+                    column align-items="center" padding="4px 24px"
+                      if m.mine
+                        row justify-content="flex-end" width="100%" max-width="48rem"
+                          text m.text padding="9px 14px" border-radius=16 max-width="34rem" white-space="pre-wrap" overflow-wrap="break-word" user-select="text"
+                            background-color="AccentColor" color="AccentColorText" testId=`message-${m.id}`
+                      else
+                        row justify-content="flex-start" width="100%" max-width="48rem" padding="4px 0"
+                          text m.text markup="markdown" user-select="text" overflow-wrap="break-word" color="-exact-label" flex=1 min-width=0 testId=`message-${m.id}`
 
                 if workspace.liveTools.length > 0
-                  column padding="4px 16px" gap=4 testId="live-tools"
+                  column align-items="center" padding="4px 24px" gap=4 testId="live-tools"
                     for t in workspace.liveTools key=t.callId
-                      row padding="6px 10px" border-radius=8 background-color="-exact-secondary-background" gap=8 align-items="center"
+                      row width="100%" max-width="48rem" box-sizing="border-box" padding="6px 12px" border-radius=8 background-color="light-dark(#f2f2f5, #252528)" border="1px solid -exact-separator" gap=8 align-items="center"
                         text t.name font="-exact-footnote" color="-exact-label"
                         text t.status font="-exact-footnote" color="-exact-secondary-label"
                         if t.output != ""
-                          text t.output flex=1 font="-exact-footnote" color="-exact-secondary-label"
+                          text t.output flex=1 min-width=0 line-clamp=2 font="-exact-footnote" color="-exact-secondary-label"
 
                 if workspace.liveAssistantText != ""
-                  row justify-content="flex-start" padding="4px 16px" testId="live-assistant"
-                    text workspace.liveAssistantText padding="8px 12px" border-radius=16 max-width="76%" white-space="pre-wrap" overflow-wrap="break-word"
-                      background-color="-exact-fill" color="-exact-label"
+                  column align-items="center" padding="4px 24px" testId="live-assistant"
+                    row justify-content="flex-start" width="100%" max-width="48rem"
+                      text workspace.liveAssistantText markup="markdown" user-select="text" overflow-wrap="break-word" color="-exact-label" flex=1 min-width=0
 
                 if workspace.runFailure != ""
-                  row padding="6px 16px" testId="run-failure"
-                    text workspace.runFailure font="-exact-footnote" color="-exact-system-red"
+                  column align-items="center" padding="6px 24px" testId="run-failure"
+                    row width="100%" max-width="48rem"
+                      text workspace.runFailure font="-exact-footnote" color="-exact-system-red"
 
                 if workspace.approvals.length > 0
-                  column padding="8px 16px" gap=8 testId="approval-queue"
+                  column align-items="center" padding="8px 24px" gap=8 testId="approval-queue"
                     for a in workspace.approvals key=a.callId
-                      column padding="10px 12px" gap=8 border-radius=12 border="1px solid -exact-system-orange" background-color="-exact-secondary-background" testId=`approval-${a.callId}`
+                      column width="100%" max-width="48rem" box-sizing="border-box" padding="12px 14px" gap=10 border-radius=12 border="1px solid -exact-system-orange" background-color="light-dark(#fffaf2, #2b2319)" testId=`approval-${a.callId}`
                         row gap=8 align-items="center"
-                          text a.toolName font="-exact-headline" color="-exact-label" flex=1
+                          text a.toolName font="-exact-headline" color="-exact-label" flex=1 min-width=0
                           text `e${a.epoch}` font="-exact-footnote" color="-exact-secondary-label" font-variant-numeric="tabular-nums"
-                        text a.summary font="-exact-footnote" color="-exact-label" white-space="pre-wrap" overflow-wrap="break-word"
+                        text a.summary font="-exact-footnote" color="-exact-label" white-space="pre-wrap" overflow-wrap="break-word" user-select="text"
                         row gap=8 justify-content="flex-end"
                           button press=denyCall(a.callId, a.scopeDigest) buttonStyle="bordered" destructive=true testId=`deny-${a.callId}`
                             text "Deny"
-                          button press=approveCall(a.callId, a.scopeDigest) buttonStyle="filled" testId=`approve-${a.callId}`
-                            text "Approve"
+                          button press=approveCall(a.callId, a.scopeDigest) appearance="none" padding="6px 14px" border-radius=8 background-color="AccentColor" color="#ffffff" testId=`approve-${a.callId}`
+                            text "Approve" font="-exact-subheadline" color="#ffffff"
 
-                row align-items="flex-end" margin="8px 16px 14px 16px" padding="4px 6px 4px 12px" border-radius=18
-                  border="1px solid -exact-separator" gap=8
-                  textarea id="composer" value=activeDraft input=editDraft rows=1 field-sizing="content" max-height=140
-                    placeholder="Message" aria-label="Message" testId="composer" flex=1 min-width=0 padding="8px 0"
-                    appearance="none" outline="none" border="none" background-color="transparent"
-                    readonly=workspace.readOnly
-                  button press=submitWork disabled=(not canSend) buttonStyle="filled"
-                    retainFocus=true aria-label="Send" title="Send" testId="send"
-                    text "Send"
+                column align-items="center" padding="8px 24px 16px 24px"
+                  row width="100%" max-width="48rem" box-sizing="border-box" align-items="center" padding="6px 6px 6px 14px" border-radius=20
+                    background-color="light-dark(#ffffff, #262629)" border="1px solid -exact-separator" gap=8
+                    textarea id="composer" value=activeDraft input=editDraft key=composerKey rows=1 field-sizing="content" max-height=140
+                      placeholder="Message" aria-label="Message" testId="composer" flex=1 min-width=0 padding="6px 0"
+                      appearance="none" outline="none" border="none" background-color="transparent"
+                      readonly=workspace.readOnly
+                    button press=submitWork disabled=(not canSend) appearance="none" padding="6px 14px" border-radius=14
+                      background-color="AccentColor" opacity=(canSend ? 1 : 0.35)
+                      retainFocus=true aria-label="Send" title="Send" testId="send"
+                      text "Send" font="-exact-subheadline" color="#ffffff"
 
             dialog id="confirm-stop" role="alertdialog" aria-label="Stop running work?"
+              text "Stop active work and cancel running jobs?"
               button press=confirmAbort destructive=true commandfor="confirm-stop" command="close" testId="confirm-stop-ok"
                 text "Stop"
               button commandfor="confirm-stop" command="close" testId="confirm-stop-cancel"
                 text "Cancel"
 
         if e.name == "settings"
-          column navigationKey=`${e.id}` navigationPresentation="modal" position="absolute" inset=0
-            header
-              button id="sheet-back" press=closeSheet testId="settings-close"
+          column navigationKey=`${e.id}` navigationPresentation="modal" position="absolute" inset=0 background-color="-exact-background"
+            header display="flex" flex-direction="row" align-items="center" justify-content="space-between" gap=10 padding="12px 16px" border-bottom="1px solid -exact-separator" background-color="light-dark(#fafafa, #1c1c1e)"
+              button id="sheet-back" press=closeSheet buttonStyle="bordered" testId="settings-close"
                 text "Done"
-              h2 "Keys & Models"
+              text "Keys & Models" role="heading" aria-level=2 font="-exact-headline" color="-exact-label" flex=1 text-align="center"
+              view width=56
 
             if actionError != ""
               row padding="8px 16px" border-bottom="1px solid -exact-separator" testId="settings-error"
                 text actionError font="-exact-footnote" color="-exact-system-red"
 
-            list id="settings-list" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0 testId="settings-list"
-              section
-                header
-                  text "API Keys (macOS Keychain)"
-                row gap=8 align-items="center"
-                  select value=apiKeyProvider change=pickProvider aria-label="Provider" testId="provider-select"
-                    option "anthropic" value="anthropic"
-                    option "openai" value="openai"
-                    option "google" value="google"
-                    option "openrouter" value="openrouter"
-                  input type="password" value=apiKeyInput input=editApiKey submit=saveKey placeholder="API key" aria-label="API key" testId="api-key-input" flex=1 min-width=0
-                  button press=saveKey disabled=(apiKeyInput.trim() == "" or pending(keySaved)) buttonStyle="filled" testId="save-key-btn"
-                    text "Save Key"
-                for p in workspace.providers key=p.providerId
-                  row gap=8 align-items="center" testId=`cred-${p.providerId}`
-                    text p.providerId flex=1
-                    if p.configured
-                      text "Configured" font="-exact-footnote" color="-exact-system-green"
-                      button press=askRemoveKey(p.providerId) buttonStyle="bordered" testId=`remove-key-${p.providerId}`
-                        text "Revoke"
-                    else
-                      text "Not set" font="-exact-footnote" color="-exact-secondary-label"
+            column flex=1 min-height=0 align-items="center"
+              list id="settings-list" appearance="auto" listStyle="inset-grouped" width="100%" max-width="44rem" flex=1 min-height=0 testId="settings-list"
+                section
+                  header
+                    text "API Keys (macOS Keychain)"
+                  row gap=8 align-items="center"
+                    select value=apiKeyProvider change=pickProvider aria-label="Provider" testId="provider-select"
+                      option "anthropic" value="anthropic"
+                      option "openai" value="openai"
+                      option "google" value="google"
+                      option "openrouter" value="openrouter"
+                    input type="password" value=apiKeyInput input=editApiKey submit=saveKey placeholder="API key" aria-label="API key" testId="api-key-input" flex=1 min-width=0
+                    button press=saveKey disabled=(apiKeyInput.trim() == "" or pending(keySaved)) appearance="none" padding="6px 12px" border-radius=8 background-color="AccentColor" opacity=(apiKeyInput.trim() == "" ? 0.35 : 1) testId="save-key-btn"
+                      text "Save Key" font="-exact-subheadline" color="#ffffff"
+                  for p in workspace.providers key=p.providerId
+                    row gap=8 align-items="center" testId=`cred-${p.providerId}`
+                      text p.providerId flex=1
+                      if p.configured
+                        text "Configured" font="-exact-footnote" color="-exact-system-green"
+                        button press=askRemoveKey(p.providerId) buttonStyle="bordered" testId=`remove-key-${p.providerId}`
+                          text "Revoke"
+                      else
+                        text "Not set" font="-exact-footnote" color="-exact-secondary-label"
 
-              section
-                header
-                  text "Models"
-                for m in workspace.models key=`${m.provider}/${m.modelId}`
-                  row gap=8 align-items="center" testId=`model-${m.provider}-${m.modelId}`
-                    column flex=1 min-width=0
-                      text m.name font="-exact-body"
-                      text `${m.provider}/${m.modelId}` font="-exact-footnote" color="-exact-secondary-label"
-                    if m.selected
-                      text "Active" font="-exact-footnote" color="AccentColor"
-                    else
-                      button press=chooseModel(m.provider, m.modelId) buttonStyle="bordered" testId=`select-model-${m.provider}-${m.modelId}`
-                        text "Use"
+                section
+                  header
+                    text "Models"
+                  for m in workspace.models key=`${m.provider}/${m.modelId}`
+                    row gap=8 align-items="center" testId=`model-${m.provider}-${m.modelId}`
+                      column flex=1 min-width=0
+                        text m.name font="-exact-body"
+                        text `${m.provider}/${m.modelId}` font="-exact-footnote" color="-exact-secondary-label"
+                      if m.selected
+                        text "Active" font="-exact-footnote" color="AccentColor"
+                      else
+                        button press=chooseModel(m.provider, m.modelId) buttonStyle="bordered" testId=`select-model-${m.provider}-${m.modelId}`
+                          text "Use"
 
             dialog id="confirm-remove-key" role="alertdialog" aria-label=selectedRemoveLabel
+              text selectedRemoveLabel
               button press=confirmRemoveKey destructive=true commandfor="confirm-remove-key" command="close" testId="confirm-remove-key-ok"
                 text "Remove"
               button commandfor="confirm-remove-key" command="close" testId="confirm-remove-key-cancel"
                 text "Cancel"
 
         if e.name == "newProject"
-          column navigationKey=`${e.id}` navigationPresentation="modal" position="absolute" inset=0
-            header
-              button id="sheet-back" press=closeSheet testId="new-project-cancel"
+          column navigationKey=`${e.id}` navigationPresentation="modal" position="absolute" inset=0 background-color="-exact-background"
+            header display="flex" flex-direction="row" align-items="center" justify-content="space-between" gap=10 padding="12px 16px" border-bottom="1px solid -exact-separator" background-color="light-dark(#fafafa, #1c1c1e)"
+              button id="sheet-back" press=closeSheet buttonStyle="bordered" testId="new-project-cancel"
                 text "Cancel"
-              h2 "New Project"
-              button press=createProjectAction disabled=(newProjectName.trim() == "" or newProjectPath.trim() == "") buttonStyle="filled" testId="new-project-create"
-                text "Create"
+              text "New Project" role="heading" aria-level=2 font="-exact-headline" color="-exact-label" flex=1 text-align="center"
+              button press=createProjectAction disabled=(newProjectName.trim() == "" or newProjectPath.trim() == "") appearance="none" padding="6px 14px" border-radius=8 background-color="AccentColor" opacity=((newProjectName.trim() == "" or newProjectPath.trim() == "") ? 0.35 : 1) testId="new-project-create"
+                text "Create" font="-exact-subheadline" color="#ffffff"
 
             if actionError != ""
               row padding="8px 16px" border-bottom="1px solid -exact-separator" testId="new-project-error"
                 text actionError font="-exact-footnote" color="-exact-system-red"
 
-            list id="new-project-form" appearance="auto" listStyle="inset-grouped" flex=1 min-height=0
-              section
-                row gap=8 align-items="center"
-                  text "Name" width="6rem"
-                  input value=newProjectName input=editProjectName placeholder="Project name" aria-label="Project name" testId="new-project-name" flex=1 min-width=0
-                row gap=8 align-items="center"
-                  text "Workspace" width="6rem"
-                  input value=newProjectPath input=editProjectPath submit=createProjectAction placeholder="/path/to/workspace" aria-label="Workspace path" testId="new-project-path" flex=1 min-width=0
+            column flex=1 min-height=0 align-items="center"
+              list id="new-project-form" appearance="auto" listStyle="inset-grouped" width="100%" max-width="40rem" flex=1 min-height=0
+                section
+                  row gap=8 align-items="center"
+                    text "Name" width="6rem"
+                    input value=newProjectName input=editProjectName placeholder="Project name" aria-label="Project name" testId="new-project-name" flex=1 min-width=0
+                  row gap=8 align-items="center"
+                    text "Workspace" width="6rem"
+                    input value=newProjectPath input=editProjectPath submit=createProjectAction placeholder="/path/to/workspace" aria-label="Workspace path" testId="new-project-path" flex=1 min-width=0
