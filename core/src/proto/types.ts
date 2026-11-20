@@ -97,6 +97,143 @@ export interface RunFailureView {
 	readonly detail?: string;
 }
 
+export interface ChatSummaryView {
+	readonly chatId: string;
+	readonly title: string;
+	readonly parentChatId?: string;
+	readonly forkedAtEntryId?: string;
+	readonly quote?: string;
+	readonly mergedAtMs?: number;
+	readonly createdAtMs: number;
+}
+
+export interface ProjectModuleToolSpec {
+	readonly name: string;
+	readonly description: string;
+	readonly kind: "exec_template" | "memory_query" | "timeline_append";
+	readonly commandTemplate?: string;
+	readonly memoryKind?: string;
+	readonly eventKind?: string;
+}
+
+export interface ProjectModuleHookSpec {
+	readonly trigger: "afterRun" | "onYield";
+	readonly action: "record_timeline" | "verify_answer";
+	readonly eventKind?: string;
+	readonly continueOnConcerns?: boolean;
+}
+
+export interface ProjectModuleView {
+	readonly moduleId: string;
+	readonly name: string;
+	readonly version: number;
+	readonly enabled: boolean;
+	readonly promptSection?: string;
+	readonly tools: readonly ProjectModuleToolSpec[];
+	readonly hooks: readonly ProjectModuleHookSpec[];
+	readonly updatedAtMs: number;
+}
+
+export interface MemoryEdgeView {
+	readonly edgeId: string;
+	readonly fromNodeId: string;
+	readonly toNodeId: string;
+	readonly relation: string;
+	readonly createdAtMs: number;
+}
+
+export interface MemoryNodeView {
+	readonly nodeId: string;
+	readonly kind: string;
+	readonly title: string;
+	readonly body: string;
+	readonly tags: readonly string[];
+	readonly sourceChatId?: string;
+	readonly sourceEntryId?: string;
+	readonly createdAtMs: number;
+	readonly updatedAtMs: number;
+	readonly edges?: readonly MemoryEdgeView[];
+}
+
+export interface TimelineEventView {
+	readonly eventId: string;
+	readonly kind: string;
+	readonly source: string;
+	readonly title: string;
+	readonly detail?: string;
+	readonly chatId?: string;
+	readonly entryId?: string;
+	readonly createdAtMs: number;
+}
+
+export interface ScheduleView {
+	readonly scheduleId: string;
+	readonly title: string;
+	readonly taskId: string;
+	readonly action: "timeline_event" | "submit_prompt";
+	readonly payload: string;
+	readonly conversationId?: string;
+	readonly nextRunAtMs: number;
+	readonly intervalMs?: number;
+	readonly runCount: number;
+	readonly maxRuns?: number;
+	readonly status: "active" | "completed" | "cancelled";
+	readonly lastRunAtMs?: number;
+	readonly createdAtMs: number;
+}
+
+export interface VerificationView {
+	readonly verificationId: string;
+	readonly targetConversationId: string;
+	readonly targetEntryId?: string;
+	readonly goal: string;
+	readonly verdict: "pass" | "concerns" | "incomplete";
+	readonly findings: string;
+	readonly modelLabel: string;
+	readonly trigger: "manual" | "on_yield";
+	readonly createdAtMs: number;
+}
+
+export interface CouncilParticipantInput {
+	readonly id: string;
+	readonly role: string;
+	readonly model?: ModelSelection;
+}
+
+export interface CouncilParticipantView {
+	readonly id: string;
+	readonly role: string;
+	readonly modelLabel: string;
+}
+
+export interface CouncilEntryView {
+	readonly round: number;
+	readonly participantId: string;
+	readonly role: string;
+	readonly modelLabel: string;
+	readonly content: string;
+	readonly createdAtMs: number;
+}
+
+export interface CouncilView {
+	readonly councilId: string;
+	readonly topic: string;
+	readonly status: "running" | "completed" | "failed";
+	readonly maxRounds: number;
+	readonly participants: readonly CouncilParticipantView[];
+	readonly board: readonly CouncilEntryView[];
+	readonly synthesis?: string;
+	readonly createdAtMs: number;
+	readonly completedAtMs?: number;
+}
+
+export interface StandbyPeerView {
+	readonly targetOwnerId: string;
+	readonly targetSocket: string;
+	readonly lastSyncedAtMs?: number;
+	readonly lastSyncedEpoch?: number;
+}
+
 export type C1Request =
 	| { readonly type: "hello" }
 	| { readonly type: "projects.list" }
@@ -130,22 +267,40 @@ export type C1Request =
 	| {
 			readonly type: "agent.set_model";
 			readonly projectId: string;
+			readonly conversationId?: string;
 			readonly provider: string;
 			readonly modelId: string;
 	  }
-	| { readonly type: "project.status"; readonly projectId: string }
-	| { readonly type: "draft.set"; readonly projectId: string; readonly text: string }
+	| {
+			readonly type: "project.status";
+			readonly projectId: string;
+			readonly conversationId?: string;
+			readonly memoryQuery?: string;
+	  }
+	| {
+			readonly type: "draft.set";
+			readonly projectId: string;
+			readonly conversationId?: string;
+			readonly text: string;
+	  }
 	| {
 			readonly type: "work.submit";
 			readonly projectId: string;
+			readonly conversationId?: string;
 			readonly requestId: string;
 			readonly content: string;
 			readonly expectedDraft?: string;
 	  }
-	| { readonly type: "work.abort"; readonly projectId: string; readonly confirmed: boolean }
+	| {
+			readonly type: "work.abort";
+			readonly projectId: string;
+			readonly conversationId?: string;
+			readonly confirmed: boolean;
+	  }
 	| {
 			readonly type: "approval.decide";
 			readonly projectId: string;
+			readonly conversationId?: string;
 			readonly callId: string;
 			readonly decision: "approve" | "deny";
 			readonly scopeDigest: string;
@@ -153,7 +308,137 @@ export type C1Request =
 	| {
 			readonly type: "agent.set_extensions";
 			readonly projectId: string;
+			readonly conversationId?: string;
 			readonly extensions: readonly string[];
+	  }
+	| {
+			readonly type: "chat.fork";
+			readonly projectId: string;
+			readonly sourceConversationId?: string;
+			readonly atEntryId?: string;
+			readonly title?: string;
+			readonly quote?: string;
+	  }
+	| {
+			readonly type: "chat.merge_fork";
+			readonly projectId: string;
+			readonly forkConversationId: string;
+			readonly summary: string;
+			readonly confirmed: boolean;
+	  }
+	| {
+			readonly type: "modules.upsert";
+			readonly projectId: string;
+			readonly moduleId: string;
+			readonly name: string;
+			readonly enabled: boolean;
+			readonly promptSection?: string;
+			readonly tools?: readonly ProjectModuleToolSpec[];
+			readonly hooks?: readonly ProjectModuleHookSpec[];
+	  }
+	| {
+			readonly type: "modules.delete";
+			readonly projectId: string;
+			readonly moduleId: string;
+			readonly confirmed: boolean;
+	  }
+	| {
+			readonly type: "memory.upsert";
+			readonly projectId: string;
+			readonly nodeId?: string;
+			readonly kind: string;
+			readonly title: string;
+			readonly body: string;
+			readonly tags?: readonly string[];
+			readonly sourceChatId?: string;
+			readonly sourceEntryId?: string;
+	  }
+	| {
+			readonly type: "memory.link";
+			readonly projectId: string;
+			readonly fromNodeId: string;
+			readonly toNodeId: string;
+			readonly relation: string;
+	  }
+	| {
+			readonly type: "memory.search";
+			readonly projectId: string;
+			readonly query: string;
+			readonly kind?: string;
+			readonly limit?: number;
+	  }
+	| {
+			readonly type: "memory.delete";
+			readonly projectId: string;
+			readonly nodeId: string;
+			readonly confirmed: boolean;
+	  }
+	| {
+			readonly type: "timeline.append";
+			readonly projectId: string;
+			readonly kind: string;
+			readonly title: string;
+			readonly detail?: string;
+			readonly source?: string;
+	  }
+	| {
+			readonly type: "schedules.create";
+			readonly projectId: string;
+			readonly title: string;
+			readonly delayMs?: number;
+			readonly runAtMs?: number;
+			readonly intervalMs?: number;
+			readonly maxRuns?: number;
+			readonly action: "timeline_event" | "submit_prompt";
+			readonly payload: string;
+			readonly conversationId?: string;
+	  }
+	| {
+			readonly type: "schedules.cancel";
+			readonly projectId: string;
+			readonly scheduleId: string;
+			readonly confirmed: boolean;
+	  }
+	| {
+			readonly type: "verification.run";
+			readonly projectId: string;
+			readonly conversationId?: string;
+			readonly goal: string;
+			readonly model?: ModelSelection;
+	  }
+	| {
+			readonly type: "council.run";
+			readonly projectId: string;
+			readonly topic: string;
+			readonly participants: readonly CouncilParticipantInput[];
+			readonly maxRounds?: number;
+	  }
+	| {
+			readonly type: "standby.configure";
+			readonly projectId: string;
+			readonly targetOwnerId: string;
+			readonly targetSocket: string;
+	  }
+	| {
+			readonly type: "standby.sync";
+			readonly projectId: string;
+			readonly targetOwnerId?: string;
+			readonly targetSocket?: string;
+	  }
+	| {
+			readonly type: "transfer.standby_receive";
+			readonly projectId: string;
+			readonly projectName?: string;
+			readonly workspacePath?: string;
+			readonly epoch: number;
+			readonly sourceOwnerId: string;
+			readonly sqliteBase64: string;
+			readonly sha256: string;
+	  }
+	| {
+			readonly type: "project.takeover";
+			readonly projectId: string;
+			readonly confirmed: boolean;
 	  }
 	| {
 			readonly type: "project.move";
@@ -218,14 +503,19 @@ export type C1Response =
 			readonly models: readonly ModelCatalogEntry[];
 	  }
 	| {
+			readonly type: "memory.search.ok";
+			readonly nodes: readonly MemoryNodeView[];
+	  }
+	| {
 			readonly type: "project.status.ok";
 			readonly authority: AuthorityRecord | null;
 			readonly readOnly: boolean;
+			readonly conversationId: string;
 			readonly model?: ModelSelection;
 			readonly draft: string;
 			readonly approvals: readonly PendingApprovalView[];
 			readonly jobs: readonly TrackedJobView[];
-			readonly messages: readonly { readonly role: string; readonly text: string }[];
+			readonly messages: readonly { readonly entryId?: string; readonly role: string; readonly text: string }[];
 			readonly liveAssistantText: string;
 			readonly liveTools: readonly LiveToolView[];
 			readonly runFailure?: RunFailureView;
@@ -236,6 +526,14 @@ export type C1Response =
 				readonly requestId?: string;
 				readonly status: string;
 			}[];
+			readonly chats: readonly ChatSummaryView[];
+			readonly modules: readonly ProjectModuleView[];
+			readonly memoryNodes: readonly MemoryNodeView[];
+			readonly timeline: readonly TimelineEventView[];
+			readonly schedules: readonly ScheduleView[];
+			readonly verifications: readonly VerificationView[];
+			readonly councils: readonly CouncilView[];
+			readonly standby?: StandbyPeerView;
 	  }
 	| { readonly type: "ok"; readonly data?: Record<string, unknown> }
 	| {

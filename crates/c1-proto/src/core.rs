@@ -143,6 +143,8 @@ pub struct RunFailureView {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MessageView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_id: Option<String>,
     pub role: String,
     pub text: String,
 }
@@ -154,6 +156,202 @@ pub struct SubmissionView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_id: Option<String>,
     pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatSummaryView {
+    pub chat_id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_chat_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_at_entry_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merged_at_ms: Option<u64>,
+    pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectModuleToolSpec {
+    pub name: String,
+    pub description: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_template: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_kind: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectModuleHookSpec {
+    pub trigger: String,
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continue_on_concerns: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectModuleView {
+    pub module_id: String,
+    pub name: String,
+    pub version: u64,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_section: Option<String>,
+    #[serde(default)]
+    pub tools: Vec<ProjectModuleToolSpec>,
+    #[serde(default)]
+    pub hooks: Vec<ProjectModuleHookSpec>,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryEdgeView {
+    pub edge_id: String,
+    pub from_node_id: String,
+    pub to_node_id: String,
+    pub relation: String,
+    pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MemoryNodeView {
+    pub node_id: String,
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_chat_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_entry_id: Option<String>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+    #[serde(default)]
+    pub edges: Vec<MemoryEdgeView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TimelineEventView {
+    pub event_id: String,
+    pub kind: String,
+    pub source: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_id: Option<String>,
+    pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleView {
+    pub schedule_id: String,
+    pub title: String,
+    pub task_id: String,
+    pub action: String,
+    pub payload: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    pub next_run_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_ms: Option<u64>,
+    pub run_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_runs: Option<u64>,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_at_ms: Option<u64>,
+    pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerificationView {
+    pub verification_id: String,
+    pub target_conversation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_entry_id: Option<String>,
+    pub goal: String,
+    pub verdict: String,
+    pub findings: String,
+    pub model_label: String,
+    pub trigger: String,
+    pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CouncilParticipantInput {
+    pub id: String,
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<ModelSelection>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CouncilParticipantView {
+    pub id: String,
+    pub role: String,
+    pub model_label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CouncilEntryView {
+    pub round: u64,
+    pub participant_id: String,
+    pub role: String,
+    pub model_label: String,
+    pub content: String,
+    pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CouncilView {
+    pub council_id: String,
+    pub topic: String,
+    pub status: String,
+    pub max_rounds: u64,
+    #[serde(default)]
+    pub participants: Vec<CouncilParticipantView>,
+    #[serde(default)]
+    pub board: Vec<CouncilEntryView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synthesis: Option<String>,
+    pub created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StandbyPeerView {
+    pub target_owner_id: String,
+    pub target_socket: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synced_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synced_epoch: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -207,26 +405,48 @@ pub enum C1Request {
     #[serde(rename = "agent.set_model", rename_all = "camelCase")]
     AgentSetModel {
         project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation_id: Option<String>,
         provider: String,
         model_id: String,
     },
     #[serde(rename = "project.status", rename_all = "camelCase")]
-    ProjectStatus { project_id: String },
+    ProjectStatus {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        memory_query: Option<String>,
+    },
     #[serde(rename = "draft.set", rename_all = "camelCase")]
-    DraftSet { project_id: String, text: String },
+    DraftSet {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation_id: Option<String>,
+        text: String,
+    },
     #[serde(rename = "work.submit", rename_all = "camelCase")]
     WorkSubmit {
         project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation_id: Option<String>,
         request_id: String,
         content: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_draft: Option<String>,
     },
     #[serde(rename = "work.abort", rename_all = "camelCase")]
-    WorkAbort { project_id: String, confirmed: bool },
+    WorkAbort {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation_id: Option<String>,
+        confirmed: bool,
+    },
     #[serde(rename = "approval.decide", rename_all = "camelCase")]
     ApprovalDecide {
         project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation_id: Option<String>,
         call_id: String,
         decision: String,
         scope_digest: String,
@@ -234,8 +454,151 @@ pub enum C1Request {
     #[serde(rename = "agent.set_extensions", rename_all = "camelCase")]
     AgentSetExtensions {
         project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation_id: Option<String>,
         extensions: Vec<String>,
     },
+    #[serde(rename = "chat.fork", rename_all = "camelCase")]
+    ChatFork {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_conversation_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        at_entry_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quote: Option<String>,
+    },
+    #[serde(rename = "chat.merge_fork", rename_all = "camelCase")]
+    ChatMergeFork {
+        project_id: String,
+        fork_conversation_id: String,
+        summary: String,
+        confirmed: bool,
+    },
+    #[serde(rename = "modules.upsert", rename_all = "camelCase")]
+    ModulesUpsert {
+        project_id: String,
+        module_id: String,
+        name: String,
+        enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_section: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tools: Vec<ProjectModuleToolSpec>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        hooks: Vec<ProjectModuleHookSpec>,
+    },
+    #[serde(rename = "modules.delete", rename_all = "camelCase")]
+    ModulesDelete {
+        project_id: String,
+        module_id: String,
+        confirmed: bool,
+    },
+    #[serde(rename = "memory.upsert", rename_all = "camelCase")]
+    MemoryUpsert {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node_id: Option<String>,
+        kind: String,
+        title: String,
+        body: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tags: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_chat_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_entry_id: Option<String>,
+    },
+    #[serde(rename = "memory.link", rename_all = "camelCase")]
+    MemoryLink {
+        project_id: String,
+        from_node_id: String,
+        to_node_id: String,
+        relation: String,
+    },
+    #[serde(rename = "memory.search", rename_all = "camelCase")]
+    MemorySearch {
+        project_id: String,
+        query: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    #[serde(rename = "memory.delete", rename_all = "camelCase")]
+    MemoryDelete {
+        project_id: String,
+        node_id: String,
+        confirmed: bool,
+    },
+    #[serde(rename = "timeline.append", rename_all = "camelCase")]
+    TimelineAppend {
+        project_id: String,
+        kind: String,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<String>,
+    },
+    #[serde(rename = "schedules.create", rename_all = "camelCase")]
+    SchedulesCreate {
+        project_id: String,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        delay_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_at_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interval_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_runs: Option<u64>,
+        action: String,
+        payload: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation_id: Option<String>,
+    },
+    #[serde(rename = "schedules.cancel", rename_all = "camelCase")]
+    SchedulesCancel {
+        project_id: String,
+        schedule_id: String,
+        confirmed: bool,
+    },
+    #[serde(rename = "verification.run", rename_all = "camelCase")]
+    VerificationRun {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation_id: Option<String>,
+        goal: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model: Option<ModelSelection>,
+    },
+    #[serde(rename = "council.run", rename_all = "camelCase")]
+    CouncilRun {
+        project_id: String,
+        topic: String,
+        participants: Vec<CouncilParticipantInput>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_rounds: Option<u32>,
+    },
+    #[serde(rename = "standby.configure", rename_all = "camelCase")]
+    StandbyConfigure {
+        project_id: String,
+        target_owner_id: String,
+        target_socket: String,
+    },
+    #[serde(rename = "standby.sync", rename_all = "camelCase")]
+    StandbySync {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_owner_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_socket: Option<String>,
+    },
+    #[serde(rename = "project.takeover", rename_all = "camelCase")]
+    ProjectTakeover { project_id: String, confirmed: bool },
     #[serde(rename = "project.move", rename_all = "camelCase")]
     ProjectMove {
         project_id: String,
@@ -253,6 +616,8 @@ pub enum C1Request {
 pub struct ProjectStatusPayload {
     pub authority: Option<AuthorityRecord>,
     pub read_only: bool,
+    #[serde(default)]
+    pub conversation_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelSelection>,
     pub draft: String,
@@ -269,6 +634,22 @@ pub struct ProjectStatusPayload {
     #[serde(default)]
     pub sleeping_tasks: Vec<String>,
     pub submissions: Vec<SubmissionView>,
+    #[serde(default)]
+    pub chats: Vec<ChatSummaryView>,
+    #[serde(default)]
+    pub modules: Vec<ProjectModuleView>,
+    #[serde(default)]
+    pub memory_nodes: Vec<MemoryNodeView>,
+    #[serde(default)]
+    pub timeline: Vec<TimelineEventView>,
+    #[serde(default)]
+    pub schedules: Vec<ScheduleView>,
+    #[serde(default)]
+    pub verifications: Vec<VerificationView>,
+    #[serde(default)]
+    pub councils: Vec<CouncilView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standby: Option<StandbyPeerView>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -306,6 +687,8 @@ pub enum C1Response {
         default_model: ModelSelection,
         models: Vec<ModelCatalogEntry>,
     },
+    #[serde(rename = "memory.search.ok", rename_all = "camelCase")]
+    MemorySearchOk { nodes: Vec<MemoryNodeView> },
     #[serde(rename = "project.status.ok")]
     ProjectStatusOk(Box<ProjectStatusPayload>),
     #[serde(rename = "ok")]

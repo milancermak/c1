@@ -281,6 +281,34 @@ export function checkpointAndReadSnapshotSync(dbPath: string): { readonly bytes:
 	return { bytes, sha256: sha256Buffer(bytes) };
 }
 
+/**
+ * Produces an atomic, transactionally consistent single-file snapshot of a live
+ * WAL-mode SQLite database (including FTS5 tables) via `VACUUM INTO ?` without
+ * closing or fencing the active primary writer.
+ */
+export function readLiveSnapshotCopySync(dbPath: string): { readonly bytes: Buffer; readonly sha256: string } {
+	const tempCopy = `${dbPath}.standby-snap-${process.pid}-${Date.now()}`;
+	const db = new DatabaseSync(dbPath, { readOnly: true, timeout: 5000 });
+	try {
+		if (existsSync(tempCopy)) unlinkSync(tempCopy);
+		db.prepare("VACUUM INTO ?").run(tempCopy);
+	} finally {
+		db.close();
+	}
+	try {
+		const bytes = readFileSync(tempCopy);
+		return { bytes, sha256: sha256Buffer(bytes) };
+	} finally {
+		if (existsSync(tempCopy)) {
+			try {
+				unlinkSync(tempCopy);
+			} catch {
+				// Best-effort temp snapshot cleanup.
+			}
+		}
+	}
+}
+
 export function stageSnapshotSync(
 	dbPath: string,
 	projectId: string,

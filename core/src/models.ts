@@ -12,6 +12,7 @@ import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import { googleProvider } from "@earendil-works/pi-ai/providers/google";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { openrouterProvider } from "@earendil-works/pi-ai/providers/openrouter";
+import type { JsonObject } from "@earendil-works/pi-durable";
 import type { ModelSelection } from "./proto/types.js";
 
 export function extractMessageText(message: Message): string {
@@ -54,6 +55,27 @@ export function buildC1Models(options: {
 			}
 			const turnIndex = transcript.messages.length;
 			const userText = lastMsg ? extractMessageText(lastMsg) : "";
+			if (userText.startsWith("Independent read-only verifier reported concerns:")) {
+				return fauxAssistantMessage("Addressed independent verifier concerns with verified evidence.");
+			}
+			if (userText.startsWith("PLAIN_REPLY:")) {
+				return fauxAssistantMessage(userText.slice("PLAIN_REPLY:".length).trim() || "OK");
+			}
+			if (userText.startsWith("CALL_TOOL:")) {
+				const rest = userText.slice("CALL_TOOL:".length).trim();
+				const spaceIdx = rest.indexOf(" ");
+				const toolName = spaceIdx === -1 ? rest : rest.slice(0, spaceIdx);
+				const rawArgs = spaceIdx === -1 ? "{}" : rest.slice(spaceIdx + 1).trim();
+				let parsedArgs: JsonObject = {};
+				try {
+					parsedArgs = JSON.parse(rawArgs) as JsonObject;
+				} catch {
+					parsedArgs = {};
+				}
+				return fauxAssistantMessage([fauxToolCall(toolName, parsedArgs, { id: `call-tool-${turnIndex}` })], {
+					stopReason: "toolUse",
+				});
+			}
 			if (userText.startsWith("DIRECT_EXEC:")) {
 				const cmd = userText.slice("DIRECT_EXEC:".length).trim() || fauxCommand;
 				return fauxAssistantMessage([fauxToolCall("exec_job", { command: cmd }, { id: `call-direct-${turnIndex}` })], {

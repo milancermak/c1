@@ -8,6 +8,7 @@ import {
 	type JsonObject,
 	type RegistryReader,
 	type RegistrySnapshot,
+	ROOT_CONVERSATION_ID,
 	type TaskId,
 	type ToolExecutionApi,
 	type ToolExecutionResult,
@@ -148,11 +149,15 @@ export interface SecurityPolicyContext {
 }
 
 /**
- * Tools that require operator approval before any side effect can execute.
- * `codemode` itself is a pure QuickJS sandbox whose nested calls still pass
- * through this gateway via `resolveTool`.
+ * Tools exempt from approval prompts:
+ * - `codemode` is a pure QuickJS sandbox whose nested calls still pass through this gateway.
+ * - `c1_memory_search` is a strictly read-only FTS5 query scoped to this project's SQLite DB.
+ * Every mutating, external, administrative, or hot-installed module tool is ALWAYS gated.
  */
-const APPROVAL_EXEMPT_TOOLS = new Set(["codemode"]);
+const APPROVAL_EXEMPT_TOOLS = new Set(["codemode", "c1_memory_search"]);
+
+/** Administrative C1 tools permitted strictly on the root conversation (Architecture §7 Layer 1). */
+const ROOT_ONLY_TOOLS = new Set(["c1_module_upsert"]);
 
 function wrapToolWithGateway<Tool extends ToolRegistration>(tool: Tool, policy: SecurityPolicyContext): Tool {
 	if (APPROVAL_EXEMPT_TOOLS.has(tool.name)) {
@@ -164,6 +169,18 @@ function wrapToolWithGateway<Tool extends ToolRegistration>(tool: Tool, policy: 
 		api: ToolExecutionApi,
 		context: Context,
 	): Promise<ToolExecutionResult | ToolPark> => {
+		if (ROOT_ONLY_TOOLS.has(tool.name) && api.conversationId !== ROOT_CONVERSATION_ID) {
+			return {
+				isError: true,
+				diagnostics: [
+					{
+						severity: "error",
+						code: "root_only_tool",
+						message: `C1 administrative tool ${tool.name} is permitted only on the root conversation`,
+					},
+				],
+			};
+		}
 		// If this call already started a detached job in an earlier epoch before a live move,
 		// allow re-attaching without re-prompting for approval.
 		const existingJobs = await api.snapshot(C1JobsDoc, api.conversationId, context);
