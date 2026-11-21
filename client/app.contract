@@ -240,6 +240,9 @@ shape OAuthFlowReply
   promptMessage: string
 
 component C1App
+  state themeScheme = "system" persist
+  state lightTheme = "c1-paper" persist
+  state darkTheme = "c1-graphite" persist
   state draft = ""
   state draftSeeded = false
   state apiKeyProvider = "anthropic"
@@ -1198,25 +1201,43 @@ component C1App
       importPreviewSummary = ""
       importPreviewTitle = ""
 
+  action pickThemeScheme(mode: string)
+    themeScheme = mode
+    setScheme(mode)
+
+  action pickLightTheme(id: string)
+    lightTheme = id
+    setMode("light-theme", id)
+    if themeScheme != "light"
+      themeScheme = "light"
+      setScheme("light")
+
+  action pickDarkTheme(id: string)
+    darkTheme = id
+    setMode("dark-theme", id)
+    if themeScheme != "dark"
+      themeScheme = "dark"
+      setScheme("dark")
+
   view
-    main navigationKey=`${top(nav).id}` navigationBack="sheet-back" interactive-widget="resizes-content" width="100%" height="100%" background-color="-exact-background" testId="app"
+    main navigationKey=`${top(nav).id}` navigationBack="sheet-back" interactive-widget="resizes-content" width="100%" height="100%" -exact-mode=`light-theme=${lightTheme} dark-theme=${darkTheme}` background-color="surface.canvas" color="text.primary" testId="app"
       for e in stack(nav) key=e.id
         if e.name == "home"
-          column navigationKey=`${e.id}` navigationScroll="transcript" position="absolute" inset=0 display="flex" flex-direction="column" background-color="-exact-background"
-            header display="flex" flex-direction="row" align-items="center" gap=8 padding="10px 16px" border-bottom="1px solid -exact-separator" background-color="light-dark(#fafafa, #1c1c1e)"
+          column navigationKey=`${e.id}` navigationScroll="transcript" position="absolute" inset=0 display="flex" flex-direction="column" background-color="surface.canvas"
+            header display="flex" flex-direction="row" align-items="center" gap=8 padding="10px 16px" border-bottom="1px solid border.subtle" background-color="surface.chrome"
               row flex=1 min-width=0 align-items="baseline" gap=10
-                text (workspace.projectName == "" ? "C1" : workspace.projectName) role="heading" aria-level=1 font="-exact-headline" color="-exact-label" line-clamp=1 testId="project-title"
+                text (workspace.projectName == "" ? "C1" : workspace.projectName) role="heading" aria-level=1 font="-exact-headline" color="text.primary" line-clamp=1 testId="project-title"
                 if workspace.activeChatIsFork
-                  text workspace.activeChatTitle font="-exact-footnote" color="AccentColor" line-clamp=1 testId="active-chat-badge"
+                  text workspace.activeChatTitle font="-exact-footnote" color="accent.text" line-clamp=1 testId="active-chat-badge"
                 if workspace.ownerId != ""
-                  text `${workspace.ownerId} · e${workspace.epoch}` font="-exact-footnote" color="-exact-secondary-label" font-variant-numeric="tabular-nums" line-clamp=1 testId="owner-badge"
-                text (workspace.modelLabel == "" ? "No model" : workspace.modelLabel) font="-exact-footnote" color="-exact-secondary-label" line-clamp=1 testId="model-label"
+                  text `${workspace.ownerId} · e${workspace.epoch}` font="-exact-footnote" color="text.secondary" font-variant-numeric="tabular-nums" line-clamp=1 testId="owner-badge"
+                text (workspace.modelLabel == "" ? "No model" : workspace.modelLabel) font="-exact-footnote" color="text.secondary" line-clamp=1 testId="model-label"
               if workspace.busy and not workspace.readOnly
                 button commandfor="confirm-stop" command="show-modal" destructive=true buttonStyle="bordered" testId="stop-trigger"
                   text "Stop"
               if workspace.recoveryItems.length > 0
                 button press=openAttention buttonStyle="bordered" testId="attention-btn"
-                  text `Attention (${workspace.recoveryItems.length})` color="-exact-system-orange"
+                  text `Attention (${workspace.recoveryItems.length})` color="text.warning"
               if workspace.connected and not workspace.readOnly and workspace.activeChatIsFork
                 button press=openMergeFork buttonStyle="bordered" testId="merge-fork-btn"
                   text "Merge"
@@ -1235,44 +1256,44 @@ component C1App
               button press=openNewProject buttonStyle="bordered" aria-keyshortcuts="Meta+N" testId="new-project-btn"
                 text "New"
               button press=openSettings buttonStyle="bordered" aria-keyshortcuts="Meta+," testId="settings-btn"
-                text "Keys"
+                text "Settings"
 
             row flex=1 min-height=0 width="100%"
-              column width="14rem" flex-shrink=0 border-right="1px solid -exact-separator" padding="8px 0" background-color="light-dark(#f4f4f6, #171719)"
+              column width="14rem" flex-shrink=0 border-right="1px solid border.subtle" padding="8px 0" background-color="surface.sidebar"
                 list id="projects" appearance="none" flex=1 min-height=0 testId="project-list"
                   for p in workspace.projects key=p.id
                     row padding="2px 8px"
                       button press=pickProject(p.id, p.ownerSocket) appearance="none" flex=1 min-width=0 padding="7px 10px" border-radius=8
-                        background-color=(p.active ? "light-dark(rgba(0,0,0,0.08), rgba(255,255,255,0.12))" : "transparent")
+                        background-color=(p.active ? "surface.selected" : "transparent")
                         display="flex" flex-direction="row" align-items="center" gap=8 testId=`project-${p.id}`
                         column flex=1 min-width=0 gap=1
-                          text p.name line-clamp=1 font="-exact-subheadline" color="-exact-label" text-align="left"
+                          text p.name line-clamp=1 font="-exact-subheadline" color="text.primary" text-align="left"
                           if p.ownerId != workspace.ownerId
-                            text p.ownerId line-clamp=1 font="-exact-caption2" color="-exact-secondary-label" text-align="left"
-                        text `e${p.epoch}` font="-exact-caption1" color="-exact-secondary-label" font-variant-numeric="tabular-nums"
+                            text p.ownerId line-clamp=1 font="-exact-caption2" color="text.secondary" text-align="left"
+                        text `e${p.epoch}` font="-exact-caption1" color="text.secondary" font-variant-numeric="tabular-nums"
 
                 if workspace.chats.length > 1
-                  column border-top="1px solid -exact-separator" padding="8px 0 4px 0" gap=2 testId="chat-list"
+                  column border-top="1px solid border.subtle" padding="8px 0 4px 0" gap=2 testId="chat-list"
                     for c in workspace.chats key=c.chatId
                       row padding="2px 8px"
                         button press=pickChat(c.chatId) appearance="none" flex=1 min-width=0 padding="6px 10px" border-radius=8
-                          background-color=(c.active ? "light-dark(rgba(0,0,0,0.08), rgba(255,255,255,0.12))" : "transparent")
+                          background-color=(c.active ? "surface.selected" : "transparent")
                           display="flex" flex-direction="row" align-items="center" gap=6 testId=`chat-${c.chatId}`
-                          text (c.isFork ? `↳ ${c.title}` : c.title) flex=1 min-width=0 line-clamp=1 font="-exact-footnote" color="-exact-label" text-align="left"
+                          text (c.isFork ? `↳ ${c.title}` : c.title) flex=1 min-width=0 line-clamp=1 font="-exact-footnote" color="text.primary" text-align="left"
                           if c.merged
-                            text "Merged" font="-exact-caption2" color="-exact-system-green"
+                            text "Merged" font="-exact-caption2" color="text.success"
 
-              column flex=1 min-width=0 min-height=0 background-color="light-dark(#ffffff, #1e1e20)"
+              column flex=1 min-width=0 min-height=0 background-color="surface.canvas"
                 if workspace.authorityState == "fenced" or workspace.authorityState == "unreachable"
-                  row padding="8px 20px" background-color="light-dark(#fff7ed, #2a1f14)" border-bottom="1px solid -exact-separator" gap=10 align-items="center" testId="fenced-bar"
-                    text (workspace.authorityState == "fenced" ? `Read-only · Moved to ${workspace.movedToLabel}` : `Offline · Owned by ${workspace.movedToLabel}`) font="-exact-footnote" color="-exact-system-orange" flex=1 min-width=0
+                  row padding="8px 20px" background-color="surface.warn" border-bottom="1px solid border.subtle" gap=10 align-items="center" testId="fenced-bar"
+                    text (workspace.authorityState == "fenced" ? `Read-only · Moved to ${workspace.movedToLabel}` : `Offline · Owned by ${workspace.movedToLabel}`) font="-exact-footnote" color="text.warning" flex=1 min-width=0
                     if workspace.movedToSocket != ""
                       button press=followMoved buttonStyle="bordered" testId="follow-moved-btn"
                         text `Open on ${workspace.movedToOwner}`
 
                 if actionError != ""
-                  row padding="8px 20px" border-bottom="1px solid -exact-separator" testId="action-error"
-                    text actionError font="-exact-footnote" color="-exact-system-red"
+                  row padding="8px 20px" border-bottom="1px solid border.subtle" testId="action-error"
+                    text actionError font="-exact-footnote" color="text.danger"
 
                 list id="transcript" appearance="none" virtualized=true scroll-start="end" scrollFollowEnd=true flex=1 min-height=0 padding="12px 0" testId="transcript"
                   for m in workspace.messages key=m.id
@@ -1280,59 +1301,59 @@ component C1App
                       if m.mine
                         row justify-content="flex-end" width="100%" max-width="48rem"
                           text m.text padding="9px 14px" border-radius=16 max-width="34rem" white-space="pre-wrap" overflow-wrap="break-word" user-select="text"
-                            background-color="AccentColor" color="AccentColorText" testId=`message-${m.id}`
+                            background-color="accent.fill" color="text.on-accent" testId=`message-${m.id}`
                       else
                         row justify-content="flex-start" width="100%" max-width="48rem" padding="4px 0"
-                          text m.text markup="markdown" user-select="text" overflow-wrap="break-word" color="-exact-label" flex=1 min-width=0 testId=`message-${m.id}`
+                          text m.text markup="markdown" user-select="text" overflow-wrap="break-word" color="text.primary" flex=1 min-width=0 testId=`message-${m.id}`
 
                 if visibleJobs.length > 0
                   column align-items="center" padding="4px 24px" gap=6 testId="tracked-jobs"
                     for j in visibleJobs key=j.jobId
                       row width="100%" max-width="48rem" box-sizing="border-box" padding="8px 12px" border-radius=8
-                        background-color=(j.uncertain ? "light-dark(#fef2f2, #2e1a1a)" : "light-dark(#f2f2f5, #252528)")
-                        border=(j.uncertain ? "1px solid -exact-system-red" : "1px solid -exact-separator")
+                        background-color=(j.uncertain ? "surface.danger" : "surface.elevated")
+                        border=(j.uncertain ? "1px solid text.danger" : "1px solid border.subtle")
                         gap=8 align-items="center" testId=`job-${j.jobId}`
-                        text j.executorId font="-exact-footnote" color="-exact-label"
-                        text j.detail flex=1 min-width=0 font="-exact-footnote" color=(j.uncertain ? "-exact-system-red" : "-exact-secondary-label")
+                        text j.executorId font="-exact-footnote" color="text.primary"
+                        text j.detail flex=1 min-width=0 font="-exact-footnote" color=(j.uncertain ? "text.danger" : "text.secondary")
 
                 if workspace.liveTools.length > 0
                   column align-items="center" padding="4px 24px" gap=4 testId="live-tools"
                     for t in workspace.liveTools key=t.callId
-                      row width="100%" max-width="48rem" box-sizing="border-box" padding="6px 12px" border-radius=8 background-color="light-dark(#f2f2f5, #252528)" border="1px solid -exact-separator" gap=8 align-items="center"
-                        text t.name font="-exact-footnote" color="-exact-label"
-                        text t.status font="-exact-footnote" color="-exact-secondary-label"
+                      row width="100%" max-width="48rem" box-sizing="border-box" padding="6px 12px" border-radius=8 background-color="surface.elevated" border="1px solid border.subtle" gap=8 align-items="center"
+                        text t.name font="-exact-footnote" color="text.primary"
+                        text t.status font="-exact-footnote" color="text.secondary"
                         if t.output != ""
-                          text t.output flex=1 min-width=0 line-clamp=2 font="-exact-footnote" color="-exact-secondary-label"
+                          text t.output flex=1 min-width=0 line-clamp=2 font="-exact-footnote" color="text.secondary"
 
                 if workspace.liveAssistantText != ""
                   column align-items="center" padding="4px 24px" testId="live-assistant"
                     row justify-content="flex-start" width="100%" max-width="48rem"
-                      text workspace.liveAssistantText markup="markdown" user-select="text" overflow-wrap="break-word" color="-exact-label" flex=1 min-width=0
+                      text workspace.liveAssistantText markup="markdown" user-select="text" overflow-wrap="break-word" color="text.primary" flex=1 min-width=0
 
                 if workspace.runFailure != ""
                   column align-items="center" padding="6px 24px" testId="run-failure"
                     row width="100%" max-width="48rem"
-                      text workspace.runFailure font="-exact-footnote" color="-exact-system-red"
+                      text workspace.runFailure font="-exact-footnote" color="text.danger"
 
                 if workspace.approvals.length > 0
                   column align-items="center" padding="8px 24px" gap=8 testId="approval-queue"
                     for a in workspace.approvals key=a.callId
-                      column width="100%" max-width="48rem" box-sizing="border-box" padding="12px 14px" gap=10 border-radius=12 border="1px solid -exact-system-orange" background-color="light-dark(#fffaf2, #2b2319)" testId=`approval-${a.callId}`
+                      column width="100%" max-width="48rem" box-sizing="border-box" padding="12px 14px" gap=10 border-radius=12 border="1px solid text.warning" background-color="surface.warn" testId=`approval-${a.callId}`
                         row gap=8 align-items="center"
-                          text a.toolName font="-exact-headline" color="-exact-label" flex=1 min-width=0
-                          text `e${a.epoch}` font="-exact-footnote" color="-exact-secondary-label" font-variant-numeric="tabular-nums"
-                        text a.summary font="-exact-footnote" color="-exact-label" white-space="pre-wrap" overflow-wrap="break-word" user-select="text"
+                          text a.toolName font="-exact-headline" color="text.primary" flex=1 min-width=0
+                          text `e${a.epoch}` font="-exact-footnote" color="text.secondary" font-variant-numeric="tabular-nums"
+                        text a.summary font="-exact-footnote" color="text.primary" white-space="pre-wrap" overflow-wrap="break-word" user-select="text"
                         row gap=8 justify-content="flex-end"
                           button press=denyCall(a.callId, a.scopeDigest) buttonStyle="bordered" destructive=true testId=`deny-${a.callId}`
                             text "Deny"
-                          button press=approveCall(a.callId, a.scopeDigest) appearance="none" padding="6px 14px" border-radius=8 background-color="AccentColor" color="#ffffff" testId=`approve-${a.callId}`
-                            text "Approve" font="-exact-subheadline" color="#ffffff"
+                          button press=approveCall(a.callId, a.scopeDigest) appearance="none" padding="6px 14px" border-radius=8 background-color="accent.fill" color="text.on-accent" testId=`approve-${a.callId}`
+                            text "Approve" font="-exact-subheadline" color="text.on-accent"
 
                 if workspace.questions.length > 0
                   column align-items="center" padding="8px 24px" gap=8 testId="question-queue"
                     for q in workspace.questions key=q.questionId
-                      column width="100%" max-width="48rem" box-sizing="border-box" padding="12px 14px" gap=10 border-radius=12 border="1px solid AccentColor" background-color="light-dark(#f0f7ff, #192433)" testId=`question-${q.questionId}`
-                        text q.prompt font="-exact-headline" color="-exact-label"
+                      column width="100%" max-width="48rem" box-sizing="border-box" padding="12px 14px" gap=10 border-radius=12 border="1px solid accent.fill" background-color="accent.soft" testId=`question-${q.questionId}`
+                        text q.prompt font="-exact-headline" color="text.primary"
                         if q.options.length > 0
                           row gap=8 flex-wrap="wrap"
                             for opt in q.options key=opt.label
@@ -1341,20 +1362,20 @@ component C1App
                         if q.allowFreeText and not workspace.readOnly
                           row gap=8 align-items="center"
                             input value=questionAnswerInput input=editQuestionAnswer submit=submitQuestionAnswer(q.questionId) placeholder="Or type a custom answer" aria-label="Answer question" testId="question-answer-input" flex=1 min-width=0
-                            button press=submitQuestionAnswer(q.questionId) disabled=(questionAnswerInput.trim() == "" or pending(questionAnswered)) appearance="none" padding="6px 14px" border-radius=8 background-color="AccentColor" opacity=(questionAnswerInput.trim() == "" ? 0.35 : 1) testId="question-reply-btn"
-                              text "Reply" font="-exact-subheadline" color="#ffffff"
+                            button press=submitQuestionAnswer(q.questionId) disabled=(questionAnswerInput.trim() == "" or pending(questionAnswered)) appearance="none" padding="6px 14px" border-radius=8 background-color="accent.fill" opacity=(questionAnswerInput.trim() == "" ? 0.35 : 1) testId="question-reply-btn"
+                              text "Reply" font="-exact-subheadline" color="text.on-accent"
 
                 column align-items="center" padding="8px 24px 16px 24px"
                   row width="100%" max-width="48rem" box-sizing="border-box" align-items="center" padding="6px 6px 6px 14px" border-radius=20
-                    background-color="light-dark(#ffffff, #262629)" border="1px solid -exact-separator" gap=8
+                    background-color="surface.input" border="1px solid border.subtle" gap=8
                     textarea id="composer" value=activeDraft input=editDraft key=composerKey rows=1 field-sizing="content" max-height=140
                       placeholder="Message" aria-label="Message" testId="composer" flex=1 min-width=0 padding="6px 0"
                       appearance="none" outline="none" border="none" background-color="transparent"
                       readonly=workspace.readOnly
                     button press=submitWork disabled=(not canSend) appearance="none" padding="6px 14px" border-radius=14
-                      background-color="AccentColor" opacity=(canSend ? 1 : 0.35)
+                      background-color="accent.fill" opacity=(canSend ? 1 : 0.35)
                       retainFocus=true aria-label="Send" title="Send" testId="send"
-                      text "Send" font="-exact-subheadline" color="#ffffff"
+                      text "Send" font="-exact-subheadline" color="text.on-accent"
 
             dialog id="confirm-stop" role="alertdialog" aria-label="Stop running work?"
               text "Stop active work and cancel running jobs?"
@@ -1364,20 +1385,63 @@ component C1App
                 text "Cancel"
 
         if e.name == "settings"
-          column navigationKey=`${e.id}` navigationPresentation="modal" position="absolute" inset=0 background-color="-exact-background"
-            header display="flex" flex-direction="row" align-items="center" justify-content="space-between" gap=10 padding="12px 16px" border-bottom="1px solid -exact-separator" background-color="light-dark(#fafafa, #1c1c1e)"
+          column navigationKey=`${e.id}` navigationPresentation="modal" position="absolute" inset=0 background-color="surface.canvas"
+            header display="flex" flex-direction="row" align-items="center" justify-content="space-between" gap=10 padding="12px 16px" border-bottom="1px solid border.subtle" background-color="surface.chrome"
               button id="sheet-back" press=closeSheet buttonStyle="bordered" testId="settings-close"
                 text "Done"
-              text "Keys & Models" role="heading" aria-level=2 font="-exact-headline" color="-exact-label" flex=1 text-align="center"
+              text "Settings" role="heading" aria-level=2 font="-exact-headline" color="text.primary" flex=1 text-align="center"
               button press=openFeedback buttonStyle="bordered" testId="open-feedback-btn"
                 text "Feedback"
 
             if actionError != ""
-              row padding="8px 16px" border-bottom="1px solid -exact-separator" testId="settings-error"
-                text actionError font="-exact-footnote" color="-exact-system-red"
+              row padding="8px 16px" border-bottom="1px solid border.subtle" testId="settings-error"
+                text actionError font="-exact-footnote" color="text.danger"
 
-            column flex=1 min-height=0 align-items="center"
-              list id="settings-list" appearance="auto" listStyle="inset-grouped" width="100%" max-width="44rem" flex=1 min-height=0 testId="settings-list"
+            column flex=1 min-height=0 align-items="center" background-color="surface.canvas"
+              list id="settings-list" appearance="auto" listStyle="inset-grouped" background-color="surface.canvas" width="100%" max-width="44rem" flex=1 min-height=0 testId="settings-list"
+                section
+                  header
+                    text "Appearance"
+                  row role="radiogroup" aria-label="Appearance mode" gap=8 accent-color="accent.fill" testId="theme-scheme-group"
+                    button press=pickThemeScheme("system") role="radio" aria-checked=(themeScheme == "system") buttonStyle=(themeScheme == "system" ? "bordered-prominent" : "bordered") flex=1 testId="scheme-system"
+                      text "System"
+                    button press=pickThemeScheme("light") role="radio" aria-checked=(themeScheme == "light") buttonStyle=(themeScheme == "light" ? "bordered-prominent" : "bordered") flex=1 testId="scheme-light"
+                      text "Light"
+                    button press=pickThemeScheme("dark") role="radio" aria-checked=(themeScheme == "dark") buttonStyle=(themeScheme == "dark" ? "bordered-prominent" : "bordered") flex=1 testId="scheme-dark"
+                      text "Dark"
+                  column gap=8 padding="4px 0" role="radiogroup" aria-label="Light themes" testId="light-theme-grid"
+                    text "Light" font="-exact-footnote" color="text.secondary"
+                    row gap=8
+                      column flex=1 min-width=0 color-scheme="light" -exact-mode="light-theme=c1-paper"
+                        ThemeSwatch(id="c1-paper", title="C1 Paper", selected=(lightTheme == "c1-paper"), pick=pickLightTheme)
+                      column flex=1 min-width=0 color-scheme="light" -exact-mode="light-theme=tokyo-night-day"
+                        ThemeSwatch(id="tokyo-night-day", title="Tokyo Night Day", selected=(lightTheme == "tokyo-night-day"), pick=pickLightTheme)
+                      column flex=1 min-width=0 color-scheme="light" -exact-mode="light-theme=solarized-light"
+                        ThemeSwatch(id="solarized-light", title="Solarized Light", selected=(lightTheme == "solarized-light"), pick=pickLightTheme)
+                    row gap=8
+                      column flex=1 min-width=0 color-scheme="light" -exact-mode="light-theme=catppuccin-latte"
+                        ThemeSwatch(id="catppuccin-latte", title="Catppuccin Latte", selected=(lightTheme == "catppuccin-latte"), pick=pickLightTheme)
+                      column flex=1 min-width=0 color-scheme="light" -exact-mode="light-theme=github-light"
+                        ThemeSwatch(id="github-light", title="GitHub Light", selected=(lightTheme == "github-light"), pick=pickLightTheme)
+                      column flex=1 min-width=0 color-scheme="light" -exact-mode="light-theme=rose-pine-dawn"
+                        ThemeSwatch(id="rose-pine-dawn", title="Rosé Pine Dawn", selected=(lightTheme == "rose-pine-dawn"), pick=pickLightTheme)
+                  column gap=8 padding="4px 0" role="radiogroup" aria-label="Dark themes" testId="dark-theme-grid"
+                    text "Dark" font="-exact-footnote" color="text.secondary"
+                    row gap=8
+                      column flex=1 min-width=0 color-scheme="dark" -exact-mode="dark-theme=c1-graphite"
+                        ThemeSwatch(id="c1-graphite", title="C1 Graphite", selected=(darkTheme == "c1-graphite"), pick=pickDarkTheme)
+                      column flex=1 min-width=0 color-scheme="dark" -exact-mode="dark-theme=tokyo-night"
+                        ThemeSwatch(id="tokyo-night", title="Tokyo Night", selected=(darkTheme == "tokyo-night"), pick=pickDarkTheme)
+                      column flex=1 min-width=0 color-scheme="dark" -exact-mode="dark-theme=solarized-dark"
+                        ThemeSwatch(id="solarized-dark", title="Solarized Dark", selected=(darkTheme == "solarized-dark"), pick=pickDarkTheme)
+                    row gap=8
+                      column flex=1 min-width=0 color-scheme="dark" -exact-mode="dark-theme=monokai"
+                        ThemeSwatch(id="monokai", title="Monokai", selected=(darkTheme == "monokai"), pick=pickDarkTheme)
+                      column flex=1 min-width=0 color-scheme="dark" -exact-mode="dark-theme=catppuccin-mocha"
+                        ThemeSwatch(id="catppuccin-mocha", title="Catppuccin Mocha", selected=(darkTheme == "catppuccin-mocha"), pick=pickDarkTheme)
+                      column flex=1 min-width=0 color-scheme="dark" -exact-mode="dark-theme=gruvbox-dark"
+                        ThemeSwatch(id="gruvbox-dark", title="Gruvbox Dark", selected=(darkTheme == "gruvbox-dark"), pick=pickDarkTheme)
+
                 section
                   header
                     text "Credentials (Host-Local Keychain)"
@@ -1388,54 +1452,54 @@ component C1App
                       option "google" value="google"
                       option "openrouter" value="openrouter"
                     input type="password" value=apiKeyInput input=editApiKey submit=saveKey placeholder="API key" aria-label="API key" testId="api-key-input" flex=1 min-width=0
-                    button press=saveKey disabled=(apiKeyInput.trim() == "" or pending(keySaved)) appearance="none" padding="6px 12px" border-radius=8 background-color="AccentColor" opacity=(apiKeyInput.trim() == "" ? 0.35 : 1) testId="save-key-btn"
-                      text "Save Key" font="-exact-subheadline" color="#ffffff"
+                    button press=saveKey disabled=(apiKeyInput.trim() == "" or pending(keySaved)) appearance="none" padding="6px 12px" border-radius=8 background-color="accent.fill" opacity=(apiKeyInput.trim() == "" ? 0.35 : 1) testId="save-key-btn"
+                      text "Save Key" font="-exact-subheadline" color="text.on-accent"
                   if oauthFlowId != ""
                     column gap=8 padding="8px 4px" testId="oauth-active-flow"
                       row gap=8 align-items="center"
-                        text `Sign-In (${oauthProviderId}): ${oauthStatus}` font="-exact-subheadline" color="AccentColor" flex=1 min-width=0
+                        text `Sign-In (${oauthProviderId}): ${oauthStatus}` font="-exact-subheadline" color="accent.text" flex=1 min-width=0
                         button press=pollOAuthAction buttonStyle="bordered" testId="oauth-check-btn"
                           text "Check"
                         button press=cancelOAuthAction buttonStyle="bordered" destructive=true testId="oauth-cancel-btn"
                           text "Cancel"
                       if oauthInstructions != ""
-                        text oauthInstructions font="-exact-footnote" color="-exact-label" user-select="text"
+                        text oauthInstructions font="-exact-footnote" color="text.primary" user-select="text"
                       if oauthDeviceCode != ""
-                        text `Device code: ${oauthDeviceCode}` font="-exact-headline" color="-exact-label" user-select="text" testId="oauth-device-code"
+                        text `Device code: ${oauthDeviceCode}` font="-exact-headline" color="text.primary" user-select="text" testId="oauth-device-code"
                       if oauthAuthUrl != ""
                         row gap=8 align-items="center"
-                          text oauthAuthUrl font="-exact-caption1" color="-exact-secondary-label" line-clamp=1 flex=1 min-width=0
+                          text oauthAuthUrl font="-exact-caption1" color="text.secondary" line-clamp=1 flex=1 min-width=0
                           button press=openOAuthBrowserAction buttonStyle="bordered" testId="oauth-open-browser-btn"
                             text "Open Browser"
                       if oauthPromptMessage != ""
                         row gap=8 align-items="center"
                           input value=oauthCodeInput input=editOAuthCode submit=submitOAuthCodeAction placeholder=oauthPromptMessage aria-label="OAuth authorization code" testId="oauth-code-input" flex=1 min-width=0
-                          button press=submitOAuthCodeAction disabled=(oauthCodeInput.trim() == "" or pending(oauthState)) appearance="none" padding="6px 12px" border-radius=8 background-color="AccentColor" opacity=(oauthCodeInput.trim() == "" ? 0.35 : 1) testId="oauth-submit-code-btn"
-                            text "Submit" font="-exact-subheadline" color="#ffffff"
+                          button press=submitOAuthCodeAction disabled=(oauthCodeInput.trim() == "" or pending(oauthState)) appearance="none" padding="6px 12px" border-radius=8 background-color="accent.fill" opacity=(oauthCodeInput.trim() == "" ? 0.35 : 1) testId="oauth-submit-code-btn"
+                            text "Submit" font="-exact-subheadline" color="text.on-accent"
                   for p in workspace.providers key=p.providerId
                     row gap=8 align-items="center" testId=`cred-${p.providerId}`
                       text p.providerId flex=1 min-width=0
                       if p.configured
-                        text (p.credentialType == "oauth" ? "OAuth" : "API Key") font="-exact-footnote" color="-exact-system-green"
+                        text (p.credentialType == "oauth" ? "OAuth" : "API Key") font="-exact-footnote" color="text.success"
                         button press=askRemoveKey(p.providerId) buttonStyle="bordered" testId=`remove-key-${p.providerId}`
                           text "Revoke"
                       else
                         if p.supportsOAuth
                           button press=startOAuthAction(p.providerId) disabled=pending(oauthState) buttonStyle="bordered" testId=`oauth-signin-${p.providerId}`
                             text "Sign In"
-                        text "Not set" font="-exact-footnote" color="-exact-secondary-label"
+                        text "Not set" font="-exact-footnote" color="text.secondary"
 
                 section
                   header
                     text "Communication Preferences"
                   if workspace.preferences.length == 0
                     row
-                      text "No learned preferences yet" font="-exact-footnote" color="-exact-secondary-label"
+                      text "No learned preferences yet" font="-exact-footnote" color="text.secondary"
                   for pref in workspace.preferences key=pref.key
                     row gap=8 align-items="center" testId=`pref-${pref.key}`
                       column flex=1 min-width=0
                         text pref.label font="-exact-body"
-                        text pref.value font="-exact-footnote" color="-exact-secondary-label" line-clamp=2
+                        text pref.value font="-exact-footnote" color="text.secondary" line-clamp=2
                       button press=askRemovePref(pref.key) buttonStyle="bordered" destructive=true testId=`remove-pref-${pref.key}`
                         text "Remove"
                   row gap=8 align-items="center"
@@ -1448,8 +1512,8 @@ component C1App
                     text "Rule" width="5rem"
                     input value=prefValueInput input=editPrefValue submit=savePrefAction placeholder="Prefer concise bullet points" aria-label="Preference rule" testId="pref-value-input" flex=1 min-width=0
                   row justify-content="flex-end"
-                    button press=savePrefAction disabled=(not canAddPref) appearance="none" padding="6px 14px" border-radius=8 background-color="AccentColor" opacity=(canAddPref ? 1 : 0.35) testId="save-pref-btn"
-                      text "Save Preference" font="-exact-subheadline" color="#ffffff"
+                    button press=savePrefAction disabled=(not canAddPref) appearance="none" padding="6px 14px" border-radius=8 background-color="accent.fill" opacity=(canAddPref ? 1 : 0.35) testId="save-pref-btn"
+                      text "Save Preference" font="-exact-subheadline" color="text.on-accent"
 
                 section
                   header
@@ -1458,9 +1522,9 @@ component C1App
                     row gap=8 align-items="center" testId=`model-${m.provider}-${m.modelId}`
                       column flex=1 min-width=0
                         text m.name font="-exact-body"
-                        text `${m.provider}/${m.modelId}` font="-exact-footnote" color="-exact-secondary-label"
+                        text `${m.provider}/${m.modelId}` font="-exact-footnote" color="text.secondary"
                       if m.selected
-                        text "Active" font="-exact-footnote" color="AccentColor"
+                        text "Active" font="-exact-footnote" color="accent.text"
                       else
                         button press=chooseModel(m.provider, m.modelId) buttonStyle="bordered" testId=`select-model-${m.provider}-${m.modelId}`
                           text "Use"
@@ -1480,20 +1544,20 @@ component C1App
                 text "Cancel"
 
         if e.name == "newProject"
-          column navigationKey=`${e.id}` navigationPresentation="modal" position="absolute" inset=0 background-color="-exact-background"
-            header display="flex" flex-direction="row" align-items="center" justify-content="space-between" gap=10 padding="12px 16px" border-bottom="1px solid -exact-separator" background-color="light-dark(#fafafa, #1c1c1e)"
+          column navigationKey=`${e.id}` navigationPresentation="modal" position="absolute" inset=0 background-color="surface.canvas"
+            header display="flex" flex-direction="row" align-items="center" justify-content="space-between" gap=10 padding="12px 16px" border-bottom="1px solid border.subtle" background-color="surface.chrome"
               button id="sheet-back" press=closeSheet buttonStyle="bordered" testId="new-project-cancel"
                 text "Cancel"
-              text "New Project" role="heading" aria-level=2 font="-exact-headline" color="-exact-label" flex=1 text-align="center"
-              button press=createProjectAction disabled=(newProjectName.trim() == "" or newProjectPath.trim() == "") appearance="none" padding="6px 14px" border-radius=8 background-color="AccentColor" opacity=((newProjectName.trim() == "" or newProjectPath.trim() == "") ? 0.35 : 1) testId="new-project-create"
-                text "Create" font="-exact-subheadline" color="#ffffff"
+              text "New Project" role="heading" aria-level=2 font="-exact-headline" color="text.primary" flex=1 text-align="center"
+              button press=createProjectAction disabled=(newProjectName.trim() == "" or newProjectPath.trim() == "") appearance="none" padding="6px 14px" border-radius=8 background-color="accent.fill" opacity=((newProjectName.trim() == "" or newProjectPath.trim() == "") ? 0.35 : 1) testId="new-project-create"
+                text "Create" font="-exact-subheadline" color="text.on-accent"
 
             if actionError != ""
-              row padding="8px 16px" border-bottom="1px solid -exact-separator" testId="new-project-error"
-                text actionError font="-exact-footnote" color="-exact-system-red"
+              row padding="8px 16px" border-bottom="1px solid border.subtle" testId="new-project-error"
+                text actionError font="-exact-footnote" color="text.danger"
 
             column flex=1 min-height=0 align-items="center"
-              list id="new-project-form" appearance="auto" listStyle="inset-grouped" width="100%" max-width="40rem" flex=1 min-height=0
+              list id="new-project-form" appearance="auto" listStyle="inset-grouped" background-color="surface.canvas" width="100%" max-width="40rem" flex=1 min-height=0
                 section
                   row gap=8 align-items="center"
                     text "Name" width="6rem"
@@ -1503,69 +1567,69 @@ component C1App
                     input value=newProjectPath input=editProjectPath submit=createProjectAction placeholder="/path/to/workspace" aria-label="Workspace path" testId="new-project-path" flex=1 min-width=0
 
         if e.name == "moveProject"
-          column navigationKey=`${e.id}` navigationPresentation="modal" position="absolute" inset=0 background-color="-exact-background"
-            header display="flex" flex-direction="row" align-items="center" justify-content="space-between" gap=10 padding="12px 16px" border-bottom="1px solid -exact-separator" background-color="light-dark(#fafafa, #1c1c1e)"
+          column navigationKey=`${e.id}` navigationPresentation="modal" position="absolute" inset=0 background-color="surface.canvas"
+            header display="flex" flex-direction="row" align-items="center" justify-content="space-between" gap=10 padding="12px 16px" border-bottom="1px solid border.subtle" background-color="surface.chrome"
               button id="sheet-back" press=closeSheet buttonStyle="bordered" testId="move-project-cancel"
                 text "Cancel"
-              text `Move & Executors · ${workspace.projectName}` role="heading" aria-level=2 font="-exact-headline" color="-exact-label" flex=1 text-align="center"
+              text `Move & Executors · ${workspace.projectName}` role="heading" aria-level=2 font="-exact-headline" color="text.primary" flex=1 text-align="center"
               view width=64
 
             if actionError != ""
-              row padding="8px 16px" border-bottom="1px solid -exact-separator" testId="move-project-error"
-                text actionError font="-exact-footnote" color="-exact-system-red"
+              row padding="8px 16px" border-bottom="1px solid border.subtle" testId="move-project-error"
+                text actionError font="-exact-footnote" color="text.danger"
 
             if hostVerifySummary != ""
-              row padding="8px 16px" border-bottom="1px solid -exact-separator" testId="host-verify-summary"
-                text hostVerifySummary font="-exact-footnote" color="-exact-system-green"
+              row padding="8px 16px" border-bottom="1px solid border.subtle" testId="host-verify-summary"
+                text hostVerifySummary font="-exact-footnote" color="text.success"
 
             column flex=1 min-height=0 align-items="center"
-              list id="move-project-list" appearance="auto" listStyle="inset-grouped" width="100%" max-width="44rem" flex=1 min-height=0 testId="move-project-list"
+              list id="move-project-list" appearance="auto" listStyle="inset-grouped" background-color="surface.canvas" width="100%" max-width="44rem" flex=1 min-height=0 testId="move-project-list"
                 section
                   header
                     text "Destination Core"
                   if workspace.standbyLabel != ""
                     row
-                      text workspace.standbyLabel font="-exact-footnote" color="-exact-system-green" testId="standby-status"
+                      text workspace.standbyLabel font="-exact-footnote" color="text.success" testId="standby-status"
                   if coreHosts.length == 0
                     row
-                      text "No peer Cores registered" font="-exact-footnote" color="-exact-secondary-label"
+                      text "No peer Cores registered" font="-exact-footnote" color="text.secondary"
                   for h in coreHosts key=h.hostId
                     row gap=8 align-items="center" testId=`host-${h.hostId}`
                       column flex=1 min-width=0
                         text h.name font="-exact-body"
-                        text `${h.hostId} · ${h.endpoint}` font="-exact-footnote" color="-exact-secondary-label" line-clamp=1
+                        text `${h.hostId} · ${h.endpoint}` font="-exact-footnote" color="text.secondary" line-clamp=1
                       button press=verifyHostAction(h.hostId, "core", h.endpoint) buttonStyle="bordered" testId=`verify-host-${h.hostId}`
                         text "Verify"
                       button press=triggerStandbySync(h.hostId, h.endpoint) buttonStyle="bordered" testId=`standby-${h.hostId}`
                         text "Standby"
                       button press=askRemoveHost(h.hostId) buttonStyle="bordered" testId=`remove-host-${h.hostId}`
                         text "Remove"
-                      button press=askMoveTo(h.hostId, h.name, h.endpoint) appearance="none" padding="6px 12px" border-radius=8 background-color="AccentColor" testId=`move-to-${h.hostId}`
-                        text "Move Here" font="-exact-subheadline" color="#ffffff"
+                      button press=askMoveTo(h.hostId, h.name, h.endpoint) appearance="none" padding="6px 12px" border-radius=8 background-color="accent.fill" testId=`move-to-${h.hostId}`
+                        text "Move Here" font="-exact-subheadline" color="text.on-accent"
 
                 section
                   header
                     text "Project Executor"
                   row gap=8 align-items="center" testId="current-executor-row"
-                    text (workspace.executorLabel == "" ? "Default Core Executor" : workspace.executorLabel) font="-exact-footnote" color="-exact-label" flex=1 min-width=0 line-clamp=1
+                    text (workspace.executorLabel == "" ? "Default Core Executor" : workspace.executorLabel) font="-exact-footnote" color="text.primary" flex=1 min-width=0 line-clamp=1
                     if workspace.executorIsCustom and not workspace.readOnly
                       button press=askResetExecutor buttonStyle="bordered" testId="reset-executor-btn"
                         text "Reset Default"
                   if executorHosts.length == 0
                     row
-                      text "No separate Executors registered" font="-exact-footnote" color="-exact-secondary-label"
+                      text "No separate Executors registered" font="-exact-footnote" color="text.secondary"
                   for h in executorHosts key=h.hostId
                     row gap=8 align-items="center" testId=`exec-host-${h.hostId}`
                       column flex=1 min-width=0
                         text h.name font="-exact-body"
-                        text `${h.hostId} · ${h.endpoint}` font="-exact-footnote" color="-exact-secondary-label" line-clamp=1
+                        text `${h.hostId} · ${h.endpoint}` font="-exact-footnote" color="text.secondary" line-clamp=1
                       button press=verifyHostAction(h.hostId, "executor", h.endpoint) buttonStyle="bordered" testId=`verify-host-${h.hostId}`
                         text "Verify"
                       button press=askRemoveHost(h.hostId) buttonStyle="bordered" testId=`remove-host-${h.hostId}`
                         text "Remove"
                       if not workspace.readOnly
-                        button press=askUseExecutor(h.hostId, h.name, h.endpoint) appearance="none" padding="6px 12px" border-radius=8 background-color="AccentColor" testId=`use-exec-${h.hostId}`
-                          text "Use" font="-exact-subheadline" color="#ffffff"
+                        button press=askUseExecutor(h.hostId, h.name, h.endpoint) appearance="none" padding="6px 12px" border-radius=8 background-color="accent.fill" testId=`use-exec-${h.hostId}`
+                          text "Use" font="-exact-subheadline" color="text.on-accent"
 
                 section
                   header
@@ -1585,8 +1649,8 @@ component C1App
                     text "Endpoint" width="6rem"
                     input value=newHostEndpoint input=editHostEndpoint submit=addCoreHost placeholder="ssh://host/path/to/socket" aria-label="Peer endpoint" testId="host-endpoint-input" flex=1 min-width=0
                   row justify-content="flex-end"
-                    button press=addCoreHost disabled=(not canAddHost) appearance="none" padding="6px 14px" border-radius=8 background-color="AccentColor" opacity=(canAddHost ? 1 : 0.35) testId="add-host-btn"
-                      text "Add Peer" font="-exact-subheadline" color="#ffffff"
+                    button press=addCoreHost disabled=(not canAddHost) appearance="none" padding="6px 14px" border-radius=8 background-color="accent.fill" opacity=(canAddHost ? 1 : 0.35) testId="add-host-btn"
+                      text "Add Peer" font="-exact-subheadline" color="text.on-accent"
 
             dialog id="confirm-move" role="alertdialog" aria-label=confirmMoveLabel
               text confirmMoveDetail
@@ -1610,20 +1674,20 @@ component C1App
                 text "Cancel"
 
         if e.name == "forkChat"
-          column navigationKey=`${e.id}` navigationPresentation="modal" position="absolute" inset=0 background-color="-exact-background"
-            header display="flex" flex-direction="row" align-items="center" justify-content="space-between" gap=10 padding="12px 16px" border-bottom="1px solid -exact-separator" background-color="light-dark(#fafafa, #1c1c1e)"
+          column navigationKey=`${e.id}` navigationPresentation="modal" position="absolute" inset=0 background-color="surface.canvas"
+            header display="flex" flex-direction="row" align-items="center" justify-content="space-between" gap=10 padding="12px 16px" border-bottom="1px solid border.subtle" background-color="surface.chrome"
               button id="sheet-back" press=closeSheet buttonStyle="bordered" testId="fork-cancel"
                 text "Cancel"
-              text "Fork Chat" role="heading" aria-level=2 font="-exact-headline" color="-exact-label" flex=1 text-align="center"
-              button press=createForkAction disabled=pending(chatForked) appearance="none" padding="6px 14px" border-radius=8 background-color="AccentColor" testId="fork-create-btn"
-                text "Fork" font="-exact-subheadline" color="#ffffff"
+              text "Fork Chat" role="heading" aria-level=2 font="-exact-headline" color="text.primary" flex=1 text-align="center"
+              button press=createForkAction disabled=pending(chatForked) appearance="none" padding="6px 14px" border-radius=8 background-color="accent.fill" testId="fork-create-btn"
+                text "Fork" font="-exact-subheadline" color="text.on-accent"
 
             if actionError != ""
-              row padding="8px 16px" border-bottom="1px solid -exact-separator" testId="fork-error"
-                text actionError font="-exact-footnote" color="-exact-system-red"
+              row padding="8px 16px" border-bottom="1px solid border.subtle" testId="fork-error"
+                text actionError font="-exact-footnote" color="text.danger"
 
             column flex=1 min-height=0 align-items="center"
-              list id="fork-form" appearance="auto" listStyle="inset-grouped" width="100%" max-width="40rem" flex=1 min-height=0
+              list id="fork-form" appearance="auto" listStyle="inset-grouped" background-color="surface.canvas" width="100%" max-width="40rem" flex=1 min-height=0
                 section
                   row gap=8 align-items="center"
                     text "Title" width="5rem"
@@ -1633,20 +1697,20 @@ component C1App
                     textarea value=forkQuoteInput input=editForkQuote rows=3 placeholder="Optional passage to quote in fork draft" aria-label="Quote" testId="fork-quote-input" flex=1 min-width=0 appearance="none" outline="none" border="none" background-color="transparent"
 
         if e.name == "mergeFork"
-          column navigationKey=`${e.id}` navigationPresentation="modal" position="absolute" inset=0 background-color="-exact-background"
-            header display="flex" flex-direction="row" align-items="center" justify-content="space-between" gap=10 padding="12px 16px" border-bottom="1px solid -exact-separator" background-color="light-dark(#fafafa, #1c1c1e)"
+          column navigationKey=`${e.id}` navigationPresentation="modal" position="absolute" inset=0 background-color="surface.canvas"
+            header display="flex" flex-direction="row" align-items="center" justify-content="space-between" gap=10 padding="12px 16px" border-bottom="1px solid border.subtle" background-color="surface.chrome"
               button id="sheet-back" press=closeSheet buttonStyle="bordered" testId="merge-cancel"
                 text "Cancel"
-              text `Merge ${workspace.activeChatTitle}` role="heading" aria-level=2 font="-exact-headline" color="-exact-label" flex=1 text-align="center"
-              button commandfor="confirm-merge-fork" command="show-modal" disabled=(mergeSummaryInput.trim() == "" or pending(forkMerged)) appearance="none" padding="6px 14px" border-radius=8 background-color="AccentColor" opacity=(mergeSummaryInput.trim() == "" ? 0.35 : 1) testId="merge-submit-btn"
-                text "Merge" font="-exact-subheadline" color="#ffffff"
+              text `Merge ${workspace.activeChatTitle}` role="heading" aria-level=2 font="-exact-headline" color="text.primary" flex=1 text-align="center"
+              button commandfor="confirm-merge-fork" command="show-modal" disabled=(mergeSummaryInput.trim() == "" or pending(forkMerged)) appearance="none" padding="6px 14px" border-radius=8 background-color="accent.fill" opacity=(mergeSummaryInput.trim() == "" ? 0.35 : 1) testId="merge-submit-btn"
+                text "Merge" font="-exact-subheadline" color="text.on-accent"
 
             if actionError != ""
-              row padding="8px 16px" border-bottom="1px solid -exact-separator" testId="merge-error"
-                text actionError font="-exact-footnote" color="-exact-system-red"
+              row padding="8px 16px" border-bottom="1px solid border.subtle" testId="merge-error"
+                text actionError font="-exact-footnote" color="text.danger"
 
             column flex=1 min-height=0 align-items="center"
-              list id="merge-form" appearance="auto" listStyle="inset-grouped" width="100%" max-width="42rem" flex=1 min-height=0
+              list id="merge-form" appearance="auto" listStyle="inset-grouped" background-color="surface.canvas" width="100%" max-width="42rem" flex=1 min-height=0
                 section
                   header
                     text "Summary for Parent Chat"
@@ -1661,31 +1725,31 @@ component C1App
                 text "Cancel"
 
         if e.name == "projectOs"
-          column navigationKey=`${e.id}` navigationPresentation="modal" position="absolute" inset=0 background-color="-exact-background"
-            header display="flex" flex-direction="row" align-items="center" justify-content="space-between" gap=10 padding="12px 16px" border-bottom="1px solid -exact-separator" background-color="light-dark(#fafafa, #1c1c1e)"
+          column navigationKey=`${e.id}` navigationPresentation="modal" position="absolute" inset=0 background-color="surface.canvas"
+            header display="flex" flex-direction="row" align-items="center" justify-content="space-between" gap=10 padding="12px 16px" border-bottom="1px solid border.subtle" background-color="surface.chrome"
               button id="sheet-back" press=closeSheet buttonStyle="bordered" testId="project-os-close"
                 text "Done"
-              text workspace.projectName role="heading" aria-level=2 font="-exact-headline" color="-exact-label" flex=1 text-align="center"
+              text workspace.projectName role="heading" aria-level=2 font="-exact-headline" color="text.primary" flex=1 text-align="center"
               view width=56
 
-            row justify-content="center" gap=6 padding="10px 16px" border-bottom="1px solid -exact-separator" background-color="light-dark(#f4f4f6, #171719)" testId="project-os-tabs"
-              button press=pickOsTab("modules") appearance="none" padding="6px 12px" border-radius=8 background-color=(osTab == "modules" ? "AccentColor" : "transparent") testId="tab-modules"
-                text "Modules" font="-exact-subheadline" color=(osTab == "modules" ? "#ffffff" : "-exact-label")
-              button press=pickOsTab("memory") appearance="none" padding="6px 12px" border-radius=8 background-color=(osTab == "memory" ? "AccentColor" : "transparent") testId="tab-memory"
-                text "Memory" font="-exact-subheadline" color=(osTab == "memory" ? "#ffffff" : "-exact-label")
-              button press=pickOsTab("timeline") appearance="none" padding="6px 12px" border-radius=8 background-color=(osTab == "timeline" ? "AccentColor" : "transparent") testId="tab-timeline"
-                text "Timeline" font="-exact-subheadline" color=(osTab == "timeline" ? "#ffffff" : "-exact-label")
-              button press=pickOsTab("schedules") appearance="none" padding="6px 12px" border-radius=8 background-color=(osTab == "schedules" ? "AccentColor" : "transparent") testId="tab-schedules"
-                text "Schedules" font="-exact-subheadline" color=(osTab == "schedules" ? "#ffffff" : "-exact-label")
-              button press=pickOsTab("verify") appearance="none" padding="6px 12px" border-radius=8 background-color=(osTab == "verify" ? "AccentColor" : "transparent") testId="tab-verify"
-                text "Verify & Council" font="-exact-subheadline" color=(osTab == "verify" ? "#ffffff" : "-exact-label")
+            row justify-content="center" gap=6 padding="10px 16px" border-bottom="1px solid border.subtle" background-color="surface.sidebar" testId="project-os-tabs"
+              button press=pickOsTab("modules") appearance="none" padding="6px 12px" border-radius=8 background-color=(osTab == "modules" ? "accent.fill" : "transparent") testId="tab-modules"
+                text "Modules" font="-exact-subheadline" color=(osTab == "modules" ? "text.on-accent" : "text.primary")
+              button press=pickOsTab("memory") appearance="none" padding="6px 12px" border-radius=8 background-color=(osTab == "memory" ? "accent.fill" : "transparent") testId="tab-memory"
+                text "Memory" font="-exact-subheadline" color=(osTab == "memory" ? "text.on-accent" : "text.primary")
+              button press=pickOsTab("timeline") appearance="none" padding="6px 12px" border-radius=8 background-color=(osTab == "timeline" ? "accent.fill" : "transparent") testId="tab-timeline"
+                text "Timeline" font="-exact-subheadline" color=(osTab == "timeline" ? "text.on-accent" : "text.primary")
+              button press=pickOsTab("schedules") appearance="none" padding="6px 12px" border-radius=8 background-color=(osTab == "schedules" ? "accent.fill" : "transparent") testId="tab-schedules"
+                text "Schedules" font="-exact-subheadline" color=(osTab == "schedules" ? "text.on-accent" : "text.primary")
+              button press=pickOsTab("verify") appearance="none" padding="6px 12px" border-radius=8 background-color=(osTab == "verify" ? "accent.fill" : "transparent") testId="tab-verify"
+                text "Verify & Council" font="-exact-subheadline" color=(osTab == "verify" ? "text.on-accent" : "text.primary")
 
             if actionError != ""
-              row padding="8px 16px" border-bottom="1px solid -exact-separator" testId="project-os-error"
-                text actionError font="-exact-footnote" color="-exact-system-red"
+              row padding="8px 16px" border-bottom="1px solid border.subtle" testId="project-os-error"
+                text actionError font="-exact-footnote" color="text.danger"
 
             column flex=1 min-height=0 align-items="center"
-              list id="project-os-list" appearance="auto" listStyle="inset-grouped" width="100%" max-width="46rem" flex=1 min-height=0 testId="project-os-list"
+              list id="project-os-list" appearance="auto" listStyle="inset-grouped" background-color="surface.canvas" width="100%" max-width="46rem" flex=1 min-height=0 testId="project-os-list"
                 if osTab == "modules"
                   if workspace.presets.length > 0 and not workspace.readOnly
                     section
@@ -1695,7 +1759,7 @@ component C1App
                         row gap=8 align-items="center" testId=`preset-${p.presetId}`
                           column flex=1 min-width=0
                             text p.name font="-exact-body"
-                            text p.description font="-exact-footnote" color="-exact-secondary-label" line-clamp=2
+                            text p.description font="-exact-footnote" color="text.secondary" line-clamp=2
                           button press=installPresetAction(p.presetId) disabled=pending(presetInstalled) buttonStyle="bordered" testId=`preset-install-${p.presetId}`
                             text "Install"
 
@@ -1704,12 +1768,12 @@ component C1App
                       text "Installed Modules"
                     if workspace.modules.length == 0
                       row
-                        text "No modules installed" font="-exact-footnote" color="-exact-secondary-label"
+                        text "No modules installed" font="-exact-footnote" color="text.secondary"
                     for m in workspace.modules key=m.moduleId
                       row gap=8 align-items="center" testId=`mod-${m.moduleId}`
                         column flex=1 min-width=0
                           text `${m.name} (v${m.version})` font="-exact-body"
-                          text `${m.moduleId} · ${m.summary}` font="-exact-footnote" color="-exact-secondary-label" line-clamp=1
+                          text `${m.moduleId} · ${m.summary}` font="-exact-footnote" color="text.secondary" line-clamp=1
                         button press=shareModuleAction(m.moduleId) buttonStyle="bordered" testId=`share-mod-${m.moduleId}`
                           text "Share"
                         if not workspace.readOnly
@@ -1719,7 +1783,7 @@ component C1App
                             text "Remove"
                     if exportedModuleLink != ""
                       row gap=8 align-items="center" testId="exported-module-link"
-                        text exportedModuleLink font="-exact-caption1" color="-exact-system-green" user-select="text" line-clamp=2 flex=1 min-width=0
+                        text exportedModuleLink font="-exact-caption1" color="text.success" user-select="text" line-clamp=2 flex=1 min-width=0
 
                   if not workspace.readOnly
                     section
@@ -1729,12 +1793,12 @@ component C1App
                         textarea value=importModuleInput input=editImportModule rows=2 placeholder="Paste c1://module/install?... or JSON" aria-label="Module bundle or c1 link" testId="import-mod-input" flex=1 min-width=0 appearance="none" outline="none" border="none" background-color="transparent"
                       if importPreviewSummary != ""
                         row testId="import-preview-summary"
-                          text importPreviewSummary font="-exact-footnote" color="-exact-label" white-space="pre-wrap" flex=1 min-width=0
+                          text importPreviewSummary font="-exact-footnote" color="text.primary" white-space="pre-wrap" flex=1 min-width=0
                       row justify-content="flex-end" gap=8
                         button press=previewImportAction disabled=(importModuleInput.trim() == "" or pending(importPreviewed)) buttonStyle="bordered" testId="preview-import-btn"
                           text "Review"
-                        button commandfor="confirm-import-module" command="show-modal" disabled=(importPreviewSummary == "" or pending(moduleImported)) appearance="none" padding="6px 14px" border-radius=8 background-color="AccentColor" opacity=(importPreviewSummary == "" ? 0.35 : 1) testId="install-import-btn"
-                          text "Install Shared" font="-exact-subheadline" color="#ffffff"
+                        button commandfor="confirm-import-module" command="show-modal" disabled=(importPreviewSummary == "" or pending(moduleImported)) appearance="none" padding="6px 14px" border-radius=8 background-color="accent.fill" opacity=(importPreviewSummary == "" ? 0.35 : 1) testId="install-import-btn"
+                          text "Install Shared" font="-exact-subheadline" color="text.on-accent"
 
                   if not workspace.readOnly
                     section
@@ -1762,8 +1826,8 @@ component C1App
                         text "Command" width="6rem"
                         input value=modToolCmdInput input=editModToolCmd placeholder="echo {{input}}" aria-label="Command template" testId="mod-tool-cmd-input" flex=1 min-width=0
                       row justify-content="flex-end"
-                        button press=installModuleAction disabled=(not canAddModule) appearance="none" padding="6px 14px" border-radius=8 background-color="AccentColor" opacity=(canAddModule ? 1 : 0.35) testId="install-mod-btn"
-                          text "Install" font="-exact-subheadline" color="#ffffff"
+                        button press=installModuleAction disabled=(not canAddModule) appearance="none" padding="6px 14px" border-radius=8 background-color="accent.fill" opacity=(canAddModule ? 1 : 0.35) testId="install-mod-btn"
+                          text "Install" font="-exact-subheadline" color="text.on-accent"
 
                 if osTab == "memory"
                   section
@@ -1773,12 +1837,12 @@ component C1App
                       input value=memSearchInput input=editMemSearch placeholder="Search memory" aria-label="Search memory" testId="mem-search-input" flex=1 min-width=0
                     if workspace.memoryNodes.length == 0
                       row
-                        text "No memory entries" font="-exact-footnote" color="-exact-secondary-label"
+                        text "No memory entries" font="-exact-footnote" color="text.secondary"
                     for n in workspace.memoryNodes key=n.nodeId
                       row gap=8 align-items="center" testId=`mem-${n.nodeId}`
                         column flex=1 min-width=0
                           text `${n.title} · ${n.kind}` font="-exact-body"
-                          text n.body font="-exact-footnote" color="-exact-secondary-label" line-clamp=2
+                          text n.body font="-exact-footnote" color="text.secondary" line-clamp=2
                         if not workspace.readOnly
                           button press=askRemoveMemory(n.nodeId) buttonStyle="bordered" destructive=true testId=`remove-mem-${n.nodeId}`
                             text "Delete"
@@ -1790,16 +1854,16 @@ component C1App
                       button press=scanGlossaryAction disabled=pending(glossaryScanned) buttonStyle="bordered" testId="glossary-scan-btn"
                         text "Scan"
                       if not workspace.readOnly
-                        button commandfor="confirm-sync-glossary" command="show-modal" disabled=pending(glossarySynced) appearance="none" padding="6px 12px" border-radius=8 background-color="AccentColor" testId="glossary-sync-btn"
-                          text "Sync GLOSSARY.md" font="-exact-subheadline" color="#ffffff"
+                        button commandfor="confirm-sync-glossary" command="show-modal" disabled=pending(glossarySynced) appearance="none" padding="6px 12px" border-radius=8 background-color="accent.fill" testId="glossary-sync-btn"
+                          text "Sync GLOSSARY.md" font="-exact-subheadline" color="text.on-accent"
                       if glossaryStatus != ""
-                        text glossaryStatus font="-exact-footnote" color="-exact-system-green" flex=1 min-width=0 line-clamp=2 testId="glossary-status"
+                        text glossaryStatus font="-exact-footnote" color="text.success" flex=1 min-width=0 line-clamp=2 testId="glossary-status"
                     for c in workspace.glossaryCandidates key=`${c.term}-${c.source}`
                       row gap=8 align-items="center" testId=`gloss-${c.term}`
                         column flex=1 min-width=0
                           text c.term font="-exact-body"
-                          text c.definition font="-exact-footnote" color="-exact-secondary-label" line-clamp=2
-                        text c.status font="-exact-caption1" color=(c.status == "disputed" ? "-exact-system-orange" : (c.status == "new" ? "AccentColor" : "-exact-secondary-label"))
+                          text c.definition font="-exact-footnote" color="text.secondary" line-clamp=2
+                        text c.status font="-exact-caption1" color=(c.status == "disputed" ? "-exact-system-orange" : (c.status == "new" ? "AccentColor" : "text.secondary"))
 
                   if not workspace.readOnly
                     section
@@ -1819,26 +1883,26 @@ component C1App
                         text "Body" width="6rem" padding="6px 0"
                         textarea value=memBodyInput input=editMemBody rows=2 placeholder="Durable detail" aria-label="Memory body" testId="mem-body-input" flex=1 min-width=0 appearance="none" outline="none" border="none" background-color="transparent"
                       row justify-content="flex-end"
-                        button press=saveMemoryAction disabled=(not canAddMemory) appearance="none" padding="6px 14px" border-radius=8 background-color="AccentColor" opacity=(canAddMemory ? 1 : 0.35) testId="save-mem-btn"
-                          text "Save" font="-exact-subheadline" color="#ffffff"
+                        button press=saveMemoryAction disabled=(not canAddMemory) appearance="none" padding="6px 14px" border-radius=8 background-color="accent.fill" opacity=(canAddMemory ? 1 : 0.35) testId="save-mem-btn"
+                          text "Save" font="-exact-subheadline" color="text.on-accent"
 
                 if osTab == "timeline"
                   section
                     header
                       text "Local Backups"
                     row gap=8 align-items="center"
-                      button press=createBackupAction disabled=pending(backupCreated) appearance="none" padding="6px 12px" border-radius=8 background-color="AccentColor" testId="create-backup-btn"
-                        text "Create Backup" font="-exact-subheadline" color="#ffffff"
+                      button press=createBackupAction disabled=pending(backupCreated) appearance="none" padding="6px 12px" border-radius=8 background-color="accent.fill" testId="create-backup-btn"
+                        text "Create Backup" font="-exact-subheadline" color="text.on-accent"
                       if backupStatus != ""
-                        text backupStatus font="-exact-footnote" color="-exact-system-green" flex=1 min-width=0 line-clamp=2 testId="backup-status"
+                        text backupStatus font="-exact-footnote" color="text.success" flex=1 min-width=0 line-clamp=2 testId="backup-status"
                     if workspace.backups.length == 0
                       row
-                        text "No backups yet" font="-exact-footnote" color="-exact-secondary-label"
+                        text "No backups yet" font="-exact-footnote" color="text.secondary"
                     for b in workspace.backups key=b.backupId
                       row gap=8 align-items="center" testId=`backup-${b.backupId}`
                         column flex=1 min-width=0
                           text `${b.backupId} · e${b.epoch}` font="-exact-body"
-                          text `${b.sizeLabel} · sha256 ${b.shortSha}` font="-exact-footnote" color="-exact-secondary-label"
+                          text `${b.sizeLabel} · sha256 ${b.shortSha}` font="-exact-footnote" color="text.secondary"
                         button press=verifyBackupAction(b.backupId) buttonStyle="bordered" testId=`verify-backup-${b.backupId}`
                           text "Verify"
                         if not workspace.readOnly
@@ -1850,12 +1914,12 @@ component C1App
                       text "Timeline"
                     if workspace.timeline.length == 0
                       row
-                        text "No events recorded" font="-exact-footnote" color="-exact-secondary-label"
+                        text "No events recorded" font="-exact-footnote" color="text.secondary"
                     for ev in workspace.timeline key=ev.eventId
                       row gap=8 align-items="center" testId=`evt-${ev.eventId}`
                         column flex=1 min-width=0
                           text ev.title font="-exact-body"
-                          text `${ev.kind} · ${ev.source}${ev.detail == "" ? "" : ` · ${ev.detail}`}` font="-exact-footnote" color="-exact-secondary-label" line-clamp=2
+                          text `${ev.kind} · ${ev.source}${ev.detail == "" ? "" : ` · ${ev.detail}`}` font="-exact-footnote" color="text.secondary" line-clamp=2
 
                 if osTab == "schedules"
                   section
@@ -1863,12 +1927,12 @@ component C1App
                       text "Durable Schedules"
                     if workspace.schedules.length == 0
                       row
-                        text "No schedules" font="-exact-footnote" color="-exact-secondary-label"
+                        text "No schedules" font="-exact-footnote" color="text.secondary"
                     for sc in workspace.schedules key=sc.scheduleId
                       row gap=8 align-items="center" testId=`sched-${sc.scheduleId}`
                         column flex=1 min-width=0
                           text sc.title font="-exact-body"
-                          text `${sc.status} · ${sc.detail}` font="-exact-footnote" color="-exact-secondary-label" line-clamp=1
+                          text `${sc.status} · ${sc.detail}` font="-exact-footnote" color="text.secondary" line-clamp=1
                         if sc.active and not workspace.readOnly
                           button press=askCancelSchedule(sc.scheduleId) buttonStyle="bordered" destructive=true testId=`cancel-sched-${sc.scheduleId}`
                             text "Cancel"
@@ -1892,8 +1956,8 @@ component C1App
                         text "Payload" width="6rem"
                         input value=schedPayloadInput input=editSchedPayload submit=createScheduleAction placeholder="Payload" aria-label="Schedule payload" testId="sched-payload-input" flex=1 min-width=0
                       row justify-content="flex-end"
-                        button press=createScheduleAction disabled=(not canAddSchedule) appearance="none" padding="6px 14px" border-radius=8 background-color="AccentColor" opacity=(canAddSchedule ? 1 : 0.35) testId="create-sched-btn"
-                          text "Schedule" font="-exact-subheadline" color="#ffffff"
+                        button press=createScheduleAction disabled=(not canAddSchedule) appearance="none" padding="6px 14px" border-radius=8 background-color="accent.fill" opacity=(canAddSchedule ? 1 : 0.35) testId="create-sched-btn"
+                          text "Schedule" font="-exact-subheadline" color="text.on-accent"
 
                 if osTab == "verify"
                   section
@@ -1902,13 +1966,13 @@ component C1App
                     if not workspace.readOnly
                       row gap=8 align-items="center"
                         input value=verifyGoalInput input=editVerifyGoal submit=runVerifyAction placeholder="Acceptance goal" aria-label="Verification goal" testId="verify-goal-input" flex=1 min-width=0
-                        button press=runVerifyAction disabled=(verifyGoalInput.trim() == "" or pending(verifyStarted)) appearance="none" padding="6px 14px" border-radius=8 background-color="AccentColor" opacity=(verifyGoalInput.trim() == "" ? 0.35 : 1) testId="run-verify-btn"
-                          text "Verify" font="-exact-subheadline" color="#ffffff"
+                        button press=runVerifyAction disabled=(verifyGoalInput.trim() == "" or pending(verifyStarted)) appearance="none" padding="6px 14px" border-radius=8 background-color="accent.fill" opacity=(verifyGoalInput.trim() == "" ? 0.35 : 1) testId="run-verify-btn"
+                          text "Verify" font="-exact-subheadline" color="text.on-accent"
                     for v in workspace.verifications key=v.verificationId
                       row gap=8 align-items="center" testId=`ver-${v.verificationId}`
                         column flex=1 min-width=0
                           text `${v.verdict} · ${v.goal}` font="-exact-body"
-                          text `${v.modelLabel} · ${v.findings}` font="-exact-footnote" color="-exact-secondary-label" line-clamp=2
+                          text `${v.modelLabel} · ${v.findings}` font="-exact-footnote" color="text.secondary" line-clamp=2
 
                   section
                     header
@@ -1916,13 +1980,13 @@ component C1App
                     if not workspace.readOnly
                       row gap=8 align-items="center"
                         input value=councilTopicInput input=editCouncilTopic submit=runCouncilAction placeholder="Decision topic" aria-label="Council topic" testId="council-topic-input" flex=1 min-width=0
-                        button press=runCouncilAction disabled=(councilTopicInput.trim() == "" or pending(councilStarted)) appearance="none" padding="6px 14px" border-radius=8 background-color="AccentColor" opacity=(councilTopicInput.trim() == "" ? 0.35 : 1) testId="run-council-btn"
-                          text "Run Council" font="-exact-subheadline" color="#ffffff"
+                        button press=runCouncilAction disabled=(councilTopicInput.trim() == "" or pending(councilStarted)) appearance="none" padding="6px 14px" border-radius=8 background-color="accent.fill" opacity=(councilTopicInput.trim() == "" ? 0.35 : 1) testId="run-council-btn"
+                          text "Run Council" font="-exact-subheadline" color="text.on-accent"
                     for c in workspace.councils key=c.councilId
                       row gap=8 align-items="center" testId=`council-${c.councilId}`
                         column flex=1 min-width=0
                           text `${c.topic} · ${c.status}` font="-exact-body"
-                          text c.summary font="-exact-footnote" color="-exact-secondary-label" line-clamp=3
+                          text c.summary font="-exact-footnote" color="text.secondary" line-clamp=3
 
             dialog id="confirm-remove-module" role="alertdialog" aria-label=confirmRemoveModLabel
               text confirmRemoveModLabel
@@ -1967,49 +2031,49 @@ component C1App
                 text "Cancel"
 
         if e.name == "attention"
-          column navigationKey=`${e.id}` navigationPresentation="modal" position="absolute" inset=0 background-color="-exact-background"
-            header display="flex" flex-direction="row" align-items="center" justify-content="space-between" gap=10 padding="12px 16px" border-bottom="1px solid -exact-separator" background-color="light-dark(#fafafa, #1c1c1e)"
+          column navigationKey=`${e.id}` navigationPresentation="modal" position="absolute" inset=0 background-color="surface.canvas"
+            header display="flex" flex-direction="row" align-items="center" justify-content="space-between" gap=10 padding="12px 16px" border-bottom="1px solid border.subtle" background-color="surface.chrome"
               button id="sheet-back" press=closeSheet buttonStyle="bordered" testId="attention-close"
                 text "Done"
-              text "Attention & Recovery" role="heading" aria-level=2 font="-exact-headline" color="-exact-label" flex=1 text-align="center"
+              text "Attention & Recovery" role="heading" aria-level=2 font="-exact-headline" color="text.primary" flex=1 text-align="center"
               view width=56
 
             if actionError != ""
-              row padding="8px 16px" border-bottom="1px solid -exact-separator" testId="attention-error"
-                text actionError font="-exact-footnote" color="-exact-system-red"
+              row padding="8px 16px" border-bottom="1px solid border.subtle" testId="attention-error"
+                text actionError font="-exact-footnote" color="text.danger"
 
             column flex=1 min-height=0 align-items="center"
-              list id="attention-list" appearance="auto" listStyle="inset-grouped" width="100%" max-width="46rem" flex=1 min-height=0 testId="attention-list"
+              list id="attention-list" appearance="auto" listStyle="inset-grouped" background-color="surface.canvas" width="100%" max-width="46rem" flex=1 min-height=0 testId="attention-list"
                 section
                   header
                     text "Pending Actions & Recovery Items"
                   if workspace.recoveryItems.length == 0
                     row
-                      text "All projects are clear" font="-exact-footnote" color="-exact-secondary-label"
+                      text "All projects are clear" font="-exact-footnote" color="text.secondary"
                   for item in workspace.recoveryItems key=`${item.projectId}-${item.conversationId}-${item.kind}-${item.title}`
                     row gap=8 align-items="center" testId=`rec-${item.projectId}-${item.kind}`
                       column flex=1 min-width=0
                         text `${item.projectName} · ${item.title}` font="-exact-body"
-                        text `${item.ownerId} · ${item.detail}` font="-exact-footnote" color=(item.severity == "error" ? "-exact-system-red" : "-exact-secondary-label") line-clamp=2
+                        text `${item.ownerId} · ${item.detail}` font="-exact-footnote" color=(item.severity == "error" ? "text.danger" : "text.secondary") line-clamp=2
                       if item.kind != "unreachable_core"
-                        button press=jumpToRecovery(item.projectId, item.ownerSocket, item.conversationId) appearance="none" padding="6px 12px" border-radius=8 background-color="AccentColor" testId=`open-rec-${item.projectId}-${item.kind}`
-                          text "Open" font="-exact-subheadline" color="#ffffff"
+                        button press=jumpToRecovery(item.projectId, item.ownerSocket, item.conversationId) appearance="none" padding="6px 12px" border-radius=8 background-color="accent.fill" testId=`open-rec-${item.projectId}-${item.kind}`
+                          text "Open" font="-exact-subheadline" color="text.on-accent"
 
         if e.name == "explain"
-          column navigationKey=`${e.id}` navigationPresentation="modal" position="absolute" inset=0 background-color="-exact-background"
-            header display="flex" flex-direction="row" align-items="center" justify-content="space-between" gap=10 padding="12px 16px" border-bottom="1px solid -exact-separator" background-color="light-dark(#fafafa, #1c1c1e)"
+          column navigationKey=`${e.id}` navigationPresentation="modal" position="absolute" inset=0 background-color="surface.canvas"
+            header display="flex" flex-direction="row" align-items="center" justify-content="space-between" gap=10 padding="12px 16px" border-bottom="1px solid border.subtle" background-color="surface.chrome"
               button id="sheet-back" press=closeSheet buttonStyle="bordered" testId="explain-close"
                 text "Done"
-              text "Explain Passage" role="heading" aria-level=2 font="-exact-headline" color="-exact-label" flex=1 text-align="center"
-              button press=runExplainAction disabled=(explainInput.trim() == "" or pending(explained)) appearance="none" padding="6px 14px" border-radius=8 background-color="AccentColor" opacity=(explainInput.trim() == "" ? 0.35 : 1) testId="explain-run-btn"
-                text "Explain" font="-exact-subheadline" color="#ffffff"
+              text "Explain Passage" role="heading" aria-level=2 font="-exact-headline" color="text.primary" flex=1 text-align="center"
+              button press=runExplainAction disabled=(explainInput.trim() == "" or pending(explained)) appearance="none" padding="6px 14px" border-radius=8 background-color="accent.fill" opacity=(explainInput.trim() == "" ? 0.35 : 1) testId="explain-run-btn"
+                text "Explain" font="-exact-subheadline" color="text.on-accent"
 
             if actionError != ""
-              row padding="8px 16px" border-bottom="1px solid -exact-separator" testId="explain-error"
-                text actionError font="-exact-footnote" color="-exact-system-red"
+              row padding="8px 16px" border-bottom="1px solid border.subtle" testId="explain-error"
+                text actionError font="-exact-footnote" color="text.danger"
 
             column flex=1 min-height=0 align-items="center"
-              list id="explain-form" appearance="auto" listStyle="inset-grouped" width="100%" max-width="46rem" flex=1 min-height=0 testId="explain-list"
+              list id="explain-form" appearance="auto" listStyle="inset-grouped" background-color="surface.canvas" width="100%" max-width="46rem" flex=1 min-height=0 testId="explain-list"
                 section
                   header
                     text "Passage"
@@ -2021,30 +2085,30 @@ component C1App
                     header
                       text `Explanation${explainModel == "" ? "" : ` · ${explainModel}`}`
                     row
-                      text explainResult markup="markdown" user-select="text" overflow-wrap="break-word" color="-exact-label" flex=1 min-width=0 testId="explain-output"
+                      text explainResult markup="markdown" user-select="text" overflow-wrap="break-word" color="text.primary" flex=1 min-width=0 testId="explain-output"
                     if explainLearned != ""
                       row
-                        text `Learned preference: ${explainLearned}` font="-exact-footnote" color="-exact-system-green" testId="explain-learned-badge"
+                        text `Learned preference: ${explainLearned}` font="-exact-footnote" color="text.success" testId="explain-learned-badge"
 
         if e.name == "feedback"
-          column navigationKey=`${e.id}` navigationPresentation="modal" position="absolute" inset=0 background-color="-exact-background" testId="feedback-sheet"
-            header display="flex" flex-direction="row" align-items="center" justify-content="space-between" gap=10 padding="12px 16px" border-bottom="1px solid -exact-separator" background-color="light-dark(#fafafa, #1c1c1e)"
+          column navigationKey=`${e.id}` navigationPresentation="modal" position="absolute" inset=0 background-color="surface.canvas" testId="feedback-sheet"
+            header display="flex" flex-direction="row" align-items="center" justify-content="space-between" gap=10 padding="12px 16px" border-bottom="1px solid border.subtle" background-color="surface.chrome"
               button id="sheet-back" press=closeSheet buttonStyle="bordered" testId="feedback-close"
                 text "Done"
-              text "Feedback" role="heading" aria-level=2 font="-exact-headline" color="-exact-label" flex=1 text-align="center"
-              button press=sendFeedbackAction disabled=(feedbackMessage.trim() == "" or pending(feedbackSent)) appearance="none" padding="6px 14px" border-radius=8 background-color="AccentColor" opacity=(feedbackMessage.trim() == "" ? 0.35 : 1) testId="feedback-submit-btn"
-                text "Save" font="-exact-subheadline" color="#ffffff"
+              text "Feedback" role="heading" aria-level=2 font="-exact-headline" color="text.primary" flex=1 text-align="center"
+              button press=sendFeedbackAction disabled=(feedbackMessage.trim() == "" or pending(feedbackSent)) appearance="none" padding="6px 14px" border-radius=8 background-color="accent.fill" opacity=(feedbackMessage.trim() == "" ? 0.35 : 1) testId="feedback-submit-btn"
+                text "Save" font="-exact-subheadline" color="text.on-accent"
 
             if actionError != ""
-              row padding="8px 16px" border-bottom="1px solid -exact-separator" testId="feedback-error"
-                text actionError font="-exact-footnote" color="-exact-system-red"
+              row padding="8px 16px" border-bottom="1px solid border.subtle" testId="feedback-error"
+                text actionError font="-exact-footnote" color="text.danger"
 
             if feedbackReceipt != ""
-              row padding="8px 16px" border-bottom="1px solid -exact-separator" testId="feedback-receipt"
-                text feedbackReceipt font="-exact-footnote" color="-exact-system-green"
+              row padding="8px 16px" border-bottom="1px solid border.subtle" testId="feedback-receipt"
+                text feedbackReceipt font="-exact-footnote" color="text.success"
 
             column flex=1 min-height=0 align-items="center"
-              list id="feedback-form" appearance="auto" listStyle="inset-grouped" width="100%" max-width="44rem" flex=1 min-height=0 testId="feedback-list"
+              list id="feedback-form" appearance="auto" listStyle="inset-grouped" background-color="surface.canvas" width="100%" max-width="44rem" flex=1 min-height=0 testId="feedback-list"
                 section
                   header
                     text "Message"
@@ -2059,11 +2123,37 @@ component C1App
                       text "Capture Screen"
                   if workspace.feedbackAttachments.length == 0
                     row
-                      text "No screenshots attached" font="-exact-footnote" color="-exact-secondary-label"
+                      text "No screenshots attached" font="-exact-footnote" color="text.secondary"
                   for att in workspace.feedbackAttachments key=att.id
                     row gap=8 align-items="center" testId=`feedback-attach-${att.id}`
                       column flex=1 min-width=0
                         text att.fileName font="-exact-body"
-                        text att.sizeLabel font="-exact-footnote" color="-exact-secondary-label"
+                        text att.sizeLabel font="-exact-footnote" color="text.secondary"
                       button press=removeFeedbackCapture(att.path) buttonStyle="bordered" destructive=true testId=`feedback-remove-${att.id}`
                         text "Remove"
+
+component ThemeSwatch
+  props
+    id: string
+    title: string
+    selected: bool
+    pick: action
+  view
+    button press=pick(id) role="radio" aria-checked=selected aria-label=title testId=`theme-${id}`
+      appearance="none" flex=1 min-width=0 padding=8 gap=6 border-radius=10
+      background-color="surface.canvas"
+      border=(selected ? "2px solid accent.fill" : "1px solid border.subtle")
+      display="flex" flex-direction="column" align-items="stretch"
+      transition="border-color 120ms ease-out"
+      row height=28 border-radius=6 overflow="hidden" border="1px solid border.subtle"
+        box width=14 height="100%" background-color="surface.sidebar" border-right="1px solid border.subtle"
+        column flex=1 height="100%" padding=4 gap=3 background-color="surface.canvas" justify-content="center"
+          row gap=3 align-items="center"
+            box width=18 height=4 border-radius=2 background-color="text.primary"
+            box width=10 height=4 border-radius=2 background-color="text.muted"
+          row justify-content="flex-end"
+            box width=16 height=6 border-radius=3 background-color="accent.fill"
+      row align-items="center" justify-content="space-between" gap=4
+        text title font="-exact-caption1" color="text.primary" line-clamp=1
+        if selected
+          box width=7 height=7 border-radius=4 background-color="accent.fill"

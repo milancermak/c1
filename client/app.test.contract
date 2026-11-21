@@ -8,7 +8,30 @@ test "main workspace opens with transcript, composer, and keys sheet"
   tap "settings-btn"
   clock settle
   expect tree has "settings-list"
+  expect tree has "light-theme-grid"
+  expect tree has "dark-theme-grid"
   expect tree has "api-key-input"
   tap "settings-close"
   clock settle
   expect tree has "composer"
+
+test "theme selection persists across reload"
+  clock data
+  tap "settings-btn"
+  clock settle
+  tap "theme-tokyo-night"
+  clock settle
+  expect state darkTheme == "tokyo-night"
+  expect state themeScheme == "dark"
+  tap "theme-solarized-light"
+  clock settle
+  expect state lightTheme == "solarized-light"
+  expect state themeScheme == "light"
+  tap "scheme-system"
+  clock settle
+  expect state themeScheme == "system"
+  reload
+  clock data
+  expect state darkTheme == "tokyo-night"
+  expect state lightTheme == "solarized-light"
+  expect state themeScheme == "system"
