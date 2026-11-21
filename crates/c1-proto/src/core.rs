@@ -430,6 +430,66 @@ pub struct StandbyPeerView {
     pub last_synced_epoch: Option<u64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModulePresetView {
+    pub preset_id: String,
+    pub name: String,
+    pub description: String,
+    pub kind: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GlossaryCandidateView {
+    pub term: String,
+    pub definition: String,
+    pub source: String,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostVerifyResult {
+    pub host_id: String,
+    pub kind: String,
+    pub endpoint: String,
+    pub ok: bool,
+    pub latency_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectExecutorView {
+    pub mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<String>,
+    pub endpoint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_root: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectBackupView {
+    pub backup_id: String,
+    pub project_id: String,
+    pub epoch: u64,
+    pub owner_id: String,
+    pub path: String,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub created_at_ms: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum C1Request {
@@ -728,6 +788,47 @@ pub enum C1Request {
     },
     #[serde(rename = "fs.read", rename_all = "camelCase")]
     FsRead { project_id: String, path: String },
+    #[serde(rename = "modules.presets")]
+    ModulesPresets,
+    #[serde(rename = "modules.install_preset", rename_all = "camelCase")]
+    ModulesInstallPreset {
+        project_id: String,
+        preset_id: String,
+    },
+    #[serde(rename = "glossary.scan", rename_all = "camelCase")]
+    GlossaryScan { project_id: String },
+    #[serde(rename = "glossary.sync_file", rename_all = "camelCase")]
+    GlossarySyncFile {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        confirmed: bool,
+    },
+    #[serde(rename = "hosts.verify", rename_all = "camelCase")]
+    HostsVerify {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<String>,
+        kind: String,
+        endpoint: String,
+    },
+    #[serde(rename = "project.set_executor", rename_all = "camelCase")]
+    ProjectSetExecutor {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        endpoint: Option<String>,
+        confirmed: bool,
+    },
+    #[serde(rename = "project.backup", rename_all = "camelCase")]
+    ProjectBackup { project_id: String },
+    #[serde(rename = "project.backups_list", rename_all = "camelCase")]
+    ProjectBackupsList { project_id: String },
+    #[serde(rename = "project.verify_backup", rename_all = "camelCase")]
+    ProjectVerifyBackup {
+        project_id: String,
+        backup_id: String,
+    },
     #[serde(rename = "shutdown")]
     Shutdown,
 }
@@ -773,6 +874,10 @@ pub struct ProjectStatusPayload {
     pub councils: Vec<CouncilView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub standby: Option<StandbyPeerView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executor: Option<ProjectExecutorView>,
+    #[serde(default)]
+    pub backups: Vec<ProjectBackupView>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -831,6 +936,34 @@ pub enum C1Response {
     },
     #[serde(rename = "auth.oauth.ok", rename_all = "camelCase")]
     AuthOAuthOk { flow: OAuthFlowView },
+    #[serde(rename = "modules.presets.ok", rename_all = "camelCase")]
+    ModulesPresetsOk { presets: Vec<ModulePresetView> },
+    #[serde(rename = "glossary.scan.ok", rename_all = "camelCase")]
+    GlossaryScanOk {
+        candidates: Vec<GlossaryCandidateView>,
+        existing_file_found: bool,
+        glossary_node_count: u64,
+    },
+    #[serde(rename = "glossary.sync_file.ok", rename_all = "camelCase")]
+    GlossarySyncFileOk {
+        path: String,
+        term_count: u64,
+        bytes_written: u64,
+    },
+    #[serde(rename = "hosts.verify.ok", rename_all = "camelCase")]
+    HostsVerifyOk { result: HostVerifyResult },
+    #[serde(rename = "project.backup.ok", rename_all = "camelCase")]
+    ProjectBackupOk { backup: ProjectBackupView },
+    #[serde(rename = "project.backups_list.ok", rename_all = "camelCase")]
+    ProjectBackupsListOk { backups: Vec<ProjectBackupView> },
+    #[serde(rename = "project.verify_backup.ok", rename_all = "camelCase")]
+    ProjectVerifyBackupOk {
+        backup_id: String,
+        valid: bool,
+        sha256_ok: bool,
+        integrity_ok: bool,
+        detail: String,
+    },
     #[serde(rename = "project.status.ok")]
     ProjectStatusOk(Box<ProjectStatusPayload>),
     #[serde(rename = "ok")]

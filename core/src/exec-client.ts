@@ -50,6 +50,7 @@ export type ExecResponse =
 			readonly cancel_requested: boolean;
 	  }
 	| { readonly type: "fs_read_ok"; readonly path: string; readonly content: string }
+	| { readonly type: "fs_write_ok"; readonly path: string; readonly bytes_written: number }
 	| { readonly type: "error"; readonly code: string; readonly message: string };
 
 export interface ExecTransport {
@@ -403,6 +404,45 @@ export class ExecClient {
 			throw new Error(`Unexpected fs.read response: ${JSON.stringify(resp)}`);
 		}
 		return resp.content;
+	}
+
+	async fsWrite(params: {
+		readonly projectId: string;
+		readonly epoch: number;
+		readonly path: string;
+		readonly content: string;
+		readonly hello: ExecHelloOk;
+	}): Promise<{ readonly path: string; readonly bytesWritten: number }> {
+		const digest = sha256Hex(`${params.path}|${sha256Hex(params.content)}`);
+		const ticket = this.signTicket({
+			executorId: params.hello.executor_id,
+			generation: params.hello.generation,
+			workspaceRoot: params.hello.workspace_root,
+			projectId: params.projectId,
+			epoch: params.epoch,
+			action: "fs.write",
+			idempotencyKey: params.path,
+			payloadDigest: digest,
+		});
+		const resp = await this.requestOnce({
+			op: "fs_write",
+			project_id: params.projectId,
+			epoch: params.epoch,
+			ticket,
+			path: params.path,
+			content: params.content,
+		});
+		if (resp.type === "error") {
+			throw new Error(`execd fs.write failed (${resp.code}): ${resp.message}`);
+		}
+		if (resp.type !== "fs_write_ok") {
+			throw new Error(`Unexpected fs.write response: ${JSON.stringify(resp)}`);
+		}
+		return { path: resp.path, bytesWritten: resp.bytes_written };
+	}
+
+	getEndpoint(): string {
+		return this.endpoint;
 	}
 
 	/**

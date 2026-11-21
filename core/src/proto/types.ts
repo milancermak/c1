@@ -289,6 +289,50 @@ export interface StandbyPeerView {
 	readonly lastSyncedEpoch?: number;
 }
 
+export interface ModulePresetView {
+	readonly presetId: string;
+	readonly name: string;
+	readonly description: string;
+	readonly kind: "glossary" | "security" | "release";
+}
+
+export interface GlossaryCandidateView {
+	readonly term: string;
+	readonly definition: string;
+	readonly source: string;
+	readonly status: "new" | "existing" | "disputed";
+}
+
+export interface HostVerifyResult {
+	readonly hostId: string;
+	readonly kind: "core" | "executor";
+	readonly endpoint: string;
+	readonly ok: boolean;
+	readonly latencyMs: number;
+	readonly identity?: string;
+	readonly workspaceRoot?: string;
+	readonly error?: string;
+}
+
+export interface ProjectExecutorView {
+	readonly mode: "default" | "custom";
+	readonly hostId?: string;
+	readonly endpoint: string;
+	readonly executorId?: string;
+	readonly workspaceRoot?: string;
+}
+
+export interface ProjectBackupView {
+	readonly backupId: string;
+	readonly projectId: string;
+	readonly epoch: number;
+	readonly ownerId: string;
+	readonly path: string;
+	readonly sha256: string;
+	readonly sizeBytes: number;
+	readonly createdAtMs: number;
+}
+
 export type C1Request =
 	| { readonly type: "hello" }
 	| { readonly type: "projects.list" }
@@ -552,6 +596,39 @@ export type C1Request =
 			readonly projectId: string;
 			readonly path: string;
 	  }
+	| { readonly type: "modules.presets" }
+	| {
+			readonly type: "modules.install_preset";
+			readonly projectId: string;
+			readonly presetId: string;
+	  }
+	| { readonly type: "glossary.scan"; readonly projectId: string }
+	| {
+			readonly type: "glossary.sync_file";
+			readonly projectId: string;
+			readonly path?: string;
+			readonly confirmed: boolean;
+	  }
+	| {
+			readonly type: "hosts.verify";
+			readonly hostId?: string;
+			readonly kind: "core" | "executor";
+			readonly endpoint: string;
+	  }
+	| {
+			readonly type: "project.set_executor";
+			readonly projectId: string;
+			readonly hostId?: string;
+			readonly endpoint?: string;
+			readonly confirmed: boolean;
+	  }
+	| { readonly type: "project.backup"; readonly projectId: string }
+	| { readonly type: "project.backups_list"; readonly projectId: string }
+	| {
+			readonly type: "project.verify_backup";
+			readonly projectId: string;
+			readonly backupId: string;
+	  }
 	| { readonly type: "shutdown" };
 
 export type C1Response =
@@ -613,6 +690,42 @@ export type C1Response =
 			readonly flow: OAuthFlowView;
 	  }
 	| {
+			readonly type: "modules.presets.ok";
+			readonly presets: readonly ModulePresetView[];
+	  }
+	| {
+			readonly type: "glossary.scan.ok";
+			readonly candidates: readonly GlossaryCandidateView[];
+			readonly existingFileFound: boolean;
+			readonly glossaryNodeCount: number;
+	  }
+	| {
+			readonly type: "glossary.sync_file.ok";
+			readonly path: string;
+			readonly termCount: number;
+			readonly bytesWritten: number;
+	  }
+	| {
+			readonly type: "hosts.verify.ok";
+			readonly result: HostVerifyResult;
+	  }
+	| {
+			readonly type: "project.backup.ok";
+			readonly backup: ProjectBackupView;
+	  }
+	| {
+			readonly type: "project.backups_list.ok";
+			readonly backups: readonly ProjectBackupView[];
+	  }
+	| {
+			readonly type: "project.verify_backup.ok";
+			readonly backupId: string;
+			readonly valid: boolean;
+			readonly sha256Ok: boolean;
+			readonly integrityOk: boolean;
+			readonly detail: string;
+	  }
+	| {
 			readonly type: "project.status.ok";
 			readonly authority: AuthorityRecord | null;
 			readonly readOnly: boolean;
@@ -641,6 +754,8 @@ export type C1Response =
 			readonly verifications: readonly VerificationView[];
 			readonly councils: readonly CouncilView[];
 			readonly standby?: StandbyPeerView;
+			readonly executor?: ProjectExecutorView;
+			readonly backups?: readonly ProjectBackupView[];
 	  }
 	| { readonly type: "ok"; readonly data?: Record<string, unknown> }
 	| {

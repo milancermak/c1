@@ -12,7 +12,9 @@ use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::jobs::{RegistryActor, RegistryCmd, SharedVerifier, read_log_range};
-use crate::security::{TicketVerifier, read_contained_file, resolve_contained_dir, sha256_hex};
+use crate::security::{
+    TicketVerifier, read_contained_file, resolve_contained_dir, sha256_hex, write_contained_file,
+};
 
 enum Mode {
     Serve(Config),
@@ -450,6 +452,39 @@ async fn handle_client(
                 }
                 let resp = match read_contained_file(&workspace_root, &path) {
                     Ok(content) => ExecResponse::FsReadOk { path, content },
+                    Err(message) => ExecResponse::Error {
+                        code: "path_forbidden".to_owned(),
+                        message,
+                    },
+                };
+                let _ = send_response(&mut write_half, &resp).await;
+            }
+            ExecRequest::FsWrite {
+                project_id,
+                epoch,
+                ticket,
+                path,
+                content,
+            } => {
+                let digest = sha256_hex(&format!("{path}|{}", sha256_hex(&content)));
+                if let Err(message) =
+                    verifier.verify(&ticket, &project_id, epoch, "fs.write", &path, &digest)
+                {
+                    let _ = send_response(
+                        &mut write_half,
+                        &ExecResponse::Error {
+                            code: "unauthorized".to_owned(),
+                            message,
+                        },
+                    )
+                    .await;
+                    continue;
+                }
+                let resp = match write_contained_file(&workspace_root, &path, &content) {
+                    Ok(bytes_written) => ExecResponse::FsWriteOk {
+                        path,
+                        bytes_written,
+                    },
                     Err(message) => ExecResponse::Error {
                         code: "path_forbidden".to_owned(),
                         message,

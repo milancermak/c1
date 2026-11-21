@@ -20,7 +20,7 @@ const execJobOutputSchema = obj({
 
 export interface ExecExtensionDeps {
 	readonly projectId: string;
-	readonly execClient: ExecClient;
+	getExecClient(): ExecClient;
 	getEpoch(): number;
 	isCoreClosing(): boolean;
 }
@@ -36,9 +36,10 @@ export function createExecExtension(deps: ExecExtensionDeps): Extension {
 		// durable idempotency key + C1JobsDoc + c1-execd deduplication.
 		replay: "safe",
 		execute: async (args, api, context) => {
+			const execClient = deps.getExecClient();
 			const idempotencyKey = await api.memo("c1.exec.idempotencyKey", `${api.conversationId}:${api.callId}`, context);
 			const epoch = deps.getEpoch();
-			const hello = await deps.execClient.hello();
+			const hello = await execClient.hello();
 
 			const existingJobs = await api.snapshot(C1JobsDoc, api.conversationId, context);
 			let tracked = existingJobs?.items[api.callId];
@@ -46,7 +47,7 @@ export function createExecExtension(deps: ExecExtensionDeps): Extension {
 			if (tracked === undefined) {
 				const approvals = await api.snapshot(ApprovalsDoc, api.conversationId, context);
 				const approvalDigest = approvals?.items[api.callId]?.scopeDigest ?? "";
-				const { job } = await deps.execClient.jobStart({
+				const { job } = await execClient.jobStart({
 					projectId: deps.projectId,
 					epoch,
 					idempotencyKey,
@@ -77,7 +78,7 @@ export function createExecExtension(deps: ExecExtensionDeps): Extension {
 				// Honest uncertainty: executor restarted with a new generation. Never silently replay.
 				let statusRecord: ExecJobRecord | undefined;
 				try {
-					statusRecord = await deps.execClient.jobStatus(tracked.jobId);
+					statusRecord = await execClient.jobStatus(tracked.jobId);
 				} catch {
 					statusRecord = undefined;
 				}
@@ -125,7 +126,7 @@ export function createExecExtension(deps: ExecExtensionDeps): Extension {
 			let finalJob: ExecJobRecord | undefined;
 			for (let attempt = 0; attempt < 20; attempt++) {
 				try {
-					finalJob = await deps.execClient.jobAttach({
+					finalJob = await execClient.jobAttach({
 						jobId: tracked.jobId,
 						epoch: deps.getEpoch(),
 						cursor,
@@ -156,8 +157,8 @@ export function createExecExtension(deps: ExecExtensionDeps): Extension {
 						// Operator explicitly aborted this conversation (not a Core shutdown/move): cancel remote process group.
 						if (!deps.isCoreClosing()) {
 							try {
-								const currentHello = await deps.execClient.hello();
-								await deps.execClient.jobCancel({
+								const currentHello = await execClient.hello();
+								await execClient.jobCancel({
 									projectId: deps.projectId,
 									epoch: deps.getEpoch(),
 									jobId: tracked.jobId,
@@ -173,9 +174,9 @@ export function createExecExtension(deps: ExecExtensionDeps): Extension {
 					// Executor connection dropped: wait briefly and inspect generation on reconnect.
 					await new Promise((resolve) => setTimeout(resolve, 250));
 					try {
-						const reHello = await deps.execClient.hello();
+						const reHello = await execClient.hello();
 						if (reHello.generation !== tracked.executorGeneration) {
-							const status = await deps.execClient.jobStatus(tracked.jobId).catch(() => undefined);
+							const status = await execClient.jobStatus(tracked.jobId).catch(() => undefined);
 							finalJob =
 								status ??
 								({

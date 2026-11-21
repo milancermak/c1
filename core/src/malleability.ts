@@ -189,6 +189,32 @@ export interface CouncilsDocState extends JsonObject {
 	items: Record<string, StoredCouncil>;
 }
 
+export interface ExecutorConfigDocState extends JsonObject {
+	mode: "default" | "custom";
+	hostId: string | null;
+	endpoint: string | null;
+	executorId: string | null;
+	workspaceRoot: string | null;
+	updatedAtMs: number;
+}
+
+export const C1ExecutorDoc = defineDoc<ExecutorConfigDocState>({
+	kind: "c1.executor",
+	version: 1,
+	scope: "conversation",
+	history: "latest",
+	fork: "initial",
+	initial: () => ({
+		mode: "default",
+		hostId: null,
+		endpoint: null,
+		executorId: null,
+		workspaceRoot: null,
+		updatedAtMs: 0,
+	}),
+	checkpointWhen: () => false,
+});
+
 export const C1ChatsDoc = defineDoc<ChatsDocState>({
 	kind: "c1.chats",
 	version: 1,
@@ -941,7 +967,7 @@ export async function explainPassageWithModel(options: {
 export interface ModuleRuntimeDeps {
 	readonly projectId: string;
 	readonly memory: ProjectMemoryStore;
-	readonly execClient: ExecClient;
+	readonly getExecClient: () => ExecClient;
 	readonly getEpoch: () => number;
 	readonly onModulesChanged: () => Promise<void>;
 	readonly inspectProject: (projectId: string, query?: string) => Promise<string>;
@@ -1012,10 +1038,11 @@ function compileModuleTool(moduleId: string, spec: StoredModuleTool, deps: Modul
 		parameters: obj({ input: opt(str({ description: "Optional input parameter (shell-escaped)" })) }),
 		replay: "unsafe",
 		execute: async (args, api, _context) => {
+			const execClient = deps.getExecClient();
 			const command = renderExecTemplate(template, args.input ?? "");
-			const hello = await deps.execClient.hello();
+			const hello = await execClient.hello();
 			const epoch = deps.getEpoch();
-			const started = await deps.execClient.jobStart({
+			const started = await execClient.jobStart({
 				projectId: deps.projectId,
 				epoch,
 				idempotencyKey: `mod:${moduleId}:${api.callId}`,
@@ -1023,7 +1050,7 @@ function compileModuleTool(moduleId: string, spec: StoredModuleTool, deps: Modul
 				hello,
 			});
 			let out = "";
-			const finalJob = await deps.execClient.jobAttach({
+			const finalJob = await execClient.jobAttach({
 				jobId: started.job.job_id,
 				epoch,
 				cursor: 0,

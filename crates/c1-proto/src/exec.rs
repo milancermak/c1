@@ -34,6 +34,13 @@ pub enum ExecRequest {
         ticket: String,
         path: String,
     },
+    FsWrite {
+        project_id: String,
+        epoch: u64,
+        ticket: String,
+        path: String,
+        content: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,6 +107,10 @@ pub enum ExecResponse {
     FsReadOk {
         path: String,
         content: String,
+    },
+    FsWriteOk {
+        path: String,
+        bytes_written: u64,
     },
     Error {
         code: String,

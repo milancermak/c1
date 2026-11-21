@@ -30,12 +30,15 @@ import {
 	stageSnapshotSync,
 	updateAuthoritySync,
 } from "./authority.js";
+import { createProjectBackupSync, listProjectBackupsSync, verifyProjectBackupSync } from "./backups.js";
 import { KeychainCredentialStore } from "./credentials.js";
 import { ExecClient, openExecTransport, parseSshRemoteSocket } from "./exec-client.js";
+import { C1_MODULE_PRESETS, findModulePreset, renderGlossaryMarkdown, scanGlossaryCandidates } from "./glossary.js";
 import {
 	C1ChatsDoc,
 	C1CouncilRunnerTask,
 	C1CouncilsDoc,
+	C1ExecutorDoc,
 	C1ModulesDoc,
 	C1QuestionsDoc,
 	C1ScheduleRunnerTask,
@@ -77,6 +80,7 @@ import type {
 	ModelSelection,
 	OperatorPreferenceView,
 	PendingApprovalView,
+	ProjectExecutorView,
 	ProjectSummary,
 	RecoveryItemView,
 	StandbyPeerView,
@@ -129,6 +133,8 @@ interface ProjectSlot {
 	sandbox: CodemodeSandbox | null;
 	rawRegistry: Registry | null;
 	installedModuleIds: Set<string>;
+	customExecClient: ExecClient | null;
+	executorView: ProjectExecutorView | null;
 	standbySyncTimer: ReturnType<typeof setTimeout> | null;
 	stagedMeta?: { readonly name: string; readonly workspacePath: string };
 }
@@ -227,6 +233,8 @@ export class C1CoreDaemon {
 			sandbox: null,
 			rawRegistry: null,
 			installedModuleIds: new Set<string>(),
+			customExecClient: null,
+			executorView: null,
 			standbySyncTimer: null,
 		};
 		this.slots.set(projectId, slot);
@@ -349,7 +357,7 @@ export class C1CoreDaemon {
 		rawRegistry.install(
 			createExecExtension({
 				projectId: slot.projectId,
-				execClient: this.execClient,
+				getExecClient: () => this.getSlotExecClient(slot),
 				getEpoch: () => slot.authority?.epoch ?? 1,
 				isCoreClosing: () => slot.coreClosing,
 			}),
@@ -360,7 +368,7 @@ export class C1CoreDaemon {
 			projectId: slot.projectId,
 			getEpoch: () => slot.authority?.epoch ?? 1,
 			getExecutorIdentity: async () => {
-				const h = await this.execClient.hello();
+				const h = await this.getSlotExecClient(slot).hello();
 				return {
 					executorId: h.executor_id,
 					executorGeneration: h.generation,
@@ -386,15 +394,41 @@ export class C1CoreDaemon {
 			BACKGROUND_CONTEXT,
 		);
 		slot.harness = harness;
+		await this.syncSlotExecutor(slot);
 		await this.syncSlotModules(slot);
 		return harness;
+	}
+
+	private getSlotExecClient(slot: ProjectSlot): ExecClient {
+		return slot.customExecClient ?? this.execClient;
+	}
+
+	private async syncSlotExecutor(slot: ProjectSlot): Promise<void> {
+		if (slot.harness === null) return;
+		const doc = await slot.harness.snapshot(C1ExecutorDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+		if (doc !== undefined && doc.mode === "custom" && doc.endpoint !== null && doc.endpoint.trim().length > 0) {
+			slot.customExecClient = new ExecClient(doc.endpoint, this.config.execdSecret);
+			slot.executorView = {
+				mode: "custom",
+				...(doc.hostId === null ? {} : { hostId: doc.hostId }),
+				endpoint: doc.endpoint,
+				...(doc.executorId === null ? {} : { executorId: doc.executorId }),
+				...(doc.workspaceRoot === null ? {} : { workspaceRoot: doc.workspaceRoot }),
+			};
+		} else {
+			slot.customExecClient = null;
+			slot.executorView = {
+				mode: "default",
+				endpoint: this.config.execdSocket,
+			};
+		}
 	}
 
 	private buildModuleRuntimeDeps(slot: ProjectSlot): ModuleRuntimeDeps {
 		return {
 			projectId: slot.projectId,
 			memory: slot.memory,
-			execClient: this.execClient,
+			getExecClient: () => this.getSlotExecClient(slot),
 			getEpoch: () => slot.authority?.epoch ?? 1,
 			onModulesChanged: async () => {
 				await this.syncSlotModules(slot);
@@ -1342,6 +1376,11 @@ export class C1CoreDaemon {
 					.map(questionToView)
 					.sort((a, b) => a.createdAtMs - b.createdAtMs);
 				const standby = this.getStandbyConfig(slot.projectId);
+				const executor: ProjectExecutorView = slot.executorView ?? {
+					mode: "default",
+					endpoint: this.config.execdSocket,
+				};
+				const backups = listProjectBackupsSync(this.config.dataDir, slot.projectId);
 
 				return {
 					type: "project.status.ok",
@@ -1368,6 +1407,8 @@ export class C1CoreDaemon {
 					verifications,
 					councils,
 					...(standby === undefined ? {} : { standby }),
+					executor,
+					backups,
 				};
 			}
 
@@ -2328,14 +2369,354 @@ export class C1CoreDaemon {
 			case "fs.read": {
 				const resolved = await this.resolveWritableSlot(req.projectId);
 				if ("error" in resolved) return resolved.error;
-				const hello = await this.execClient.hello();
-				const content = await this.execClient.fsRead({
+				const execClient = this.getSlotExecClient(resolved.slot);
+				const hello = await execClient.hello();
+				const content = await execClient.fsRead({
 					projectId: req.projectId,
 					epoch: resolved.slot.authority?.epoch ?? 1,
 					path: req.path,
 					hello,
 				});
 				return { type: "ok", data: { path: req.path, content } };
+			}
+
+			case "modules.presets":
+				return {
+					type: "modules.presets.ok",
+					presets: C1_MODULE_PRESETS.map((p) => p.preset),
+				};
+
+			case "modules.install_preset": {
+				const resolved = await this.resolveWritableSlot(req.projectId);
+				if ("error" in resolved) return resolved.error;
+				const presetDef = findModulePreset(req.presetId);
+				if (presetDef === undefined) {
+					return { type: "error", code: "not_found", message: `Unknown preset: ${req.presetId}` };
+				}
+				return this.handleRequest({
+					type: "modules.upsert",
+					projectId: req.projectId,
+					moduleId: presetDef.moduleId,
+					name: presetDef.preset.name,
+					enabled: true,
+					promptSection: presetDef.promptSection,
+					tools: presetDef.tools,
+					hooks: presetDef.hooks,
+				});
+			}
+
+			case "glossary.scan": {
+				const resolved = await this.resolveSlot(req.projectId);
+				if ("error" in resolved) return resolved.error;
+				const { slot } = resolved;
+				const memoryNodes = slot.memory.listNodes();
+				const messages: { role: string; text: string }[] = [];
+				if (slot.harness !== null) {
+					const root = await slot.harness.root(BACKGROUND_CONTEXT);
+					const ctx = await root.context(BACKGROUND_CONTEXT);
+					for (const m of ctx.messages) {
+						if (m.role === "user" || m.role === "assistant") {
+							messages.push({ role: m.role, text: extractMessageText(m) });
+						}
+					}
+				}
+				let existingMarkdown: string | null = null;
+				try {
+					const execClient = this.getSlotExecClient(slot);
+					const hello = await execClient.hello();
+					existingMarkdown = await execClient.fsRead({
+						projectId: slot.projectId,
+						epoch: slot.authority?.epoch ?? 1,
+						path: "GLOSSARY.md",
+						hello,
+					});
+				} catch {
+					existingMarkdown = null;
+				}
+				const scanned = scanGlossaryCandidates({
+					messages,
+					memoryNodes,
+					existingMarkdown,
+				});
+				return {
+					type: "glossary.scan.ok",
+					candidates: scanned.candidates,
+					existingFileFound: scanned.existingFileFound,
+					glossaryNodeCount: scanned.glossaryNodeCount,
+				};
+			}
+
+			case "glossary.sync_file": {
+				const resolved = await this.resolveWritableSlot(req.projectId);
+				if ("error" in resolved) return resolved.error;
+				if (!req.confirmed) {
+					return {
+						type: "error",
+						code: "confirmation_required",
+						message: "Writing GLOSSARY.md in the workspace requires explicit confirmation",
+					};
+				}
+				const { slot } = resolved;
+				const targetPath = req.path?.trim() || "GLOSSARY.md";
+				const meta = this.profile.getProject(slot.projectId);
+				const rendered = renderGlossaryMarkdown({
+					projectName: meta?.name ?? slot.projectId,
+					memoryNodes: slot.memory.listNodes(),
+				});
+				const execClient = this.getSlotExecClient(slot);
+				const hello = await execClient.hello();
+				const written = await execClient.fsWrite({
+					projectId: slot.projectId,
+					epoch: slot.authority?.epoch ?? 1,
+					path: targetPath,
+					content: rendered.markdown,
+					hello,
+				});
+				const root = await slot.harness?.root(BACKGROUND_CONTEXT);
+				if (root !== undefined) {
+					const now = Date.now();
+					await root.commit(async (tx) => {
+						const timeline = await tx.doc(C1TimelineDoc, ROOT_CONVERSATION_ID);
+						pushTimelineEvent(timeline, {
+							eventId: `evt-${randomUUID().slice(0, 8)}`,
+							kind: "glossary",
+							source: "glossary",
+							title: `Synced ${written.path}`,
+							detail: `${rendered.termCount} term(s), ${written.bytesWritten} bytes`,
+							chatId: null,
+							entryId: null,
+							createdAtMs: now,
+						});
+					}, BACKGROUND_CONTEXT);
+					this.scheduleStandbySync(slot);
+				}
+				return {
+					type: "glossary.sync_file.ok",
+					path: written.path,
+					termCount: rendered.termCount,
+					bytesWritten: written.bytesWritten,
+				};
+			}
+
+			case "hosts.verify": {
+				const endpoint = req.endpoint.trim();
+				const hostId = req.hostId?.trim() || endpoint;
+				const startedAt = Date.now();
+				if (endpoint.length === 0) {
+					return {
+						type: "hosts.verify.ok",
+						result: {
+							hostId,
+							kind: req.kind,
+							endpoint,
+							ok: false,
+							latencyMs: 0,
+							error: "Endpoint is required",
+						},
+					};
+				}
+				if (req.kind === "core") {
+					try {
+						const resp = await sendCoreRequest(endpoint, { type: "hello" }, 5000);
+						const latencyMs = Math.max(0, Date.now() - startedAt);
+						if (resp.type === "hello.ok") {
+							return {
+								type: "hosts.verify.ok",
+								result: {
+									hostId,
+									kind: "core",
+									endpoint,
+									ok: true,
+									latencyMs,
+									identity: `${resp.ownerId} (${resp.modelMode})`,
+								},
+							};
+						}
+						return {
+							type: "hosts.verify.ok",
+							result: {
+								hostId,
+								kind: "core",
+								endpoint,
+								ok: false,
+								latencyMs,
+								error: `Unexpected Core reply: ${resp.type}`,
+							},
+						};
+					} catch (err) {
+						return {
+							type: "hosts.verify.ok",
+							result: {
+								hostId,
+								kind: "core",
+								endpoint,
+								ok: false,
+								latencyMs: Math.max(0, Date.now() - startedAt),
+								error: err instanceof Error ? err.message : String(err),
+							},
+						};
+					}
+				}
+				try {
+					const probe = new ExecClient(endpoint, this.config.execdSecret);
+					const hello = await probe.hello();
+					return {
+						type: "hosts.verify.ok",
+						result: {
+							hostId,
+							kind: "executor",
+							endpoint,
+							ok: true,
+							latencyMs: Math.max(0, Date.now() - startedAt),
+							identity: hello.executor_id,
+							workspaceRoot: hello.workspace_root,
+						},
+					};
+				} catch (err) {
+					return {
+						type: "hosts.verify.ok",
+						result: {
+							hostId,
+							kind: "executor",
+							endpoint,
+							ok: false,
+							latencyMs: Math.max(0, Date.now() - startedAt),
+							error: err instanceof Error ? err.message : String(err),
+						},
+					};
+				}
+			}
+
+			case "project.set_executor": {
+				const resolved = await this.resolveWritableSlot(req.projectId);
+				if ("error" in resolved) return resolved.error;
+				if (!req.confirmed) {
+					return {
+						type: "error",
+						code: "confirmation_required",
+						message: "Changing a project's Executor requires explicit confirmation",
+					};
+				}
+				const { slot } = resolved;
+				const root = await slot.harness?.root(BACKGROUND_CONTEXT);
+				if (root === undefined) {
+					return { type: "error", code: "internal", message: "Missing root conversation" };
+				}
+				const endpoint = req.endpoint?.trim() ?? "";
+				const hostId = req.hostId?.trim() || null;
+				const now = Date.now();
+				if (endpoint.length === 0) {
+					await root.commit(async (tx) => {
+						const doc = await tx.doc(C1ExecutorDoc, ROOT_CONVERSATION_ID);
+						doc.mode = "default";
+						doc.hostId = null;
+						doc.endpoint = null;
+						doc.executorId = null;
+						doc.workspaceRoot = null;
+						doc.updatedAtMs = now;
+						const timeline = await tx.doc(C1TimelineDoc, ROOT_CONVERSATION_ID);
+						pushTimelineEvent(timeline, {
+							eventId: `evt-${randomUUID().slice(0, 8)}`,
+							kind: "executor",
+							source: "executor",
+							title: "Executor reset to Core default",
+							detail: this.config.execdSocket,
+							chatId: null,
+							entryId: null,
+							createdAtMs: now,
+						});
+					}, BACKGROUND_CONTEXT);
+					await this.syncSlotExecutor(slot);
+					this.scheduleStandbySync(slot);
+					return { type: "ok", data: { executor: slot.executorView } };
+				}
+
+				// Verify target Executor live before switching!
+				const candidate = new ExecClient(endpoint, this.config.execdSecret);
+				let hello: Awaited<ReturnType<ExecClient["hello"]>>;
+				try {
+					hello = await candidate.hello();
+				} catch (err) {
+					return {
+						type: "error",
+						code: "executor_unreachable",
+						message: `Cannot switch Executor: handshake failed (${err instanceof Error ? err.message : String(err)})`,
+					};
+				}
+				await root.commit(async (tx) => {
+					const doc = await tx.doc(C1ExecutorDoc, ROOT_CONVERSATION_ID);
+					doc.mode = "custom";
+					doc.hostId = hostId;
+					doc.endpoint = endpoint;
+					doc.executorId = hello.executor_id;
+					doc.workspaceRoot = hello.workspace_root;
+					doc.updatedAtMs = now;
+					const timeline = await tx.doc(C1TimelineDoc, ROOT_CONVERSATION_ID);
+					pushTimelineEvent(timeline, {
+						eventId: `evt-${randomUUID().slice(0, 8)}`,
+						kind: "executor",
+						source: "executor",
+						title: `Executor switched to ${hello.executor_id}`,
+						detail: `${hostId ?? endpoint} · ${hello.workspace_root}`,
+						chatId: null,
+						entryId: null,
+						createdAtMs: now,
+					});
+				}, BACKGROUND_CONTEXT);
+				await this.syncSlotExecutor(slot);
+				this.scheduleStandbySync(slot);
+				return { type: "ok", data: { executor: slot.executorView } };
+			}
+
+			case "project.backup": {
+				const resolved = await this.resolveSlot(req.projectId);
+				if ("error" in resolved) return resolved.error;
+				const { slot } = resolved;
+				const backup = createProjectBackupSync({
+					dataDir: this.config.dataDir,
+					projectId: slot.projectId,
+					dbPath: slot.dbPath,
+					epoch: slot.authority?.epoch ?? 1,
+					ownerId: slot.authority?.ownerId ?? this.config.ownerId,
+				});
+				if (!slot.readOnly && slot.harness !== null) {
+					const root = await slot.harness.root(BACKGROUND_CONTEXT);
+					await root.commit(async (tx) => {
+						const timeline = await tx.doc(C1TimelineDoc, ROOT_CONVERSATION_ID);
+						pushTimelineEvent(timeline, {
+							eventId: `evt-${randomUUID().slice(0, 8)}`,
+							kind: "backup",
+							source: "backup",
+							title: `Created verified backup ${backup.backupId}`,
+							detail: `${backup.sizeBytes} bytes · sha256=${backup.sha256.slice(0, 12)}…`,
+							chatId: null,
+							entryId: null,
+							createdAtMs: backup.createdAtMs,
+						});
+					}, BACKGROUND_CONTEXT);
+				}
+				return { type: "project.backup.ok", backup };
+			}
+
+			case "project.backups_list": {
+				if (!isSafeId(req.projectId)) {
+					return { type: "error", code: "invalid_argument", message: `Invalid projectId ${req.projectId}` };
+				}
+				return {
+					type: "project.backups_list.ok",
+					backups: listProjectBackupsSync(this.config.dataDir, req.projectId),
+				};
+			}
+
+			case "project.verify_backup": {
+				if (!isSafeId(req.projectId)) {
+					return { type: "error", code: "invalid_argument", message: `Invalid projectId ${req.projectId}` };
+				}
+				const check = verifyProjectBackupSync(this.config.dataDir, req.projectId, req.backupId);
+				return {
+					type: "project.verify_backup.ok",
+					...check,
+				};
 			}
 
 			case "project.move": {
