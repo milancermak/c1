@@ -6,6 +6,8 @@ routes nav
     projectOs "/project-os"
     forkChat "/fork-chat"
     mergeFork "/merge-fork"
+    attention "/attention"
+    explain "/explain"
 
 shape ProjectRow
   id: string
@@ -60,6 +62,9 @@ shape ProviderRow
   providerId: string
   configured: bool
   credentialType: string
+  supportsApiKey: bool
+  supportsOAuth: bool
+  oauthLabel: string
 
 shape ModelRow
   provider: string
@@ -110,6 +115,33 @@ shape CouncilRow
   boardCount: number
   summary: string
 
+shape QuestionOption
+  label: string
+
+shape QuestionItem
+  questionId: string
+  prompt: string
+  options: QuestionOption[]
+  allowFreeText: bool
+
+shape RecoveryItem
+  projectId: string
+  projectName: string
+  ownerId: string
+  ownerSocket: string
+  conversationId: string
+  chatTitle: string
+  kind: string
+  title: string
+  detail: string
+  severity: string
+
+shape PreferenceRow
+  key: string
+  label: string
+  value: string
+  category: string
+
 shape WorkspaceSnapshot
   connected: bool
   projectId: string
@@ -134,6 +166,7 @@ shape WorkspaceSnapshot
   chats: ChatRow[]
   messages: MessageItem[]
   approvals: ApprovalItem[]
+  questions: QuestionItem[]
   liveTools: LiveToolItem[]
   jobs: JobItem[]
   hosts: HostRow[]
@@ -145,10 +178,30 @@ shape WorkspaceSnapshot
   schedules: ScheduleRow[]
   verifications: VerificationRow[]
   councils: CouncilRow[]
+  recoveryItems: RecoveryItem[]
+  preferences: PreferenceRow[]
 
 shape Ack
   ok: bool
   error: string
+
+shape ExplainReply
+  ok: bool
+  error: string
+  explanation: string
+  modelLabel: string
+  learnedLabel: string
+
+shape OAuthFlowReply
+  ok: bool
+  error: string
+  flowId: string
+  providerId: string
+  status: string
+  authUrl: string
+  instructions: string
+  deviceCode: string
+  promptMessage: string
 
 component C1App
   state draft = ""
@@ -188,6 +241,23 @@ component C1App
   state forkTitleInput = ""
   state forkQuoteInput = ""
   state mergeSummaryInput = ""
+  state questionAnswerInput = ""
+  state explainInput = ""
+  state explainResult = ""
+  state explainModel = ""
+  state explainLearned = ""
+  state prefKeyInput = ""
+  state prefLabelInput = ""
+  state prefValueInput = ""
+  state pendingRemovePrefKey = ""
+  state oauthFlowId = ""
+  state oauthProviderId = ""
+  state oauthStatus = ""
+  state oauthAuthUrl = ""
+  state oauthInstructions = ""
+  state oauthDeviceCode = ""
+  state oauthPromptMessage = ""
+  state oauthCodeInput = ""
   state actionError = ""
 
   resource workspace = loadWorkspace() as shape WorkspaceSnapshot else empty()
@@ -219,11 +289,21 @@ component C1App
   mutation schedCancelled as shape Ack refreshes workspace then afterSchedCancel
   mutation verifyStarted as shape Ack refreshes workspace then afterVerifyStart
   mutation councilStarted as shape Ack refreshes workspace then afterCouncilStart
+  mutation questionAnswered as shape Ack refreshes workspace then afterQuestionAnswer
+  mutation recoveryOpened as shape Ack refreshes workspace then afterRecoveryOpen
+  mutation explained as shape ExplainReply refreshes workspace then afterExplain
+  mutation prefSaved as shape Ack refreshes workspace then afterPrefSave
+  mutation prefRemoved as shape Ack refreshes workspace then afterPrefRemove
+  mutation oauthState as shape OAuthFlowReply refreshes workspace then afterOAuthUpdate
+  mutation oauthUrlOpened as shape Ack
 
   derive activeDraft = draftSeeded ? draft : workspace.draft
   derive lastMessageId = match workspace.messages.at(-1) { case some(m) => m.id, case none => "" }
+  derive assistantMessages = workspace.messages.filter(m => not m.mine)
+  derive lastAssistantText = match assistantMessages.at(-1) { case some(m) => m.text, case none => "" }
   derive canSend = workspace.connected and not workspace.readOnly and not pending(sent) and activeDraft.trim() != ""
-  derive selectedRemoveLabel = pendingRemoveProvider == "" ? "Remove stored API key?" : `Remove ${pendingRemoveProvider} API key?`
+  derive selectedRemoveLabel = pendingRemoveProvider == "" ? "Remove stored credential?" : `Remove ${pendingRemoveProvider} credential?`
+  derive confirmRemovePrefLabel = pendingRemovePrefKey == "" ? "Remove communication preference?" : `Remove preference "${pendingRemovePrefKey}"?`
   derive confirmMoveLabel = pendingMoveHostName == "" ? "Move project?" : `Move ${workspace.projectName} to ${pendingMoveHostName}?`
   derive confirmMoveDetail = pendingMoveEndpoint == "" ? "" : `Destination: ${pendingMoveHostId} (${pendingMoveEndpoint}). Credentials stay host-local.`
   derive confirmRemoveHostLabel = pendingRemoveHostId == "" ? "Remove peer Core?" : `Remove ${pendingRemoveHostId}?`
@@ -236,6 +316,7 @@ component C1App
   derive canAddModule = modIdInput.trim() != "" and modNameInput.trim() != "" and not pending(moduleSaved)
   derive canAddMemory = memTitleInput.trim() != "" and memBodyInput.trim() != "" and not pending(memSaved)
   derive canAddSchedule = schedTitleInput.trim() != "" and schedPayloadInput.trim() != "" and not pending(schedCreated)
+  derive canAddPref = prefKeyInput.trim() != "" and prefValueInput.trim() != "" and not pending(prefSaved)
 
   action editDraft(v: string)
     draftSeeded = true
@@ -696,6 +777,157 @@ component C1App
     else
       councilTopicInput = ""
 
+  action openAttention
+    actionError = ""
+    nav = push(nav, "/attention")
+
+  action openExplain
+    actionError = ""
+    explainResult = ""
+    explainModel = ""
+    explainLearned = ""
+    if explainInput.trim() == "" and lastAssistantText != ""
+      explainInput = lastAssistantText
+    nav = push(nav, "/explain")
+
+  action editQuestionAnswer(v: string)
+    questionAnswerInput = v
+
+  action pickQuestionOption(questionId: string, answer: string)
+    actionError = ""
+    send questionAnswered = answerQuestion(workspace.projectId, questionId, answer)
+
+  action submitQuestionAnswer(questionId: string)
+    if questionAnswerInput.trim() != ""
+      actionError = ""
+      send questionAnswered = answerQuestion(workspace.projectId, questionId, questionAnswerInput.trim())
+
+  action afterQuestionAnswer
+    let err = match questionAnswered { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+    else
+      questionAnswerInput = ""
+
+  action jumpToRecovery(projectId: string, ownerSocket: string, conversationId: string)
+    actionError = ""
+    draftSeeded = false
+    draft = ""
+    send recoveryOpened = openRecoveryItem(projectId, ownerSocket, conversationId)
+
+  action afterRecoveryOpen
+    let err = match recoveryOpened { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+    else
+      nav = back(nav)
+
+  action editExplainInput(v: string)
+    explainInput = v
+
+  action runExplainAction
+    if explainInput.trim() != "" and not pending(explained)
+      actionError = ""
+      send explained = explainPassage(workspace.projectId, explainInput.trim())
+
+  action afterExplain
+    let err = match explained { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+    else
+      explainResult = match explained { case some(r) => r.explanation, case none => "" }
+      explainModel = match explained { case some(r) => r.modelLabel, case none => "" }
+      explainLearned = match explained { case some(r) => r.learnedLabel, case none => "" }
+
+  action editPrefKey(v: string)
+    prefKeyInput = v
+
+  action editPrefLabel(v: string)
+    prefLabelInput = v
+
+  action editPrefValue(v: string)
+    prefValueInput = v
+
+  action savePrefAction
+    if canAddPref
+      actionError = ""
+      let lbl = prefLabelInput.trim() == "" ? prefKeyInput.trim() : prefLabelInput.trim()
+      send prefSaved = upsertPreference(prefKeyInput.trim(), lbl, prefValueInput.trim())
+
+  action afterPrefSave
+    let err = match prefSaved { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+    else
+      prefKeyInput = ""
+      prefLabelInput = ""
+      prefValueInput = ""
+
+  action askRemovePref(prefKey: string)
+    pendingRemovePrefKey = prefKey
+    showModal("confirm-remove-pref")
+
+  action confirmRemovePref
+    if pendingRemovePrefKey != ""
+      actionError = ""
+      send prefRemoved = deletePreference(pendingRemovePrefKey)
+      pendingRemovePrefKey = ""
+
+  action afterPrefRemove
+    let err = match prefRemoved { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+
+  action startOAuthAction(providerId: string)
+    actionError = ""
+    oauthCodeInput = ""
+    send oauthState = startOAuth(providerId)
+
+  action pollOAuthAction
+    if oauthFlowId != ""
+      actionError = ""
+      send oauthState = pollOAuth(oauthFlowId)
+
+  action editOAuthCode(v: string)
+    oauthCodeInput = v
+
+  action submitOAuthCodeAction
+    if oauthFlowId != "" and oauthCodeInput.trim() != ""
+      actionError = ""
+      send oauthState = submitOAuthCode(oauthFlowId, oauthCodeInput.trim())
+
+  action cancelOAuthAction
+    if oauthFlowId != ""
+      actionError = ""
+      send oauthState = cancelOAuth(oauthFlowId)
+
+  action openOAuthBrowserAction
+    if oauthAuthUrl != ""
+      send oauthUrlOpened = openOAuthUrl(oauthAuthUrl)
+
+  action afterOAuthUpdate
+    let err = match oauthState { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+    let nextStatus = match oauthState { case some(r) => r.status, case none => "" }
+    if nextStatus == "completed" or nextStatus == "cancelled"
+      oauthFlowId = ""
+      oauthProviderId = ""
+      oauthStatus = ""
+      oauthAuthUrl = ""
+      oauthInstructions = ""
+      oauthDeviceCode = ""
+      oauthPromptMessage = ""
+      oauthCodeInput = ""
+    else if nextStatus != ""
+      oauthFlowId = match oauthState { case some(r) => r.flowId, case none => "" }
+      oauthProviderId = match oauthState { case some(r) => r.providerId, case none => "" }
+      oauthStatus = nextStatus
+      oauthAuthUrl = match oauthState { case some(r) => r.authUrl, case none => "" }
+      oauthInstructions = match oauthState { case some(r) => r.instructions, case none => "" }
+      oauthDeviceCode = match oauthState { case some(r) => r.deviceCode, case none => "" }
+      oauthPromptMessage = match oauthState { case some(r) => r.promptMessage, case none => "" }
+
   view
     main navigationKey=`${top(nav).id}` navigationBack="sheet-back" interactive-widget="resizes-content" width="100%" height="100%" background-color="-exact-background" testId="app"
       for e in stack(nav) key=e.id
@@ -712,9 +944,15 @@ component C1App
               if workspace.busy and not workspace.readOnly
                 button commandfor="confirm-stop" command="show-modal" destructive=true buttonStyle="bordered" testId="stop-trigger"
                   text "Stop"
+              if workspace.recoveryItems.length > 0
+                button press=openAttention buttonStyle="bordered" testId="attention-btn"
+                  text `Attention (${workspace.recoveryItems.length})` color="-exact-system-orange"
               if workspace.connected and not workspace.readOnly and workspace.activeChatIsFork
                 button press=openMergeFork buttonStyle="bordered" testId="merge-fork-btn"
                   text "Merge"
+              if workspace.connected
+                button press=openExplain buttonStyle="bordered" testId="explain-btn"
+                  text "Explain"
               if workspace.connected and not workspace.readOnly
                 button press=openForkChat buttonStyle="bordered" testId="fork-chat-btn"
                   text "Fork"
@@ -820,6 +1058,22 @@ component C1App
                           button press=approveCall(a.callId, a.scopeDigest) appearance="none" padding="6px 14px" border-radius=8 background-color="AccentColor" color="#ffffff" testId=`approve-${a.callId}`
                             text "Approve" font="-exact-subheadline" color="#ffffff"
 
+                if workspace.questions.length > 0
+                  column align-items="center" padding="8px 24px" gap=8 testId="question-queue"
+                    for q in workspace.questions key=q.questionId
+                      column width="100%" max-width="48rem" box-sizing="border-box" padding="12px 14px" gap=10 border-radius=12 border="1px solid AccentColor" background-color="light-dark(#f0f7ff, #192433)" testId=`question-${q.questionId}`
+                        text q.prompt font="-exact-headline" color="-exact-label"
+                        if q.options.length > 0
+                          row gap=8 flex-wrap="wrap"
+                            for opt in q.options key=opt.label
+                              button press=pickQuestionOption(q.questionId, opt.label) disabled=(workspace.readOnly or pending(questionAnswered)) buttonStyle="bordered" testId=`qopt-${opt.label}`
+                                text opt.label
+                        if q.allowFreeText and not workspace.readOnly
+                          row gap=8 align-items="center"
+                            input value=questionAnswerInput input=editQuestionAnswer submit=submitQuestionAnswer(q.questionId) placeholder="Or type a custom answer" aria-label="Answer question" testId="question-answer-input" flex=1 min-width=0
+                            button press=submitQuestionAnswer(q.questionId) disabled=(questionAnswerInput.trim() == "" or pending(questionAnswered)) appearance="none" padding="6px 14px" border-radius=8 background-color="AccentColor" opacity=(questionAnswerInput.trim() == "" ? 0.35 : 1) testId="question-reply-btn"
+                              text "Reply" font="-exact-subheadline" color="#ffffff"
+
                 column align-items="center" padding="8px 24px 16px 24px"
                   row width="100%" max-width="48rem" box-sizing="border-box" align-items="center" padding="6px 6px 6px 14px" border-radius=20
                     background-color="light-dark(#ffffff, #262629)" border="1px solid -exact-separator" gap=8
@@ -855,7 +1109,7 @@ component C1App
               list id="settings-list" appearance="auto" listStyle="inset-grouped" width="100%" max-width="44rem" flex=1 min-height=0 testId="settings-list"
                 section
                   header
-                    text "API Keys (macOS Keychain)"
+                    text "Credentials (Host-Local Keychain)"
                   row gap=8 align-items="center"
                     select value=apiKeyProvider change=pickProvider aria-label="Provider" testId="provider-select"
                       option "anthropic" value="anthropic"
@@ -865,15 +1119,66 @@ component C1App
                     input type="password" value=apiKeyInput input=editApiKey submit=saveKey placeholder="API key" aria-label="API key" testId="api-key-input" flex=1 min-width=0
                     button press=saveKey disabled=(apiKeyInput.trim() == "" or pending(keySaved)) appearance="none" padding="6px 12px" border-radius=8 background-color="AccentColor" opacity=(apiKeyInput.trim() == "" ? 0.35 : 1) testId="save-key-btn"
                       text "Save Key" font="-exact-subheadline" color="#ffffff"
+                  if oauthFlowId != ""
+                    column gap=8 padding="8px 4px" testId="oauth-active-flow"
+                      row gap=8 align-items="center"
+                        text `Sign-In (${oauthProviderId}): ${oauthStatus}` font="-exact-subheadline" color="AccentColor" flex=1 min-width=0
+                        button press=pollOAuthAction buttonStyle="bordered" testId="oauth-check-btn"
+                          text "Check"
+                        button press=cancelOAuthAction buttonStyle="bordered" destructive=true testId="oauth-cancel-btn"
+                          text "Cancel"
+                      if oauthInstructions != ""
+                        text oauthInstructions font="-exact-footnote" color="-exact-label" user-select="text"
+                      if oauthDeviceCode != ""
+                        text `Device code: ${oauthDeviceCode}` font="-exact-headline" color="-exact-label" user-select="text" testId="oauth-device-code"
+                      if oauthAuthUrl != ""
+                        row gap=8 align-items="center"
+                          text oauthAuthUrl font="-exact-caption1" color="-exact-secondary-label" line-clamp=1 flex=1 min-width=0
+                          button press=openOAuthBrowserAction buttonStyle="bordered" testId="oauth-open-browser-btn"
+                            text "Open Browser"
+                      if oauthPromptMessage != ""
+                        row gap=8 align-items="center"
+                          input value=oauthCodeInput input=editOAuthCode submit=submitOAuthCodeAction placeholder=oauthPromptMessage aria-label="OAuth authorization code" testId="oauth-code-input" flex=1 min-width=0
+                          button press=submitOAuthCodeAction disabled=(oauthCodeInput.trim() == "" or pending(oauthState)) appearance="none" padding="6px 12px" border-radius=8 background-color="AccentColor" opacity=(oauthCodeInput.trim() == "" ? 0.35 : 1) testId="oauth-submit-code-btn"
+                            text "Submit" font="-exact-subheadline" color="#ffffff"
                   for p in workspace.providers key=p.providerId
                     row gap=8 align-items="center" testId=`cred-${p.providerId}`
-                      text p.providerId flex=1
+                      text p.providerId flex=1 min-width=0
                       if p.configured
-                        text "Configured" font="-exact-footnote" color="-exact-system-green"
+                        text (p.credentialType == "oauth" ? "OAuth" : "API Key") font="-exact-footnote" color="-exact-system-green"
                         button press=askRemoveKey(p.providerId) buttonStyle="bordered" testId=`remove-key-${p.providerId}`
                           text "Revoke"
                       else
+                        if p.supportsOAuth
+                          button press=startOAuthAction(p.providerId) disabled=pending(oauthState) buttonStyle="bordered" testId=`oauth-signin-${p.providerId}`
+                            text "Sign In"
                         text "Not set" font="-exact-footnote" color="-exact-secondary-label"
+
+                section
+                  header
+                    text "Communication Preferences"
+                  if workspace.preferences.length == 0
+                    row
+                      text "No learned preferences yet" font="-exact-footnote" color="-exact-secondary-label"
+                  for pref in workspace.preferences key=pref.key
+                    row gap=8 align-items="center" testId=`pref-${pref.key}`
+                      column flex=1 min-width=0
+                        text pref.label font="-exact-body"
+                        text pref.value font="-exact-footnote" color="-exact-secondary-label" line-clamp=2
+                      button press=askRemovePref(pref.key) buttonStyle="bordered" destructive=true testId=`remove-pref-${pref.key}`
+                        text "Remove"
+                  row gap=8 align-items="center"
+                    text "Key" width="5rem"
+                    input value=prefKeyInput input=editPrefKey placeholder="concise-bullets" aria-label="Preference key" testId="pref-key-input" flex=1 min-width=0
+                  row gap=8 align-items="center"
+                    text "Label" width="5rem"
+                    input value=prefLabelInput input=editPrefLabel placeholder="Concise summaries" aria-label="Preference label" testId="pref-label-input" flex=1 min-width=0
+                  row gap=8 align-items="center"
+                    text "Rule" width="5rem"
+                    input value=prefValueInput input=editPrefValue submit=savePrefAction placeholder="Prefer concise bullet points" aria-label="Preference rule" testId="pref-value-input" flex=1 min-width=0
+                  row justify-content="flex-end"
+                    button press=savePrefAction disabled=(not canAddPref) appearance="none" padding="6px 14px" border-radius=8 background-color="AccentColor" opacity=(canAddPref ? 1 : 0.35) testId="save-pref-btn"
+                      text "Save Preference" font="-exact-subheadline" color="#ffffff"
 
                 section
                   header
@@ -894,6 +1199,13 @@ component C1App
               button press=confirmRemoveKey destructive=true commandfor="confirm-remove-key" command="close" testId="confirm-remove-key-ok"
                 text "Remove"
               button commandfor="confirm-remove-key" command="close" testId="confirm-remove-key-cancel"
+                text "Cancel"
+
+            dialog id="confirm-remove-pref" role="alertdialog" aria-label=confirmRemovePrefLabel
+              text confirmRemovePrefLabel
+              button press=confirmRemovePref destructive=true commandfor="confirm-remove-pref" command="close" testId="confirm-remove-pref-ok"
+                text "Remove"
+              button commandfor="confirm-remove-pref" command="close" testId="confirm-remove-pref-cancel"
                 text "Cancel"
 
         if e.name == "newProject"
@@ -1247,3 +1559,63 @@ component C1App
                 text "Cancel Schedule"
               button commandfor="confirm-cancel-schedule" command="close" testId="confirm-cancel-sched-cancel"
                 text "Keep"
+
+        if e.name == "attention"
+          column navigationKey=`${e.id}` navigationPresentation="modal" position="absolute" inset=0 background-color="-exact-background"
+            header display="flex" flex-direction="row" align-items="center" justify-content="space-between" gap=10 padding="12px 16px" border-bottom="1px solid -exact-separator" background-color="light-dark(#fafafa, #1c1c1e)"
+              button id="sheet-back" press=closeSheet buttonStyle="bordered" testId="attention-close"
+                text "Done"
+              text "Attention & Recovery" role="heading" aria-level=2 font="-exact-headline" color="-exact-label" flex=1 text-align="center"
+              view width=56
+
+            if actionError != ""
+              row padding="8px 16px" border-bottom="1px solid -exact-separator" testId="attention-error"
+                text actionError font="-exact-footnote" color="-exact-system-red"
+
+            column flex=1 min-height=0 align-items="center"
+              list id="attention-list" appearance="auto" listStyle="inset-grouped" width="100%" max-width="46rem" flex=1 min-height=0 testId="attention-list"
+                section
+                  header
+                    text "Pending Actions & Recovery Items"
+                  if workspace.recoveryItems.length == 0
+                    row
+                      text "All projects are clear" font="-exact-footnote" color="-exact-secondary-label"
+                  for item in workspace.recoveryItems key=`${item.projectId}-${item.conversationId}-${item.kind}-${item.title}`
+                    row gap=8 align-items="center" testId=`rec-${item.projectId}-${item.kind}`
+                      column flex=1 min-width=0
+                        text `${item.projectName} · ${item.title}` font="-exact-body"
+                        text `${item.ownerId} · ${item.detail}` font="-exact-footnote" color=(item.severity == "error" ? "-exact-system-red" : "-exact-secondary-label") line-clamp=2
+                      if item.kind != "unreachable_core"
+                        button press=jumpToRecovery(item.projectId, item.ownerSocket, item.conversationId) appearance="none" padding="6px 12px" border-radius=8 background-color="AccentColor" testId=`open-rec-${item.projectId}-${item.kind}`
+                          text "Open" font="-exact-subheadline" color="#ffffff"
+
+        if e.name == "explain"
+          column navigationKey=`${e.id}` navigationPresentation="modal" position="absolute" inset=0 background-color="-exact-background"
+            header display="flex" flex-direction="row" align-items="center" justify-content="space-between" gap=10 padding="12px 16px" border-bottom="1px solid -exact-separator" background-color="light-dark(#fafafa, #1c1c1e)"
+              button id="sheet-back" press=closeSheet buttonStyle="bordered" testId="explain-close"
+                text "Done"
+              text "Explain Passage" role="heading" aria-level=2 font="-exact-headline" color="-exact-label" flex=1 text-align="center"
+              button press=runExplainAction disabled=(explainInput.trim() == "" or pending(explained)) appearance="none" padding="6px 14px" border-radius=8 background-color="AccentColor" opacity=(explainInput.trim() == "" ? 0.35 : 1) testId="explain-run-btn"
+                text "Explain" font="-exact-subheadline" color="#ffffff"
+
+            if actionError != ""
+              row padding="8px 16px" border-bottom="1px solid -exact-separator" testId="explain-error"
+                text actionError font="-exact-footnote" color="-exact-system-red"
+
+            column flex=1 min-height=0 align-items="center"
+              list id="explain-form" appearance="auto" listStyle="inset-grouped" width="100%" max-width="46rem" flex=1 min-height=0 testId="explain-list"
+                section
+                  header
+                    text "Passage"
+                  row
+                    textarea value=explainInput input=editExplainInput rows=4 placeholder="Passage to explain" aria-label="Passage to explain" testId="explain-input" flex=1 min-width=0 appearance="none" outline="none" border="none" background-color="transparent"
+
+                if explainResult != ""
+                  section
+                    header
+                      text `Explanation${explainModel == "" ? "" : ` · ${explainModel}`}`
+                    row
+                      text explainResult markup="markdown" user-select="text" overflow-wrap="break-word" color="-exact-label" flex=1 min-width=0 testId="explain-output"
+                    if explainLearned != ""
+                      row
+                        text `Learned preference: ${explainLearned}` font="-exact-footnote" color="-exact-system-green" testId="explain-learned-badge"

@@ -9,12 +9,13 @@
 )]
 
 mod rpc;
+mod supervisor;
 
 use std::sync::mpsc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use c1_proto::core::{
-    AuthorityState, C1Request, C1Response, CouncilParticipantInput, MovedTarget,
+    AuthorityState, C1Request, C1Response, CouncilParticipantInput, MovedTarget, OAuthFlowView,
     ProjectModuleHookSpec, ProjectModuleToolSpec,
 };
 use exact_runner::{Answer, DataError, DataSource, Native, Store, Value};
@@ -25,8 +26,9 @@ mod shapes {
 }
 
 use shapes::{
-    Ack, ApprovalItem, ChatRow, ContractValue, CouncilRow, HostRow, JobItem, LiveToolItem,
-    MemoryRow, MessageItem, ModelRow, ModuleRow, ProjectRow, ProviderRow, ScheduleRow, TimelineRow,
+    Ack, ApprovalItem, ChatRow, ContractValue, CouncilRow, ExplainReply, HostRow, JobItem,
+    LiveToolItem, MemoryRow, MessageItem, ModelRow, ModuleRow, OAuthFlowReply, PreferenceRow,
+    ProjectRow, ProviderRow, QuestionItem, QuestionOption, RecoveryItem, ScheduleRow, TimelineRow,
     VerificationRow, WorkspaceSnapshot,
 };
 
@@ -83,6 +85,7 @@ fn empty_snapshot() -> WorkspaceSnapshot {
         chats: Vec::new(),
         messages: Vec::new(),
         approvals: Vec::new(),
+        questions: Vec::new(),
         live_tools: Vec::new(),
         jobs: Vec::new(),
         hosts: Vec::new(),
@@ -94,6 +97,8 @@ fn empty_snapshot() -> WorkspaceSnapshot {
         schedules: Vec::new(),
         verifications: Vec::new(),
         councils: Vec::new(),
+        recovery_items: Vec::new(),
+        preferences: Vec::new(),
     }
 }
 
@@ -192,6 +197,43 @@ fn fetch_workspace_once(
                     provider_id: p.provider_id,
                     configured: p.configured,
                     credential_type: p.credential_type.unwrap_or_default(),
+                    supports_api_key: p.supports_api_key.unwrap_or(true),
+                    supports_o_auth: p.supports_oauth.unwrap_or(false),
+                    oauth_label: p.oauth_label.unwrap_or_default(),
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+
+    let preferences: Vec<PreferenceRow> =
+        match rpc::send_request(endpoint, &C1Request::PrefsList) {
+            Ok(C1Response::PrefsListOk { preferences }) => preferences
+                .into_iter()
+                .map(|p| PreferenceRow {
+                    key: p.key,
+                    label: p.label,
+                    value: p.value,
+                    category: p.category,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+
+    let recovery_items: Vec<RecoveryItem> =
+        match rpc::send_request(endpoint, &C1Request::RecoverySummary) {
+            Ok(C1Response::RecoverySummaryOk { items, .. }) => items
+                .into_iter()
+                .map(|r| RecoveryItem {
+                    project_id: r.project_id,
+                    project_name: r.project_name,
+                    owner_id: r.owner_id,
+                    owner_socket: r.owner_socket,
+                    conversation_id: r.conversation_id.unwrap_or_default(),
+                    chat_title: r.chat_title.unwrap_or_default(),
+                    kind: r.kind,
+                    title: r.title,
+                    detail: r.detail,
+                    severity: r.severity,
                 })
                 .collect(),
             _ => Vec::new(),
@@ -223,9 +265,13 @@ fn fetch_workspace_once(
             project_name,
             owner_id,
             moved_to,
-            projects,
-            hosts,
-            providers,
+            SharedWorkspaceLists {
+                projects,
+                hosts,
+                providers,
+                preferences,
+                recovery_items,
+            },
         )));
     }
 
@@ -242,6 +288,8 @@ fn fetch_workspace_once(
     snap.projects = projects;
     snap.hosts = hosts;
     snap.providers = providers;
+    snap.preferences = preferences;
+    snap.recovery_items = recovery_items;
 
     let mut active_model = None;
     let mut effective_authority = authority;
@@ -311,6 +359,21 @@ fn fetch_workspace_once(
                 summary: summarize_args(&a.args),
                 scope_digest: a.scope_digest,
                 epoch: a.epoch as f64,
+            })
+            .collect();
+        snap.questions = st
+            .questions
+            .into_iter()
+            .filter(|q| q.status == "pending")
+            .map(|q| QuestionItem {
+                question_id: q.question_id,
+                prompt: q.prompt,
+                options: q
+                    .options
+                    .into_iter()
+                    .map(|label| QuestionOption { label })
+                    .collect(),
+                allow_free_text: q.allow_free_text,
             })
             .collect();
         snap.live_tools = st
@@ -492,14 +555,20 @@ fn fetch_workspace_once(
     FetchResult::Snapshot(Box::new(snap))
 }
 
+struct SharedWorkspaceLists {
+    projects: Vec<ProjectRow>,
+    hosts: Vec<HostRow>,
+    providers: Vec<ProviderRow>,
+    preferences: Vec<PreferenceRow>,
+    recovery_items: Vec<RecoveryItem>,
+}
+
 fn unreachable_moved_snapshot(
     project_id: String,
     project_name: String,
     owner_id: String,
     moved_to: MovedTarget,
-    projects: Vec<ProjectRow>,
-    hosts: Vec<HostRow>,
-    providers: Vec<ProviderRow>,
+    lists: SharedWorkspaceLists,
 ) -> WorkspaceSnapshot {
     let mut snap = empty_snapshot();
     snap.connected = true;
@@ -512,9 +581,11 @@ fn unreachable_moved_snapshot(
     snap.moved_to_owner = moved_to.owner_id;
     snap.moved_to_socket = moved_to.socket;
     snap.read_only = true;
-    snap.projects = projects;
-    snap.hosts = hosts;
-    snap.providers = providers;
+    snap.projects = lists.projects;
+    snap.hosts = lists.hosts;
+    snap.providers = lists.providers;
+    snap.preferences = lists.preferences;
+    snap.recovery_items = lists.recovery_items;
     snap
 }
 
@@ -530,6 +601,47 @@ fn err_ack(message: impl Into<String>) -> Value {
     Ack {
         ok: false,
         error: message.into(),
+    }
+    .to_value()
+}
+
+fn err_explain(message: impl Into<String>) -> Value {
+    ExplainReply {
+        ok: false,
+        error: message.into(),
+        explanation: String::new(),
+        model_label: String::new(),
+        learned_label: String::new(),
+    }
+    .to_value()
+}
+
+fn oauth_reply_from_view(flow: OAuthFlowView) -> Value {
+    OAuthFlowReply {
+        ok: flow.status != "failed",
+        error: flow.error.unwrap_or_default(),
+        flow_id: flow.flow_id,
+        provider_id: flow.provider_id,
+        status: flow.status,
+        auth_url: flow.auth_url.unwrap_or_default(),
+        instructions: flow.instructions.unwrap_or_default(),
+        device_code: flow.device_code.unwrap_or_default(),
+        prompt_message: flow.prompt_message.unwrap_or_default(),
+    }
+    .to_value()
+}
+
+fn err_oauth(message: impl Into<String>) -> Value {
+    OAuthFlowReply {
+        ok: false,
+        error: message.into(),
+        flow_id: String::new(),
+        provider_id: String::new(),
+        status: String::new(),
+        auth_url: String::new(),
+        instructions: String::new(),
+        device_code: String::new(),
+        prompt_message: String::new(),
     }
     .to_value()
 }
@@ -598,6 +710,7 @@ impl C1Client {
                 memory_query: initial_mem,
             };
             let mut last_signature = String::new();
+            let mut last_autostart_attempt: Option<Instant> = None;
             loop {
                 while let Ok(updated) = rx.try_recv() {
                     if updated.endpoint != target.endpoint
@@ -634,6 +747,18 @@ impl C1Client {
                                 last_signature = sig;
                                 native.changed(TOPIC_WORKSPACE);
                             }
+                        }
+                    }
+                } else {
+                    let should_try = match last_autostart_attempt {
+                        None => true,
+                        Some(prev) => prev.elapsed() >= Duration::from_secs(15),
+                    };
+                    if should_try {
+                        last_autostart_attempt = Some(Instant::now());
+                        if matches!(supervisor::ensure_local_daemons(&target.endpoint), Ok(true)) {
+                            last_signature.clear();
+                            native.changed(TOPIC_WORKSPACE);
                         }
                     }
                 }
@@ -878,6 +1003,155 @@ impl C1Client {
                     Err(err) => Ok(err_ack(err)),
                 };
             }
+            "openRecoveryItem" => {
+                let project_id = arg_str(args, 0, source)?.to_owned();
+                let owner_socket = arg_str(args, 1, source)?;
+                let conversation_id = arg_str(args, 2, source)?.trim().to_owned();
+                let target_endpoint = if !owner_socket.is_empty()
+                    && owner_socket != endpoint
+                    && is_core_reachable(owner_socket)
+                {
+                    owner_socket.to_owned()
+                } else {
+                    endpoint.to_owned()
+                };
+                match rpc::send_request(
+                    &target_endpoint,
+                    &C1Request::ProjectSelect {
+                        project_id: project_id.clone(),
+                    },
+                ) {
+                    Ok(C1Response::Ok { .. }) => {
+                        self.active_endpoint = Some(target_endpoint);
+                        self.selected_project_id = Some(project_id);
+                        self.selected_conversation_id = if conversation_id.is_empty() {
+                            None
+                        } else {
+                            Some(conversation_id)
+                        };
+                        self.memory_query.clear();
+                        self.push_poll_target();
+                        self.native.changed(TOPIC_WORKSPACE);
+                        return Ok(ok_ack());
+                    }
+                    Ok(C1Response::Error { message, .. })
+                    | Ok(C1Response::ProjectMoved { message, .. }) => return Ok(err_ack(message)),
+                    Ok(_) => {
+                        self.active_endpoint = Some(target_endpoint);
+                        self.selected_project_id = Some(project_id);
+                        self.selected_conversation_id = if conversation_id.is_empty() {
+                            None
+                        } else {
+                            Some(conversation_id)
+                        };
+                        self.push_poll_target();
+                        self.native.changed(TOPIC_WORKSPACE);
+                        return Ok(ok_ack());
+                    }
+                    Err(err) => return Ok(err_ack(err)),
+                }
+            }
+            "explainPassage" => {
+                let project_id = arg_str(args, 0, source)?.to_owned();
+                let passage = arg_str(args, 1, source)?.to_owned();
+                let (local_time_iso, timezone) = supervisor::current_local_time_and_tz();
+                let req = C1Request::ChatExplain {
+                    project_id,
+                    conversation_id: self.selected_conversation_id.clone(),
+                    passage,
+                    local_time_iso,
+                    timezone,
+                };
+                return match rpc::send_request(endpoint, &req) {
+                    Ok(C1Response::ChatExplainOk {
+                        explanation,
+                        model_label,
+                        learned_preference,
+                        ..
+                    }) => {
+                        self.native.changed(TOPIC_WORKSPACE);
+                        Ok(ExplainReply {
+                            ok: true,
+                            error: String::new(),
+                            explanation,
+                            model_label,
+                            learned_label: learned_preference.map(|p| p.label).unwrap_or_default(),
+                        }
+                        .to_value())
+                    }
+                    Ok(C1Response::Error { message, .. })
+                    | Ok(C1Response::ProjectMoved { message, .. }) => Ok(err_explain(message)),
+                    Ok(_) => Ok(err_explain("Unexpected response from Core")),
+                    Err(err) => Ok(err_explain(err)),
+                };
+            }
+            "startOAuth" => {
+                let provider_id = arg_str(args, 0, source)?.to_owned();
+                return match rpc::send_request(
+                    endpoint,
+                    &C1Request::AuthOAuthStart { provider_id },
+                ) {
+                    Ok(C1Response::AuthOAuthOk { flow }) => {
+                        if std::env::var("C1_NO_BROWSER").ok().as_deref() != Some("1") {
+                            if let Some(ref url) = flow.auth_url {
+                                let _ = supervisor::open_https_url(url);
+                            }
+                        }
+                        self.native.changed(TOPIC_WORKSPACE);
+                        Ok(oauth_reply_from_view(flow))
+                    }
+                    Ok(C1Response::Error { message, .. }) => Ok(err_oauth(message)),
+                    Ok(_) => Ok(err_oauth("Unexpected response from Core")),
+                    Err(err) => Ok(err_oauth(err)),
+                };
+            }
+            "pollOAuth" => {
+                let flow_id = arg_str(args, 0, source)?.to_owned();
+                return match rpc::send_request(endpoint, &C1Request::AuthOAuthStatus { flow_id }) {
+                    Ok(C1Response::AuthOAuthOk { flow }) => {
+                        self.native.changed(TOPIC_WORKSPACE);
+                        Ok(oauth_reply_from_view(flow))
+                    }
+                    Ok(C1Response::Error { message, .. }) => Ok(err_oauth(message)),
+                    Ok(_) => Ok(err_oauth("Unexpected response from Core")),
+                    Err(err) => Ok(err_oauth(err)),
+                };
+            }
+            "submitOAuthCode" => {
+                let flow_id = arg_str(args, 0, source)?.to_owned();
+                let response = arg_str(args, 1, source)?.to_owned();
+                return match rpc::send_request(
+                    endpoint,
+                    &C1Request::AuthOAuthSubmit { flow_id, response },
+                ) {
+                    Ok(C1Response::AuthOAuthOk { flow }) => {
+                        self.native.changed(TOPIC_WORKSPACE);
+                        Ok(oauth_reply_from_view(flow))
+                    }
+                    Ok(C1Response::Error { message, .. }) => Ok(err_oauth(message)),
+                    Ok(_) => Ok(err_oauth("Unexpected response from Core")),
+                    Err(err) => Ok(err_oauth(err)),
+                };
+            }
+            "cancelOAuth" => {
+                let flow_id = arg_str(args, 0, source)?.to_owned();
+                return match rpc::send_request(endpoint, &C1Request::AuthOAuthCancel { flow_id }) {
+                    Ok(C1Response::AuthOAuthOk { flow }) => {
+                        self.native.changed(TOPIC_WORKSPACE);
+                        Ok(oauth_reply_from_view(flow))
+                    }
+                    Ok(C1Response::Error { message, .. }) => Ok(err_oauth(message)),
+                    Ok(_) => Ok(err_oauth("Unexpected response from Core")),
+                    Err(err) => Ok(err_oauth(err)),
+                };
+            }
+            "openOAuthUrl" => {
+                let url = arg_str(args, 0, source)?;
+                return match supervisor::open_https_url(url) {
+                    Ok(()) => Ok(ok_ack()),
+                    Err(err) => Ok(err_ack(err)),
+                };
+            }
             _ => {}
         }
 
@@ -893,16 +1167,33 @@ impl C1Client {
                 let content = arg_str(args, 1, source)?.to_owned();
                 let expected = arg_str(args, 2, source)?.to_owned();
                 let request_id = self.mint_request_id();
+                let (local_time_iso, timezone) = supervisor::current_local_time_and_tz();
                 C1Request::WorkSubmit {
                     project_id,
                     conversation_id: active_conv,
                     request_id,
                     content,
                     expected_draft: Some(expected),
-                    local_time_iso: None,
-                    timezone: None,
+                    local_time_iso,
+                    timezone,
                 }
             }
+            "answerQuestion" => C1Request::QuestionAnswer {
+                project_id: arg_str(args, 0, source)?.to_owned(),
+                conversation_id: active_conv,
+                question_id: arg_str(args, 1, source)?.to_owned(),
+                answer: arg_str(args, 2, source)?.to_owned(),
+            },
+            "upsertPreference" => C1Request::PrefsUpsert {
+                key: arg_str(args, 0, source)?.to_owned(),
+                label: arg_str(args, 1, source)?.to_owned(),
+                value: arg_str(args, 2, source)?.to_owned(),
+                category: Some("communication".to_owned()),
+            },
+            "deletePreference" => C1Request::PrefsDelete {
+                key: arg_str(args, 0, source)?.to_owned(),
+                confirmed: true,
+            },
             "decideApproval" => C1Request::ApprovalDecide {
                 project_id: arg_str(args, 0, source)?.to_owned(),
                 conversation_id: active_conv,
@@ -1218,7 +1509,7 @@ mod tests {
 
         let server = std::thread::spawn(move || {
             let mut seen_types = Vec::new();
-            for stream in listener.incoming().take(15) {
+            for stream in listener.incoming().take(21) {
                 let mut stream = stream.unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut line = String::new();
@@ -1231,8 +1522,10 @@ mod tests {
                     "hello" => r#"{"type":"hello.ok","ownerId":"core-mac","projectId":"proj-1","authority":{"projectId":"proj-1","state":"active","epoch":2,"ownerId":"core-mac","updatedAtMs":1000},"pid":42,"modelMode":"live"}"#,
                     "projects.list" => r#"{"type":"projects.list.ok","activeProjectId":"proj-1","projects":[{"projectId":"proj-1","name":"C1 Core","workspacePath":"/tmp/ws","ownerId":"core-mac","ownerSocket":"/tmp/c1.sock","epoch":2,"createdAtMs":900,"updatedAtMs":1000}]}"#,
                     "hosts.list" => r#"{"type":"hosts.list.ok","hosts":[{"hostId":"linux-box","name":"Linux Box","kind":"core","endpoint":"/tmp/linux.sock","updatedAtMs":1000,"writerHostId":"core-mac","deleted":false}]}"#,
-                    "credentials.list" => r#"{"type":"credentials.list.ok","providers":[{"providerId":"anthropic","configured":true,"credentialType":"api_key"}]}"#,
-                    "project.status" => r#"{"type":"project.status.ok","authority":{"projectId":"proj-1","state":"active","epoch":2,"ownerId":"core-mac","updatedAtMs":1000},"readOnly":false,"conversationId":"0","model":{"provider":"anthropic","modelId":"claude-sonnet-4-6"},"draft":"hello draft","approvals":[],"jobs":[],"messages":[{"entryId":"1","role":"user","text":"hi"},{"entryId":"2","role":"assistant","text":"hello"}],"liveAssistantText":"","liveTools":[],"isIdle":true,"sleepingTasks":[],"submissions":[],"chats":[{"chatId":"0","title":"Main","createdAtMs":0},{"chatId":"1","title":"Fork A","parentChatId":"0","createdAtMs":100}],"modules":[{"moduleId":"rel","name":"Release","version":1,"enabled":true,"tools":[],"hooks":[],"updatedAtMs":100}],"memoryNodes":[{"nodeId":"m1","kind":"decision","title":"FTS5","body":"Use FTS5","tags":[],"createdAtMs":100,"updatedAtMs":100,"edges":[]}],"timeline":[{"eventId":"e1","kind":"module","source":"module:rel","title":"Installed","createdAtMs":100}],"schedules":[{"scheduleId":"s1","title":"Ping","taskId":"9","action":"timeline_event","payload":"hi","nextRunAtMs":2000,"runCount":0,"status":"active","createdAtMs":100}],"verifications":[{"verificationId":"v1","targetConversationId":"0","goal":"check","verdict":"pass","findings":"ok","modelLabel":"c1-faux/faux-1","trigger":"manual","createdAtMs":100}],"councils":[{"councilId":"c1","topic":"design","status":"completed","maxRounds":2,"participants":[],"board":[],"synthesis":"done","createdAtMs":100}]}"#,
+                    "credentials.list" => r#"{"type":"credentials.list.ok","providers":[{"providerId":"anthropic","configured":true,"credentialType":"api_key","supportsApiKey":true,"supportsOAuth":true,"oauthLabel":"Anthropic OAuth"}]}"#,
+                    "prefs.list" => r#"{"type":"prefs.list.ok","preferences":[{"key":"clarity-examples","label":"Plain language","value":"Use examples","category":"communication","updatedAtMs":1000}]}"#,
+                    "recovery.summary" => r#"{"type":"recovery.summary.ok","scannedProjects":1,"items":[{"projectId":"proj-1","projectName":"C1 Core","ownerId":"core-mac","ownerSocket":"/tmp/c1.sock","conversationId":"0","chatTitle":"Main","kind":"pending_question","title":"Deploy target?","detail":"Main · awaiting answer","severity":"action"}]}"#,
+                    "project.status" => r#"{"type":"project.status.ok","authority":{"projectId":"proj-1","state":"active","epoch":2,"ownerId":"core-mac","updatedAtMs":1000},"readOnly":false,"conversationId":"0","model":{"provider":"anthropic","modelId":"claude-sonnet-4-6"},"draft":"hello draft","approvals":[],"questions":[{"questionId":"q:1","callId":"c1","taskId":"7","prompt":"Deploy target?","options":["briq","local"],"allowFreeText":true,"status":"pending","createdAtMs":1000}],"jobs":[],"messages":[{"entryId":"1","role":"user","text":"hi"},{"entryId":"2","role":"assistant","text":"hello"}],"liveAssistantText":"","liveTools":[],"isIdle":true,"sleepingTasks":[],"submissions":[],"chats":[{"chatId":"0","title":"Main","createdAtMs":0},{"chatId":"1","title":"Fork A","parentChatId":"0","createdAtMs":100}],"modules":[{"moduleId":"rel","name":"Release","version":1,"enabled":true,"tools":[],"hooks":[],"updatedAtMs":100}],"memoryNodes":[{"nodeId":"m1","kind":"decision","title":"FTS5","body":"Use FTS5","tags":[],"createdAtMs":100,"updatedAtMs":100,"edges":[]}],"timeline":[{"eventId":"e1","kind":"module","source":"module:rel","title":"Installed","createdAtMs":100}],"schedules":[{"scheduleId":"s1","title":"Ping","taskId":"9","action":"timeline_event","payload":"hi","nextRunAtMs":2000,"runCount":0,"status":"active","createdAtMs":100}],"verifications":[{"verificationId":"v1","targetConversationId":"0","goal":"check","verdict":"pass","findings":"ok","modelLabel":"c1-faux/faux-1","trigger":"manual","createdAtMs":100}],"councils":[{"councilId":"c1","topic":"design","status":"completed","maxRounds":2,"participants":[],"board":[],"synthesis":"done","createdAtMs":100}]}"#,
                     "models.list" => r#"{"type":"models.list.ok","defaultModel":{"provider":"anthropic","modelId":"claude-sonnet-4-6"},"models":[{"provider":"anthropic","modelId":"claude-sonnet-4-6","name":"Claude Sonnet 4.6","configured":true}]}"#,
                     "chat.fork" => r#"{"type":"ok","data":{"chatId":"1","title":"Fork A"}}"#,
                     "chat.merge_fork" => {
@@ -1252,6 +1545,13 @@ mod tests {
                     "schedules.create" => r#"{"type":"ok","data":{"scheduleId":"s2"}}"#,
                     "verification.run" => r#"{"type":"ok","data":{"verificationId":"v2"}}"#,
                     "council.run" => r#"{"type":"ok","data":{"councilId":"c2"}}"#,
+                    "question.answer" => r#"{"type":"ok","data":{"questionId":"q:1","answered":true}}"#,
+                    "chat.explain" => r#"{"type":"chat.explain.ok","passage":"test","explanation":"Clear explanation.","modelLabel":"c1-faux/faux-1","learnedPreference":{"key":"clarity-examples","label":"Plain language","value":"Use examples","category":"communication","updatedAtMs":1001}}"#,
+                    "prefs.upsert" => r#"{"type":"ok","data":{"saved":true}}"#,
+                    "prefs.delete" => {
+                        assert_eq!(req["confirmed"].as_bool(), Some(true));
+                        r#"{"type":"ok","data":{"deleted":true}}"#
+                    }
                     _ => r#"{"type":"error","code":"unexpected","message":"unexpected"}"#,
                 };
                 stream.write_all(reply.as_bytes()).unwrap();
@@ -1273,6 +1573,11 @@ mod tests {
         assert_eq!(roundtrip.schedules.len(), 1);
         assert_eq!(roundtrip.verifications.len(), 1);
         assert_eq!(roundtrip.councils.len(), 1);
+        assert_eq!(roundtrip.questions.len(), 1);
+        assert_eq!(roundtrip.questions[0].options.len(), 2);
+        assert_eq!(roundtrip.recovery_items.len(), 1);
+        assert_eq!(roundtrip.preferences.len(), 1);
+        assert!(roundtrip.providers[0].supports_o_auth);
 
         let mut client = C1Client::default();
         assert!(
@@ -1419,9 +1724,65 @@ mod tests {
             .unwrap()
             .ok
         );
+        assert!(
+            Ack::from_value(
+                &client
+                    .dispatch_mutation_to(
+                        &sock_str,
+                        "answerQuestion",
+                        &[Value::from("proj-1"), Value::from("q:1"), Value::from("briq")],
+                    )
+                    .unwrap(),
+            )
+            .unwrap()
+            .ok
+        );
+        let explained = ExplainReply::from_value(
+            &client
+                .dispatch_mutation_to(
+                    &sock_str,
+                    "explainPassage",
+                    &[Value::from("proj-1"), Value::from("test")],
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(explained.ok);
+        assert_eq!(explained.explanation, "Clear explanation.");
+        assert_eq!(explained.learned_label, "Plain language");
+        assert!(
+            Ack::from_value(
+                &client
+                    .dispatch_mutation_to(
+                        &sock_str,
+                        "upsertPreference",
+                        &[
+                            Value::from("concise"),
+                            Value::from("Concise"),
+                            Value::from("Be brief"),
+                        ],
+                    )
+                    .unwrap(),
+            )
+            .unwrap()
+            .ok
+        );
+        assert!(
+            Ack::from_value(
+                &client
+                    .dispatch_mutation_to(
+                        &sock_str,
+                        "deletePreference",
+                        &[Value::from("concise")],
+                    )
+                    .unwrap(),
+            )
+            .unwrap()
+            .ok
+        );
 
         let seen = server.join().unwrap();
-        assert_eq!(seen.len(), 15);
+        assert_eq!(seen.len(), 21);
         let _ = std::fs::remove_file(&sock_str);
     }
 }

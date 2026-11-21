@@ -64,6 +64,11 @@ function parseArgs(argv: readonly string[]): {
 	const keychainBin = map.get("keychain-bin");
 	const keychainService = map.get("keychain-service");
 
+	const execdSecret = map.get("execd-secret") ?? process.env.C1_EXECD_SECRET;
+	if (!execdSecret) {
+		throw new Error("Missing required --execd-secret or C1_EXECD_SECRET");
+	}
+
 	return {
 		socketPath,
 		configDir,
@@ -73,7 +78,7 @@ function parseArgs(argv: readonly string[]): {
 		...(projectName === undefined ? {} : { projectName }),
 		...(workspacePath === undefined ? {} : { workspacePath }),
 		execdSocket: req("execd-socket"),
-		execdSecret: req("execd-secret"),
+		execdSecret,
 		mode: modeRaw,
 		modelMode: faux ? "faux" : "live",
 		...(keychainBin === undefined ? {} : { keychainBin }),
