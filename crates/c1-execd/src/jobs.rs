@@ -356,6 +356,7 @@ impl RegistryActor {
         entry.record.owner_epoch = epoch;
         entry.record.cancel_requested = true;
         let state = entry.record.state.clone();
+        let mut progress_rx = entry.progress_tx.subscribe();
         let _ = self.persist_sync();
 
         if let JobState::Running { pid } = state
@@ -364,8 +365,24 @@ impl RegistryActor {
         {
             let _ = kill_process_group(pgid, Signal::TERM);
             tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(2)).await;
-                let _ = kill_process_group(pgid, Signal::KILL);
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                loop {
+                    if !matches!(progress_rx.borrow().state, JobState::Running { .. }) {
+                        return;
+                    }
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    match tokio::time::timeout(remaining, progress_rx.changed()).await {
+                        Ok(Ok(())) => continue,
+                        Ok(Err(_)) => return,
+                        Err(_) => break,
+                    }
+                }
+                if matches!(progress_rx.borrow().state, JobState::Running { .. }) {
+                    let _ = kill_process_group(pgid, Signal::KILL);
+                }
             });
         }
         Ok((state, true))
@@ -560,5 +577,86 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
         assert!(first_ms.unwrap_or(9999) < 1000, "first chunk arrived too late: {first_ms:?}ms");
+    }
+
+    #[tokio::test]
+    async fn cancel_terminates_entire_process_group_including_grandchildren() {
+        let dir = std::env::temp_dir().join(format!("c1-execd-pgid-{}", Uuid::now_v7()));
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let child_pid_file = ws.join("grandchild.pid");
+        let (actor, tx) = RegistryActor::open(dir.clone(), "gen-pgid".to_owned()).unwrap();
+        tokio::spawn(actor.run());
+
+        // Spawn a shell that forks a background grandchild holding stdout open.
+        let cmd = format!(
+            "sleep 30 & echo $! > '{}' ; wait",
+            child_pid_file.display()
+        );
+        let (rtx, rrx) = oneshot::channel();
+        tx.send(RegistryCmd::StartJob {
+            project_id: "p1".to_owned(),
+            epoch: 1,
+            idempotency_key: "pgid-k1".to_owned(),
+            command: cmd,
+            cwd: ws,
+            reply: rtx,
+        })
+        .await
+        .unwrap();
+        let (job, _) = rrx.await.unwrap().unwrap();
+
+        // Wait until grandchild PID file appears.
+        let mut grandchild_pid: Option<i32> = None;
+        for _ in 0..40 {
+            if let Ok(raw) = std::fs::read_to_string(&child_pid_file)
+                && let Ok(parsed) = raw.trim().parse::<i32>()
+            {
+                grandchild_pid = Some(parsed);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let gpid = grandchild_pid.expect("grandchild pid should be recorded");
+
+        // Cancel the job and verify the job exits quickly and grandchild is dead.
+        let (ctx, crx) = oneshot::channel();
+        tx.send(RegistryCmd::CancelJob {
+            job_id: job.job_id.clone(),
+            epoch: 1,
+            reply: ctx,
+        })
+        .await
+        .unwrap();
+        crx.await.unwrap().unwrap();
+
+        let (atx, arx) = oneshot::channel();
+        tx.send(RegistryCmd::AttachJob {
+            job_id: job.job_id.clone(),
+            epoch: 1,
+            reply: atx,
+        })
+        .await
+        .unwrap();
+        let mut sub = arx.await.unwrap().unwrap();
+        let exited = tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                if !matches!(sub.progress_rx.borrow_and_update().state, JobState::Running { .. }) {
+                    return true;
+                }
+                if sub.progress_rx.changed().await.is_err() {
+                    return true;
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(exited, "job should exit promptly after process-group cancel");
+
+        // Verify grandchild is no longer alive (kill -0 returns Err(ESRCH)).
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let still_alive = rustix::process::test_kill_process(Pid::from_raw(gpid).unwrap()).is_ok();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!still_alive, "grandchild pid {gpid} leaked after job.cancel");
     }
 }

@@ -31,6 +31,61 @@ export interface CredentialStatusEntry {
 	readonly providerId: string;
 	readonly configured: boolean;
 	readonly credentialType?: "api_key" | "oauth";
+	readonly supportsApiKey?: boolean;
+	readonly supportsOAuth?: boolean;
+	readonly oauthLabel?: string;
+}
+
+export interface PendingQuestionView {
+	readonly questionId: string;
+	readonly callId: string;
+	readonly taskId: string;
+	readonly prompt: string;
+	readonly options: readonly string[];
+	readonly allowFreeText: boolean;
+	readonly status: "pending" | "answered";
+	readonly answer?: string;
+	readonly createdAtMs: number;
+}
+
+export interface OperatorPreferenceView {
+	readonly key: string;
+	readonly label: string;
+	readonly value: string;
+	readonly category: "communication" | "general";
+	readonly updatedAtMs: number;
+}
+
+export interface RecoveryItemView {
+	readonly projectId: string;
+	readonly projectName: string;
+	readonly ownerId: string;
+	readonly ownerSocket: string;
+	readonly conversationId?: string;
+	readonly chatTitle?: string;
+	readonly kind:
+		| "pending_approval"
+		| "pending_question"
+		| "uncertain_job"
+		| "run_failure"
+		| "unreachable_core"
+		| "fenced_project";
+	readonly title: string;
+	readonly detail: string;
+	readonly severity: "action" | "warning" | "error";
+}
+
+export interface OAuthFlowView {
+	readonly flowId: string;
+	readonly providerId: string;
+	readonly status: "pending" | "completed" | "failed" | "cancelled";
+	readonly authUrl?: string;
+	readonly instructions?: string;
+	readonly deviceCode?: string;
+	readonly verificationUri?: string;
+	readonly promptMessage?: string;
+	readonly promptType?: "text" | "secret" | "manual_code" | "select";
+	readonly error?: string;
 }
 
 export interface ProjectSummary {
@@ -290,7 +345,38 @@ export type C1Request =
 			readonly requestId: string;
 			readonly content: string;
 			readonly expectedDraft?: string;
+			readonly localTimeIso?: string;
+			readonly timezone?: string;
 	  }
+	| {
+			readonly type: "question.answer";
+			readonly projectId: string;
+			readonly conversationId?: string;
+			readonly questionId: string;
+			readonly answer: string;
+	  }
+	| {
+			readonly type: "chat.explain";
+			readonly projectId: string;
+			readonly conversationId?: string;
+			readonly passage: string;
+			readonly localTimeIso?: string;
+			readonly timezone?: string;
+	  }
+	| { readonly type: "prefs.list" }
+	| {
+			readonly type: "prefs.upsert";
+			readonly key: string;
+			readonly label: string;
+			readonly value: string;
+			readonly category?: "communication" | "general";
+	  }
+	| { readonly type: "prefs.delete"; readonly key: string; readonly confirmed: boolean }
+	| { readonly type: "recovery.summary" }
+	| { readonly type: "auth.oauth_start"; readonly providerId: string }
+	| { readonly type: "auth.oauth_status"; readonly flowId: string }
+	| { readonly type: "auth.oauth_submit"; readonly flowId: string; readonly response: string }
+	| { readonly type: "auth.oauth_cancel"; readonly flowId: string }
 	| {
 			readonly type: "work.abort";
 			readonly projectId: string;
@@ -507,6 +593,26 @@ export type C1Response =
 			readonly nodes: readonly MemoryNodeView[];
 	  }
 	| {
+			readonly type: "chat.explain.ok";
+			readonly passage: string;
+			readonly explanation: string;
+			readonly modelLabel: string;
+			readonly learnedPreference?: OperatorPreferenceView;
+	  }
+	| {
+			readonly type: "prefs.list.ok";
+			readonly preferences: readonly OperatorPreferenceView[];
+	  }
+	| {
+			readonly type: "recovery.summary.ok";
+			readonly items: readonly RecoveryItemView[];
+			readonly scannedProjects: number;
+	  }
+	| {
+			readonly type: "auth.oauth.ok";
+			readonly flow: OAuthFlowView;
+	  }
+	| {
 			readonly type: "project.status.ok";
 			readonly authority: AuthorityRecord | null;
 			readonly readOnly: boolean;
@@ -514,6 +620,7 @@ export type C1Response =
 			readonly model?: ModelSelection;
 			readonly draft: string;
 			readonly approvals: readonly PendingApprovalView[];
+			readonly questions: readonly PendingQuestionView[];
 			readonly jobs: readonly TrackedJobView[];
 			readonly messages: readonly { readonly entryId?: string; readonly role: string; readonly text: string }[];
 			readonly liveAssistantText: string;

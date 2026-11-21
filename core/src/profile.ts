@@ -1,7 +1,16 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import type { HostEntry, ModelSelection, PreferenceEntry, ProjectSummary } from "./proto/types.js";
+import type {
+	HostEntry,
+	ModelSelection,
+	OperatorPreferenceView,
+	PreferenceEntry,
+	ProjectSummary,
+} from "./proto/types.js";
+
+const OP_PREF_PREFIX = "op_pref:";
+const EXPLAIN_COUNT_KEY = "sys:explain_count";
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS projects (
@@ -349,6 +358,103 @@ export class ProfileStore {
 			updatedAtMs,
 			deleted: false,
 		});
+	}
+
+	listOperatorPreferences(): OperatorPreferenceView[] {
+		const out: OperatorPreferenceView[] = [];
+		for (const row of this.listPreferences(false)) {
+			if (!row.key.startsWith(OP_PREF_PREFIX)) continue;
+			const shortKey = row.key.slice(OP_PREF_PREFIX.length);
+			try {
+				const parsed = JSON.parse(row.valueJson) as {
+					label?: string;
+					value?: string;
+					category?: "communication" | "general";
+				};
+				if (typeof parsed.value !== "string") continue;
+				out.push({
+					key: shortKey,
+					label: typeof parsed.label === "string" && parsed.label.trim().length > 0 ? parsed.label : shortKey,
+					value: parsed.value,
+					category: parsed.category === "general" ? "general" : "communication",
+					updatedAtMs: row.updatedAtMs,
+				});
+			} catch {
+				// Ignore malformed preference payload.
+			}
+		}
+		return out.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+	}
+
+	upsertOperatorPreference(input: {
+		readonly key: string;
+		readonly label: string;
+		readonly value: string;
+		readonly category?: "communication" | "general";
+		readonly writerHostId: string;
+	}): OperatorPreferenceView {
+		const fullKey = `${OP_PREF_PREFIX}${input.key}`;
+		const existing = this.getPreference(fullKey);
+		const updatedAtMs = Math.max(Date.now(), (existing?.updatedAtMs ?? 0) + 1);
+		const category = input.category === "general" ? "general" : "communication";
+		this.upsertPreference({
+			key: fullKey,
+			valueJson: JSON.stringify({
+				label: input.label,
+				value: input.value,
+				category,
+			}),
+			writerHostId: input.writerHostId,
+			updatedAtMs,
+			deleted: false,
+		});
+		return {
+			key: input.key,
+			label: input.label,
+			value: input.value,
+			category,
+			updatedAtMs,
+		};
+	}
+
+	deleteOperatorPreference(key: string, writerHostId: string): boolean {
+		const fullKey = `${OP_PREF_PREFIX}${key}`;
+		const existing = this.getPreference(fullKey);
+		if (existing === null || existing.deleted) return false;
+		const updatedAtMs = Math.max(Date.now(), existing.updatedAtMs + 1);
+		this.upsertPreference({
+			key: fullKey,
+			valueJson: existing.valueJson,
+			writerHostId,
+			updatedAtMs,
+			deleted: true,
+		});
+		return true;
+	}
+
+	incrementExplainCount(writerHostId: string): number {
+		const existing = this.getPreference(EXPLAIN_COUNT_KEY);
+		let prev = 0;
+		if (existing !== null && !existing.deleted) {
+			try {
+				const parsed = JSON.parse(existing.valueJson) as { count?: number };
+				if (typeof parsed.count === "number" && Number.isFinite(parsed.count)) {
+					prev = parsed.count;
+				}
+			} catch {
+				prev = 0;
+			}
+		}
+		const next = prev + 1;
+		const updatedAtMs = Math.max(Date.now(), (existing?.updatedAtMs ?? 0) + 1);
+		this.upsertPreference({
+			key: EXPLAIN_COUNT_KEY,
+			valueJson: JSON.stringify({ count: next }),
+			writerHostId,
+			updatedAtMs,
+			deleted: false,
+		});
+		return next;
 	}
 
 	/**

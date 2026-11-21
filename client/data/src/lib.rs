@@ -899,6 +899,8 @@ impl C1Client {
                     request_id,
                     content,
                     expected_draft: Some(expected),
+                    local_time_iso: None,
+                    timezone: None,
                 }
             }
             "decideApproval" => C1Request::ApprovalDecide {

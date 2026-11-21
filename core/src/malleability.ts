@@ -4,6 +4,7 @@ import {
 	type ConversationId,
 	defineDoc,
 	defineExtension,
+	defineSignal,
 	defineTask,
 	defineTool,
 	type Extension,
@@ -14,6 +15,7 @@ import {
 	type Registry,
 	ROOT_CONVERSATION_ID,
 	section,
+	type ToolPark,
 	type ToolRegistration,
 	type YieldDecision,
 } from "@earendil-works/pi-durable";
@@ -27,6 +29,8 @@ import type {
 	CouncilParticipantView,
 	CouncilView,
 	ModelSelection,
+	OperatorPreferenceView,
+	PendingQuestionView,
 	ProjectModuleHookSpec,
 	ProjectModuleToolSpec,
 	ProjectModuleView,
@@ -235,6 +239,42 @@ export const C1VerificationsDoc = defineDoc<VerificationsDocState>({
 	checkpointWhen: () => false,
 });
 
+export const QuestionAnswerSignal = defineSignal({
+	name: "c1.question.answer",
+	version: 1,
+	schema: obj({
+		questionId: str(),
+		answer: str(),
+	}),
+});
+
+export interface StoredQuestion extends JsonObject {
+	questionId: string;
+	callId: string;
+	taskId: string;
+	rawTaskId: number;
+	prompt: string;
+	options: string[];
+	allowFreeText: boolean;
+	status: "pending" | "answered";
+	answer: string | null;
+	createdAtMs: number;
+}
+
+export interface QuestionsDocState extends JsonObject {
+	items: Record<string, StoredQuestion>;
+}
+
+export const C1QuestionsDoc = defineDoc<QuestionsDocState>({
+	kind: "c1.questions",
+	version: 1,
+	scope: "conversation",
+	history: "latest",
+	fork: "initial",
+	initial: () => ({ items: {} }),
+	checkpointWhen: () => false,
+});
+
 export const C1CouncilsDoc = defineDoc<CouncilsDocState>({
 	kind: "c1.councils",
 	version: 1,
@@ -250,6 +290,20 @@ export function pushTimelineEvent(doc: TimelineDocState, event: StoredTimelineEv
 	if (doc.events.length > MAX_TIMELINE_EVENTS) {
 		doc.events.splice(0, doc.events.length - MAX_TIMELINE_EVENTS);
 	}
+}
+
+export function questionToView(q: StoredQuestion): PendingQuestionView {
+	return {
+		questionId: q.questionId,
+		callId: q.callId,
+		taskId: q.taskId,
+		prompt: q.prompt,
+		options: q.options,
+		allowFreeText: q.allowFreeText,
+		status: q.status,
+		...(q.answer === null ? {} : { answer: q.answer }),
+		createdAtMs: q.createdAtMs,
+	};
 }
 
 export function moduleToView(spec: StoredModuleSpec): ProjectModuleView {
@@ -839,12 +893,63 @@ function renderExecTemplate(template: string, inputArg: string): string {
 	return inputArg.length > 0 ? `${template} ${quoted}` : template;
 }
 
+export async function explainPassageWithModel(options: {
+	readonly models: Models;
+	readonly selection?: ModelSelection;
+	readonly passage: string;
+	readonly preferences: readonly OperatorPreferenceView[];
+	readonly localTimeIso?: string;
+	readonly timezone?: string;
+}): Promise<{ readonly explanation: string; readonly modelLabel: string }> {
+	const prefHints = options.preferences
+		.filter((p) => p.category === "communication")
+		.map((p) => `- ${p.label}: ${p.value}`)
+		.join("\n");
+	const timeHint = options.localTimeIso
+		? `Operator local time: ${options.localTimeIso}${options.timezone ? ` (${options.timezone})` : ""}`
+		: "";
+	const evaluated = await runReadOnlyModelText(
+		options.models,
+		options.selection,
+		[
+			"You are C1's read-only explanation helper. Explain the selected passage in clear, plain language with a concrete example where useful while keeping full technical accuracy. You have zero tool execution authority.",
+			prefHints.length > 0 ? `Operator communication preferences:\n${prefHints}` : "",
+		]
+			.filter((s) => s.length > 0)
+			.join("\n\n"),
+		[timeHint, `Explain this passage clearly:\n\n${options.passage}`].filter((s) => s.length > 0).join("\n\n"),
+	);
+	if (evaluated.modelLabel.startsWith("c1-faux/")) {
+		const snippet = options.passage.trim().slice(0, 140);
+		return {
+			modelLabel: evaluated.modelLabel,
+			explanation: `Plain-language explanation: "${snippet}" describes how this piece behaves and why it matters. Concrete example: treat each step as a small, verifiable boundary so nothing happens silently.`,
+		};
+	}
+	if (!evaluated.ok) {
+		return {
+			modelLabel: evaluated.modelLabel,
+			explanation: evaluated.text,
+		};
+	}
+	return {
+		modelLabel: evaluated.modelLabel,
+		explanation: evaluated.text.trim(),
+	};
+}
+
 export interface ModuleRuntimeDeps {
 	readonly projectId: string;
 	readonly memory: ProjectMemoryStore;
 	readonly execClient: ExecClient;
 	readonly getEpoch: () => number;
 	readonly onModulesChanged: () => Promise<void>;
+	readonly inspectProject: (projectId: string, query?: string) => Promise<string>;
+	readonly getOperatorContext: () => {
+		readonly localTimeIso?: string;
+		readonly timezone?: string;
+		readonly preferences: readonly OperatorPreferenceView[];
+	};
 }
 
 function compileModuleTool(moduleId: string, spec: StoredModuleTool, deps: ModuleRuntimeDeps): ToolRegistration {
@@ -996,7 +1101,131 @@ export function compileProjectModuleExtension(spec: StoredModuleSpec, deps: Modu
 	});
 }
 
+/**
+ * Deterministic, version-matched C1 operating guide injected once into the
+ * system prompt. Strictly free of ticking clocks or volatile state so provider
+ * prompt caching stays warm across turns and Core relocations.
+ */
+export const C1_OPERATING_GUIDE = [
+	"You are running inside C1 (Client · Core · Executor), a local-first durable AI OS.",
+	"- Execution & safety: Shell/workspace tools (`exec_job`, `codemode`, module tools) execute in detached `c1-execd` and are gated below extensions by C1's mandatory approval boundary. Never claim an unverified side effect succeeded.",
+	"- Project memory: Use `c1_memory_search` (read-only) to recall project facts, decisions, and glossary terms stored in SQLite FTS5; use `c1_memory_write` (approval-gated) to persist durable knowledge.",
+	"- Clarifying questions: Use `c1_ask_questions` when a structured operator choice is needed; it parks durably across restarts and Core moves.",
+	"- Cross-project visibility: Use `c1_inspect_project` (read-only, approval-gated) to inspect another project's status without acquiring write authority.",
+	"- Operator context: Use `c1_operator_context` (read-only) when local time or learned communication preferences are relevant.",
+	"- Project malleability: Root chats can propose live project modules via `c1_module_upsert` (approval-gated).",
+].join("\n");
+
 export function createC1OsExtension(deps: ModuleRuntimeDeps): Extension {
+	const operatingGuideSection = section("c1_operating_guide", () => C1_OPERATING_GUIDE);
+
+	const askQuestionsTool = defineTool({
+		name: "c1_ask_questions",
+		description:
+			"Ask the operator a structured clarifying question with optional quick-pick choices. Parks durably across restarts and Core relocations until answered.",
+		parameters: obj({
+			prompt: str({ description: "Clear question for the operator" }),
+			options: opt(arr(str({ description: "Suggested quick-pick answer option" }))),
+			allowFreeText: opt(bool({ description: "Whether the operator may type a custom answer (default true)" })),
+		}),
+		replay: "safe",
+		execute: async (args, api, context) => {
+			const questionId = `q:${api.callId}`;
+			const existingSignal = await api.readSignal(QuestionAnswerSignal, questionId, context);
+			if (existingSignal !== undefined && "value" in existingSignal) {
+				await api.commit(async (tx) => {
+					const doc = await tx.doc(C1QuestionsDoc, api.conversationId);
+					const rec = doc.items[questionId];
+					if (rec !== undefined) {
+						rec.status = "answered";
+						rec.answer = existingSignal.value.answer;
+					}
+				}, context);
+				return {
+					output: [{ type: "text", text: `Operator answered "${args.prompt}": ${existingSignal.value.answer}` }],
+				};
+			}
+
+			const now = api.now();
+			const optionsList = (args.options ?? [])
+				.map((o) => o.trim())
+				.filter((o) => o.length > 0)
+				.slice(0, 8);
+			const allowFreeText = args.allowFreeText !== false;
+			await api.commit(async (tx) => {
+				const doc = await tx.doc(C1QuestionsDoc, api.conversationId);
+				const prev = doc.items[questionId];
+				if (prev !== undefined && prev.status === "answered") {
+					return;
+				}
+				doc.items[questionId] = {
+					questionId,
+					callId: api.callId,
+					taskId: String(api.taskId),
+					rawTaskId: Number(api.taskId),
+					prompt: args.prompt.trim(),
+					options: optionsList,
+					allowFreeText,
+					status: "pending",
+					answer: null,
+					createdAtMs: prev?.createdAtMs ?? now,
+				};
+			}, context);
+
+			const parked: ToolPark = {
+				sleep: {
+					checkpoint: {
+						stage: "awaiting_question_answer",
+						questionId,
+					},
+					signals: [QuestionAnswerSignal.key(questionId)],
+				},
+			};
+			return parked;
+		},
+	});
+
+	const inspectProjectTool = defineTool({
+		name: "c1_inspect_project",
+		description:
+			"Read-only cross-project status and memory lookup (approval-gated). Never modifies the target project or exposes credentials.",
+		parameters: obj({
+			projectId: str({ description: "Target project ID from the Operator Directory" }),
+			query: opt(str({ description: "Optional FTS5 memory search query on the target project" })),
+		}),
+		replay: "safe",
+		execute: async (args) => {
+			const summary = await deps.inspectProject(args.projectId.trim(), args.query?.trim());
+			return { output: [{ type: "text", text: summary }] };
+		},
+	});
+
+	const operatorContextTool = defineTool({
+		name: "c1_operator_context",
+		description: "Read-only lookup of the operator's latest local time/timezone and learned communication preferences.",
+		parameters: obj({}),
+		replay: "safe",
+		execute: async () => {
+			const ctx = deps.getOperatorContext();
+			const lines: string[] = [];
+			if (ctx.localTimeIso) {
+				lines.push(`Local time: ${ctx.localTimeIso}${ctx.timezone ? ` (${ctx.timezone})` : ""}`);
+			} else {
+				lines.push("Local time: not reported on recent turn");
+			}
+			const commPrefs = ctx.preferences.filter((p) => p.category === "communication");
+			if (commPrefs.length === 0) {
+				lines.push("Learned communication preferences: none");
+			} else {
+				lines.push("Learned communication preferences:");
+				for (const pref of commPrefs) {
+					lines.push(`- [${pref.key}] ${pref.label}: ${pref.value}`);
+				}
+			}
+			return { output: [{ type: "text", text: lines.join("\n") }] };
+		},
+	});
+
 	const memorySearchTool = defineTool({
 		name: "c1_memory_search",
 		description: "Search this project's durable SQLite FTS5 memory graph (read-only).",
@@ -1137,7 +1366,15 @@ export function createC1OsExtension(deps: ModuleRuntimeDeps): Extension {
 
 	return defineExtension({
 		name: "c1-os",
-		tools: [memorySearchTool, memoryWriteTool, moduleUpsertTool],
+		sections: [operatingGuideSection],
+		tools: [
+			memorySearchTool,
+			memoryWriteTool,
+			moduleUpsertTool,
+			askQuestionsTool,
+			inspectProjectTool,
+			operatorContextTool,
+		],
 		tasks: [C1TimelineRecordTask, C1ScheduleRunnerTask, C1VerifyAnswerTask, C1CouncilRunnerTask],
 	});
 }

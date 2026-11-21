@@ -152,9 +152,12 @@ export interface SecurityPolicyContext {
  * Tools exempt from approval prompts:
  * - `codemode` is a pure QuickJS sandbox whose nested calls still pass through this gateway.
  * - `c1_memory_search` is a strictly read-only FTS5 query scoped to this project's SQLite DB.
- * Every mutating, external, administrative, or hot-installed module tool is ALWAYS gated.
+ * - `c1_ask_questions` parks directly on explicit operator input (no external side effects).
+ * - `c1_operator_context` is a strictly read-only lookup of operator local time & communication prefs.
+ * Every mutating, cross-project (`c1_inspect_project`), external, administrative, or hot-installed
+ * module tool is ALWAYS gated below extensions.
  */
-const APPROVAL_EXEMPT_TOOLS = new Set(["codemode", "c1_memory_search"]);
+const APPROVAL_EXEMPT_TOOLS = new Set(["codemode", "c1_memory_search", "c1_ask_questions", "c1_operator_context"]);
 
 /** Administrative C1 tools permitted strictly on the root conversation (Architecture §7 Layer 1). */
 const ROOT_ONLY_TOOLS = new Set(["c1_module_upsert"]);

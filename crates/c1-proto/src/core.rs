@@ -55,6 +55,82 @@ pub struct CredentialStatusEntry {
     pub configured: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_api_key: Option<bool>,
+    #[serde(
+        default,
+        rename = "supportsOAuth",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub supports_oauth: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_label: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingQuestionView {
+    pub question_id: String,
+    pub call_id: String,
+    pub task_id: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub allow_free_text: bool,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OperatorPreferenceView {
+    pub key: String,
+    pub label: String,
+    pub value: String,
+    pub category: String,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryItemView {
+    pub project_id: String,
+    pub project_name: String,
+    pub owner_id: String,
+    pub owner_socket: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_title: Option<String>,
+    pub kind: String,
+    pub title: String,
+    pub detail: String,
+    pub severity: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OAuthFlowView {
+    pub flow_id: String,
+    pub provider_id: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -434,7 +510,52 @@ pub enum C1Request {
         content: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_draft: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_time_iso: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timezone: Option<String>,
     },
+    #[serde(rename = "question.answer", rename_all = "camelCase")]
+    QuestionAnswer {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation_id: Option<String>,
+        question_id: String,
+        answer: String,
+    },
+    #[serde(rename = "chat.explain", rename_all = "camelCase")]
+    ChatExplain {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation_id: Option<String>,
+        passage: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local_time_iso: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timezone: Option<String>,
+    },
+    #[serde(rename = "prefs.list")]
+    PrefsList,
+    #[serde(rename = "prefs.upsert", rename_all = "camelCase")]
+    PrefsUpsert {
+        key: String,
+        label: String,
+        value: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        category: Option<String>,
+    },
+    #[serde(rename = "prefs.delete", rename_all = "camelCase")]
+    PrefsDelete { key: String, confirmed: bool },
+    #[serde(rename = "recovery.summary")]
+    RecoverySummary,
+    #[serde(rename = "auth.oauth_start", rename_all = "camelCase")]
+    AuthOAuthStart { provider_id: String },
+    #[serde(rename = "auth.oauth_status", rename_all = "camelCase")]
+    AuthOAuthStatus { flow_id: String },
+    #[serde(rename = "auth.oauth_submit", rename_all = "camelCase")]
+    AuthOAuthSubmit { flow_id: String, response: String },
+    #[serde(rename = "auth.oauth_cancel", rename_all = "camelCase")]
+    AuthOAuthCancel { flow_id: String },
     #[serde(rename = "work.abort", rename_all = "camelCase")]
     WorkAbort {
         project_id: String,
@@ -622,6 +743,8 @@ pub struct ProjectStatusPayload {
     pub model: Option<ModelSelection>,
     pub draft: String,
     pub approvals: Vec<PendingApprovalView>,
+    #[serde(default)]
+    pub questions: Vec<PendingQuestionView>,
     pub jobs: Vec<TrackedJobView>,
     pub messages: Vec<MessageView>,
     #[serde(default)]
@@ -689,6 +812,25 @@ pub enum C1Response {
     },
     #[serde(rename = "memory.search.ok", rename_all = "camelCase")]
     MemorySearchOk { nodes: Vec<MemoryNodeView> },
+    #[serde(rename = "chat.explain.ok", rename_all = "camelCase")]
+    ChatExplainOk {
+        passage: String,
+        explanation: String,
+        model_label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        learned_preference: Option<OperatorPreferenceView>,
+    },
+    #[serde(rename = "prefs.list.ok", rename_all = "camelCase")]
+    PrefsListOk {
+        preferences: Vec<OperatorPreferenceView>,
+    },
+    #[serde(rename = "recovery.summary.ok", rename_all = "camelCase")]
+    RecoverySummaryOk {
+        items: Vec<RecoveryItemView>,
+        scanned_projects: u64,
+    },
+    #[serde(rename = "auth.oauth.ok", rename_all = "camelCase")]
+    AuthOAuthOk { flow: OAuthFlowView },
     #[serde(rename = "project.status.ok")]
     ProjectStatusOk(Box<ProjectStatusPayload>),
     #[serde(rename = "ok")]

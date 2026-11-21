@@ -1,4 +1,5 @@
 import {
+	type AuthContext,
 	type CredentialStore,
 	createModels,
 	fauxAssistantMessage,
@@ -9,11 +10,23 @@ import {
 	type Models,
 } from "@earendil-works/pi-ai";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
+import { githubCopilotProvider } from "@earendil-works/pi-ai/providers/github-copilot";
 import { googleProvider } from "@earendil-works/pi-ai/providers/google";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
+import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
 import { openrouterProvider } from "@earendil-works/pi-ai/providers/openrouter";
 import type { JsonObject } from "@earendil-works/pi-durable";
 import type { ModelSelection } from "./proto/types.js";
+
+/**
+ * C1 strictly forbids silent fallback to ambient environment variables or other
+ * tools' credential files (`docs/SECURITY.md`). All live provider auth resolves
+ * exclusively from C1's host-local `KeychainCredentialStore`.
+ */
+const STRICT_HOST_LOCAL_AUTH_CONTEXT: AuthContext = {
+	env: async () => undefined,
+	fileExists: async () => false,
+};
 
 export function extractMessageText(message: Message): string {
 	if (typeof message.content === "string") return message.content;
@@ -110,11 +123,13 @@ export function buildC1Models(options: {
 		};
 	}
 
-	const models = createModels({ credentials });
+	const models = createModels({ credentials, authContext: STRICT_HOST_LOCAL_AUTH_CONTEXT });
 	models.setProvider(anthropicProvider());
+	models.setProvider(openaiCodexProvider());
 	models.setProvider(openaiProvider());
 	models.setProvider(googleProvider());
 	models.setProvider(openrouterProvider());
+	models.setProvider(githubCopilotProvider());
 
 	const firstAnthropic = models.getModels("anthropic")[0];
 	const firstAny = firstAnthropic ?? models.getModels()[0];

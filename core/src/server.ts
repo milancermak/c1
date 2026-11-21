@@ -37,6 +37,7 @@ import {
 	C1CouncilRunnerTask,
 	C1CouncilsDoc,
 	C1ModulesDoc,
+	C1QuestionsDoc,
 	C1ScheduleRunnerTask,
 	C1SchedulesDoc,
 	C1TimelineDoc,
@@ -45,12 +46,16 @@ import {
 	chatToView,
 	councilToView,
 	createC1OsExtension,
+	explainPassageWithModel,
 	isSafeModuleId,
+	type ModuleRuntimeDeps,
 	moduleToView,
 	normalizeModuleHooks,
 	normalizeModuleTools,
 	parseConversationId,
 	pushTimelineEvent,
+	QuestionAnswerSignal,
+	questionToView,
 	type StoredCouncilParticipant,
 	scheduleToView,
 	syncModulesToRegistry,
@@ -59,6 +64,7 @@ import {
 } from "./malleability.js";
 import { ProjectMemoryStore } from "./memory.js";
 import { buildC1Models, extractMessageText } from "./models.js";
+import { OAuthFlowManager } from "./oauth.js";
 import { ProfileStore } from "./profile.js";
 import type {
 	AuthorityRecord,
@@ -69,8 +75,10 @@ import type {
 	LiveToolView,
 	ModelCatalogEntry,
 	ModelSelection,
+	OperatorPreferenceView,
 	PendingApprovalView,
 	ProjectSummary,
+	RecoveryItemView,
 	StandbyPeerView,
 	TrackedJobView,
 } from "./proto/types.js";
@@ -125,14 +133,18 @@ interface ProjectSlot {
 	stagedMeta?: { readonly name: string; readonly workspacePath: string };
 }
 
-async function sendCoreRequest(endpoint: string, req: C1Request): Promise<C1Response> {
+async function sendCoreRequest(endpoint: string, req: C1Request, timeoutMs = 15_000): Promise<C1Response> {
 	return new Promise<C1Response>((resolve, reject) => {
 		const transport = openExecTransport(endpoint);
 		let buf = "";
 		let settled = false;
+		const timer = setTimeout(() => {
+			finish(new Error(`Peer Core request ${req.type} to ${endpoint} timed out after ${timeoutMs}ms`));
+		}, timeoutMs);
 		const finish = (err: Error | null, resp?: C1Response): void => {
 			if (settled) return;
 			settled = true;
+			clearTimeout(timer);
 			transport.destroy();
 			if (err) reject(err);
 			else if (resp) resolve(resp);
@@ -165,7 +177,10 @@ export class C1CoreDaemon {
 	private server: Server | null = null;
 	private readonly models: Models;
 	private readonly credentials: CredentialStore;
+	private readonly oauthFlows: OAuthFlowManager;
 	private defaultModel: ModelSelection;
+	private lastLocalTimeIso: string | undefined;
+	private lastTimezone: string | undefined;
 
 	constructor(config: CoreDaemonConfig) {
 		if (!isSafeId(config.projectId)) {
@@ -191,6 +206,7 @@ export class C1CoreDaemon {
 		});
 		this.models = built.models;
 		this.credentials = built.credentials;
+		this.oauthFlows = new OAuthFlowManager(this.models, config.ownerId);
 		const savedDefault = this.profile.getDefaultModel();
 		this.defaultModel = config.modelMode === "live" && savedDefault !== null ? savedDefault : built.defaultModel;
 	}
@@ -249,6 +265,7 @@ export class C1CoreDaemon {
 	}
 
 	async stop(): Promise<void> {
+		this.oauthFlows.cancelAll();
 		for (const slot of this.slots.values()) {
 			await this.closeSlotHarness(slot);
 			slot.lock.release();
@@ -327,16 +344,7 @@ export class C1CoreDaemon {
 		const rawRegistry = createRegistry();
 		slot.rawRegistry = rawRegistry;
 		slot.installedModuleIds = new Set<string>();
-		const moduleDeps = {
-			projectId: slot.projectId,
-			memory: slot.memory,
-			execClient: this.execClient,
-			getEpoch: () => slot.authority?.epoch ?? 1,
-			onModulesChanged: async () => {
-				await this.syncSlotModules(slot);
-				this.scheduleStandbySync(slot);
-			},
-		};
+		const moduleDeps = this.buildModuleRuntimeDeps(slot);
 		rawRegistry.install(createCodemodeExtension({ sandbox, models: false }));
 		rawRegistry.install(
 			createExecExtension({
@@ -382,11 +390,8 @@ export class C1CoreDaemon {
 		return harness;
 	}
 
-	private async syncSlotModules(slot: ProjectSlot): Promise<void> {
-		if (slot.harness === null || slot.rawRegistry === null) return;
-		const modulesDoc = await slot.harness.snapshot(C1ModulesDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
-		if (modulesDoc === undefined) return;
-		syncModulesToRegistry(slot.rawRegistry, modulesDoc.items, slot.installedModuleIds, {
+	private buildModuleRuntimeDeps(slot: ProjectSlot): ModuleRuntimeDeps {
+		return {
 			projectId: slot.projectId,
 			memory: slot.memory,
 			execClient: this.execClient,
@@ -395,7 +400,311 @@ export class C1CoreDaemon {
 				await this.syncSlotModules(slot);
 				this.scheduleStandbySync(slot);
 			},
+			inspectProject: (targetProjectId, query) => this.inspectProjectReadOnly(targetProjectId, query),
+			getOperatorContext: () => ({
+				...(this.lastLocalTimeIso === undefined ? {} : { localTimeIso: this.lastLocalTimeIso }),
+				...(this.lastTimezone === undefined ? {} : { timezone: this.lastTimezone }),
+				preferences: this.profile.listOperatorPreferences(),
+			}),
+		};
+	}
+
+	private async syncSlotModules(slot: ProjectSlot): Promise<void> {
+		if (slot.harness === null || slot.rawRegistry === null) return;
+		const modulesDoc = await slot.harness.snapshot(C1ModulesDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+		if (modulesDoc === undefined) return;
+		syncModulesToRegistry(
+			slot.rawRegistry,
+			modulesDoc.items,
+			slot.installedModuleIds,
+			this.buildModuleRuntimeDeps(slot),
+		);
+	}
+
+	private async inspectProjectReadOnly(targetProjectId: string, query?: string): Promise<string> {
+		if (!isSafeId(targetProjectId)) {
+			return `Invalid projectId "${targetProjectId}".`;
+		}
+		const meta = this.profile.getProject(targetProjectId);
+		if (meta === null) {
+			return `Project "${targetProjectId}" was not found in the Operator Directory.`;
+		}
+
+		// Remote active owner -> bounded read-only status query over Unix/SSH c1.proto/1.
+		if (meta.ownerId !== this.config.ownerId && meta.ownerSocket.length > 0) {
+			try {
+				const resp = await sendCoreRequest(
+					meta.ownerSocket,
+					{
+						type: "project.status",
+						projectId: targetProjectId,
+						...(query ? { memoryQuery: query } : {}),
+					},
+					4000,
+				);
+				if (resp.type === "project.status.ok") {
+					return this.formatReadOnlyProjectSummary(meta, resp, false);
+				}
+			} catch {
+				// Fall through to local fenced read-only copy if present, otherwise report unreachable cleanly.
+			}
+			const localAuth = readAuthoritySync(projectDbPath(this.config.dataDir, targetProjectId));
+			if (localAuth === null) {
+				return `Project "${meta.name}" (${meta.projectId}) is owned by ${meta.ownerId} at epoch ${meta.epoch}, currently unreachable at ${meta.ownerSocket}.`;
+			}
+		}
+
+		// Local active or fenced read-only slot.
+		const resolved = await this.resolveSlot(targetProjectId);
+		if ("error" in resolved) {
+			const msg = "message" in resolved.error ? resolved.error.message : resolved.error.type;
+			return `Project "${meta.name}" (${meta.projectId}) could not be inspected: ${msg}`;
+		}
+		const statusResp = await this.handleRequest({
+			type: "project.status",
+			projectId: targetProjectId,
+			...(query ? { memoryQuery: query } : {}),
 		});
+		if (statusResp.type !== "project.status.ok") {
+			return `Project "${meta.name}" (${meta.projectId}) status unavailable.`;
+		}
+		const isStaleLocalCopy = meta.ownerId !== this.config.ownerId;
+		return this.formatReadOnlyProjectSummary(meta, statusResp, isStaleLocalCopy);
+	}
+
+	private formatReadOnlyProjectSummary(
+		meta: ProjectSummary,
+		st: Extract<C1Response, { type: "project.status.ok" }>,
+		staleReadOnlyCopy: boolean,
+	): string {
+		const pendingApprovals = st.approvals.filter((a) => a.status === "pending").length;
+		const pendingQuestions = st.questions.filter((q) => q.status === "pending").length;
+		const uncertainJobs = st.jobs.filter((j) => j.state === "lost_on_executor_restart").length;
+		const runningJobs = st.jobs.filter((j) => j.state === "running").length;
+		const lines: string[] = [
+			`Project "${meta.name}" (${meta.projectId})${staleReadOnlyCopy ? " [read-only stale snapshot]" : ""}`,
+			`Authority: ${st.authority?.state ?? "unknown"} · owner=${st.authority?.ownerId ?? meta.ownerId} · epoch=${st.authority?.epoch ?? meta.epoch} · readOnly=${String(st.readOnly)}`,
+			`Chats: ${st.chats.map((c) => `${c.title} (#${c.chatId})`).join(", ")}`,
+			`Attention: ${pendingApprovals} pending approval(s), ${pendingQuestions} pending question(s), ${runningJobs} running job(s), ${uncertainJobs} uncertain job(s)${st.runFailure ? `, runFailure=${st.runFailure.reason}` : ""}`,
+		];
+		if (st.timeline.length > 0) {
+			lines.push("Recent timeline:");
+			for (const ev of st.timeline.slice(0, 5)) {
+				lines.push(`- [${ev.kind}] ${ev.title}${ev.detail ? ` (${ev.detail})` : ""}`);
+			}
+		}
+		if (st.memoryNodes.length > 0) {
+			lines.push("Memory:");
+			for (const n of st.memoryNodes.slice(0, 8)) {
+				lines.push(`- [${n.kind}] ${n.title}: ${n.body.slice(0, 180)}`);
+			}
+		}
+		return lines.join("\n");
+	}
+
+	private async collectRecoverySummary(): Promise<{ items: RecoveryItemView[]; scannedProjects: number }> {
+		const projects = this.profile.listProjects();
+		const items: RecoveryItemView[] = [];
+
+		for (const proj of projects) {
+			const isLocalOwner = proj.ownerId === this.config.ownerId;
+			if (!isLocalOwner) {
+				if (proj.ownerSocket.length > 0) {
+					try {
+						const resp = await sendCoreRequest(
+							proj.ownerSocket,
+							{ type: "project.status", projectId: proj.projectId },
+							3000,
+						);
+						if (resp.type === "project.status.ok") {
+							this.collectStatusRecoveryItems(proj, resp, "Main", items);
+							continue;
+						}
+					} catch {
+						// Remote Core unreachable -> surface explicitly!
+					}
+				}
+				items.push({
+					projectId: proj.projectId,
+					projectName: proj.name,
+					ownerId: proj.ownerId,
+					ownerSocket: proj.ownerSocket,
+					kind: "unreachable_core",
+					title: `${proj.ownerId} Core unreachable`,
+					detail: `Epoch ${proj.epoch} at ${proj.ownerSocket || "unknown endpoint"}`,
+					severity: "error",
+				});
+				continue;
+			}
+
+			const slot = this.getOrCreateSlot(proj.projectId);
+			if (slot.harness === null) {
+				try {
+					await this.openSlotFromDisk(slot, false);
+				} catch {
+					// Keep scanning remaining projects.
+				}
+			}
+			if (slot.authority?.state === "fenced") {
+				items.push({
+					projectId: proj.projectId,
+					projectName: proj.name,
+					ownerId: slot.authority.movedTo?.ownerId ?? proj.ownerId,
+					ownerSocket: slot.authority.movedTo?.socket ?? proj.ownerSocket,
+					kind: "fenced_project",
+					title: `Moved to ${slot.authority.movedTo?.ownerId ?? "peer"}`,
+					detail: `Local copy is read-only fenced (epoch ${slot.authority.epoch})`,
+					severity: "warning",
+				});
+				continue;
+			}
+			if (slot.harness === null) continue;
+
+			const chatsDoc = await slot.harness.snapshot(C1ChatsDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+			const chatTargets: Array<{ id: ConversationId; title: string }> = [{ id: ROOT_CONVERSATION_ID, title: "Main" }];
+			for (const c of Object.values(chatsDoc?.items ?? {})) {
+				const parsed = parseConversationId(c.chatId);
+				if (parsed !== ROOT_CONVERSATION_ID) {
+					chatTargets.push({ id: parsed, title: c.title });
+				}
+			}
+
+			for (const chat of chatTargets) {
+				const approvalsDoc = await slot.harness.snapshot(ApprovalsDoc, chat.id, BACKGROUND_CONTEXT);
+				const questionsDoc = await slot.harness.snapshot(C1QuestionsDoc, chat.id, BACKGROUND_CONTEXT);
+				const jobsDoc = await slot.harness.snapshot(C1JobsDoc, chat.id, BACKGROUND_CONTEXT);
+				const liveDoc = await slot.harness.snapshot(LiveDoc, chat.id, BACKGROUND_CONTEXT);
+
+				for (const a of Object.values(approvalsDoc?.items ?? {})) {
+					if (a.status !== "pending") continue;
+					items.push({
+						projectId: proj.projectId,
+						projectName: proj.name,
+						ownerId: proj.ownerId,
+						ownerSocket: proj.ownerSocket,
+						conversationId: String(chat.id),
+						chatTitle: chat.title,
+						kind: "pending_approval",
+						title: `Approval needed: ${a.toolName}`,
+						detail: `${chat.title} · call ${a.callId} (epoch ${a.epoch})`,
+						severity: "action",
+					});
+				}
+				for (const q of Object.values(questionsDoc?.items ?? {})) {
+					if (q.status !== "pending") continue;
+					items.push({
+						projectId: proj.projectId,
+						projectName: proj.name,
+						ownerId: proj.ownerId,
+						ownerSocket: proj.ownerSocket,
+						conversationId: String(chat.id),
+						chatTitle: chat.title,
+						kind: "pending_question",
+						title: q.prompt,
+						detail: `${chat.title} · awaiting your answer`,
+						severity: "action",
+					});
+				}
+				for (const j of Object.values(jobsDoc?.items ?? {})) {
+					if (j.state !== "lost_on_executor_restart") continue;
+					items.push({
+						projectId: proj.projectId,
+						projectName: proj.name,
+						ownerId: proj.ownerId,
+						ownerSocket: proj.ownerSocket,
+						conversationId: String(chat.id),
+						chatTitle: chat.title,
+						kind: "uncertain_job",
+						title: `Executor restarted during ${j.jobId}`,
+						detail: `${chat.title} · outcome uncertain, not replayed`,
+						severity: "error",
+					});
+				}
+				if (liveDoc?.runFailure !== undefined) {
+					items.push({
+						projectId: proj.projectId,
+						projectName: proj.name,
+						ownerId: proj.ownerId,
+						ownerSocket: proj.ownerSocket,
+						conversationId: String(chat.id),
+						chatTitle: chat.title,
+						kind: "run_failure",
+						title: `Run interrupted: ${liveDoc.runFailure.reason}`,
+						detail: liveDoc.runFailure.detail ?? chat.title,
+						severity: "warning",
+					});
+				}
+			}
+		}
+
+		return { items, scannedProjects: projects.length };
+	}
+
+	private collectStatusRecoveryItems(
+		proj: ProjectSummary,
+		st: Extract<C1Response, { type: "project.status.ok" }>,
+		chatTitle: string,
+		items: RecoveryItemView[],
+	): void {
+		for (const a of st.approvals) {
+			if (a.status !== "pending") continue;
+			items.push({
+				projectId: proj.projectId,
+				projectName: proj.name,
+				ownerId: proj.ownerId,
+				ownerSocket: proj.ownerSocket,
+				conversationId: st.conversationId,
+				chatTitle,
+				kind: "pending_approval",
+				title: `Approval needed: ${a.toolName}`,
+				detail: `${proj.ownerId} · ${chatTitle} · epoch ${a.epoch}`,
+				severity: "action",
+			});
+		}
+		for (const q of st.questions) {
+			if (q.status !== "pending") continue;
+			items.push({
+				projectId: proj.projectId,
+				projectName: proj.name,
+				ownerId: proj.ownerId,
+				ownerSocket: proj.ownerSocket,
+				conversationId: st.conversationId,
+				chatTitle,
+				kind: "pending_question",
+				title: q.prompt,
+				detail: `${proj.ownerId} · ${chatTitle}`,
+				severity: "action",
+			});
+		}
+		for (const j of st.jobs) {
+			if (j.state !== "lost_on_executor_restart") continue;
+			items.push({
+				projectId: proj.projectId,
+				projectName: proj.name,
+				ownerId: proj.ownerId,
+				ownerSocket: proj.ownerSocket,
+				conversationId: st.conversationId,
+				chatTitle,
+				kind: "uncertain_job",
+				title: `Executor restarted during ${j.jobId}`,
+				detail: `${proj.ownerId} · outcome uncertain, not replayed`,
+				severity: "error",
+			});
+		}
+		if (st.runFailure !== undefined) {
+			items.push({
+				projectId: proj.projectId,
+				projectName: proj.name,
+				ownerId: proj.ownerId,
+				ownerSocket: proj.ownerSocket,
+				conversationId: st.conversationId,
+				chatTitle,
+				kind: "run_failure",
+				title: `Run interrupted: ${st.runFailure.reason}`,
+				detail: st.runFailure.detail ?? proj.ownerId,
+				severity: "warning",
+			});
+		}
 	}
 
 	private async closeSlotHarness(slot: ProjectSlot): Promise<void> {
@@ -778,10 +1087,17 @@ export class C1CoreDaemon {
 				]);
 				const providers: CredentialStatusEntry[] = [...providerIds].sort().map((providerId) => {
 					const found = storedByProvider.get(providerId);
+					const prov = this.models.getProvider(providerId);
+					const supportsApiKey = prov?.auth.apiKey !== undefined;
+					const supportsOAuth = prov?.auth.oauth !== undefined;
+					const oauthLabel = prov?.auth.oauth?.loginLabel ?? prov?.auth.oauth?.name;
 					return {
 						providerId,
 						configured: found !== undefined,
 						...(found === undefined ? {} : { credentialType: found.type }),
+						supportsApiKey,
+						supportsOAuth,
+						...(oauthLabel === undefined ? {} : { oauthLabel }),
 					};
 				});
 				return { type: "credentials.list.ok", providers };
@@ -881,6 +1197,7 @@ export class C1CoreDaemon {
 						model: this.defaultModel,
 						draft: "",
 						approvals: [],
+						questions: [],
 						jobs: [],
 						messages: [],
 						liveAssistantText: "",
@@ -901,6 +1218,7 @@ export class C1CoreDaemon {
 						model: this.defaultModel,
 						draft: "",
 						approvals: [],
+						questions: [],
 						jobs: [],
 						messages: [],
 						liveAssistantText: "",
@@ -912,6 +1230,7 @@ export class C1CoreDaemon {
 				}
 				const draftDoc = await slot.harness.snapshot(C1DraftDoc, conv.id, BACKGROUND_CONTEXT);
 				const approvalsDoc = await slot.harness.snapshot(ApprovalsDoc, conv.id, BACKGROUND_CONTEXT);
+				const questionsDoc = await slot.harness.snapshot(C1QuestionsDoc, conv.id, BACKGROUND_CONTEXT);
 				const jobsDoc = await slot.harness.snapshot(C1JobsDoc, conv.id, BACKGROUND_CONTEXT);
 				const liveDoc = await slot.harness.snapshot(LiveDoc, conv.id, BACKGROUND_CONTEXT);
 				const chatsDoc = await slot.harness.snapshot(C1ChatsDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
@@ -1019,6 +1338,9 @@ export class C1CoreDaemon {
 				const councils = Object.values(councilsDoc?.items ?? {})
 					.map(councilToView)
 					.sort((a, b) => b.createdAtMs - a.createdAtMs);
+				const questions = Object.values(questionsDoc?.items ?? {})
+					.map(questionToView)
+					.sort((a, b) => a.createdAtMs - b.createdAtMs);
 				const standby = this.getStandbyConfig(slot.projectId);
 
 				return {
@@ -1029,6 +1351,7 @@ export class C1CoreDaemon {
 					...(agent.model === undefined ? {} : { model: agent.model }),
 					draft: draftDoc?.text ?? "",
 					approvals,
+					questions,
 					jobs,
 					messages,
 					liveAssistantText,
@@ -1068,6 +1391,12 @@ export class C1CoreDaemon {
 				if (harness === null) return { type: "error", code: "internal", message: "Harness not open" };
 				const conv = await this.resolveConversation(resolved.slot, req.conversationId);
 				if (conv === undefined) return { type: "error", code: "not_found", message: "Conversation not found" };
+				if (req.localTimeIso && req.localTimeIso.trim().length > 0) {
+					this.lastLocalTimeIso = req.localTimeIso.trim();
+				}
+				if (req.timezone && req.timezone.trim().length > 0) {
+					this.lastTimezone = req.timezone.trim();
+				}
 
 				const submissionId = await conv.commit(async (tx) => {
 					const draft = await tx.doc(C1DraftDoc, conv.id);
@@ -1086,6 +1415,180 @@ export class C1CoreDaemon {
 				harness.resume();
 				this.scheduleStandbySync(resolved.slot);
 				return { type: "ok", data: { submissionId: String(submissionId), conversationId: String(conv.id) } };
+			}
+
+			case "question.answer": {
+				const resolved = await this.resolveWritableSlot(req.projectId);
+				if ("error" in resolved) return resolved.error;
+				const { slot } = resolved;
+				const harness = slot.harness;
+				if (harness === null) return { type: "error", code: "internal", message: "Harness not open" };
+				const conv = await this.resolveConversation(slot, req.conversationId);
+				if (conv === undefined) return { type: "error", code: "not_found", message: "Conversation not found" };
+				const answer = req.answer.trim();
+				if (answer.length === 0) {
+					return { type: "error", code: "invalid_argument", message: "Answer cannot be empty" };
+				}
+				const outcome = await conv.commit(async (tx) => {
+					const doc = await tx.doc(C1QuestionsDoc, conv.id);
+					const entry = doc.items[req.questionId];
+					if (entry === undefined) {
+						return { ok: false as const, code: "not_found", message: `Unknown questionId ${req.questionId}` };
+					}
+					if (entry.status !== "pending") {
+						return {
+							ok: false as const,
+							code: "already_answered",
+							message: `Question ${req.questionId} already answered`,
+						};
+					}
+					entry.status = "answered";
+					entry.answer = answer;
+					await tx.signal(asTaskId(entry.rawTaskId), QuestionAnswerSignal, entry.questionId, {
+						questionId: entry.questionId,
+						answer,
+					});
+					return { ok: true as const };
+				}, BACKGROUND_CONTEXT);
+				if (!outcome.ok) {
+					return { type: "error", code: outcome.code, message: outcome.message };
+				}
+				harness.resume();
+				this.scheduleStandbySync(slot);
+				return { type: "ok", data: { questionId: req.questionId, answered: true } };
+			}
+
+			case "chat.explain": {
+				const resolved = await this.resolveSlot(req.projectId);
+				if ("error" in resolved) return resolved.error;
+				const passage = req.passage.trim();
+				if (passage.length === 0) {
+					return { type: "error", code: "invalid_argument", message: "Passage is required" };
+				}
+				if (req.localTimeIso && req.localTimeIso.trim().length > 0) {
+					this.lastLocalTimeIso = req.localTimeIso.trim();
+				}
+				if (req.timezone && req.timezone.trim().length > 0) {
+					this.lastTimezone = req.timezone.trim();
+				}
+				const conv = resolved.slot.harness
+					? await this.resolveConversation(resolved.slot, req.conversationId)
+					: undefined;
+				const agent = conv ? await conv.agent(BACKGROUND_CONTEXT) : undefined;
+				const prefs = this.profile.listOperatorPreferences();
+				const explained = await explainPassageWithModel({
+					models: this.models,
+					selection: agent?.model ?? this.defaultModel,
+					passage,
+					preferences: prefs,
+					...(req.localTimeIso === undefined ? {} : { localTimeIso: req.localTimeIso }),
+					...(req.timezone === undefined ? {} : { timezone: req.timezone }),
+				});
+				const count = this.profile.incrementExplainCount(this.config.ownerId);
+				let learnedPreference: OperatorPreferenceView | undefined;
+				if (count >= 2 && !prefs.some((p) => p.key === "clarity-examples")) {
+					learnedPreference = this.profile.upsertOperatorPreference({
+						key: "clarity-examples",
+						label: "Plain-language explanations with examples",
+						value:
+							"Explain unfamiliar technical concepts clearly in plain language with concrete examples while preserving technical precision.",
+						category: "communication",
+						writerHostId: this.config.ownerId,
+					});
+				}
+				return {
+					type: "chat.explain.ok",
+					passage,
+					explanation: explained.explanation,
+					modelLabel: explained.modelLabel,
+					...(learnedPreference === undefined ? {} : { learnedPreference }),
+				};
+			}
+
+			case "prefs.list":
+				return {
+					type: "prefs.list.ok",
+					preferences: this.profile.listOperatorPreferences(),
+				};
+
+			case "prefs.upsert": {
+				const key = req.key.trim();
+				const label = req.label.trim();
+				const value = req.value.trim();
+				if (!isSafeId(key) || value.length === 0) {
+					return { type: "error", code: "invalid_argument", message: "Valid preference key and value are required" };
+				}
+				const saved = this.profile.upsertOperatorPreference({
+					key,
+					label: label.length > 0 ? label : key,
+					value,
+					...(req.category === undefined ? {} : { category: req.category }),
+					writerHostId: this.config.ownerId,
+				});
+				return { type: "ok", data: { preference: saved } };
+			}
+
+			case "prefs.delete": {
+				if (!req.confirmed) {
+					return {
+						type: "error",
+						code: "confirmation_required",
+						message: "Removing a learned preference requires explicit confirmation",
+					};
+				}
+				const deleted = this.profile.deleteOperatorPreference(req.key.trim(), this.config.ownerId);
+				return { type: "ok", data: { key: req.key.trim(), deleted } };
+			}
+
+			case "recovery.summary": {
+				const summary = await this.collectRecoverySummary();
+				return {
+					type: "recovery.summary.ok",
+					items: summary.items,
+					scannedProjects: summary.scannedProjects,
+				};
+			}
+
+			case "auth.oauth_start": {
+				try {
+					const flow = await this.oauthFlows.start(req.providerId.trim());
+					return { type: "auth.oauth.ok", flow };
+				} catch (err) {
+					return {
+						type: "error",
+						code: "oauth_start_failed",
+						message: err instanceof Error ? err.message : String(err),
+					};
+				}
+			}
+
+			case "auth.oauth_status": {
+				const flow = this.oauthFlows.getStatus(req.flowId.trim());
+				if (flow === null) {
+					return { type: "error", code: "not_found", message: `Unknown OAuth flow ${req.flowId}` };
+				}
+				return { type: "auth.oauth.ok", flow };
+			}
+
+			case "auth.oauth_submit": {
+				try {
+					const flow = await this.oauthFlows.submitPrompt(req.flowId.trim(), req.response.trim());
+					return { type: "auth.oauth.ok", flow };
+				} catch (err) {
+					return {
+						type: "error",
+						code: "oauth_submit_failed",
+						message: err instanceof Error ? err.message : String(err),
+					};
+				}
+			}
+
+			case "auth.oauth_cancel": {
+				const flow = this.oauthFlows.cancel(req.flowId.trim());
+				if (flow === null) {
+					return { type: "error", code: "not_found", message: `Unknown OAuth flow ${req.flowId}` };
+				}
+				return { type: "auth.oauth.ok", flow };
 			}
 
 			case "work.abort": {
@@ -1979,6 +2482,13 @@ export class C1CoreDaemon {
 					void this.stop().then(() => process.exit(0));
 				});
 				return { type: "ok" };
+
+			default:
+				return {
+					type: "error",
+					code: "unknown_request",
+					message: `Unknown request type: ${String((req as { type?: unknown }).type)}`,
+				};
 		}
 	}
 }
