@@ -8,6 +8,7 @@
     clippy::unimplemented
 )]
 
+mod feedback;
 mod rpc;
 mod supervisor;
 
@@ -26,10 +27,11 @@ mod shapes {
 }
 
 use shapes::{
-    Ack, ApprovalItem, ChatRow, ContractValue, CouncilRow, ExplainReply, HostRow, JobItem,
-    LiveToolItem, MemoryRow, MessageItem, ModelRow, ModuleRow, OAuthFlowReply, PreferenceRow,
-    ProjectRow, ProviderRow, QuestionItem, QuestionOption, RecoveryItem, ScheduleRow, TimelineRow,
-    VerificationRow, WorkspaceSnapshot,
+    Ack, ApprovalItem, BackupRow, ChatRow, ContractValue, CouncilRow, ExplainReply,
+    FeedbackAttachmentRow, GlossaryCandidateRow, HostRow, JobItem, LiveToolItem, MemoryRow,
+    MessageItem, ModelRow, ModuleRow, OAuthFlowReply, PreferenceRow, PresetRow, ProjectRow,
+    ProviderRow, QuestionItem, QuestionOption, RecoveryItem, ScheduleRow, TimelineRow,
+    VerificationRow, VerifyReply, WorkspaceSnapshot,
 };
 
 const TOPIC_WORKSPACE: &str = "workspace";
@@ -49,6 +51,8 @@ pub struct C1Client {
     selected_project_id: Option<String>,
     selected_conversation_id: Option<String>,
     memory_query: String,
+    glossary_candidates: Vec<GlossaryCandidateRow>,
+    feedback_attachments: Vec<feedback::CapturedAttachment>,
     request_seq: u64,
 }
 
@@ -76,6 +80,8 @@ fn empty_snapshot() -> WorkspaceSnapshot {
         active_chat_title: "Main".to_owned(),
         active_chat_is_fork: false,
         standby_label: String::new(),
+        executor_label: "Default Core Executor".to_owned(),
+        executor_is_custom: false,
         model_label: String::new(),
         draft: String::new(),
         busy: false,
@@ -92,13 +98,27 @@ fn empty_snapshot() -> WorkspaceSnapshot {
         providers: Vec::new(),
         models: Vec::new(),
         modules: Vec::new(),
+        presets: Vec::new(),
         memory_nodes: Vec::new(),
+        glossary_candidates: Vec::new(),
         timeline: Vec::new(),
         schedules: Vec::new(),
         verifications: Vec::new(),
         councils: Vec::new(),
+        backups: Vec::new(),
         recovery_items: Vec::new(),
         preferences: Vec::new(),
+        feedback_attachments: Vec::new(),
+    }
+}
+
+fn format_bytes(size: u64) -> String {
+    if size >= 1024 * 1024 {
+        format!("{:.1} MB", size as f64 / (1024.0 * 1024.0))
+    } else if size >= 1024 {
+        format!("{:.1} KB", size as f64 / 1024.0)
+    } else {
+        format!("{size} B")
     }
 }
 
@@ -332,6 +352,33 @@ fn fetch_workspace_once(
             })
             .unwrap_or_default();
 
+        if let Some(ex) = st.executor {
+            snap.executor_is_custom = ex.mode == "custom";
+            snap.executor_label = if ex.mode == "custom" {
+                let id = ex
+                    .executor_id
+                    .or(ex.host_id)
+                    .unwrap_or_else(|| ex.endpoint.clone());
+                match ex.workspace_root {
+                    Some(ws) => format!("Custom · {id} · {ws}"),
+                    None => format!("Custom · {id}"),
+                }
+            } else {
+                format!("Default · {}", ex.endpoint)
+            };
+        }
+
+        snap.backups = st
+            .backups
+            .into_iter()
+            .map(|b| BackupRow {
+                backup_id: b.backup_id,
+                epoch: b.epoch as f64,
+                size_label: format_bytes(b.size_bytes),
+                short_sha: b.sha256.chars().take(12).collect(),
+            })
+            .collect();
+
         snap.messages = st
             .messages
             .into_iter()
@@ -540,6 +587,19 @@ fn fetch_workspace_once(
         _ => Vec::new(),
     };
 
+    snap.presets = match rpc::send_request(endpoint, &C1Request::ModulesPresets) {
+        Ok(C1Response::ModulesPresetsOk { presets }) => presets
+            .into_iter()
+            .map(|p| PresetRow {
+                preset_id: p.preset_id,
+                name: p.name,
+                description: p.description,
+                kind: p.kind,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+
     if let Some(auth) = effective_authority {
         snap.authority_state = format_authority_state(&auth.state);
         snap.epoch = auth.epoch as f64;
@@ -601,6 +661,24 @@ fn err_ack(message: impl Into<String>) -> Value {
     Ack {
         ok: false,
         error: message.into(),
+    }
+    .to_value()
+}
+
+fn ok_verify(summary: impl Into<String>) -> Value {
+    VerifyReply {
+        ok: true,
+        error: String::new(),
+        summary: summary.into(),
+    }
+    .to_value()
+}
+
+fn err_verify(message: impl Into<String>) -> Value {
+    VerifyReply {
+        ok: false,
+        error: message.into(),
+        summary: String::new(),
     }
     .to_value()
 }
@@ -783,19 +861,34 @@ impl C1Client {
         format!("c1-mac-{now_ms}-{}", self.request_seq)
     }
 
+    fn attach_client_local_state(&self, mut snap: WorkspaceSnapshot) -> WorkspaceSnapshot {
+        snap.glossary_candidates = self.glossary_candidates.clone();
+        snap.feedback_attachments = self
+            .feedback_attachments
+            .iter()
+            .map(|a| FeedbackAttachmentRow {
+                id: a.id.clone(),
+                file_name: a.file_name.clone(),
+                path: a.path.clone(),
+                size_label: format_bytes(a.size_bytes),
+            })
+            .collect();
+        snap
+    }
+
     fn fetch_workspace_following_redirects(&mut self) -> WorkspaceSnapshot {
         let Some(endpoint) = self.current_endpoint() else {
-            return empty_snapshot();
+            return self.attach_client_local_state(empty_snapshot());
         };
         if !rpc::endpoint_looks_present(&endpoint) {
-            return empty_snapshot();
+            return self.attach_client_local_state(empty_snapshot());
         }
         let mem_q = if self.memory_query.trim().is_empty() {
             None
         } else {
             Some(self.memory_query.as_str())
         };
-        match fetch_workspace_once(
+        let snap = match fetch_workspace_once(
             &endpoint,
             self.selected_project_id.as_deref(),
             self.selected_conversation_id.as_deref(),
@@ -814,13 +907,15 @@ impl C1Client {
                 self.active_endpoint = Some(new_endpoint.clone());
                 self.selected_project_id = Some(project_id.clone());
                 self.selected_conversation_id = None;
+                self.glossary_candidates.clear();
                 self.push_poll_target();
                 match fetch_workspace_once(&new_endpoint, Some(&project_id), None, mem_q) {
                     FetchResult::Snapshot(snap) => *snap,
                     FetchResult::Redirect { .. } => empty_snapshot(),
                 }
             }
-        }
+        };
+        self.attach_client_local_state(snap)
     }
 
     fn dispatch_mutation(&mut self, source: &str, args: &[Value]) -> Result<Value, DataError> {
@@ -840,6 +935,53 @@ impl C1Client {
             self.push_poll_target();
             self.native.changed(TOPIC_WORKSPACE);
             return Ok(ok_ack());
+        }
+        if source == "captureFeedbackScreenshot" {
+            let root = feedback::resolve_feedback_root();
+            return match feedback::capture_screenshot(&root) {
+                Ok(cap) => {
+                    self.feedback_attachments.push(cap);
+                    self.native.changed(TOPIC_WORKSPACE);
+                    Ok(ok_ack())
+                }
+                Err(err) => Ok(err_ack(err)),
+            };
+        }
+        if source == "removeFeedbackScreenshot" {
+            let path = arg_str(args, 0, source)?;
+            let root = feedback::resolve_feedback_root();
+            return match feedback::remove_capture(&root, path) {
+                Ok(()) => {
+                    self.feedback_attachments.retain(|a| a.path != path);
+                    self.native.changed(TOPIC_WORKSPACE);
+                    Ok(ok_ack())
+                }
+                Err(err) => Ok(err_ack(err)),
+            };
+        }
+        if source == "submitFeedback" {
+            let project_id = arg_str(args, 0, source)?;
+            let owner_id = arg_str(args, 1, source)?;
+            let message = arg_str(args, 2, source)?;
+            let root = feedback::resolve_feedback_root();
+            let count = self.feedback_attachments.len();
+            return match feedback::save_feedback_bundle(
+                &root,
+                project_id,
+                owner_id,
+                message,
+                &self.feedback_attachments,
+            ) {
+                Ok(saved) => {
+                    self.feedback_attachments.clear();
+                    self.native.changed(TOPIC_WORKSPACE);
+                    Ok(ok_verify(format!(
+                        "Saved {} ({count} screenshot(s)) · {}",
+                        saved.feedback_id, saved.path
+                    )))
+                }
+                Err(err) => Ok(err_verify(err)),
+            };
         }
 
         let Some(endpoint) = self.current_endpoint() else {
@@ -1152,11 +1294,174 @@ impl C1Client {
                     Err(err) => Ok(err_ack(err)),
                 };
             }
+            "scanGlossary" => {
+                let project_id = arg_str(args, 0, source)?.to_owned();
+                return match rpc::send_request(endpoint, &C1Request::GlossaryScan { project_id }) {
+                    Ok(C1Response::GlossaryScanOk {
+                        candidates,
+                        existing_file_found,
+                        ..
+                    }) => {
+                        let new_count = candidates.iter().filter(|c| c.status == "new").count();
+                        let disputed_count =
+                            candidates.iter().filter(|c| c.status == "disputed").count();
+                        let total = candidates.len();
+                        self.glossary_candidates = candidates
+                            .into_iter()
+                            .map(|c| GlossaryCandidateRow {
+                                term: c.term,
+                                definition: c.definition,
+                                source: c.source,
+                                status: c.status,
+                            })
+                            .collect();
+                        self.native.changed(TOPIC_WORKSPACE);
+                        let file_note = if existing_file_found {
+                            "GLOSSARY.md found"
+                        } else {
+                            "no GLOSSARY.md yet"
+                        };
+                        Ok(ok_verify(format!(
+                            "{total} term(s): {new_count} new, {disputed_count} disputed ({file_note})"
+                        )))
+                    }
+                    Ok(C1Response::Error { message, .. })
+                    | Ok(C1Response::ProjectMoved { message, .. }) => Ok(err_verify(message)),
+                    Ok(_) => Ok(err_verify("Unexpected response from Core")),
+                    Err(err) => Ok(err_verify(err)),
+                };
+            }
+            "syncGlossaryFile" => {
+                let project_id = arg_str(args, 0, source)?.to_owned();
+                return match rpc::send_request(
+                    endpoint,
+                    &C1Request::GlossarySyncFile {
+                        project_id,
+                        path: None,
+                        confirmed: true,
+                    },
+                ) {
+                    Ok(C1Response::GlossarySyncFileOk {
+                        path,
+                        term_count,
+                        bytes_written,
+                    }) => {
+                        self.native.changed(TOPIC_WORKSPACE);
+                        Ok(ok_verify(format!(
+                            "Wrote {path} ({term_count} term(s), {})",
+                            format_bytes(bytes_written)
+                        )))
+                    }
+                    Ok(C1Response::Error { message, .. })
+                    | Ok(C1Response::ProjectMoved { message, .. }) => Ok(err_verify(message)),
+                    Ok(_) => Ok(err_verify("Unexpected response from Core")),
+                    Err(err) => Ok(err_verify(err)),
+                };
+            }
+            "verifyHost" => {
+                let host_id = arg_str(args, 0, source)?.to_owned();
+                let kind = arg_str(args, 1, source)?.to_owned();
+                let target_ep = arg_str(args, 2, source)?.to_owned();
+                return match rpc::send_request(
+                    endpoint,
+                    &C1Request::HostsVerify {
+                        host_id: Some(host_id),
+                        kind,
+                        endpoint: target_ep,
+                    },
+                ) {
+                    Ok(C1Response::HostsVerifyOk { result }) => {
+                        if result.ok {
+                            let id = result.identity.unwrap_or(result.host_id);
+                            let ws = result
+                                .workspace_root
+                                .map(|w| format!(" · {w}"))
+                                .unwrap_or_default();
+                            Ok(ok_verify(format!(
+                                "Verified {id} ({} ms){ws}",
+                                result.latency_ms
+                            )))
+                        } else {
+                            Ok(err_verify(
+                                result
+                                    .error
+                                    .unwrap_or_else(|| "Verification failed".to_owned()),
+                            ))
+                        }
+                    }
+                    Ok(C1Response::Error { message, .. }) => Ok(err_verify(message)),
+                    Ok(_) => Ok(err_verify("Unexpected response from Core")),
+                    Err(err) => Ok(err_verify(err)),
+                };
+            }
+            "createProjectBackup" => {
+                let project_id = arg_str(args, 0, source)?.to_owned();
+                return match rpc::send_request(endpoint, &C1Request::ProjectBackup { project_id }) {
+                    Ok(C1Response::ProjectBackupOk { backup }) => {
+                        self.native.changed(TOPIC_WORKSPACE);
+                        Ok(ok_verify(format!(
+                            "Backed up {} ({}, sha256 {}…)",
+                            backup.backup_id,
+                            format_bytes(backup.size_bytes),
+                            backup.sha256.chars().take(12).collect::<String>()
+                        )))
+                    }
+                    Ok(C1Response::Error { message, .. })
+                    | Ok(C1Response::ProjectMoved { message, .. }) => Ok(err_verify(message)),
+                    Ok(_) => Ok(err_verify("Unexpected response from Core")),
+                    Err(err) => Ok(err_verify(err)),
+                };
+            }
+            "verifyProjectBackup" => {
+                let project_id = arg_str(args, 0, source)?.to_owned();
+                let backup_id = arg_str(args, 1, source)?.to_owned();
+                return match rpc::send_request(
+                    endpoint,
+                    &C1Request::ProjectVerifyBackup {
+                        project_id,
+                        backup_id,
+                    },
+                ) {
+                    Ok(C1Response::ProjectVerifyBackupOk { valid, detail, .. }) => {
+                        if valid {
+                            Ok(ok_verify(detail))
+                        } else {
+                            Ok(err_verify(detail))
+                        }
+                    }
+                    Ok(C1Response::Error { message, .. }) => Ok(err_verify(message)),
+                    Ok(_) => Ok(err_verify("Unexpected response from Core")),
+                    Err(err) => Ok(err_verify(err)),
+                };
+            }
             _ => {}
         }
 
         let active_conv = self.selected_conversation_id.clone();
         let req = match source {
+            "installPreset" => C1Request::ModulesInstallPreset {
+                project_id: arg_str(args, 0, source)?.to_owned(),
+                preset_id: arg_str(args, 1, source)?.to_owned(),
+            },
+            "setProjectExecutor" => {
+                let project_id = arg_str(args, 0, source)?.to_owned();
+                let host_id = arg_str(args, 1, source)?.trim();
+                let exec_endpoint = arg_str(args, 2, source)?.trim();
+                C1Request::ProjectSetExecutor {
+                    project_id,
+                    host_id: if host_id.is_empty() {
+                        None
+                    } else {
+                        Some(host_id.to_owned())
+                    },
+                    endpoint: if exec_endpoint.is_empty() {
+                        None
+                    } else {
+                        Some(exec_endpoint.to_owned())
+                    },
+                    confirmed: true,
+                }
+            }
             "saveDraft" => C1Request::DraftSet {
                 project_id: arg_str(args, 0, source)?.to_owned(),
                 conversation_id: active_conv,
@@ -1509,7 +1814,7 @@ mod tests {
 
         let server = std::thread::spawn(move || {
             let mut seen_types = Vec::new();
-            for stream in listener.incoming().take(21) {
+            for stream in listener.incoming().take(29) {
                 let mut stream = stream.unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut line = String::new();
@@ -1527,6 +1832,20 @@ mod tests {
                     "recovery.summary" => r#"{"type":"recovery.summary.ok","scannedProjects":1,"items":[{"projectId":"proj-1","projectName":"C1 Core","ownerId":"core-mac","ownerSocket":"/tmp/c1.sock","conversationId":"0","chatTitle":"Main","kind":"pending_question","title":"Deploy target?","detail":"Main · awaiting answer","severity":"action"}]}"#,
                     "project.status" => r#"{"type":"project.status.ok","authority":{"projectId":"proj-1","state":"active","epoch":2,"ownerId":"core-mac","updatedAtMs":1000},"readOnly":false,"conversationId":"0","model":{"provider":"anthropic","modelId":"claude-sonnet-4-6"},"draft":"hello draft","approvals":[],"questions":[{"questionId":"q:1","callId":"c1","taskId":"7","prompt":"Deploy target?","options":["briq","local"],"allowFreeText":true,"status":"pending","createdAtMs":1000}],"jobs":[],"messages":[{"entryId":"1","role":"user","text":"hi"},{"entryId":"2","role":"assistant","text":"hello"}],"liveAssistantText":"","liveTools":[],"isIdle":true,"sleepingTasks":[],"submissions":[],"chats":[{"chatId":"0","title":"Main","createdAtMs":0},{"chatId":"1","title":"Fork A","parentChatId":"0","createdAtMs":100}],"modules":[{"moduleId":"rel","name":"Release","version":1,"enabled":true,"tools":[],"hooks":[],"updatedAtMs":100}],"memoryNodes":[{"nodeId":"m1","kind":"decision","title":"FTS5","body":"Use FTS5","tags":[],"createdAtMs":100,"updatedAtMs":100,"edges":[]}],"timeline":[{"eventId":"e1","kind":"module","source":"module:rel","title":"Installed","createdAtMs":100}],"schedules":[{"scheduleId":"s1","title":"Ping","taskId":"9","action":"timeline_event","payload":"hi","nextRunAtMs":2000,"runCount":0,"status":"active","createdAtMs":100}],"verifications":[{"verificationId":"v1","targetConversationId":"0","goal":"check","verdict":"pass","findings":"ok","modelLabel":"c1-faux/faux-1","trigger":"manual","createdAtMs":100}],"councils":[{"councilId":"c1","topic":"design","status":"completed","maxRounds":2,"participants":[],"board":[],"synthesis":"done","createdAtMs":100}]}"#,
                     "models.list" => r#"{"type":"models.list.ok","defaultModel":{"provider":"anthropic","modelId":"claude-sonnet-4-6"},"models":[{"provider":"anthropic","modelId":"claude-sonnet-4-6","name":"Claude Sonnet 4.6","configured":true}]}"#,
+                    "modules.presets" => r#"{"type":"modules.presets.ok","presets":[{"presetId":"glossary-keeper","name":"Glossary Keeper","description":"Tracks terms","kind":"glossary"}]}"#,
+                    "modules.install_preset" => r#"{"type":"ok","data":{"moduleId":"glossary-keeper","version":1}}"#,
+                    "glossary.scan" => r#"{"type":"glossary.scan.ok","candidates":[{"term":"Core","definition":"Coordinator","source":"memory:m1","status":"new"}],"existingFileFound":false,"glossaryNodeCount":1}"#,
+                    "glossary.sync_file" => {
+                        assert_eq!(req["confirmed"].as_bool(), Some(true));
+                        r#"{"type":"glossary.sync_file.ok","path":"GLOSSARY.md","termCount":1,"bytesWritten":64}"#
+                    }
+                    "hosts.verify" => r#"{"type":"hosts.verify.ok","result":{"hostId":"briq","kind":"executor","endpoint":"ssh://briq/tmp/e.sock","ok":true,"latencyMs":12,"identity":"briq-execd","workspaceRoot":"/tmp/ws"}}"#,
+                    "project.set_executor" => {
+                        assert_eq!(req["confirmed"].as_bool(), Some(true));
+                        r#"{"type":"ok","data":{"executor":{"mode":"custom"}}}"#
+                    }
+                    "project.backup" => r#"{"type":"project.backup.ok","backup":{"backupId":"bkp-1","projectId":"proj-1","epoch":2,"ownerId":"core-mac","path":"/tmp/bkp-1.sqlite","sha256":"abcdef1234567890","sizeBytes":4096,"createdAtMs":1000}}"#,
+                    "project.verify_backup" => r#"{"type":"project.verify_backup.ok","backupId":"bkp-1","valid":true,"sha256Ok":true,"integrityOk":true,"detail":"Verified SHA-256 and SQLite integrity_check=ok"}"#,
                     "chat.fork" => r#"{"type":"ok","data":{"chatId":"1","title":"Fork A"}}"#,
                     "chat.merge_fork" => {
                         assert_eq!(req["confirmed"].as_bool(), Some(true));
@@ -1780,9 +2099,101 @@ mod tests {
             .unwrap()
             .ok
         );
+        assert!(
+            Ack::from_value(
+                &client
+                    .dispatch_mutation_to(
+                        &sock_str,
+                        "installPreset",
+                        &[Value::from("proj-1"), Value::from("glossary-keeper")],
+                    )
+                    .unwrap(),
+            )
+            .unwrap()
+            .ok
+        );
+        assert!(
+            VerifyReply::from_value(
+                &client
+                    .dispatch_mutation_to(&sock_str, "scanGlossary", &[Value::from("proj-1")])
+                    .unwrap(),
+            )
+            .unwrap()
+            .ok
+        );
+        assert_eq!(client.glossary_candidates.len(), 1);
+        assert!(
+            VerifyReply::from_value(
+                &client
+                    .dispatch_mutation_to(&sock_str, "syncGlossaryFile", &[Value::from("proj-1")])
+                    .unwrap(),
+            )
+            .unwrap()
+            .ok
+        );
+        assert!(
+            VerifyReply::from_value(
+                &client
+                    .dispatch_mutation_to(
+                        &sock_str,
+                        "verifyHost",
+                        &[
+                            Value::from("briq"),
+                            Value::from("executor"),
+                            Value::from("ssh://briq/tmp/e.sock"),
+                        ],
+                    )
+                    .unwrap(),
+            )
+            .unwrap()
+            .ok
+        );
+        assert!(
+            Ack::from_value(
+                &client
+                    .dispatch_mutation_to(
+                        &sock_str,
+                        "setProjectExecutor",
+                        &[
+                            Value::from("proj-1"),
+                            Value::from("briq"),
+                            Value::from("ssh://briq/tmp/e.sock"),
+                        ],
+                    )
+                    .unwrap(),
+            )
+            .unwrap()
+            .ok
+        );
+        assert!(
+            VerifyReply::from_value(
+                &client
+                    .dispatch_mutation_to(
+                        &sock_str,
+                        "createProjectBackup",
+                        &[Value::from("proj-1")],
+                    )
+                    .unwrap(),
+            )
+            .unwrap()
+            .ok
+        );
+        assert!(
+            VerifyReply::from_value(
+                &client
+                    .dispatch_mutation_to(
+                        &sock_str,
+                        "verifyProjectBackup",
+                        &[Value::from("proj-1"), Value::from("bkp-1")],
+                    )
+                    .unwrap(),
+            )
+            .unwrap()
+            .ok
+        );
 
         let seen = server.join().unwrap();
-        assert_eq!(seen.len(), 21);
+        assert_eq!(seen.len(), 29);
         let _ = std::fs::remove_file(&sock_str);
     }
 }

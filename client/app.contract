@@ -8,6 +8,7 @@ routes nav
     mergeFork "/merge-fork"
     attention "/attention"
     explain "/explain"
+    feedback "/feedback"
 
 shape ProjectRow
   id: string
@@ -142,6 +143,30 @@ shape PreferenceRow
   value: string
   category: string
 
+shape PresetRow
+  presetId: string
+  name: string
+  description: string
+  kind: string
+
+shape GlossaryCandidateRow
+  term: string
+  definition: string
+  source: string
+  status: string
+
+shape BackupRow
+  backupId: string
+  epoch: number
+  sizeLabel: string
+  shortSha: string
+
+shape FeedbackAttachmentRow
+  id: string
+  fileName: string
+  path: string
+  sizeLabel: string
+
 shape WorkspaceSnapshot
   connected: bool
   projectId: string
@@ -157,6 +182,8 @@ shape WorkspaceSnapshot
   activeChatTitle: string
   activeChatIsFork: bool
   standbyLabel: string
+  executorLabel: string
+  executorIsCustom: bool
   modelLabel: string
   draft: string
   busy: bool
@@ -173,17 +200,26 @@ shape WorkspaceSnapshot
   providers: ProviderRow[]
   models: ModelRow[]
   modules: ModuleRow[]
+  presets: PresetRow[]
   memoryNodes: MemoryRow[]
+  glossaryCandidates: GlossaryCandidateRow[]
   timeline: TimelineRow[]
   schedules: ScheduleRow[]
   verifications: VerificationRow[]
   councils: CouncilRow[]
+  backups: BackupRow[]
   recoveryItems: RecoveryItem[]
   preferences: PreferenceRow[]
+  feedbackAttachments: FeedbackAttachmentRow[]
 
 shape Ack
   ok: bool
   error: string
+
+shape VerifyReply
+  ok: bool
+  error: string
+  summary: string
 
 shape ExplainReply
   ok: bool
@@ -213,7 +249,16 @@ component C1App
   state newProjectPath = ""
   state newHostId = ""
   state newHostName = ""
+  state newHostKind = "core"
   state newHostEndpoint = ""
+  state hostVerifySummary = ""
+  state pendingExecHostId = ""
+  state pendingExecHostName = ""
+  state pendingExecEndpoint = ""
+  state glossaryStatus = ""
+  state backupStatus = ""
+  state feedbackMessage = ""
+  state feedbackReceipt = ""
   state pendingMoveHostId = ""
   state pendingMoveHostName = ""
   state pendingMoveEndpoint = ""
@@ -296,21 +341,34 @@ component C1App
   mutation prefRemoved as shape Ack refreshes workspace then afterPrefRemove
   mutation oauthState as shape OAuthFlowReply refreshes workspace then afterOAuthUpdate
   mutation oauthUrlOpened as shape Ack
+  mutation presetInstalled as shape Ack refreshes workspace then afterPresetInstall
+  mutation glossaryScanned as shape VerifyReply refreshes workspace then afterGlossaryScan
+  mutation glossarySynced as shape VerifyReply refreshes workspace then afterGlossarySync
+  mutation hostVerified as shape VerifyReply then afterHostVerify
+  mutation executorUpdated as shape Ack refreshes workspace then afterExecutorUpdate
+  mutation backupCreated as shape VerifyReply refreshes workspace then afterBackupCreate
+  mutation backupVerified as shape VerifyReply then afterBackupVerify
+  mutation screenCaptured as shape Ack refreshes workspace then afterScreenCapture
+  mutation captureRemoved as shape Ack refreshes workspace then afterCaptureRemove
+  mutation feedbackSent as shape VerifyReply refreshes workspace then afterFeedbackSend
 
   derive activeDraft = draftSeeded ? draft : workspace.draft
   derive lastMessageId = match workspace.messages.at(-1) { case some(m) => m.id, case none => "" }
   derive assistantMessages = workspace.messages.filter(m => not m.mine)
   derive lastAssistantText = match assistantMessages.at(-1) { case some(m) => m.text, case none => "" }
-  derive canSend = workspace.connected and not workspace.readOnly and not pending(sent) and activeDraft.trim() != ""
+  derive canSend = activeDraft.trim() == "/feedback" or (workspace.connected and not workspace.readOnly and not pending(sent) and activeDraft.trim() != "")
   derive selectedRemoveLabel = pendingRemoveProvider == "" ? "Remove stored credential?" : `Remove ${pendingRemoveProvider} credential?`
   derive confirmRemovePrefLabel = pendingRemovePrefKey == "" ? "Remove communication preference?" : `Remove preference "${pendingRemovePrefKey}"?`
   derive confirmMoveLabel = pendingMoveHostName == "" ? "Move project?" : `Move ${workspace.projectName} to ${pendingMoveHostName}?`
   derive confirmMoveDetail = pendingMoveEndpoint == "" ? "" : `Destination: ${pendingMoveHostId} (${pendingMoveEndpoint}). Credentials stay host-local.`
+  derive confirmExecLabel = pendingExecHostName == "" ? "Reset project Executor?" : `Use ${pendingExecHostName} as Executor?`
+  derive confirmExecDetail = pendingExecEndpoint == "" ? "Reset execution back to Core's default Executor." : `Tools and workspace operations for ${workspace.projectName} will run on ${pendingExecEndpoint} without moving Core.`
   derive confirmRemoveHostLabel = pendingRemoveHostId == "" ? "Remove peer Core?" : `Remove ${pendingRemoveHostId}?`
   derive confirmRemoveModLabel = pendingRemoveModId == "" ? "Remove module?" : `Remove module ${pendingRemoveModId}?`
   derive confirmRemoveMemLabel = pendingRemoveMemId == "" ? "Delete memory entry?" : `Delete memory entry ${pendingRemoveMemId}?`
   derive confirmCancelSchedLabel = pendingCancelSchedId == "" ? "Cancel schedule?" : `Cancel schedule ${pendingCancelSchedId}?`
   derive coreHosts = workspace.hosts.filter(h => h.kind == "core")
+  derive executorHosts = workspace.hosts.filter(h => h.kind == "executor")
   derive visibleJobs = workspace.jobs.filter(j => j.state == "running" or j.uncertain)
   derive canAddHost = newHostId.trim() != "" and newHostName.trim() != "" and newHostEndpoint.trim() != "" and not pending(hostSaved)
   derive canAddModule = modIdInput.trim() != "" and modNameInput.trim() != "" and not pending(moduleSaved)
@@ -330,13 +388,19 @@ component C1App
       submitWork()
 
   action submitWork
-    if canSend
+    if activeDraft.trim() == "/feedback"
+      draftSeeded = true
+      draft = ""
+      if workspace.connected and not workspace.readOnly
+        send draftSaved = saveDraft(workspace.projectId, "")
+      openFeedback()
+    else if canSend
       actionError = ""
       let content = activeDraft.trim()
       send sent = submitMessage(workspace.projectId, content, activeDraft)
       draftSeeded = true
       draft = ""
-    focus("composer")
+      focus("composer")
 
   action afterSubmit
     let err = match sent { case some(r) => r.error, case none => "" }
@@ -508,10 +572,13 @@ component C1App
   action editHostEndpoint(v: string)
     newHostEndpoint = v
 
+  action pickHostKind(v: string)
+    newHostKind = v
+
   action addCoreHost
     if canAddHost
       actionError = ""
-      send hostSaved = upsertHost(newHostId.trim(), newHostName.trim(), "core", newHostEndpoint.trim())
+      send hostSaved = upsertHost(newHostId.trim(), newHostName.trim(), newHostKind, newHostEndpoint.trim())
 
   action afterHostSave
     let err = match hostSaved { case some(r) => r.error, case none => "" }
@@ -928,6 +995,136 @@ component C1App
       oauthDeviceCode = match oauthState { case some(r) => r.deviceCode, case none => "" }
       oauthPromptMessage = match oauthState { case some(r) => r.promptMessage, case none => "" }
 
+  action openFeedback
+    actionError = ""
+    feedbackReceipt = ""
+    nav = push(nav, "/feedback")
+
+  action editFeedbackMessage(v: string)
+    feedbackMessage = v
+
+  action captureFeedbackScreen
+    actionError = ""
+    send screenCaptured = captureFeedbackScreenshot()
+
+  action afterScreenCapture
+    let err = match screenCaptured { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+
+  action removeFeedbackCapture(path: string)
+    actionError = ""
+    send captureRemoved = removeFeedbackScreenshot(path)
+
+  action afterCaptureRemove
+    let err = match captureRemoved { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+
+  action sendFeedbackAction
+    if feedbackMessage.trim() != "" and not pending(feedbackSent)
+      actionError = ""
+      send feedbackSent = submitFeedback(workspace.projectId, workspace.ownerId, feedbackMessage.trim())
+
+  action afterFeedbackSend
+    let err = match feedbackSent { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+    else
+      feedbackReceipt = match feedbackSent { case some(r) => r.summary, case none => "" }
+      feedbackMessage = ""
+
+  action installPresetAction(presetId: string)
+    actionError = ""
+    send presetInstalled = installPreset(workspace.projectId, presetId)
+
+  action afterPresetInstall
+    let err = match presetInstalled { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+
+  action scanGlossaryAction
+    actionError = ""
+    glossaryStatus = ""
+    send glossaryScanned = scanGlossary(workspace.projectId)
+
+  action afterGlossaryScan
+    let err = match glossaryScanned { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+    else
+      glossaryStatus = match glossaryScanned { case some(r) => r.summary, case none => "" }
+
+  action confirmSyncGlossary
+    actionError = ""
+    send glossarySynced = syncGlossaryFile(workspace.projectId)
+
+  action afterGlossarySync
+    let err = match glossarySynced { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+    else
+      glossaryStatus = match glossarySynced { case some(r) => r.summary, case none => "" }
+
+  action verifyHostAction(hostId: string, kind: string, endpoint: string)
+    actionError = ""
+    hostVerifySummary = ""
+    send hostVerified = verifyHost(hostId, kind, endpoint)
+
+  action afterHostVerify
+    let err = match hostVerified { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+    else
+      hostVerifySummary = match hostVerified { case some(r) => r.summary, case none => "" }
+
+  action askUseExecutor(hostId: string, hostName: string, endpoint: string)
+    pendingExecHostId = hostId
+    pendingExecHostName = hostName
+    pendingExecEndpoint = endpoint
+    showModal("confirm-set-executor")
+
+  action askResetExecutor
+    pendingExecHostId = ""
+    pendingExecHostName = ""
+    pendingExecEndpoint = ""
+    showModal("confirm-set-executor")
+
+  action confirmSetExecutor
+    actionError = ""
+    send executorUpdated = setProjectExecutor(workspace.projectId, pendingExecHostId, pendingExecEndpoint)
+    pendingExecHostId = ""
+    pendingExecHostName = ""
+    pendingExecEndpoint = ""
+
+  action afterExecutorUpdate
+    let err = match executorUpdated { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+
+  action createBackupAction
+    actionError = ""
+    backupStatus = ""
+    send backupCreated = createProjectBackup(workspace.projectId)
+
+  action afterBackupCreate
+    let err = match backupCreated { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+    else
+      backupStatus = match backupCreated { case some(r) => r.summary, case none => "" }
+
+  action verifyBackupAction(backupId: string)
+    actionError = ""
+    send backupVerified = verifyProjectBackup(workspace.projectId, backupId)
+
+  action afterBackupVerify
+    let err = match backupVerified { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+    else
+      backupStatus = match backupVerified { case some(r) => r.summary, case none => "" }
+
   view
     main navigationKey=`${top(nav).id}` navigationBack="sheet-back" interactive-widget="resizes-content" width="100%" height="100%" background-color="-exact-background" testId="app"
       for e in stack(nav) key=e.id
@@ -1099,7 +1296,8 @@ component C1App
               button id="sheet-back" press=closeSheet buttonStyle="bordered" testId="settings-close"
                 text "Done"
               text "Keys & Models" role="heading" aria-level=2 font="-exact-headline" color="-exact-label" flex=1 text-align="center"
-              view width=56
+              button press=openFeedback buttonStyle="bordered" testId="open-feedback-btn"
+                text "Feedback"
 
             if actionError != ""
               row padding="8px 16px" border-bottom="1px solid -exact-separator" testId="settings-error"
@@ -1236,12 +1434,16 @@ component C1App
             header display="flex" flex-direction="row" align-items="center" justify-content="space-between" gap=10 padding="12px 16px" border-bottom="1px solid -exact-separator" background-color="light-dark(#fafafa, #1c1c1e)"
               button id="sheet-back" press=closeSheet buttonStyle="bordered" testId="move-project-cancel"
                 text "Cancel"
-              text `Move ${workspace.projectName}` role="heading" aria-level=2 font="-exact-headline" color="-exact-label" flex=1 text-align="center"
+              text `Move & Executors · ${workspace.projectName}` role="heading" aria-level=2 font="-exact-headline" color="-exact-label" flex=1 text-align="center"
               view width=64
 
             if actionError != ""
               row padding="8px 16px" border-bottom="1px solid -exact-separator" testId="move-project-error"
                 text actionError font="-exact-footnote" color="-exact-system-red"
+
+            if hostVerifySummary != ""
+              row padding="8px 16px" border-bottom="1px solid -exact-separator" testId="host-verify-summary"
+                text hostVerifySummary font="-exact-footnote" color="-exact-system-green"
 
             column flex=1 min-height=0 align-items="center"
               list id="move-project-list" appearance="auto" listStyle="inset-grouped" width="100%" max-width="44rem" flex=1 min-height=0 testId="move-project-list"
@@ -1259,6 +1461,8 @@ component C1App
                       column flex=1 min-width=0
                         text h.name font="-exact-body"
                         text `${h.hostId} · ${h.endpoint}` font="-exact-footnote" color="-exact-secondary-label" line-clamp=1
+                      button press=verifyHostAction(h.hostId, "core", h.endpoint) buttonStyle="bordered" testId=`verify-host-${h.hostId}`
+                        text "Verify"
                       button press=triggerStandbySync(h.hostId, h.endpoint) buttonStyle="bordered" testId=`standby-${h.hostId}`
                         text "Standby"
                       button press=askRemoveHost(h.hostId) buttonStyle="bordered" testId=`remove-host-${h.hostId}`
@@ -1268,7 +1472,36 @@ component C1App
 
                 section
                   header
-                    text "Add Peer Core"
+                    text "Project Executor"
+                  row gap=8 align-items="center" testId="current-executor-row"
+                    text (workspace.executorLabel == "" ? "Default Core Executor" : workspace.executorLabel) font="-exact-footnote" color="-exact-label" flex=1 min-width=0 line-clamp=1
+                    if workspace.executorIsCustom and not workspace.readOnly
+                      button press=askResetExecutor buttonStyle="bordered" testId="reset-executor-btn"
+                        text "Reset Default"
+                  if executorHosts.length == 0
+                    row
+                      text "No separate Executors registered" font="-exact-footnote" color="-exact-secondary-label"
+                  for h in executorHosts key=h.hostId
+                    row gap=8 align-items="center" testId=`exec-host-${h.hostId}`
+                      column flex=1 min-width=0
+                        text h.name font="-exact-body"
+                        text `${h.hostId} · ${h.endpoint}` font="-exact-footnote" color="-exact-secondary-label" line-clamp=1
+                      button press=verifyHostAction(h.hostId, "executor", h.endpoint) buttonStyle="bordered" testId=`verify-host-${h.hostId}`
+                        text "Verify"
+                      button press=askRemoveHost(h.hostId) buttonStyle="bordered" testId=`remove-host-${h.hostId}`
+                        text "Remove"
+                      if not workspace.readOnly
+                        button press=askUseExecutor(h.hostId, h.name, h.endpoint) appearance="none" padding="6px 12px" border-radius=8 background-color="AccentColor" testId=`use-exec-${h.hostId}`
+                          text "Use" font="-exact-subheadline" color="#ffffff"
+
+                section
+                  header
+                    text "Add Peer"
+                  row gap=8 align-items="center"
+                    text "Kind" width="6rem"
+                    select value=newHostKind change=pickHostKind aria-label="Peer kind" testId="host-kind-select"
+                      option "Core" value="core"
+                      option "Executor" value="executor"
                   row gap=8 align-items="center"
                     text "Host ID" width="6rem"
                     input value=newHostId input=editHostId placeholder="linux-box" aria-label="Host ID" testId="host-id-input" flex=1 min-width=0
@@ -1277,16 +1510,23 @@ component C1App
                     input value=newHostName input=editHostName placeholder="Linux Box" aria-label="Host name" testId="host-name-input" flex=1 min-width=0
                   row gap=8 align-items="center"
                     text "Endpoint" width="6rem"
-                    input value=newHostEndpoint input=editHostEndpoint submit=addCoreHost placeholder="ssh://host/path/to/c1-cored.sock" aria-label="Peer Core endpoint" testId="host-endpoint-input" flex=1 min-width=0
+                    input value=newHostEndpoint input=editHostEndpoint submit=addCoreHost placeholder="ssh://host/path/to/socket" aria-label="Peer endpoint" testId="host-endpoint-input" flex=1 min-width=0
                   row justify-content="flex-end"
                     button press=addCoreHost disabled=(not canAddHost) appearance="none" padding="6px 14px" border-radius=8 background-color="AccentColor" opacity=(canAddHost ? 1 : 0.35) testId="add-host-btn"
-                      text "Add Core" font="-exact-subheadline" color="#ffffff"
+                      text "Add Peer" font="-exact-subheadline" color="#ffffff"
 
             dialog id="confirm-move" role="alertdialog" aria-label=confirmMoveLabel
               text confirmMoveDetail
               button press=confirmMoveProject commandfor="confirm-move" command="close" testId="confirm-move-ok"
                 text "Move"
               button commandfor="confirm-move" command="close" testId="confirm-move-cancel"
+                text "Cancel"
+
+            dialog id="confirm-set-executor" role="alertdialog" aria-label=confirmExecLabel
+              text confirmExecDetail
+              button press=confirmSetExecutor commandfor="confirm-set-executor" command="close" testId="confirm-exec-ok"
+                text "Switch"
+              button commandfor="confirm-set-executor" command="close" testId="confirm-exec-cancel"
                 text "Cancel"
 
             dialog id="confirm-remove-host" role="alertdialog" aria-label=confirmRemoveHostLabel
@@ -1374,6 +1614,18 @@ component C1App
             column flex=1 min-height=0 align-items="center"
               list id="project-os-list" appearance="auto" listStyle="inset-grouped" width="100%" max-width="46rem" flex=1 min-height=0 testId="project-os-list"
                 if osTab == "modules"
+                  if workspace.presets.length > 0 and not workspace.readOnly
+                    section
+                      header
+                        text "Ready-Made Presets"
+                      for p in workspace.presets key=p.presetId
+                        row gap=8 align-items="center" testId=`preset-${p.presetId}`
+                          column flex=1 min-width=0
+                            text p.name font="-exact-body"
+                            text p.description font="-exact-footnote" color="-exact-secondary-label" line-clamp=2
+                          button press=installPresetAction(p.presetId) disabled=pending(presetInstalled) buttonStyle="bordered" testId=`preset-install-${p.presetId}`
+                            text "Install"
+
                   section
                     header
                       text "Installed Modules"
@@ -1438,6 +1690,24 @@ component C1App
                           button press=askRemoveMemory(n.nodeId) buttonStyle="bordered" destructive=true testId=`remove-mem-${n.nodeId}`
                             text "Delete"
 
+                  section
+                    header
+                      text "Glossary & GLOSSARY.md"
+                    row gap=8 align-items="center"
+                      button press=scanGlossaryAction disabled=pending(glossaryScanned) buttonStyle="bordered" testId="glossary-scan-btn"
+                        text "Scan"
+                      if not workspace.readOnly
+                        button commandfor="confirm-sync-glossary" command="show-modal" disabled=pending(glossarySynced) appearance="none" padding="6px 12px" border-radius=8 background-color="AccentColor" testId="glossary-sync-btn"
+                          text "Sync GLOSSARY.md" font="-exact-subheadline" color="#ffffff"
+                      if glossaryStatus != ""
+                        text glossaryStatus font="-exact-footnote" color="-exact-system-green" flex=1 min-width=0 line-clamp=2 testId="glossary-status"
+                    for c in workspace.glossaryCandidates key=`${c.term}-${c.source}`
+                      row gap=8 align-items="center" testId=`gloss-${c.term}`
+                        column flex=1 min-width=0
+                          text c.term font="-exact-body"
+                          text c.definition font="-exact-footnote" color="-exact-secondary-label" line-clamp=2
+                        text c.status font="-exact-caption1" color=(c.status == "disputed" ? "-exact-system-orange" : (c.status == "new" ? "AccentColor" : "-exact-secondary-label"))
+
                   if not workspace.readOnly
                     section
                       header
@@ -1460,6 +1730,25 @@ component C1App
                           text "Save" font="-exact-subheadline" color="#ffffff"
 
                 if osTab == "timeline"
+                  section
+                    header
+                      text "Local Backups"
+                    row gap=8 align-items="center"
+                      button press=createBackupAction disabled=pending(backupCreated) appearance="none" padding="6px 12px" border-radius=8 background-color="AccentColor" testId="create-backup-btn"
+                        text "Create Backup" font="-exact-subheadline" color="#ffffff"
+                      if backupStatus != ""
+                        text backupStatus font="-exact-footnote" color="-exact-system-green" flex=1 min-width=0 line-clamp=2 testId="backup-status"
+                    if workspace.backups.length == 0
+                      row
+                        text "No backups yet" font="-exact-footnote" color="-exact-secondary-label"
+                    for b in workspace.backups key=b.backupId
+                      row gap=8 align-items="center" testId=`backup-${b.backupId}`
+                        column flex=1 min-width=0
+                          text `${b.backupId} · e${b.epoch}` font="-exact-body"
+                          text `${b.sizeLabel} · sha256 ${b.shortSha}` font="-exact-footnote" color="-exact-secondary-label"
+                        button press=verifyBackupAction(b.backupId) buttonStyle="bordered" testId=`verify-backup-${b.backupId}`
+                          text "Verify"
+
                   section
                     header
                       text "Timeline"
@@ -1560,6 +1849,13 @@ component C1App
               button commandfor="confirm-cancel-schedule" command="close" testId="confirm-cancel-sched-cancel"
                 text "Keep"
 
+            dialog id="confirm-sync-glossary" role="alertdialog" aria-label="Write GLOSSARY.md in workspace?"
+              text "Write agreed glossary terms and domain invariants to GLOSSARY.md via the project Executor?"
+              button press=confirmSyncGlossary commandfor="confirm-sync-glossary" command="close" testId="confirm-sync-glossary-ok"
+                text "Sync"
+              button commandfor="confirm-sync-glossary" command="close" testId="confirm-sync-glossary-cancel"
+                text "Cancel"
+
         if e.name == "attention"
           column navigationKey=`${e.id}` navigationPresentation="modal" position="absolute" inset=0 background-color="-exact-background"
             header display="flex" flex-direction="row" align-items="center" justify-content="space-between" gap=10 padding="12px 16px" border-bottom="1px solid -exact-separator" background-color="light-dark(#fafafa, #1c1c1e)"
@@ -1619,3 +1915,45 @@ component C1App
                     if explainLearned != ""
                       row
                         text `Learned preference: ${explainLearned}` font="-exact-footnote" color="-exact-system-green" testId="explain-learned-badge"
+
+        if e.name == "feedback"
+          column navigationKey=`${e.id}` navigationPresentation="modal" position="absolute" inset=0 background-color="-exact-background" testId="feedback-sheet"
+            header display="flex" flex-direction="row" align-items="center" justify-content="space-between" gap=10 padding="12px 16px" border-bottom="1px solid -exact-separator" background-color="light-dark(#fafafa, #1c1c1e)"
+              button id="sheet-back" press=closeSheet buttonStyle="bordered" testId="feedback-close"
+                text "Done"
+              text "Feedback" role="heading" aria-level=2 font="-exact-headline" color="-exact-label" flex=1 text-align="center"
+              button press=sendFeedbackAction disabled=(feedbackMessage.trim() == "" or pending(feedbackSent)) appearance="none" padding="6px 14px" border-radius=8 background-color="AccentColor" opacity=(feedbackMessage.trim() == "" ? 0.35 : 1) testId="feedback-submit-btn"
+                text "Save" font="-exact-subheadline" color="#ffffff"
+
+            if actionError != ""
+              row padding="8px 16px" border-bottom="1px solid -exact-separator" testId="feedback-error"
+                text actionError font="-exact-footnote" color="-exact-system-red"
+
+            if feedbackReceipt != ""
+              row padding="8px 16px" border-bottom="1px solid -exact-separator" testId="feedback-receipt"
+                text feedbackReceipt font="-exact-footnote" color="-exact-system-green"
+
+            column flex=1 min-height=0 align-items="center"
+              list id="feedback-form" appearance="auto" listStyle="inset-grouped" width="100%" max-width="44rem" flex=1 min-height=0 testId="feedback-list"
+                section
+                  header
+                    text "Message"
+                  row
+                    textarea value=feedbackMessage input=editFeedbackMessage rows=5 placeholder="What worked or broke?" aria-label="Feedback message" testId="feedback-message-input" flex=1 min-width=0 appearance="none" outline="none" border="none" background-color="transparent"
+
+                section
+                  header
+                    text "Screenshots"
+                  row gap=8 align-items="center"
+                    button press=captureFeedbackScreen disabled=pending(screenCaptured) buttonStyle="bordered" testId="feedback-capture-btn"
+                      text "Capture Screen"
+                  if workspace.feedbackAttachments.length == 0
+                    row
+                      text "No screenshots attached" font="-exact-footnote" color="-exact-secondary-label"
+                  for att in workspace.feedbackAttachments key=att.id
+                    row gap=8 align-items="center" testId=`feedback-attach-${att.id}`
+                      column flex=1 min-width=0
+                        text att.fileName font="-exact-body"
+                        text att.sizeLabel font="-exact-footnote" color="-exact-secondary-label"
+                      button press=removeFeedbackCapture(att.path) buttonStyle="bordered" destructive=true testId=`feedback-remove-${att.id}`
+                        text "Remove"
