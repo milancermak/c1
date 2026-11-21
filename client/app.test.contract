@@ -19,19 +19,19 @@ test "theme selection persists across reload"
   clock data
   tap "settings-btn"
   clock settle
-  tap "theme-tokyo-night"
+  tap "theme-dracula"
   clock settle
-  expect state darkTheme == "tokyo-night"
+  expect state darkTheme == "dracula"
   expect state themeScheme == "dark"
-  tap "theme-solarized-light"
+  tap "theme-desert-sand"
   clock settle
-  expect state lightTheme == "solarized-light"
+  expect state lightTheme == "desert-sand"
   expect state themeScheme == "light"
   tap "scheme-system"
   clock settle
   expect state themeScheme == "system"
   reload
   clock data
-  expect state darkTheme == "tokyo-night"
-  expect state lightTheme == "solarized-light"
+  expect state darkTheme == "dracula"
+  expect state lightTheme == "desert-sand"
   expect state themeScheme == "system"

@@ -203,29 +203,29 @@ async function main() {
 		assert.equal(browserState.docCookie, "", "HttpOnly session cookie must not be readable from JS");
 		assert.ok(!browserState.localDump.includes(pairToken), "Pairing token must never be stored in localStorage");
 
-		// 4. Switch to Tokyo Night theme in Settings and verify visual CSS + reload persistence!
+		// 4. Switch to Dracula and Desert Sand themes in Settings and verify visual CSS + reload persistence!
 		await page.locator('[data-testid="settings-btn"]').click();
-		await page.locator('[data-testid="theme-tokyo-night"]').waitFor({ timeout: 10_000 });
-		await page.locator('[data-testid="theme-tokyo-night"]').click();
+		await page.locator('[data-testid="theme-dracula"]').waitFor({ timeout: 10_000 });
+		await page.locator('[data-testid="theme-dracula"]').click();
 		await sleep(250);
-		await page.screenshot({ path: join(SCREENSHOT_DIR, "web-settings-tokyo-night.png") });
-		await page.locator('[data-testid="theme-solarized-light"]').click();
+		await page.screenshot({ path: join(SCREENSHOT_DIR, "web-settings-dracula.png") });
+		await page.locator('[data-testid="theme-desert-sand"]').click();
 		await sleep(250);
-		await page.screenshot({ path: join(SCREENSHOT_DIR, "web-settings-solarized-light.png") });
-		// Switch back to Tokyo Night before reload to verify dark persistence!
-		await page.locator('[data-testid="theme-tokyo-night"]').click();
+		await page.screenshot({ path: join(SCREENSHOT_DIR, "web-settings-desert-sand.png") });
+		// Switch back to Dracula before reload to verify dark persistence!
+		await page.locator('[data-testid="theme-dracula"]').click();
 		await sleep(250);
 		await page.locator('[data-testid="settings-close"]').click();
 		await page.locator('[data-testid="composer"]').waitFor({ timeout: 10_000 });
 
-		// 5. Reload browser: must auto-reconnect via HttpOnly cookie AND keep Tokyo Night!
+		// 5. Reload browser: must auto-reconnect via HttpOnly cookie AND keep Dracula!
 		await page.reload({ waitUntil: "domcontentloaded" });
 		await page.locator('[data-testid="composer"]').waitFor({ timeout: 15_000 });
 		const bgAfterReload = await page.evaluate(() => {
 			const el = document.querySelector('[data-testid="app"]');
 			return el ? getComputedStyle(el).backgroundColor : "";
 		});
-		assert.equal(bgAfterReload, "rgb(26, 27, 38)", `Expected Tokyo Night canvas rgb(26, 27, 38), got ${bgAfterReload}`);
+		assert.equal(bgAfterReload, "rgb(40, 42, 54)", `Expected Dracula canvas rgb(40, 42, 54), got ${bgAfterReload}`);
 
 		// 6. Cross-client LIVE sync: macOS Unix socket client creates a second project -> Web Client updates via SSE without reload!
 		const created = await sendJsonLine(coreSock, {
@@ -243,7 +243,7 @@ async function main() {
 		await page.locator('[data-testid="transcript"]', { hasText: "Hello from Chrome Web Client" }).waitFor({ timeout: 10_000 });
 		const approveBtn = page.locator('[data-testid^="approve-"]').first();
 		await approveBtn.waitFor({ timeout: 10_000 });
-		await page.screenshot({ path: join(SCREENSHOT_DIR, "web-workspace-tokyo-night.png") });
+		await page.screenshot({ path: join(SCREENSHOT_DIR, "web-workspace-dracula.png") });
 		await approveBtn.click();
 		// Wait for real c1-execd execution & faux assistant final response to complete and stream back!
 		let unixSawCompleted = false;

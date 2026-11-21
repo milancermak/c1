@@ -1474,33 +1474,33 @@ component C1App
                     row gap=8
                       column flex=1 min-width=0 color-scheme="light" -exact-mode="light-theme=c1-paper"
                         ThemeSwatch(id="c1-paper", title="C1 Paper", selected=(lightTheme == "c1-paper"), pick=pickLightTheme)
-                      column flex=1 min-width=0 color-scheme="light" -exact-mode="light-theme=tokyo-night-day"
-                        ThemeSwatch(id="tokyo-night-day", title="Tokyo Night Day", selected=(lightTheme == "tokyo-night-day"), pick=pickLightTheme)
+                      column flex=1 min-width=0 color-scheme="light" -exact-mode="light-theme=github-light"
+                        ThemeSwatch(id="github-light", title="GitHub Light", selected=(lightTheme == "github-light"), pick=pickLightTheme)
                       column flex=1 min-width=0 color-scheme="light" -exact-mode="light-theme=solarized-light"
                         ThemeSwatch(id="solarized-light", title="Solarized Light", selected=(lightTheme == "solarized-light"), pick=pickLightTheme)
                     row gap=8
-                      column flex=1 min-width=0 color-scheme="light" -exact-mode="light-theme=catppuccin-latte"
-                        ThemeSwatch(id="catppuccin-latte", title="Catppuccin Latte", selected=(lightTheme == "catppuccin-latte"), pick=pickLightTheme)
-                      column flex=1 min-width=0 color-scheme="light" -exact-mode="light-theme=github-light"
-                        ThemeSwatch(id="github-light", title="GitHub Light", selected=(lightTheme == "github-light"), pick=pickLightTheme)
-                      column flex=1 min-width=0 color-scheme="light" -exact-mode="light-theme=rose-pine-dawn"
-                        ThemeSwatch(id="rose-pine-dawn", title="Rosé Pine Dawn", selected=(lightTheme == "rose-pine-dawn"), pick=pickLightTheme)
+                      column flex=1 min-width=0 color-scheme="light" -exact-mode="light-theme=nord-snow"
+                        ThemeSwatch(id="nord-snow", title="Nord Snow", selected=(lightTheme == "nord-snow"), pick=pickLightTheme)
+                      column flex=1 min-width=0 color-scheme="light" -exact-mode="light-theme=desert-sand"
+                        ThemeSwatch(id="desert-sand", title="Desert Sand", selected=(lightTheme == "desert-sand"), pick=pickLightTheme)
+                      column flex=1 min-width=0 color-scheme="light" -exact-mode="light-theme=glacier-sky"
+                        ThemeSwatch(id="glacier-sky", title="Glacier Sky", selected=(lightTheme == "glacier-sky"), pick=pickLightTheme)
                   column gap=8 padding="4px 0" role="radiogroup" aria-label="Dark themes" testId="dark-theme-grid"
                     text "Dark" font="-exact-footnote" color="text.secondary"
                     row gap=8
                       column flex=1 min-width=0 color-scheme="dark" -exact-mode="dark-theme=c1-graphite"
                         ThemeSwatch(id="c1-graphite", title="C1 Graphite", selected=(darkTheme == "c1-graphite"), pick=pickDarkTheme)
-                      column flex=1 min-width=0 color-scheme="dark" -exact-mode="dark-theme=tokyo-night"
-                        ThemeSwatch(id="tokyo-night", title="Tokyo Night", selected=(darkTheme == "tokyo-night"), pick=pickDarkTheme)
-                      column flex=1 min-width=0 color-scheme="dark" -exact-mode="dark-theme=solarized-dark"
-                        ThemeSwatch(id="solarized-dark", title="Solarized Dark", selected=(darkTheme == "solarized-dark"), pick=pickDarkTheme)
+                      column flex=1 min-width=0 color-scheme="dark" -exact-mode="dark-theme=everforest-dark"
+                        ThemeSwatch(id="everforest-dark", title="Everforest Dark", selected=(darkTheme == "everforest-dark"), pick=pickDarkTheme)
+                      column flex=1 min-width=0 color-scheme="dark" -exact-mode="dark-theme=dracula"
+                        ThemeSwatch(id="dracula", title="Dracula", selected=(darkTheme == "dracula"), pick=pickDarkTheme)
                     row gap=8
-                      column flex=1 min-width=0 color-scheme="dark" -exact-mode="dark-theme=monokai"
-                        ThemeSwatch(id="monokai", title="Monokai", selected=(darkTheme == "monokai"), pick=pickDarkTheme)
-                      column flex=1 min-width=0 color-scheme="dark" -exact-mode="dark-theme=catppuccin-mocha"
-                        ThemeSwatch(id="catppuccin-mocha", title="Catppuccin Mocha", selected=(darkTheme == "catppuccin-mocha"), pick=pickDarkTheme)
+                      column flex=1 min-width=0 color-scheme="dark" -exact-mode="dark-theme=rose-pine"
+                        ThemeSwatch(id="rose-pine", title="Rosé Pine", selected=(darkTheme == "rose-pine"), pick=pickDarkTheme)
                       column flex=1 min-width=0 color-scheme="dark" -exact-mode="dark-theme=gruvbox-dark"
                         ThemeSwatch(id="gruvbox-dark", title="Gruvbox Dark", selected=(darkTheme == "gruvbox-dark"), pick=pickDarkTheme)
+                      column flex=1 min-width=0 color-scheme="dark" -exact-mode="dark-theme=vesper"
+                        ThemeSwatch(id="vesper", title="Vesper", selected=(darkTheme == "vesper"), pick=pickDarkTheme)
 
                 section
                   header
