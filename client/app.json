@@ -9,6 +9,7 @@
     "name": "C1"
   },
   "host": {
+    "web": {},
     "macos": {
       "minimumOS": "15.0",
       "window": {

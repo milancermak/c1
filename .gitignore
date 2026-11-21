@@ -5,6 +5,8 @@ client/.exact/
 # Build outputs
 .build/
 dist/
+client/dist.gen/
+client/dist.lock
 target/
 node_modules/
 

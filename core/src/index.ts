@@ -2,6 +2,26 @@ import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { resolveC1Paths } from "./paths.js";
 import { C1CoreDaemon } from "./server.js";
+import { C1WebGateway } from "./web-gateway.js";
+
+function parseListenAddress(raw: string): { readonly host: string; readonly port: number } {
+	const trimmed = raw.trim();
+	const bracketMatch = /^\[([^\]]+)\]:(\d+)$/.exec(trimmed);
+	if (bracketMatch?.[1] && bracketMatch[2]) {
+		const port = Number.parseInt(bracketMatch[2], 10);
+		if (port >= 0 && port <= 65535) return { host: bracketMatch[1], port };
+	}
+	const lastColon = trimmed.lastIndexOf(":");
+	if (lastColon <= 0) {
+		throw new Error(`Invalid --web-listen "${raw}"; expected host:port (e.g. 127.0.0.1:4310)`);
+	}
+	const host = trimmed.slice(0, lastColon);
+	const port = Number.parseInt(trimmed.slice(lastColon + 1), 10);
+	if (!Number.isInteger(port) || port < 0 || port > 65535) {
+		throw new Error(`Invalid port in --web-listen "${raw}"`);
+	}
+	return { host, port };
+}
 
 function parseArgs(argv: readonly string[]): {
 	readonly socketPath: string;
@@ -19,11 +39,17 @@ function parseArgs(argv: readonly string[]): {
 	readonly keychainService?: string;
 	readonly allowInsecureTextualKeyring?: boolean;
 	readonly workerPath?: string;
+	readonly webListen?: { readonly host: string; readonly port: number };
+	readonly webDistDir?: string;
+	readonly webOrigin?: string;
+	readonly webAllowRemoteProxy?: boolean;
+	readonly webPairToken?: string;
 } {
 	const paths = resolveC1Paths();
 	const map = new Map<string, string>();
 	let faux = false;
 	let allowInsecureTextualKeyring = false;
+	let webAllowRemoteProxy = false;
 
 	for (let i = 0; i < argv.length; i++) {
 		const arg = argv[i];
@@ -33,6 +59,10 @@ function parseArgs(argv: readonly string[]): {
 		}
 		if (arg === "--allow-insecure-textual-keyring") {
 			allowInsecureTextualKeyring = true;
+			continue;
+		}
+		if (arg === "--web-allow-remote-proxy") {
+			webAllowRemoteProxy = true;
 			continue;
 		}
 		const value = argv[i + 1];
@@ -63,6 +93,11 @@ function parseArgs(argv: readonly string[]): {
 	const workerPath = map.get("worker");
 	const keychainBin = map.get("keychain-bin");
 	const keychainService = map.get("keychain-service");
+	const webListenRaw = map.get("web-listen");
+	const webListen = webListenRaw ? parseListenAddress(webListenRaw) : undefined;
+	const webDistDir = map.get("web-dist");
+	const webOrigin = map.get("web-origin");
+	const webPairToken = process.env.C1_WEB_PAIR_TOKEN;
 
 	const execdSecret = map.get("execd-secret") ?? process.env.C1_EXECD_SECRET;
 	if (!execdSecret) {
@@ -85,6 +120,11 @@ function parseArgs(argv: readonly string[]): {
 		...(keychainService === undefined ? {} : { keychainService }),
 		...(allowInsecureTextualKeyring ? { allowInsecureTextualKeyring } : {}),
 		...(workerPath === undefined ? {} : { workerPath }),
+		...(webListen === undefined ? {} : { webListen }),
+		...(webDistDir === undefined ? {} : { webDistDir }),
+		...(webOrigin === undefined ? {} : { webOrigin }),
+		...(webAllowRemoteProxy ? { webAllowRemoteProxy } : {}),
+		...(webPairToken === undefined || webPairToken.length === 0 ? {} : { webPairToken }),
 	};
 }
 
@@ -110,6 +150,20 @@ async function main(): Promise<void> {
 	});
 	await daemon.start();
 
+	let webGateway: C1WebGateway | null = null;
+	if (args.webListen) {
+		webGateway = new C1WebGateway(daemon, {
+			listenHost: args.webListen.host,
+			listenPort: args.webListen.port,
+			configDir: args.configDir,
+			...(args.webDistDir === undefined ? {} : { webDistDir: args.webDistDir }),
+			...(args.webOrigin === undefined ? {} : { publicOrigin: args.webOrigin }),
+			...(args.webAllowRemoteProxy ? { allowRemoteProxy: true } : {}),
+			...(args.webPairToken === undefined ? {} : { pairToken: args.webPairToken }),
+		});
+		await webGateway.start();
+	}
+
 	process.stdout.write(
 		`${JSON.stringify({
 			ready: true,
@@ -119,11 +173,22 @@ async function main(): Promise<void> {
 			mode: args.mode,
 			modelMode: args.modelMode,
 			pid: process.pid,
+			...(webGateway === null
+				? {}
+				: {
+						webOrigin: webGateway.origin,
+						webPort: webGateway.port,
+						webPairTokenPath: webGateway.tokenPath,
+					}),
 		})}\n`,
 	);
 
 	const onSignal = (): void => {
-		void daemon.stop().finally(() => process.exit(0));
+		const stopAll = async (): Promise<void> => {
+			if (webGateway) await webGateway.stop();
+			await daemon.stop();
+		};
+		void stopAll().finally(() => process.exit(0));
 	};
 	process.on("SIGINT", onSignal);
 	process.on("SIGTERM", onSignal);

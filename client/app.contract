@@ -167,8 +167,14 @@ shape FeedbackAttachmentRow
   path: string
   sizeLabel: string
 
+shape LiveEvent
+  seq: number
+
 shape WorkspaceSnapshot
   connected: bool
+  needsAuth: bool
+  isWeb: bool
+  canCaptureScreen: bool
   projectId: string
   projectName: string
   ownerId: string
@@ -311,10 +317,15 @@ component C1App
   state oauthDeviceCode = ""
   state oauthPromptMessage = ""
   state oauthCodeInput = ""
+  state authEpoch = 0
+  state pairTokenInput = ""
   state actionError = ""
 
-  resource workspace = loadWorkspace() as shape WorkspaceSnapshot else empty()
+  resource liveEvents = watchEvents(authEpoch) as shape LiveEvent else empty()
+  resource workspace = loadWorkspace(liveEvents.seq) as shape WorkspaceSnapshot else empty()
 
+  mutation webPaired as shape Ack refreshes workspace then afterWebPair
+  mutation webLoggedOut as shape Ack refreshes workspace then afterWebLogout
   mutation sent as shape Ack refreshes workspace then afterSubmit
   mutation draftSaved as shape Ack
   mutation decided as shape Ack refreshes workspace then afterDecide
@@ -983,7 +994,10 @@ component C1App
 
   action openOAuthBrowserAction
     if oauthAuthUrl != ""
-      send oauthUrlOpened = openOAuthUrl(oauthAuthUrl)
+      if workspace.isWeb
+        openURL(oauthAuthUrl)
+      else
+        send oauthUrlOpened = openOAuthUrl(oauthAuthUrl)
 
   action afterOAuthUpdate
     let err = match oauthState { case some(r) => r.error, case none => "" }
@@ -1201,6 +1215,36 @@ component C1App
       importPreviewSummary = ""
       importPreviewTitle = ""
 
+  action editPairToken(v: string)
+    pairTokenInput = v
+
+  action submitWebPair
+    let tok = pairTokenInput.trim()
+    if tok != "" and not pending(webPaired)
+      actionError = ""
+      pairTokenInput = ""
+      send webPaired = pairWeb(tok)
+
+  action afterWebPair
+    let err = match webPaired { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+    else
+      authEpoch = authEpoch + 1
+
+  action logoutWebAction
+    if not pending(webLoggedOut)
+      actionError = ""
+      send webLoggedOut = logoutWeb()
+
+  action afterWebLogout
+    let err = match webLoggedOut { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+    else
+      authEpoch = authEpoch + 1
+      nav = back(nav)
+
   action pickThemeScheme(mode: string)
     themeScheme = mode
     setScheme(mode)
@@ -1253,129 +1297,141 @@ component C1App
               if workspace.connected and not workspace.readOnly
                 button press=openMoveProject buttonStyle="bordered" testId="move-project-btn"
                   text "Move"
-              button press=openNewProject buttonStyle="bordered" aria-keyshortcuts="Meta+N" testId="new-project-btn"
-                text "New"
+              if not workspace.needsAuth
+                button press=openNewProject buttonStyle="bordered" aria-keyshortcuts="Meta+N" testId="new-project-btn"
+                  text "New"
               button press=openSettings buttonStyle="bordered" aria-keyshortcuts="Meta+," testId="settings-btn"
                 text "Settings"
 
-            row flex=1 min-height=0 width="100%"
-              column width="14rem" flex-shrink=0 border-right="1px solid border.subtle" padding="8px 0" background-color="surface.sidebar"
-                list id="projects" appearance="none" flex=1 min-height=0 testId="project-list"
-                  for p in workspace.projects key=p.id
-                    row padding="2px 8px"
-                      button press=pickProject(p.id, p.ownerSocket) appearance="none" flex=1 min-width=0 padding="7px 10px" border-radius=8
-                        background-color=(p.active ? "surface.selected" : "transparent")
-                        display="flex" flex-direction="row" align-items="center" gap=8 testId=`project-${p.id}`
-                        column flex=1 min-width=0 gap=1
-                          text p.name line-clamp=1 font="-exact-subheadline" color="text.primary" text-align="left"
-                          if p.ownerId != workspace.ownerId
-                            text p.ownerId line-clamp=1 font="-exact-caption2" color="text.secondary" text-align="left"
-                        text `e${p.epoch}` font="-exact-caption1" color="text.secondary" font-variant-numeric="tabular-nums"
-
-                if workspace.chats.length > 1
-                  column border-top="1px solid border.subtle" padding="8px 0 4px 0" gap=2 testId="chat-list"
-                    for c in workspace.chats key=c.chatId
+            if workspace.needsAuth
+              column flex=1 min-height=0 align-items="center" justify-content="center" padding=24 box-sizing="border-box" background-color="surface.canvas" testId="web-pair-gate"
+                column width="100%" max-width="26rem" padding=24 box-sizing="border-box" gap=14 border-radius=14 background-color="surface.elevated" border="1px solid border.subtle"
+                  text "Connect to C1 Core" role="heading" aria-level=2 font="-exact-headline" color="text.primary"
+                  if actionError != ""
+                    text actionError font="-exact-footnote" color="text.danger" testId="pair-error"
+                  input type="password" value=pairTokenInput input=editPairToken submit=submitWebPair placeholder="Pairing token" aria-label="Pairing token" testId="pair-token-input" width="100%" box-sizing="border-box"
+                  row justify-content="flex-end"
+                    button press=submitWebPair disabled=(pairTokenInput.trim() == "" or pending(webPaired)) appearance="none" padding="8px 16px" border-radius=8 background-color="accent.fill" opacity=(pairTokenInput.trim() == "" ? 0.35 : 1) testId="pair-submit-btn"
+                      text "Connect" font="-exact-subheadline" color="text.on-accent"
+            else
+              row flex=1 min-height=0 width="100%"
+                column width="14rem" flex-shrink=0 border-right="1px solid border.subtle" padding="8px 0" background-color="surface.sidebar"
+                  list id="projects" appearance="none" flex=1 min-height=0 testId="project-list"
+                    for p in workspace.projects key=p.id
                       row padding="2px 8px"
-                        button press=pickChat(c.chatId) appearance="none" flex=1 min-width=0 padding="6px 10px" border-radius=8
-                          background-color=(c.active ? "surface.selected" : "transparent")
-                          display="flex" flex-direction="row" align-items="center" gap=6 testId=`chat-${c.chatId}`
-                          text (c.isFork ? `↳ ${c.title}` : c.title) flex=1 min-width=0 line-clamp=1 font="-exact-footnote" color="text.primary" text-align="left"
-                          if c.merged
-                            text "Merged" font="-exact-caption2" color="text.success"
+                        button press=pickProject(p.id, p.ownerSocket) appearance="none" flex=1 min-width=0 padding="7px 10px" border-radius=8
+                          background-color=(p.active ? "surface.selected" : "transparent")
+                          display="flex" flex-direction="row" align-items="center" gap=8 testId=`project-${p.id}`
+                          column flex=1 min-width=0 gap=1
+                            text p.name line-clamp=1 font="-exact-subheadline" color="text.primary" text-align="left"
+                            if p.ownerId != workspace.ownerId
+                              text p.ownerId line-clamp=1 font="-exact-caption2" color="text.secondary" text-align="left"
+                          text `e${p.epoch}` font="-exact-caption1" color="text.secondary" font-variant-numeric="tabular-nums"
 
-              column flex=1 min-width=0 min-height=0 background-color="surface.canvas"
-                if workspace.authorityState == "fenced" or workspace.authorityState == "unreachable"
-                  row padding="8px 20px" background-color="surface.warn" border-bottom="1px solid border.subtle" gap=10 align-items="center" testId="fenced-bar"
-                    text (workspace.authorityState == "fenced" ? `Read-only · Moved to ${workspace.movedToLabel}` : `Offline · Owned by ${workspace.movedToLabel}`) font="-exact-footnote" color="text.warning" flex=1 min-width=0
-                    if workspace.movedToSocket != ""
-                      button press=followMoved buttonStyle="bordered" testId="follow-moved-btn"
-                        text `Open on ${workspace.movedToOwner}`
+                  if workspace.chats.length > 1
+                    column border-top="1px solid border.subtle" padding="8px 0 4px 0" gap=2 testId="chat-list"
+                      for c in workspace.chats key=c.chatId
+                        row padding="2px 8px"
+                          button press=pickChat(c.chatId) appearance="none" flex=1 min-width=0 padding="6px 10px" border-radius=8
+                            background-color=(c.active ? "surface.selected" : "transparent")
+                            display="flex" flex-direction="row" align-items="center" gap=6 testId=`chat-${c.chatId}`
+                            text (c.isFork ? `↳ ${c.title}` : c.title) flex=1 min-width=0 line-clamp=1 font="-exact-footnote" color="text.primary" text-align="left"
+                            if c.merged
+                              text "Merged" font="-exact-caption2" color="text.success"
 
-                if actionError != ""
-                  row padding="8px 20px" border-bottom="1px solid border.subtle" testId="action-error"
-                    text actionError font="-exact-footnote" color="text.danger"
+                column flex=1 min-width=0 min-height=0 background-color="surface.canvas"
+                  if workspace.authorityState == "fenced" or workspace.authorityState == "unreachable"
+                    row padding="8px 20px" background-color="surface.warn" border-bottom="1px solid border.subtle" gap=10 align-items="center" testId="fenced-bar"
+                      text (workspace.authorityState == "fenced" ? `Read-only · Moved to ${workspace.movedToLabel}` : `Offline · Owned by ${workspace.movedToLabel}`) font="-exact-footnote" color="text.warning" flex=1 min-width=0
+                      if workspace.movedToSocket != ""
+                        button press=followMoved buttonStyle="bordered" testId="follow-moved-btn"
+                          text `Open on ${workspace.movedToOwner}`
 
-                list id="transcript" appearance="none" virtualized=true scroll-start="end" scrollFollowEnd=true flex=1 min-height=0 padding="12px 0" testId="transcript"
-                  for m in workspace.messages key=m.id
-                    column align-items="center" padding="4px 24px"
-                      if m.mine
-                        row justify-content="flex-end" width="100%" max-width="48rem"
-                          text m.text padding="9px 14px" border-radius=16 max-width="34rem" white-space="pre-wrap" overflow-wrap="break-word" user-select="text"
-                            background-color="accent.fill" color="text.on-accent" testId=`message-${m.id}`
-                      else
-                        row justify-content="flex-start" width="100%" max-width="48rem" padding="4px 0"
-                          text m.text markup="markdown" user-select="text" overflow-wrap="break-word" color="text.primary" flex=1 min-width=0 testId=`message-${m.id}`
+                  if actionError != ""
+                    row padding="8px 20px" border-bottom="1px solid border.subtle" testId="action-error"
+                      text actionError font="-exact-footnote" color="text.danger"
 
-                if visibleJobs.length > 0
-                  column align-items="center" padding="4px 24px" gap=6 testId="tracked-jobs"
-                    for j in visibleJobs key=j.jobId
-                      row width="100%" max-width="48rem" box-sizing="border-box" padding="8px 12px" border-radius=8
-                        background-color=(j.uncertain ? "surface.danger" : "surface.elevated")
-                        border=(j.uncertain ? "1px solid text.danger" : "1px solid border.subtle")
-                        gap=8 align-items="center" testId=`job-${j.jobId}`
-                        text j.executorId font="-exact-footnote" color="text.primary"
-                        text j.detail flex=1 min-width=0 font="-exact-footnote" color=(j.uncertain ? "text.danger" : "text.secondary")
+                  list id="transcript" appearance="none" virtualized=true scroll-start="end" scrollFollowEnd=true flex=1 min-height=0 padding="12px 0" testId="transcript"
+                    for m in workspace.messages key=m.id
+                      column align-items="center" padding="4px 24px"
+                        if m.mine
+                          row justify-content="flex-end" width="100%" max-width="48rem"
+                            text m.text padding="9px 14px" border-radius=16 max-width="34rem" white-space="pre-wrap" overflow-wrap="break-word" user-select="text"
+                              background-color="accent.fill" color="text.on-accent" testId=`message-${m.id}`
+                        else
+                          row justify-content="flex-start" width="100%" max-width="48rem" padding="4px 0"
+                            text m.text markup="markdown" user-select="text" overflow-wrap="break-word" color="text.primary" flex=1 min-width=0 testId=`message-${m.id}`
 
-                if workspace.liveTools.length > 0
-                  column align-items="center" padding="4px 24px" gap=4 testId="live-tools"
-                    for t in workspace.liveTools key=t.callId
-                      row width="100%" max-width="48rem" box-sizing="border-box" padding="6px 12px" border-radius=8 background-color="surface.elevated" border="1px solid border.subtle" gap=8 align-items="center"
-                        text t.name font="-exact-footnote" color="text.primary"
-                        text t.status font="-exact-footnote" color="text.secondary"
-                        if t.output != ""
-                          text t.output flex=1 min-width=0 line-clamp=2 font="-exact-footnote" color="text.secondary"
+                  if visibleJobs.length > 0
+                    column align-items="center" padding="4px 24px" gap=6 testId="tracked-jobs"
+                      for j in visibleJobs key=j.jobId
+                        row width="100%" max-width="48rem" box-sizing="border-box" padding="8px 12px" border-radius=8
+                          background-color=(j.uncertain ? "surface.danger" : "surface.elevated")
+                          border=(j.uncertain ? "1px solid text.danger" : "1px solid border.subtle")
+                          gap=8 align-items="center" testId=`job-${j.jobId}`
+                          text j.executorId font="-exact-footnote" color="text.primary"
+                          text j.detail flex=1 min-width=0 font="-exact-footnote" color=(j.uncertain ? "text.danger" : "text.secondary")
 
-                if workspace.liveAssistantText != ""
-                  column align-items="center" padding="4px 24px" testId="live-assistant"
-                    row justify-content="flex-start" width="100%" max-width="48rem"
-                      text workspace.liveAssistantText markup="markdown" user-select="text" overflow-wrap="break-word" color="text.primary" flex=1 min-width=0
+                  if workspace.liveTools.length > 0
+                    column align-items="center" padding="4px 24px" gap=4 testId="live-tools"
+                      for t in workspace.liveTools key=t.callId
+                        row width="100%" max-width="48rem" box-sizing="border-box" padding="6px 12px" border-radius=8 background-color="surface.elevated" border="1px solid border.subtle" gap=8 align-items="center"
+                          text t.name font="-exact-footnote" color="text.primary"
+                          text t.status font="-exact-footnote" color="text.secondary"
+                          if t.output != ""
+                            text t.output flex=1 min-width=0 line-clamp=2 font="-exact-footnote" color="text.secondary"
 
-                if workspace.runFailure != ""
-                  column align-items="center" padding="6px 24px" testId="run-failure"
-                    row width="100%" max-width="48rem"
-                      text workspace.runFailure font="-exact-footnote" color="text.danger"
+                  if workspace.liveAssistantText != ""
+                    column align-items="center" padding="4px 24px" testId="live-assistant"
+                      row justify-content="flex-start" width="100%" max-width="48rem"
+                        text workspace.liveAssistantText markup="markdown" user-select="text" overflow-wrap="break-word" color="text.primary" flex=1 min-width=0
 
-                if workspace.approvals.length > 0
-                  column align-items="center" padding="8px 24px" gap=8 testId="approval-queue"
-                    for a in workspace.approvals key=a.callId
-                      column width="100%" max-width="48rem" box-sizing="border-box" padding="12px 14px" gap=10 border-radius=12 border="1px solid text.warning" background-color="surface.warn" testId=`approval-${a.callId}`
-                        row gap=8 align-items="center"
-                          text a.toolName font="-exact-headline" color="text.primary" flex=1 min-width=0
-                          text `e${a.epoch}` font="-exact-footnote" color="text.secondary" font-variant-numeric="tabular-nums"
-                        text a.summary font="-exact-footnote" color="text.primary" white-space="pre-wrap" overflow-wrap="break-word" user-select="text"
-                        row gap=8 justify-content="flex-end"
-                          button press=denyCall(a.callId, a.scopeDigest) buttonStyle="bordered" destructive=true testId=`deny-${a.callId}`
-                            text "Deny"
-                          button press=approveCall(a.callId, a.scopeDigest) appearance="none" padding="6px 14px" border-radius=8 background-color="accent.fill" color="text.on-accent" testId=`approve-${a.callId}`
-                            text "Approve" font="-exact-subheadline" color="text.on-accent"
+                  if workspace.runFailure != ""
+                    column align-items="center" padding="6px 24px" testId="run-failure"
+                      row width="100%" max-width="48rem"
+                        text workspace.runFailure font="-exact-footnote" color="text.danger"
 
-                if workspace.questions.length > 0
-                  column align-items="center" padding="8px 24px" gap=8 testId="question-queue"
-                    for q in workspace.questions key=q.questionId
-                      column width="100%" max-width="48rem" box-sizing="border-box" padding="12px 14px" gap=10 border-radius=12 border="1px solid accent.fill" background-color="accent.soft" testId=`question-${q.questionId}`
-                        text q.prompt font="-exact-headline" color="text.primary"
-                        if q.options.length > 0
-                          row gap=8 flex-wrap="wrap"
-                            for opt in q.options key=opt.label
-                              button press=pickQuestionOption(q.questionId, opt.label) disabled=(workspace.readOnly or pending(questionAnswered)) buttonStyle="bordered" testId=`qopt-${opt.label}`
-                                text opt.label
-                        if q.allowFreeText and not workspace.readOnly
+                  if workspace.approvals.length > 0
+                    column align-items="center" padding="8px 24px" gap=8 testId="approval-queue"
+                      for a in workspace.approvals key=a.callId
+                        column width="100%" max-width="48rem" box-sizing="border-box" padding="12px 14px" gap=10 border-radius=12 border="1px solid text.warning" background-color="surface.warn" testId=`approval-${a.callId}`
                           row gap=8 align-items="center"
-                            input value=questionAnswerInput input=editQuestionAnswer submit=submitQuestionAnswer(q.questionId) placeholder="Or type a custom answer" aria-label="Answer question" testId="question-answer-input" flex=1 min-width=0
-                            button press=submitQuestionAnswer(q.questionId) disabled=(questionAnswerInput.trim() == "" or pending(questionAnswered)) appearance="none" padding="6px 14px" border-radius=8 background-color="accent.fill" opacity=(questionAnswerInput.trim() == "" ? 0.35 : 1) testId="question-reply-btn"
-                              text "Reply" font="-exact-subheadline" color="text.on-accent"
+                            text a.toolName font="-exact-headline" color="text.primary" flex=1 min-width=0
+                            text `e${a.epoch}` font="-exact-footnote" color="text.secondary" font-variant-numeric="tabular-nums"
+                          text a.summary font="-exact-footnote" color="text.primary" white-space="pre-wrap" overflow-wrap="break-word" user-select="text"
+                          row gap=8 justify-content="flex-end"
+                            button press=denyCall(a.callId, a.scopeDigest) buttonStyle="bordered" destructive=true testId=`deny-${a.callId}`
+                              text "Deny"
+                            button press=approveCall(a.callId, a.scopeDigest) appearance="none" padding="6px 14px" border-radius=8 background-color="accent.fill" color="text.on-accent" testId=`approve-${a.callId}`
+                              text "Approve" font="-exact-subheadline" color="text.on-accent"
 
-                column align-items="center" padding="8px 24px 16px 24px"
-                  row width="100%" max-width="48rem" box-sizing="border-box" align-items="center" padding="6px 6px 6px 14px" border-radius=20
-                    background-color="surface.input" border="1px solid border.subtle" gap=8
-                    textarea id="composer" value=activeDraft input=editDraft key=composerKey rows=1 field-sizing="content" max-height=140
-                      placeholder="Message" aria-label="Message" testId="composer" flex=1 min-width=0 padding="6px 0"
-                      appearance="none" outline="none" border="none" background-color="transparent"
-                      readonly=workspace.readOnly
-                    button press=submitWork disabled=(not canSend) appearance="none" padding="6px 14px" border-radius=14
-                      background-color="accent.fill" opacity=(canSend ? 1 : 0.35)
-                      retainFocus=true aria-label="Send" title="Send" testId="send"
-                      text "Send" font="-exact-subheadline" color="text.on-accent"
+                  if workspace.questions.length > 0
+                    column align-items="center" padding="8px 24px" gap=8 testId="question-queue"
+                      for q in workspace.questions key=q.questionId
+                        column width="100%" max-width="48rem" box-sizing="border-box" padding="12px 14px" gap=10 border-radius=12 border="1px solid accent.fill" background-color="accent.soft" testId=`question-${q.questionId}`
+                          text q.prompt font="-exact-headline" color="text.primary"
+                          if q.options.length > 0
+                            row gap=8 flex-wrap="wrap"
+                              for opt in q.options key=opt.label
+                                button press=pickQuestionOption(q.questionId, opt.label) disabled=(workspace.readOnly or pending(questionAnswered)) buttonStyle="bordered" testId=`qopt-${opt.label}`
+                                  text opt.label
+                          if q.allowFreeText and not workspace.readOnly
+                            row gap=8 align-items="center"
+                              input value=questionAnswerInput input=editQuestionAnswer submit=submitQuestionAnswer(q.questionId) placeholder="Or type a custom answer" aria-label="Answer question" testId="question-answer-input" flex=1 min-width=0
+                              button press=submitQuestionAnswer(q.questionId) disabled=(questionAnswerInput.trim() == "" or pending(questionAnswered)) appearance="none" padding="6px 14px" border-radius=8 background-color="accent.fill" opacity=(questionAnswerInput.trim() == "" ? 0.35 : 1) testId="question-reply-btn"
+                                text "Reply" font="-exact-subheadline" color="text.on-accent"
+
+                  column align-items="center" padding="8px 24px 16px 24px"
+                    row width="100%" max-width="48rem" box-sizing="border-box" align-items="center" padding="6px 6px 6px 14px" border-radius=20
+                      background-color="surface.input" border="1px solid border.subtle" gap=8
+                      textarea id="composer" value=activeDraft input=editDraft key=composerKey rows=1 field-sizing="content" max-height=140
+                        placeholder="Message" aria-label="Message" testId="composer" flex=1 min-width=0 padding="6px 0"
+                        appearance="none" outline="none" border="none" background-color="transparent"
+                        readonly=workspace.readOnly
+                      button press=submitWork disabled=(not canSend) appearance="none" padding="6px 14px" border-radius=14
+                        background-color="accent.fill" opacity=(canSend ? 1 : 0.35)
+                        retainFocus=true aria-label="Send" title="Send" testId="send"
+                        text "Send" font="-exact-subheadline" color="text.on-accent"
 
             dialog id="confirm-stop" role="alertdialog" aria-label="Stop running work?"
               text "Stop active work and cancel running jobs?"
@@ -1390,8 +1446,12 @@ component C1App
               button id="sheet-back" press=closeSheet buttonStyle="bordered" testId="settings-close"
                 text "Done"
               text "Settings" role="heading" aria-level=2 font="-exact-headline" color="text.primary" flex=1 text-align="center"
-              button press=openFeedback buttonStyle="bordered" testId="open-feedback-btn"
-                text "Feedback"
+              row gap=8 align-items="center"
+                if workspace.isWeb and not workspace.needsAuth
+                  button press=logoutWebAction disabled=pending(webLoggedOut) buttonStyle="bordered" destructive=true testId="web-logout-btn"
+                    text "Sign Out"
+                button press=openFeedback buttonStyle="bordered" testId="open-feedback-btn"
+                  text "Feedback"
 
             if actionError != ""
               row padding="8px 16px" border-bottom="1px solid border.subtle" testId="settings-error"
@@ -2118,9 +2178,10 @@ component C1App
                 section
                   header
                     text "Screenshots"
-                  row gap=8 align-items="center"
-                    button press=captureFeedbackScreen disabled=pending(screenCaptured) buttonStyle="bordered" testId="feedback-capture-btn"
-                      text "Capture Screen"
+                  if workspace.canCaptureScreen
+                    row gap=8 align-items="center"
+                      button press=captureFeedbackScreen disabled=pending(screenCaptured) buttonStyle="bordered" testId="feedback-capture-btn"
+                        text "Capture Screen"
                   if workspace.feedbackAttachments.length == 0
                     row
                       text "No screenshots attached" font="-exact-footnote" color="text.secondary"

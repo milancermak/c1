@@ -180,6 +180,40 @@ async function sendCoreRequest(endpoint: string, req: C1Request, timeoutMs = 15_
 	});
 }
 
+const READONLY_RPC_TYPES = new Set<string>([
+	"hello",
+	"projects.list",
+	"hosts.list",
+	"hosts.verify",
+	"providers.list",
+	"models.list",
+	"preferences.list",
+	"project.status",
+	"recovery.list",
+	"modules.list",
+	"modules.export",
+	"modules.preview_import",
+	"presets.list",
+	"memory.list",
+	"glossary.scan",
+	"timeline.list",
+	"schedules.list",
+	"verifications.list",
+	"councils.list",
+	"backups.list",
+	"oauth.status",
+	"profile.export",
+	"feedback.save",
+]);
+
+const BUSY_TRIGGER_RPC_TYPES = new Set<string>([
+	"turn.submit",
+	"approval.decide",
+	"question.answer",
+	"verification.run",
+	"council.run",
+]);
+
 export class C1CoreDaemon {
 	private readonly config: CoreDaemonConfig;
 	private readonly execClient: ExecClient;
@@ -193,6 +227,8 @@ export class C1CoreDaemon {
 	private defaultModel: ModelSelection;
 	private lastLocalTimeIso: string | undefined;
 	private lastTimezone: string | undefined;
+	private readonly changeListeners = new Set<() => void>();
+	private busyUntilMs = 0;
 
 	constructor(config: CoreDaemonConfig) {
 		if (!isSafeId(config.projectId)) {
@@ -982,11 +1018,59 @@ export class C1CoreDaemon {
 		});
 	}
 
+	getActiveProjectId(): string {
+		return this.activeProjectId;
+	}
+
+	isAnySlotBusy(): boolean {
+		return Date.now() < this.busyUntilMs;
+	}
+
+	onChange(listener: () => void): () => void {
+		this.changeListeners.add(listener);
+		return () => {
+			this.changeListeners.delete(listener);
+		};
+	}
+
+	private notifyChange(): void {
+		for (const listener of this.changeListeners) {
+			try {
+				listener();
+			} catch {
+				// Listener errors never break Core RPC dispatch.
+			}
+		}
+	}
+
+	async handleRpc(req: C1Request): Promise<C1Response> {
+		let resp: C1Response;
+		try {
+			resp = await this.handleRequest(req);
+		} catch (err) {
+			return {
+				type: "error",
+				code: "internal",
+				message: err instanceof Error ? err.message : String(err),
+			};
+		}
+		if (BUSY_TRIGGER_RPC_TYPES.has(req.type)) {
+			this.busyUntilMs = Date.now() + 8_000;
+		}
+		if (resp.type === "project.status.ok") {
+			this.busyUntilMs = resp.isIdle ? 0 : Date.now() + 5_000;
+		}
+		if (!READONLY_RPC_TYPES.has(req.type)) {
+			this.notifyChange();
+		}
+		return resp;
+	}
+
 	private async dispatchLine(line: string, socket: Socket): Promise<void> {
 		let resp: C1Response;
 		try {
 			const req = JSON.parse(line) as C1Request;
-			resp = await this.handleRequest(req);
+			resp = await this.handleRpc(req);
 		} catch (err) {
 			resp = {
 				type: "error",
