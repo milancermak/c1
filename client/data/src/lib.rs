@@ -13,7 +13,10 @@ mod rpc;
 use std::sync::mpsc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use c1_proto::core::{AuthorityState, C1Request, C1Response, MovedTarget};
+use c1_proto::core::{
+    AuthorityState, C1Request, C1Response, CouncilParticipantInput, MovedTarget,
+    ProjectModuleHookSpec, ProjectModuleToolSpec,
+};
 use exact_runner::{Answer, DataError, DataSource, Native, Store, Value};
 
 #[allow(dead_code, clippy::all)]
@@ -22,8 +25,9 @@ mod shapes {
 }
 
 use shapes::{
-    Ack, ApprovalItem, ContractValue, HostRow, JobItem, LiveToolItem, MessageItem, ModelRow,
-    ProjectRow, ProviderRow, WorkspaceSnapshot,
+    Ack, ApprovalItem, ChatRow, ContractValue, CouncilRow, HostRow, JobItem, LiveToolItem,
+    MemoryRow, MessageItem, ModelRow, ModuleRow, ProjectRow, ProviderRow, ScheduleRow, TimelineRow,
+    VerificationRow, WorkspaceSnapshot,
 };
 
 const TOPIC_WORKSPACE: &str = "workspace";
@@ -31,6 +35,8 @@ const TOPIC_WORKSPACE: &str = "workspace";
 struct PollTarget {
     endpoint: String,
     project_id: Option<String>,
+    conversation_id: Option<String>,
+    memory_query: Option<String>,
 }
 
 #[derive(Default)]
@@ -39,6 +45,8 @@ pub struct C1Client {
     poller_tx: Option<mpsc::Sender<PollTarget>>,
     active_endpoint: Option<String>,
     selected_project_id: Option<String>,
+    selected_conversation_id: Option<String>,
+    memory_query: String,
     request_seq: u64,
 }
 
@@ -62,12 +70,17 @@ fn empty_snapshot() -> WorkspaceSnapshot {
         moved_to_owner: String::new(),
         moved_to_socket: String::new(),
         read_only: true,
+        conversation_id: "0".to_owned(),
+        active_chat_title: "Main".to_owned(),
+        active_chat_is_fork: false,
+        standby_label: String::new(),
         model_label: String::new(),
         draft: String::new(),
         busy: false,
         live_assistant_text: String::new(),
         run_failure: String::new(),
         projects: Vec::new(),
+        chats: Vec::new(),
         messages: Vec::new(),
         approvals: Vec::new(),
         live_tools: Vec::new(),
@@ -75,6 +88,12 @@ fn empty_snapshot() -> WorkspaceSnapshot {
         hosts: Vec::new(),
         providers: Vec::new(),
         models: Vec::new(),
+        modules: Vec::new(),
+        memory_nodes: Vec::new(),
+        timeline: Vec::new(),
+        schedules: Vec::new(),
+        verifications: Vec::new(),
+        councils: Vec::new(),
     }
 }
 
@@ -102,7 +121,12 @@ fn is_core_reachable(endpoint: &str) -> bool {
         )
 }
 
-fn fetch_workspace_once(endpoint: &str, requested_project: Option<&str>) -> FetchResult {
+fn fetch_workspace_once(
+    endpoint: &str,
+    requested_project: Option<&str>,
+    requested_conversation: Option<&str>,
+    memory_query: Option<&str>,
+) -> FetchResult {
     let Ok(C1Response::HelloOk {
         owner_id,
         project_id: hello_project_id,
@@ -177,6 +201,13 @@ fn fetch_workspace_once(endpoint: &str, requested_project: Option<&str>) -> Fetc
         endpoint,
         &C1Request::ProjectStatus {
             project_id: target_project_id.clone(),
+            conversation_id: requested_conversation
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            memory_query: memory_query
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
         },
     );
 
@@ -203,135 +234,237 @@ fn fetch_workspace_once(endpoint: &str, requested_project: Option<&str>) -> Fetc
         _ => None,
     };
 
-    let (
-        active_model,
-        draft,
-        busy,
-        read_only,
-        live_assistant_text,
-        run_failure,
-        messages,
-        approvals,
-        live_tools,
-        jobs,
-        effective_authority,
-    ) = match status_payload {
-        Some(st) => {
-            let messages = st
-                .messages
-                .into_iter()
-                .enumerate()
-                .filter(|(_, m)| {
-                    let trimmed = m.text.trim();
-                    (m.role == "user" || m.role == "assistant")
-                        && !trimmed.is_empty()
-                        && !(trimmed.starts_with("[toolCall:") && trimmed.ends_with(']'))
-                })
-                .map(|(idx, m)| MessageItem {
-                    id: format!("m-{idx}"),
-                    mine: m.role == "user",
-                    role: m.role,
-                    text: m.text,
-                })
-                .collect();
-            let approvals = st
-                .approvals
-                .into_iter()
-                .filter(|a| a.status == "pending")
-                .map(|a| ApprovalItem {
-                    call_id: a.call_id,
-                    tool_name: a.tool_name,
-                    summary: summarize_args(&a.args),
-                    scope_digest: a.scope_digest,
-                    epoch: a.epoch as f64,
-                })
-                .collect();
-            let live_tools = st
-                .live_tools
-                .into_iter()
-                .map(|t| LiveToolItem {
-                    call_id: t.call_id,
-                    name: t.name,
-                    status: t.status,
-                    output: t.output,
-                })
-                .collect();
-            let jobs = st
-                .jobs
-                .into_iter()
-                .map(|j| {
-                    let uncertain = j.state == "lost_on_executor_restart";
-                    let detail = if uncertain {
-                        "Executor restarted — outcome uncertain, not replayed".to_owned()
-                    } else if j.state == "running" {
-                        format!("running · {} bytes", j.cursor)
-                    } else {
-                        match j.exit_code {
-                            Some(code) => format!("exited ({code})"),
-                            None => j.state.clone(),
-                        }
-                    };
-                    JobItem {
-                        call_id: j.call_id,
-                        job_id: j.job_id,
-                        executor_id: j.executor_id,
-                        state: j.state,
-                        detail,
-                        uncertain,
+    let mut snap = empty_snapshot();
+    snap.connected = true;
+    snap.project_id = target_project_id;
+    snap.project_name = project_name;
+    snap.owner_id = owner_id;
+    snap.projects = projects;
+    snap.hosts = hosts;
+    snap.providers = providers;
+
+    let mut active_model = None;
+    let mut effective_authority = authority;
+
+    if let Some(st) = status_payload {
+        let active_conv_id = if st.conversation_id.is_empty() {
+            "0".to_owned()
+        } else {
+            st.conversation_id
+        };
+        let mut active_chat_title = "Main".to_owned();
+        let mut active_chat_is_fork = false;
+        snap.chats = st
+            .chats
+            .into_iter()
+            .map(|c| {
+                let is_fork = c.parent_chat_id.is_some();
+                let active = c.chat_id == active_conv_id;
+                if active {
+                    active_chat_title = c.title.clone();
+                    active_chat_is_fork = is_fork;
+                }
+                ChatRow {
+                    chat_id: c.chat_id,
+                    title: c.title,
+                    is_fork,
+                    merged: c.merged_at_ms.is_some(),
+                    active,
+                }
+            })
+            .collect();
+        snap.conversation_id = active_conv_id;
+        snap.active_chat_title = active_chat_title;
+        snap.active_chat_is_fork = active_chat_is_fork;
+        snap.standby_label = st
+            .standby
+            .map(|sb| match sb.last_synced_epoch {
+                Some(ep) => format!("Standby: {} (e{ep})", sb.target_owner_id),
+                None => format!("Standby: {}", sb.target_owner_id),
+            })
+            .unwrap_or_default();
+
+        snap.messages = st
+            .messages
+            .into_iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                let trimmed = m.text.trim();
+                (m.role == "user" || m.role == "assistant")
+                    && !trimmed.is_empty()
+                    && !(trimmed.starts_with("[toolCall:") && trimmed.ends_with(']'))
+            })
+            .map(|(idx, m)| MessageItem {
+                id: format!("m-{idx}"),
+                mine: m.role == "user",
+                role: m.role,
+                text: m.text,
+            })
+            .collect();
+        snap.approvals = st
+            .approvals
+            .into_iter()
+            .filter(|a| a.status == "pending")
+            .map(|a| ApprovalItem {
+                call_id: a.call_id,
+                tool_name: a.tool_name,
+                summary: summarize_args(&a.args),
+                scope_digest: a.scope_digest,
+                epoch: a.epoch as f64,
+            })
+            .collect();
+        snap.live_tools = st
+            .live_tools
+            .into_iter()
+            .map(|t| LiveToolItem {
+                call_id: t.call_id,
+                name: t.name,
+                status: t.status,
+                output: t.output,
+            })
+            .collect();
+        snap.jobs = st
+            .jobs
+            .into_iter()
+            .map(|j| {
+                let uncertain = j.state == "lost_on_executor_restart";
+                let detail = if uncertain {
+                    "Executor restarted — outcome uncertain, not replayed".to_owned()
+                } else if j.state == "running" {
+                    format!("running · {} bytes", j.cursor)
+                } else {
+                    match j.exit_code {
+                        Some(code) => format!("exited ({code})"),
+                        None => j.state.clone(),
                     }
-                })
-                .collect();
-            let run_failure = st
-                .run_failure
-                .map(|f| match f.detail {
-                    Some(detail) if !detail.is_empty() => format!("{}: {detail}", f.reason),
-                    _ => f.reason,
-                })
-                .unwrap_or_default();
-            (
-                st.model,
-                st.draft,
-                !st.is_idle,
-                st.read_only,
-                st.live_assistant_text,
-                run_failure,
-                messages,
-                approvals,
-                live_tools,
-                jobs,
-                st.authority.or(authority),
-            )
+                };
+                JobItem {
+                    call_id: j.call_id,
+                    job_id: j.job_id,
+                    executor_id: j.executor_id,
+                    state: j.state,
+                    detail,
+                    uncertain,
+                }
+            })
+            .collect();
+        snap.modules = st
+            .modules
+            .into_iter()
+            .map(|m| {
+                let mut parts = Vec::new();
+                parts.push(if m.enabled { "enabled" } else { "disabled" }.to_owned());
+                if !m.tools.is_empty() {
+                    parts.push(format!("{} tool(s)", m.tools.len()));
+                }
+                if !m.hooks.is_empty() {
+                    parts.push(format!("{} hook(s)", m.hooks.len()));
+                }
+                ModuleRow {
+                    module_id: m.module_id,
+                    name: m.name,
+                    version: m.version as f64,
+                    enabled: m.enabled,
+                    summary: parts.join(" · "),
+                }
+            })
+            .collect();
+        snap.memory_nodes = st
+            .memory_nodes
+            .into_iter()
+            .map(|n| MemoryRow {
+                node_id: n.node_id,
+                kind: n.kind,
+                title: n.title,
+                body: n.body,
+                edge_count: n.edges.len() as f64,
+            })
+            .collect();
+        snap.timeline = st
+            .timeline
+            .into_iter()
+            .map(|ev| TimelineRow {
+                event_id: ev.event_id,
+                kind: ev.kind,
+                source: ev.source,
+                title: ev.title,
+                detail: ev.detail.unwrap_or_default(),
+            })
+            .collect();
+        snap.schedules = st
+            .schedules
+            .into_iter()
+            .map(|sc| {
+                let active = sc.status == "active";
+                ScheduleRow {
+                    schedule_id: sc.schedule_id,
+                    title: sc.title,
+                    status: sc.status,
+                    detail: format!("{} · runs: {}", sc.action, sc.run_count),
+                    active,
+                }
+            })
+            .collect();
+        snap.verifications = st
+            .verifications
+            .into_iter()
+            .map(|v| VerificationRow {
+                verification_id: v.verification_id,
+                goal: v.goal,
+                verdict: v.verdict.to_uppercase(),
+                findings: v.findings,
+                model_label: v.model_label,
+            })
+            .collect();
+        snap.councils = st
+            .councils
+            .into_iter()
+            .map(|c| {
+                let board_count = c.board.len() as f64;
+                let summary = c
+                    .synthesis
+                    .unwrap_or_else(|| format!("{} board notes so far", c.board.len()));
+                CouncilRow {
+                    council_id: c.council_id,
+                    topic: c.topic,
+                    status: c.status,
+                    board_count,
+                    summary,
+                }
+            })
+            .collect();
+
+        snap.run_failure = st
+            .run_failure
+            .map(|f| match f.detail {
+                Some(detail) if !detail.is_empty() => format!("{}: {detail}", f.reason),
+                _ => f.reason,
+            })
+            .unwrap_or_default();
+        snap.draft = st.draft;
+        snap.busy = !st.is_idle;
+        snap.read_only = st.read_only;
+        snap.live_assistant_text = st.live_assistant_text;
+        active_model = st.model;
+        if st.authority.is_some() {
+            effective_authority = st.authority;
         }
-        None => (
-            None,
-            String::new(),
-            false,
-            true,
-            String::new(),
-            String::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            authority,
-        ),
-    };
+    }
 
     let selected_pair = active_model
         .as_ref()
         .map(|m| (m.provider.as_str(), m.model_id.as_str()));
-    let model_label = active_model
+    snap.model_label = active_model
         .as_ref()
         .map(|m| format!("{}/{}", m.provider, m.model_id))
         .unwrap_or_default();
 
-    let models: Vec<ModelRow> = match rpc::send_request(endpoint, &C1Request::ModelsList) {
+    snap.models = match rpc::send_request(endpoint, &C1Request::ModelsList) {
         Ok(C1Response::ModelsListOk { models, .. }) => models
             .into_iter()
             .take(40)
             .map(|m| {
-                let selected =
-                    selected_pair == Some((m.provider.as_str(), m.model_id.as_str()));
+                let selected = selected_pair == Some((m.provider.as_str(), m.model_id.as_str()));
                 ModelRow {
                     provider: m.provider,
                     model_id: m.model_id,
@@ -344,59 +477,19 @@ fn fetch_workspace_once(endpoint: &str, requested_project: Option<&str>) -> Fetc
         _ => Vec::new(),
     };
 
-    let (authority_state, epoch, moved_to_label, moved_to_owner, moved_to_socket) =
-        match effective_authority {
-            Some(auth) => {
-                let (label, owner, sock) = match auth.moved_to {
-                    Some(t) => (
-                        format!("{} (e{})", t.owner_id, t.epoch),
-                        t.owner_id,
-                        t.socket,
-                    ),
-                    None => (String::new(), String::new(), String::new()),
-                };
-                (
-                    format_authority_state(&auth.state),
-                    auth.epoch as f64,
-                    label,
-                    owner,
-                    sock,
-                )
-            }
-            None => (
-                "standby".to_owned(),
-                0.0,
-                String::new(),
-                String::new(),
-                String::new(),
-            ),
-        };
+    if let Some(auth) = effective_authority {
+        snap.authority_state = format_authority_state(&auth.state);
+        snap.epoch = auth.epoch as f64;
+        if let Some(t) = auth.moved_to {
+            snap.moved_to_label = format!("{} (e{})", t.owner_id, t.epoch);
+            snap.moved_to_owner = t.owner_id;
+            snap.moved_to_socket = t.socket;
+        }
+    } else {
+        snap.authority_state = "standby".to_owned();
+    }
 
-    FetchResult::Snapshot(Box::new(WorkspaceSnapshot {
-        connected: true,
-        project_id: target_project_id,
-        project_name,
-        owner_id,
-        authority_state,
-        epoch,
-        moved_to_label,
-        moved_to_owner,
-        moved_to_socket,
-        read_only,
-        model_label,
-        draft,
-        busy,
-        live_assistant_text,
-        run_failure,
-        projects,
-        messages,
-        approvals,
-        live_tools,
-        jobs,
-        hosts,
-        providers,
-        models,
-    }))
+    FetchResult::Snapshot(Box::new(snap))
 }
 
 fn unreachable_moved_snapshot(
@@ -447,6 +540,12 @@ fn arg_str<'a>(args: &'a [Value], index: usize, source: &str) -> Result<&'a str,
         .ok_or_else(|| DataError::BadArguments(format!("{source}: expected string at arg {index}")))
 }
 
+fn arg_bool(args: &[Value], index: usize, source: &str) -> Result<bool, DataError> {
+    args.get(index)
+        .and_then(Value::as_bool)
+        .ok_or_else(|| DataError::BadArguments(format!("{source}: expected bool at arg {index}")))
+}
+
 impl C1Client {
     fn current_endpoint(&mut self) -> Option<String> {
         if self.active_endpoint.is_none() {
@@ -461,6 +560,12 @@ impl C1Client {
                 let _ = tx.send(PollTarget {
                     endpoint: endpoint.clone(),
                     project_id: self.selected_project_id.clone(),
+                    conversation_id: self.selected_conversation_id.clone(),
+                    memory_query: if self.memory_query.trim().is_empty() {
+                        None
+                    } else {
+                        Some(self.memory_query.clone())
+                    },
                 });
             }
         }
@@ -476,6 +581,12 @@ impl C1Client {
         };
         let (tx, rx) = mpsc::channel::<PollTarget>();
         let initial_project = self.selected_project_id.clone();
+        let initial_conv = self.selected_conversation_id.clone();
+        let initial_mem = if self.memory_query.trim().is_empty() {
+            None
+        } else {
+            Some(self.memory_query.clone())
+        };
         self.poller_tx = Some(tx);
         let native = self.native.clone();
 
@@ -483,12 +594,16 @@ impl C1Client {
             let mut target = PollTarget {
                 endpoint: initial_endpoint,
                 project_id: initial_project,
+                conversation_id: initial_conv,
+                memory_query: initial_mem,
             };
             let mut last_signature = String::new();
             loop {
                 while let Ok(updated) = rx.try_recv() {
                     if updated.endpoint != target.endpoint
                         || updated.project_id != target.project_id
+                        || updated.conversation_id != target.conversation_id
+                        || updated.memory_query != target.memory_query
                     {
                         last_signature.clear();
                         target = updated;
@@ -503,10 +618,16 @@ impl C1Client {
                     let proj = target.project_id.clone().unwrap_or(hello_proj);
                     if let Ok(status) = rpc::send_request(
                         &target.endpoint,
-                        &C1Request::ProjectStatus { project_id: proj },
+                        &C1Request::ProjectStatus {
+                            project_id: proj,
+                            conversation_id: target.conversation_id.clone(),
+                            memory_query: target.memory_query.clone(),
+                        },
                     ) {
                         if let C1Response::ProjectStatusOk(ref payload) = status {
-                            busy = !payload.is_idle;
+                            busy = !payload.is_idle
+                                || payload.councils.iter().any(|c| c.status == "running")
+                                || payload.schedules.iter().any(|s| s.status == "active");
                         }
                         if let Ok(sig) = serde_json::to_string(&status) {
                             if sig != last_signature {
@@ -544,7 +665,17 @@ impl C1Client {
         if !rpc::endpoint_looks_present(&endpoint) {
             return empty_snapshot();
         }
-        match fetch_workspace_once(&endpoint, self.selected_project_id.as_deref()) {
+        let mem_q = if self.memory_query.trim().is_empty() {
+            None
+        } else {
+            Some(self.memory_query.as_str())
+        };
+        match fetch_workspace_once(
+            &endpoint,
+            self.selected_project_id.as_deref(),
+            self.selected_conversation_id.as_deref(),
+            mem_q,
+        ) {
             FetchResult::Snapshot(snap) => {
                 if snap.connected && !snap.project_id.is_empty() {
                     self.selected_project_id = Some(snap.project_id.clone());
@@ -557,8 +688,9 @@ impl C1Client {
             } => {
                 self.active_endpoint = Some(new_endpoint.clone());
                 self.selected_project_id = Some(project_id.clone());
+                self.selected_conversation_id = None;
                 self.push_poll_target();
-                match fetch_workspace_once(&new_endpoint, Some(&project_id)) {
+                match fetch_workspace_once(&new_endpoint, Some(&project_id), None, mem_q) {
                     FetchResult::Snapshot(snap) => *snap,
                     FetchResult::Redirect { .. } => empty_snapshot(),
                 }
@@ -567,6 +699,24 @@ impl C1Client {
     }
 
     fn dispatch_mutation(&mut self, source: &str, args: &[Value]) -> Result<Value, DataError> {
+        if source == "selectChat" {
+            let chat_id = arg_str(args, 0, source)?.trim();
+            self.selected_conversation_id = if chat_id.is_empty() {
+                None
+            } else {
+                Some(chat_id.to_owned())
+            };
+            self.push_poll_target();
+            self.native.changed(TOPIC_WORKSPACE);
+            return Ok(ok_ack());
+        }
+        if source == "searchMemory" {
+            self.memory_query = arg_str(args, 0, source)?.to_owned();
+            self.push_poll_target();
+            self.native.changed(TOPIC_WORKSPACE);
+            return Ok(ok_ack());
+        }
+
         let Some(endpoint) = self.current_endpoint() else {
             return Ok(err_ack("Core endpoint is not configured"));
         };
@@ -600,6 +750,8 @@ impl C1Client {
                     Ok(C1Response::Ok { .. }) => {
                         self.active_endpoint = Some(target_endpoint);
                         self.selected_project_id = Some(project_id);
+                        self.selected_conversation_id = None;
+                        self.memory_query.clear();
                         self.push_poll_target();
                         self.native.changed(TOPIC_WORKSPACE);
                         return Ok(ok_ack());
@@ -616,11 +768,14 @@ impl C1Client {
                             );
                             self.active_endpoint = Some(moved_to.socket);
                             self.selected_project_id = Some(project_id);
+                            self.selected_conversation_id = None;
+                            self.memory_query.clear();
                             self.push_poll_target();
                             self.native.changed(TOPIC_WORKSPACE);
                             return Ok(ok_ack());
                         }
                         self.selected_project_id = Some(project_id);
+                        self.selected_conversation_id = None;
                         self.push_poll_target();
                         self.native.changed(TOPIC_WORKSPACE);
                         return Ok(err_ack(message));
@@ -628,6 +783,7 @@ impl C1Client {
                     Ok(C1Response::Error { message, .. }) => return Ok(err_ack(message)),
                     Ok(_) => {
                         self.selected_project_id = Some(project_id);
+                        self.selected_conversation_id = None;
                         self.push_poll_target();
                         self.native.changed(TOPIC_WORKSPACE);
                         return Ok(ok_ack());
@@ -651,6 +807,7 @@ impl C1Client {
                 );
                 self.active_endpoint = Some(target_endpoint.to_owned());
                 self.selected_project_id = Some(project_id);
+                self.selected_conversation_id = None;
                 self.push_poll_target();
                 self.native.changed(TOPIC_WORKSPACE);
                 return Ok(ok_ack());
@@ -680,12 +837,55 @@ impl C1Client {
                     Err(err) => Ok(err_ack(err)),
                 };
             }
+            "toggleModule" => {
+                let project_id = arg_str(args, 0, source)?.to_owned();
+                let module_id = arg_str(args, 1, source)?.to_owned();
+                let enabled = arg_bool(args, 2, source)?;
+                let status = rpc::send_request(
+                    endpoint,
+                    &C1Request::ProjectStatus {
+                        project_id: project_id.clone(),
+                        conversation_id: None,
+                        memory_query: None,
+                    },
+                );
+                let existing = match status {
+                    Ok(C1Response::ProjectStatusOk(p)) => p
+                        .modules
+                        .into_iter()
+                        .find(|m| m.module_id == module_id),
+                    _ => None,
+                };
+                let Some(m) = existing else {
+                    return Ok(err_ack(format!("Module {module_id} not found")));
+                };
+                let req = C1Request::ModulesUpsert {
+                    project_id,
+                    module_id: m.module_id,
+                    name: m.name,
+                    enabled,
+                    prompt_section: m.prompt_section,
+                    tools: m.tools,
+                    hooks: m.hooks,
+                };
+                return match rpc::send_request(endpoint, &req) {
+                    Ok(C1Response::Ok { .. }) => {
+                        self.native.changed(TOPIC_WORKSPACE);
+                        Ok(ok_ack())
+                    }
+                    Ok(C1Response::Error { message, .. }) => Ok(err_ack(message)),
+                    Ok(_) => Ok(ok_ack()),
+                    Err(err) => Ok(err_ack(err)),
+                };
+            }
             _ => {}
         }
 
+        let active_conv = self.selected_conversation_id.clone();
         let req = match source {
             "saveDraft" => C1Request::DraftSet {
                 project_id: arg_str(args, 0, source)?.to_owned(),
+                conversation_id: active_conv,
                 text: arg_str(args, 1, source)?.to_owned(),
             },
             "submitMessage" => {
@@ -695,6 +895,7 @@ impl C1Client {
                 let request_id = self.mint_request_id();
                 C1Request::WorkSubmit {
                     project_id,
+                    conversation_id: active_conv,
                     request_id,
                     content,
                     expected_draft: Some(expected),
@@ -702,12 +903,14 @@ impl C1Client {
             }
             "decideApproval" => C1Request::ApprovalDecide {
                 project_id: arg_str(args, 0, source)?.to_owned(),
+                conversation_id: active_conv,
                 call_id: arg_str(args, 1, source)?.to_owned(),
                 decision: arg_str(args, 2, source)?.to_owned(),
                 scope_digest: arg_str(args, 3, source)?.to_owned(),
             },
             "abortWork" => C1Request::WorkAbort {
                 project_id: arg_str(args, 0, source)?.to_owned(),
+                conversation_id: active_conv,
                 confirmed: true,
             },
             "setApiKey" => C1Request::CredentialsSetApiKey {
@@ -720,6 +923,7 @@ impl C1Client {
             },
             "selectModel" => C1Request::AgentSetModel {
                 project_id: arg_str(args, 0, source)?.to_owned(),
+                conversation_id: active_conv,
                 provider: arg_str(args, 1, source)?.to_owned(),
                 model_id: arg_str(args, 2, source)?.to_owned(),
             },
@@ -738,6 +942,169 @@ impl C1Client {
                 host_id: arg_str(args, 0, source)?.to_owned(),
                 confirmed: true,
             },
+            "syncStandby" => C1Request::StandbyConfigure {
+                project_id: arg_str(args, 0, source)?.to_owned(),
+                target_owner_id: arg_str(args, 1, source)?.to_owned(),
+                target_socket: arg_str(args, 2, source)?.to_owned(),
+            },
+            "forkChat" => {
+                let project_id = arg_str(args, 0, source)?.to_owned();
+                let src = arg_str(args, 1, source)?.trim();
+                let title = arg_str(args, 2, source)?.trim();
+                let quote = arg_str(args, 3, source)?.trim();
+                C1Request::ChatFork {
+                    project_id,
+                    source_conversation_id: if src.is_empty() {
+                        None
+                    } else {
+                        Some(src.to_owned())
+                    },
+                    at_entry_id: None,
+                    title: if title.is_empty() {
+                        None
+                    } else {
+                        Some(title.to_owned())
+                    },
+                    quote: if quote.is_empty() {
+                        None
+                    } else {
+                        Some(quote.to_owned())
+                    },
+                }
+            }
+            "mergeFork" => C1Request::ChatMergeFork {
+                project_id: arg_str(args, 0, source)?.to_owned(),
+                fork_conversation_id: arg_str(args, 1, source)?.to_owned(),
+                summary: arg_str(args, 2, source)?.to_owned(),
+                confirmed: true,
+            },
+            "upsertModule" => {
+                let project_id = arg_str(args, 0, source)?.to_owned();
+                let module_id = arg_str(args, 1, source)?.to_owned();
+                let name = arg_str(args, 2, source)?.to_owned();
+                let enabled = arg_bool(args, 3, source)?;
+                let prompt = arg_str(args, 4, source)?.trim();
+                let hook_mode = arg_str(args, 5, source)?;
+                let tool_name = arg_str(args, 6, source)?.trim();
+                let tool_cmd = arg_str(args, 7, source)?.trim();
+
+                let mut hooks = Vec::new();
+                if hook_mode == "afterRun" {
+                    hooks.push(ProjectModuleHookSpec {
+                        trigger: "afterRun".to_owned(),
+                        action: "record_timeline".to_owned(),
+                        event_kind: Some("run_completed".to_owned()),
+                        continue_on_concerns: None,
+                    });
+                } else if hook_mode == "onYield" {
+                    hooks.push(ProjectModuleHookSpec {
+                        trigger: "onYield".to_owned(),
+                        action: "verify_answer".to_owned(),
+                        event_kind: None,
+                        continue_on_concerns: Some(true),
+                    });
+                }
+                let mut tools = Vec::new();
+                if !tool_name.is_empty() && !tool_cmd.is_empty() {
+                    tools.push(ProjectModuleToolSpec {
+                        name: tool_name.to_owned(),
+                        description: format!("Module tool {tool_name}"),
+                        kind: "exec_template".to_owned(),
+                        command_template: Some(tool_cmd.to_owned()),
+                        memory_kind: None,
+                        event_kind: None,
+                    });
+                }
+                C1Request::ModulesUpsert {
+                    project_id,
+                    module_id,
+                    name,
+                    enabled,
+                    prompt_section: if prompt.is_empty() {
+                        None
+                    } else {
+                        Some(prompt.to_owned())
+                    },
+                    tools,
+                    hooks,
+                }
+            }
+            "deleteModule" => C1Request::ModulesDelete {
+                project_id: arg_str(args, 0, source)?.to_owned(),
+                module_id: arg_str(args, 1, source)?.to_owned(),
+                confirmed: true,
+            },
+            "upsertMemory" => C1Request::MemoryUpsert {
+                project_id: arg_str(args, 0, source)?.to_owned(),
+                node_id: None,
+                kind: arg_str(args, 1, source)?.to_owned(),
+                title: arg_str(args, 2, source)?.to_owned(),
+                body: arg_str(args, 3, source)?.to_owned(),
+                tags: Vec::new(),
+                source_chat_id: active_conv,
+                source_entry_id: None,
+            },
+            "deleteMemory" => C1Request::MemoryDelete {
+                project_id: arg_str(args, 0, source)?.to_owned(),
+                node_id: arg_str(args, 1, source)?.to_owned(),
+                confirmed: true,
+            },
+            "createSchedule" => {
+                let project_id = arg_str(args, 0, source)?.to_owned();
+                let title = arg_str(args, 1, source)?.to_owned();
+                let delay_sec: f64 = arg_str(args, 2, source)?.trim().parse().unwrap_or(3.0);
+                let delay_ms = (delay_sec.max(0.1) * 1000.0) as u64;
+                let action = arg_str(args, 3, source)?.to_owned();
+                let payload = arg_str(args, 4, source)?.to_owned();
+                C1Request::SchedulesCreate {
+                    project_id,
+                    title,
+                    delay_ms: Some(delay_ms),
+                    run_at_ms: None,
+                    interval_ms: None,
+                    max_runs: None,
+                    action,
+                    payload,
+                    conversation_id: active_conv,
+                }
+            }
+            "cancelSchedule" => C1Request::SchedulesCancel {
+                project_id: arg_str(args, 0, source)?.to_owned(),
+                schedule_id: arg_str(args, 1, source)?.to_owned(),
+                confirmed: true,
+            },
+            "runVerification" => {
+                let project_id = arg_str(args, 0, source)?.to_owned();
+                let conv = arg_str(args, 1, source)?.trim();
+                let goal = arg_str(args, 2, source)?.to_owned();
+                C1Request::VerificationRun {
+                    project_id,
+                    conversation_id: if conv.is_empty() {
+                        None
+                    } else {
+                        Some(conv.to_owned())
+                    },
+                    goal,
+                    model: None,
+                }
+            }
+            "runCouncil" => C1Request::CouncilRun {
+                project_id: arg_str(args, 0, source)?.to_owned(),
+                topic: arg_str(args, 1, source)?.to_owned(),
+                participants: vec![
+                    CouncilParticipantInput {
+                        id: "architect".to_owned(),
+                        role: "Architect".to_owned(),
+                        model: None,
+                    },
+                    CouncilParticipantInput {
+                        id: "security".to_owned(),
+                        role: "Security Auditor".to_owned(),
+                        model: None,
+                    },
+                ],
+                max_rounds: Some(2),
+            },
             _ => return Err(DataError::UnknownSource(source.into())),
         };
 
@@ -751,6 +1118,30 @@ impl C1Client {
                         .and_then(|v| v.as_str())
                     {
                         self.selected_project_id = Some(new_id.to_owned());
+                        self.selected_conversation_id = None;
+                        self.memory_query.clear();
+                        self.push_poll_target();
+                    }
+                } else if source == "forkChat" {
+                    if let Some(chat_id) = data
+                        .as_ref()
+                        .and_then(|d| d.get("chatId"))
+                        .and_then(|v| v.as_str())
+                    {
+                        self.selected_conversation_id = Some(chat_id.to_owned());
+                        self.push_poll_target();
+                    }
+                } else if source == "mergeFork" {
+                    if let Some(parent_id) = data
+                        .as_ref()
+                        .and_then(|d| d.get("parentChatId"))
+                        .and_then(|v| v.as_str())
+                    {
+                        self.selected_conversation_id = if parent_id.is_empty() {
+                            None
+                        } else {
+                            Some(parent_id.to_owned())
+                        };
                         self.push_poll_target();
                     }
                 }
@@ -814,18 +1205,18 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_and_m2_mutations_roundtrip_over_unix_socket() {
+    fn snapshot_and_m3_mutations_roundtrip_over_unix_socket() {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let sock_str = format!("/tmp/c1-client-m2-test-{now}.sock");
+        let sock_str = format!("/tmp/c1-client-m3-test-{now}.sock");
         let _ = std::fs::remove_file(&sock_str);
         let listener = UnixListener::bind(&sock_str).unwrap();
 
         let server = std::thread::spawn(move || {
             let mut seen_types = Vec::new();
-            for stream in listener.incoming().take(12) {
+            for stream in listener.incoming().take(15) {
                 let mut stream = stream.unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut line = String::new();
@@ -839,26 +1230,26 @@ mod tests {
                     "projects.list" => r#"{"type":"projects.list.ok","activeProjectId":"proj-1","projects":[{"projectId":"proj-1","name":"C1 Core","workspacePath":"/tmp/ws","ownerId":"core-mac","ownerSocket":"/tmp/c1.sock","epoch":2,"createdAtMs":900,"updatedAtMs":1000}]}"#,
                     "hosts.list" => r#"{"type":"hosts.list.ok","hosts":[{"hostId":"linux-box","name":"Linux Box","kind":"core","endpoint":"/tmp/linux.sock","updatedAtMs":1000,"writerHostId":"core-mac","deleted":false}]}"#,
                     "credentials.list" => r#"{"type":"credentials.list.ok","providers":[{"providerId":"anthropic","configured":true,"credentialType":"api_key"}]}"#,
-                    "project.status" => r#"{"type":"project.status.ok","authority":{"projectId":"proj-1","state":"active","epoch":2,"ownerId":"core-mac","updatedAtMs":1000},"readOnly":false,"model":{"provider":"anthropic","modelId":"claude-sonnet-4-6"},"draft":"hello draft","approvals":[{"callId":"c-1","taskId":"t-1","toolName":"exec_job","args":{"command":"ls -la"},"scopeDigest":"abc123","epoch":2,"status":"pending"}],"jobs":[{"callId":"c-0","idempotencyKey":"k-0","jobId":"j-0","executorId":"exec-1","executorGeneration":"g-1","startedAtEpoch":2,"cursor":64,"state":"lost_on_executor_restart"}],"messages":[{"role":"user","text":"hi"},{"role":"assistant","text":"hello"}],"liveAssistantText":"streaming...","liveTools":[{"callId":"c-1","name":"exec_job","status":"sleeping","output":""}],"isIdle":false,"sleepingTasks":["t-1"],"submissions":[]}"#,
+                    "project.status" => r#"{"type":"project.status.ok","authority":{"projectId":"proj-1","state":"active","epoch":2,"ownerId":"core-mac","updatedAtMs":1000},"readOnly":false,"conversationId":"0","model":{"provider":"anthropic","modelId":"claude-sonnet-4-6"},"draft":"hello draft","approvals":[],"jobs":[],"messages":[{"entryId":"1","role":"user","text":"hi"},{"entryId":"2","role":"assistant","text":"hello"}],"liveAssistantText":"","liveTools":[],"isIdle":true,"sleepingTasks":[],"submissions":[],"chats":[{"chatId":"0","title":"Main","createdAtMs":0},{"chatId":"1","title":"Fork A","parentChatId":"0","createdAtMs":100}],"modules":[{"moduleId":"rel","name":"Release","version":1,"enabled":true,"tools":[],"hooks":[],"updatedAtMs":100}],"memoryNodes":[{"nodeId":"m1","kind":"decision","title":"FTS5","body":"Use FTS5","tags":[],"createdAtMs":100,"updatedAtMs":100,"edges":[]}],"timeline":[{"eventId":"e1","kind":"module","source":"module:rel","title":"Installed","createdAtMs":100}],"schedules":[{"scheduleId":"s1","title":"Ping","taskId":"9","action":"timeline_event","payload":"hi","nextRunAtMs":2000,"runCount":0,"status":"active","createdAtMs":100}],"verifications":[{"verificationId":"v1","targetConversationId":"0","goal":"check","verdict":"pass","findings":"ok","modelLabel":"c1-faux/faux-1","trigger":"manual","createdAtMs":100}],"councils":[{"councilId":"c1","topic":"design","status":"completed","maxRounds":2,"participants":[],"board":[],"synthesis":"done","createdAtMs":100}]}"#,
                     "models.list" => r#"{"type":"models.list.ok","defaultModel":{"provider":"anthropic","modelId":"claude-sonnet-4-6"},"models":[{"provider":"anthropic","modelId":"claude-sonnet-4-6","name":"Claude Sonnet 4.6","configured":true}]}"#,
-                    "hosts.upsert" => r#"{"type":"ok","data":{"host":{"hostId":"linux-2"}}}"#,
-                    "hosts.delete" => {
+                    "chat.fork" => r#"{"type":"ok","data":{"chatId":"1","title":"Fork A"}}"#,
+                    "chat.merge_fork" => {
+                        assert_eq!(req["confirmed"].as_bool(), Some(true));
+                        r#"{"type":"ok","data":{"parentChatId":"0"}}"#
+                    }
+                    "modules.upsert" => r#"{"type":"ok","data":{"moduleId":"rel","version":2}}"#,
+                    "modules.delete" => {
                         assert_eq!(req["confirmed"].as_bool(), Some(true));
                         r#"{"type":"ok","data":{"deleted":true}}"#
                     }
-                    "work.abort" => {
+                    "memory.upsert" => r#"{"type":"ok","data":{"node":{"nodeId":"m2"}}}"#,
+                    "memory.delete" => {
                         assert_eq!(req["confirmed"].as_bool(), Some(true));
-                        r#"{"type":"ok","data":{"aborted":true}}"#
+                        r#"{"type":"ok","data":{"deleted":true}}"#
                     }
-                    "credentials.delete" => {
-                        assert_eq!(req["confirmed"].as_bool(), Some(true));
-                        r#"{"type":"ok","data":{"providerId":"anthropic","configured":false}}"#
-                    }
-                    "project.select" => r#"{"type":"ok","data":{"activeProjectId":"proj-1"}}"#,
-                    "project.move" => {
-                        assert_eq!(req["targetOwnerId"].as_str(), Some("linux-box"));
-                        r#"{"type":"ok","data":{"newEpoch":3}}"#
-                    }
+                    "schedules.create" => r#"{"type":"ok","data":{"scheduleId":"s2"}}"#,
+                    "verification.run" => r#"{"type":"ok","data":{"verificationId":"v2"}}"#,
+                    "council.run" => r#"{"type":"ok","data":{"councilId":"c2"}}"#,
                     _ => r#"{"type":"error","code":"unexpected","message":"unexpected"}"#,
                 };
                 stream.write_all(reply.as_bytes()).unwrap();
@@ -867,16 +1258,19 @@ mod tests {
             seen_types
         });
 
-        let FetchResult::Snapshot(snapshot) = fetch_workspace_once(&sock_str, None) else {
+        let FetchResult::Snapshot(snapshot) = fetch_workspace_once(&sock_str, None, None, None)
+        else {
             return;
         };
         let roundtrip = WorkspaceSnapshot::from_value(&snapshot.to_value()).unwrap();
         assert!(roundtrip.connected);
-        assert_eq!(roundtrip.project_name, "C1 Core");
-        assert_eq!(roundtrip.hosts.len(), 1);
-        assert_eq!(roundtrip.hosts[0].host_id, "linux-box");
-        assert_eq!(roundtrip.jobs.len(), 1);
-        assert!(roundtrip.jobs[0].uncertain);
+        assert_eq!(roundtrip.chats.len(), 2);
+        assert_eq!(roundtrip.modules.len(), 1);
+        assert_eq!(roundtrip.memory_nodes.len(), 1);
+        assert_eq!(roundtrip.timeline.len(), 1);
+        assert_eq!(roundtrip.schedules.len(), 1);
+        assert_eq!(roundtrip.verifications.len(), 1);
+        assert_eq!(roundtrip.councils.len(), 1);
 
         let mut client = C1Client::default();
         assert!(
@@ -884,70 +1278,139 @@ mod tests {
                 &client
                     .dispatch_mutation_to(
                         &sock_str,
-                        "upsertHost",
-                        &[
-                            Value::from("linux-2"),
-                            Value::from("Linux 2"),
-                            Value::from("core"),
-                            Value::from("/tmp/l2.sock"),
-                        ],
-                    )
-                    .unwrap(),
-            )
-            .unwrap()
-            .ok
-        );
-        assert!(
-            Ack::from_value(
-                &client
-                    .dispatch_mutation_to(&sock_str, "deleteHost", &[Value::from("linux-2")])
-                    .unwrap(),
-            )
-            .unwrap()
-            .ok
-        );
-        assert!(
-            Ack::from_value(
-                &client
-                    .dispatch_mutation_to(&sock_str, "abortWork", &[Value::from("proj-1")])
-                    .unwrap(),
-            )
-            .unwrap()
-            .ok
-        );
-        assert!(
-            Ack::from_value(
-                &client
-                    .dispatch_mutation_to(&sock_str, "deleteApiKey", &[Value::from("anthropic")])
-                    .unwrap(),
-            )
-            .unwrap()
-            .ok
-        );
-        assert!(
-            Ack::from_value(
-                &client
-                    .dispatch_mutation_to(
-                        &sock_str,
-                        "selectProject",
-                        &[Value::from("proj-1"), Value::from("")],
-                    )
-                    .unwrap(),
-            )
-            .unwrap()
-            .ok
-        );
-        assert!(
-            Ack::from_value(
-                &client
-                    .dispatch_mutation_to(
-                        &sock_str,
-                        "moveProject",
+                        "forkChat",
                         &[
                             Value::from("proj-1"),
-                            Value::from("linux-box"),
-                            Value::from("/tmp/nonexistent-dest.sock"),
+                            Value::from("0"),
+                            Value::from("Fork A"),
+                            Value::from("quoted text"),
                         ],
+                    )
+                    .unwrap(),
+            )
+            .unwrap()
+            .ok
+        );
+        assert_eq!(client.selected_conversation_id.as_deref(), Some("1"));
+        assert!(
+            Ack::from_value(
+                &client
+                    .dispatch_mutation_to(
+                        &sock_str,
+                        "mergeFork",
+                        &[Value::from("proj-1"), Value::from("1"), Value::from("summary")],
+                    )
+                    .unwrap(),
+            )
+            .unwrap()
+            .ok
+        );
+        assert_eq!(client.selected_conversation_id.as_deref(), Some("0"));
+        assert!(
+            Ack::from_value(
+                &client
+                    .dispatch_mutation_to(
+                        &sock_str,
+                        "upsertModule",
+                        &[
+                            Value::from("proj-1"),
+                            Value::from("rel"),
+                            Value::from("Release"),
+                            Value::Bool(true),
+                            Value::from(""),
+                            Value::from("afterRun"),
+                            Value::from(""),
+                            Value::from(""),
+                        ],
+                    )
+                    .unwrap(),
+            )
+            .unwrap()
+            .ok
+        );
+        assert!(
+            Ack::from_value(
+                &client
+                    .dispatch_mutation_to(
+                        &sock_str,
+                        "deleteModule",
+                        &[Value::from("proj-1"), Value::from("rel")],
+                    )
+                    .unwrap(),
+            )
+            .unwrap()
+            .ok
+        );
+        assert!(
+            Ack::from_value(
+                &client
+                    .dispatch_mutation_to(
+                        &sock_str,
+                        "upsertMemory",
+                        &[
+                            Value::from("proj-1"),
+                            Value::from("fact"),
+                            Value::from("Title"),
+                            Value::from("Body"),
+                        ],
+                    )
+                    .unwrap(),
+            )
+            .unwrap()
+            .ok
+        );
+        assert!(
+            Ack::from_value(
+                &client
+                    .dispatch_mutation_to(
+                        &sock_str,
+                        "deleteMemory",
+                        &[Value::from("proj-1"), Value::from("m1")],
+                    )
+                    .unwrap(),
+            )
+            .unwrap()
+            .ok
+        );
+        assert!(
+            Ack::from_value(
+                &client
+                    .dispatch_mutation_to(
+                        &sock_str,
+                        "createSchedule",
+                        &[
+                            Value::from("proj-1"),
+                            Value::from("Ping"),
+                            Value::from("2"),
+                            Value::from("timeline_event"),
+                            Value::from("hello"),
+                        ],
+                    )
+                    .unwrap(),
+            )
+            .unwrap()
+            .ok
+        );
+        assert!(
+            Ack::from_value(
+                &client
+                    .dispatch_mutation_to(
+                        &sock_str,
+                        "runVerification",
+                        &[Value::from("proj-1"), Value::from("0"), Value::from("check")],
+                    )
+                    .unwrap(),
+            )
+            .unwrap()
+            .ok
+        );
+        assert!(
+            Ack::from_value(
+                &client
+                    .dispatch_mutation_to(
+                        &sock_str,
+                        "runCouncil",
+                        &[Value::from("proj-1"), Value::from("design")],
                     )
                     .unwrap(),
             )
@@ -956,7 +1419,7 @@ mod tests {
         );
 
         let seen = server.join().unwrap();
-        assert_eq!(seen.len(), 12);
+        assert_eq!(seen.len(), 15);
         let _ = std::fs::remove_file(&sock_str);
     }
 }

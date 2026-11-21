@@ -4,7 +4,7 @@
 
 ## Architecture at a glance
 
-- **Client** (`app/`, `crates/c1-client/`): Native Exact UI (macOS first; Linux, Windows, iOS, Android, and Web later). Pure observer and commander; closing or reloading a Client never interrupts running work.
+- **Client** (`client/`, `client/data/`): Native Exact UI (macOS first; Linux, Windows, iOS, Android, and Web later). Pure observer and commander; closing or reloading a Client never interrupts running work.
 - **Core** (`core/`): Headless per-project durable coordinator (`c1-cored`) on Node 26 using `pi-durable`, `pi-ai`, and deterministic QuickJS Code Mode. Owns `project.sqlite`, single-writer epochs, project moves, and mandatory policy gates.
 - **Executor** (`crates/c1-execd/`): Detached local and remote Rust daemon (`#![forbid(unsafe_code)]`) that persists running jobs on disk so builds, tests, and tools keep running across Client closes and Core relocations.
 

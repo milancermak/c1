@@ -3,6 +3,9 @@ routes nav
     settings "/settings"
     newProject "/new-project"
     moveProject "/move-project"
+    projectOs "/project-os"
+    forkChat "/fork-chat"
+    mergeFork "/merge-fork"
 
 shape ProjectRow
   id: string
@@ -11,6 +14,13 @@ shape ProjectRow
   ownerId: string
   ownerSocket: string
   epoch: number
+  active: bool
+
+shape ChatRow
+  chatId: string
+  title: string
+  isFork: bool
+  merged: bool
   active: bool
 
 shape MessageItem
@@ -58,6 +68,48 @@ shape ModelRow
   configured: bool
   selected: bool
 
+shape ModuleRow
+  moduleId: string
+  name: string
+  version: number
+  enabled: bool
+  summary: string
+
+shape MemoryRow
+  nodeId: string
+  kind: string
+  title: string
+  body: string
+  edgeCount: number
+
+shape TimelineRow
+  eventId: string
+  kind: string
+  source: string
+  title: string
+  detail: string
+
+shape ScheduleRow
+  scheduleId: string
+  title: string
+  status: string
+  detail: string
+  active: bool
+
+shape VerificationRow
+  verificationId: string
+  goal: string
+  verdict: string
+  findings: string
+  modelLabel: string
+
+shape CouncilRow
+  councilId: string
+  topic: string
+  status: string
+  boardCount: number
+  summary: string
+
 shape WorkspaceSnapshot
   connected: bool
   projectId: string
@@ -69,12 +121,17 @@ shape WorkspaceSnapshot
   movedToOwner: string
   movedToSocket: string
   readOnly: bool
+  conversationId: string
+  activeChatTitle: string
+  activeChatIsFork: bool
+  standbyLabel: string
   modelLabel: string
   draft: string
   busy: bool
   liveAssistantText: string
   runFailure: string
   projects: ProjectRow[]
+  chats: ChatRow[]
   messages: MessageItem[]
   approvals: ApprovalItem[]
   liveTools: LiveToolItem[]
@@ -82,6 +139,12 @@ shape WorkspaceSnapshot
   hosts: HostRow[]
   providers: ProviderRow[]
   models: ModelRow[]
+  modules: ModuleRow[]
+  memoryNodes: MemoryRow[]
+  timeline: TimelineRow[]
+  schedules: ScheduleRow[]
+  verifications: VerificationRow[]
+  councils: CouncilRow[]
 
 shape Ack
   ok: bool
@@ -102,6 +165,29 @@ component C1App
   state pendingMoveHostName = ""
   state pendingMoveEndpoint = ""
   state pendingRemoveHostId = ""
+  state osTab = "modules"
+  state modIdInput = ""
+  state modNameInput = ""
+  state modPromptInput = ""
+  state modHookMode = "afterRun"
+  state modToolNameInput = ""
+  state modToolCmdInput = ""
+  state pendingRemoveModId = ""
+  state memSearchInput = ""
+  state memKindInput = "fact"
+  state memTitleInput = ""
+  state memBodyInput = ""
+  state pendingRemoveMemId = ""
+  state schedTitleInput = ""
+  state schedDelayInput = ""
+  state schedActionInput = "timeline_event"
+  state schedPayloadInput = ""
+  state pendingCancelSchedId = ""
+  state verifyGoalInput = ""
+  state councilTopicInput = ""
+  state forkTitleInput = ""
+  state forkQuoteInput = ""
+  state mergeSummaryInput = ""
   state actionError = ""
 
   resource workspace = loadWorkspace() as shape WorkspaceSnapshot else empty()
@@ -119,6 +205,20 @@ component C1App
   mutation hostSaved as shape Ack refreshes workspace then afterHostSave
   mutation hostRemoved as shape Ack refreshes workspace then afterHostRemove
   mutation projectMoved as shape Ack refreshes workspace then afterProjectMove
+  mutation standbySynced as shape Ack refreshes workspace then afterStandbySync
+  mutation chatSelected as shape Ack refreshes workspace then afterChatSelect
+  mutation chatForked as shape Ack refreshes workspace then afterChatFork
+  mutation forkMerged as shape Ack refreshes workspace then afterForkMerge
+  mutation moduleSaved as shape Ack refreshes workspace then afterModuleSave
+  mutation moduleToggled as shape Ack refreshes workspace then afterModuleToggle
+  mutation moduleRemoved as shape Ack refreshes workspace then afterModuleRemove
+  mutation memSearchSet as shape Ack refreshes workspace
+  mutation memSaved as shape Ack refreshes workspace then afterMemSave
+  mutation memRemoved as shape Ack refreshes workspace then afterMemRemove
+  mutation schedCreated as shape Ack refreshes workspace then afterSchedCreate
+  mutation schedCancelled as shape Ack refreshes workspace then afterSchedCancel
+  mutation verifyStarted as shape Ack refreshes workspace then afterVerifyStart
+  mutation councilStarted as shape Ack refreshes workspace then afterCouncilStart
 
   derive activeDraft = draftSeeded ? draft : workspace.draft
   derive lastMessageId = match workspace.messages.at(-1) { case some(m) => m.id, case none => "" }
@@ -127,9 +227,15 @@ component C1App
   derive confirmMoveLabel = pendingMoveHostName == "" ? "Move project?" : `Move ${workspace.projectName} to ${pendingMoveHostName}?`
   derive confirmMoveDetail = pendingMoveEndpoint == "" ? "" : `Destination: ${pendingMoveHostId} (${pendingMoveEndpoint}). Credentials stay host-local.`
   derive confirmRemoveHostLabel = pendingRemoveHostId == "" ? "Remove peer Core?" : `Remove ${pendingRemoveHostId}?`
+  derive confirmRemoveModLabel = pendingRemoveModId == "" ? "Remove module?" : `Remove module ${pendingRemoveModId}?`
+  derive confirmRemoveMemLabel = pendingRemoveMemId == "" ? "Delete memory entry?" : `Delete memory entry ${pendingRemoveMemId}?`
+  derive confirmCancelSchedLabel = pendingCancelSchedId == "" ? "Cancel schedule?" : `Cancel schedule ${pendingCancelSchedId}?`
   derive coreHosts = workspace.hosts.filter(h => h.kind == "core")
   derive visibleJobs = workspace.jobs.filter(j => j.state == "running" or j.uncertain)
   derive canAddHost = newHostId.trim() != "" and newHostName.trim() != "" and newHostEndpoint.trim() != "" and not pending(hostSaved)
+  derive canAddModule = modIdInput.trim() != "" and modNameInput.trim() != "" and not pending(moduleSaved)
+  derive canAddMemory = memTitleInput.trim() != "" and memBodyInput.trim() != "" and not pending(memSaved)
+  derive canAddSchedule = schedTitleInput.trim() != "" and schedPayloadInput.trim() != "" and not pending(schedCreated)
 
   action editDraft(v: string)
     draftSeeded = true
@@ -183,10 +289,22 @@ component C1App
     actionError = ""
     draftSeeded = false
     draft = ""
+    memSearchInput = ""
     send projectSelected = selectProject(projectId, ownerSocket)
 
   action afterProjectSelect
     let err = match projectSelected { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+
+  action pickChat(chatId: string)
+    actionError = ""
+    draftSeeded = false
+    draft = ""
+    send chatSelected = selectChat(chatId)
+
+  action afterChatSelect
+    let err = match chatSelected { case some(r) => r.error, case none => "" }
     if err != ""
       actionError = err
 
@@ -226,9 +344,25 @@ component C1App
     actionError = ""
     nav = push(nav, "/move-project")
 
+  action openProjectOs
+    actionError = ""
+    nav = push(nav, "/project-os")
+
+  action openForkChat
+    actionError = ""
+    nav = push(nav, "/fork-chat")
+
+  action openMergeFork
+    actionError = ""
+    nav = push(nav, "/merge-fork")
+
   action closeSheet
     actionError = ""
     nav = back(nav)
+
+  action pickOsTab(tab: string)
+    actionError = ""
+    osTab = tab
 
   action pickProvider(v: string)
     apiKeyProvider = v
@@ -345,27 +479,255 @@ component C1App
     else
       nav = back(nav)
 
+  action triggerStandbySync(hostId: string, endpoint: string)
+    actionError = ""
+    send standbySynced = syncStandby(workspace.projectId, hostId, endpoint)
+
+  action afterStandbySync
+    let err = match standbySynced { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+
+  action editForkTitle(v: string)
+    forkTitleInput = v
+
+  action editForkQuote(v: string)
+    forkQuoteInput = v
+
+  action createForkAction
+    actionError = ""
+    draftSeeded = false
+    draft = ""
+    send chatForked = forkChat(workspace.projectId, workspace.conversationId, forkTitleInput.trim(), forkQuoteInput.trim())
+
+  action afterChatFork
+    let err = match chatForked { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+    else
+      forkTitleInput = ""
+      forkQuoteInput = ""
+      nav = back(nav)
+
+  action editMergeSummary(v: string)
+    mergeSummaryInput = v
+
+  action confirmMergeForkAction
+    if mergeSummaryInput.trim() != ""
+      actionError = ""
+      draftSeeded = false
+      draft = ""
+      send forkMerged = mergeFork(workspace.projectId, workspace.conversationId, mergeSummaryInput.trim())
+
+  action afterForkMerge
+    let err = match forkMerged { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+    else
+      mergeSummaryInput = ""
+      nav = back(nav)
+
+  action editModId(v: string)
+    modIdInput = v
+
+  action editModName(v: string)
+    modNameInput = v
+
+  action editModPrompt(v: string)
+    modPromptInput = v
+
+  action pickModHook(v: string)
+    modHookMode = v
+
+  action editModToolName(v: string)
+    modToolNameInput = v
+
+  action editModToolCmd(v: string)
+    modToolCmdInput = v
+
+  action installModuleAction
+    if canAddModule
+      actionError = ""
+      send moduleSaved = upsertModule(workspace.projectId, modIdInput.trim(), modNameInput.trim(), true, modPromptInput.trim(), modHookMode, modToolNameInput.trim(), modToolCmdInput.trim())
+
+  action afterModuleSave
+    let err = match moduleSaved { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+    else
+      modIdInput = ""
+      modNameInput = ""
+      modPromptInput = ""
+      modToolNameInput = ""
+      modToolCmdInput = ""
+
+  action flipModuleEnabled(moduleId: string, currentlyEnabled: bool)
+    actionError = ""
+    send moduleToggled = toggleModule(workspace.projectId, moduleId, not currentlyEnabled)
+
+  action afterModuleToggle
+    let err = match moduleToggled { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+
+  action askRemoveModule(moduleId: string)
+    pendingRemoveModId = moduleId
+    showModal("confirm-remove-module")
+
+  action confirmRemoveModule
+    if pendingRemoveModId != ""
+      actionError = ""
+      send moduleRemoved = deleteModule(workspace.projectId, pendingRemoveModId)
+      pendingRemoveModId = ""
+
+  action afterModuleRemove
+    let err = match moduleRemoved { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+
+  action editMemSearch(v: string)
+    memSearchInput = v
+    send memSearchSet = searchMemory(v)
+
+  action pickMemKind(v: string)
+    memKindInput = v
+
+  action editMemTitle(v: string)
+    memTitleInput = v
+
+  action editMemBody(v: string)
+    memBodyInput = v
+
+  action saveMemoryAction
+    if canAddMemory
+      actionError = ""
+      send memSaved = upsertMemory(workspace.projectId, memKindInput, memTitleInput.trim(), memBodyInput.trim())
+
+  action afterMemSave
+    let err = match memSaved { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+    else
+      memTitleInput = ""
+      memBodyInput = ""
+
+  action askRemoveMemory(nodeId: string)
+    pendingRemoveMemId = nodeId
+    showModal("confirm-remove-memory")
+
+  action confirmRemoveMemory
+    if pendingRemoveMemId != ""
+      actionError = ""
+      send memRemoved = deleteMemory(workspace.projectId, pendingRemoveMemId)
+      pendingRemoveMemId = ""
+
+  action afterMemRemove
+    let err = match memRemoved { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+
+  action editSchedTitle(v: string)
+    schedTitleInput = v
+
+  action editSchedDelay(v: string)
+    schedDelayInput = v
+
+  action pickSchedAction(v: string)
+    schedActionInput = v
+
+  action editSchedPayload(v: string)
+    schedPayloadInput = v
+
+  action createScheduleAction
+    if canAddSchedule
+      actionError = ""
+      send schedCreated = createSchedule(workspace.projectId, schedTitleInput.trim(), schedDelayInput.trim(), schedActionInput, schedPayloadInput.trim())
+
+  action afterSchedCreate
+    let err = match schedCreated { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+    else
+      schedTitleInput = ""
+      schedPayloadInput = ""
+
+  action askCancelSchedule(scheduleId: string)
+    pendingCancelSchedId = scheduleId
+    showModal("confirm-cancel-schedule")
+
+  action confirmCancelSchedule
+    if pendingCancelSchedId != ""
+      actionError = ""
+      send schedCancelled = cancelSchedule(workspace.projectId, pendingCancelSchedId)
+      pendingCancelSchedId = ""
+
+  action afterSchedCancel
+    let err = match schedCancelled { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+
+  action editVerifyGoal(v: string)
+    verifyGoalInput = v
+
+  action runVerifyAction
+    if verifyGoalInput.trim() != ""
+      actionError = ""
+      send verifyStarted = runVerification(workspace.projectId, workspace.conversationId, verifyGoalInput.trim())
+
+  action afterVerifyStart
+    let err = match verifyStarted { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+    else
+      verifyGoalInput = ""
+
+  action editCouncilTopic(v: string)
+    councilTopicInput = v
+
+  action runCouncilAction
+    if councilTopicInput.trim() != ""
+      actionError = ""
+      send councilStarted = runCouncil(workspace.projectId, councilTopicInput.trim())
+
+  action afterCouncilStart
+    let err = match councilStarted { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+    else
+      councilTopicInput = ""
+
   view
     main navigationKey=`${top(nav).id}` navigationBack="sheet-back" interactive-widget="resizes-content" width="100%" height="100%" background-color="-exact-background" testId="app"
       for e in stack(nav) key=e.id
         if e.name == "home"
           column navigationKey=`${e.id}` navigationScroll="transcript" position="absolute" inset=0 display="flex" flex-direction="column" background-color="-exact-background"
-            header display="flex" flex-direction="row" align-items="center" gap=10 padding="10px 16px" border-bottom="1px solid -exact-separator" background-color="light-dark(#fafafa, #1c1c1e)"
+            header display="flex" flex-direction="row" align-items="center" gap=8 padding="10px 16px" border-bottom="1px solid -exact-separator" background-color="light-dark(#fafafa, #1c1c1e)"
               row flex=1 min-width=0 align-items="baseline" gap=10
                 text (workspace.projectName == "" ? "C1" : workspace.projectName) role="heading" aria-level=1 font="-exact-headline" color="-exact-label" line-clamp=1 testId="project-title"
+                if workspace.activeChatIsFork
+                  text workspace.activeChatTitle font="-exact-footnote" color="AccentColor" line-clamp=1 testId="active-chat-badge"
                 if workspace.ownerId != ""
                   text `${workspace.ownerId} · e${workspace.epoch}` font="-exact-footnote" color="-exact-secondary-label" font-variant-numeric="tabular-nums" line-clamp=1 testId="owner-badge"
                 text (workspace.modelLabel == "" ? "No model" : workspace.modelLabel) font="-exact-footnote" color="-exact-secondary-label" line-clamp=1 testId="model-label"
               if workspace.busy and not workspace.readOnly
                 button commandfor="confirm-stop" command="show-modal" destructive=true buttonStyle="bordered" testId="stop-trigger"
                   text "Stop"
+              if workspace.connected and not workspace.readOnly and workspace.activeChatIsFork
+                button press=openMergeFork buttonStyle="bordered" testId="merge-fork-btn"
+                  text "Merge"
+              if workspace.connected and not workspace.readOnly
+                button press=openForkChat buttonStyle="bordered" testId="fork-chat-btn"
+                  text "Fork"
+              if workspace.connected
+                button press=openProjectOs buttonStyle="bordered" testId="project-os-btn"
+                  text "Project"
               if workspace.connected and not workspace.readOnly
                 button press=openMoveProject buttonStyle="bordered" testId="move-project-btn"
                   text "Move"
               button press=openNewProject buttonStyle="bordered" aria-keyshortcuts="Meta+N" testId="new-project-btn"
-                text "New Project"
+                text "New"
               button press=openSettings buttonStyle="bordered" aria-keyshortcuts="Meta+," testId="settings-btn"
-                text "Keys & Models"
+                text "Keys"
 
             row flex=1 min-height=0 width="100%"
               column width="14rem" flex-shrink=0 border-right="1px solid -exact-separator" padding="8px 0" background-color="light-dark(#f4f4f6, #171719)"
@@ -380,6 +742,17 @@ component C1App
                           if p.ownerId != workspace.ownerId
                             text p.ownerId line-clamp=1 font="-exact-caption2" color="-exact-secondary-label" text-align="left"
                         text `e${p.epoch}` font="-exact-caption1" color="-exact-secondary-label" font-variant-numeric="tabular-nums"
+
+                if workspace.chats.length > 1
+                  column border-top="1px solid -exact-separator" padding="8px 0 4px 0" gap=2 testId="chat-list"
+                    for c in workspace.chats key=c.chatId
+                      row padding="2px 8px"
+                        button press=pickChat(c.chatId) appearance="none" flex=1 min-width=0 padding="6px 10px" border-radius=8
+                          background-color=(c.active ? "light-dark(rgba(0,0,0,0.08), rgba(255,255,255,0.12))" : "transparent")
+                          display="flex" flex-direction="row" align-items="center" gap=6 testId=`chat-${c.chatId}`
+                          text (c.isFork ? `↳ ${c.title}` : c.title) flex=1 min-width=0 line-clamp=1 font="-exact-footnote" color="-exact-label" text-align="left"
+                          if c.merged
+                            text "Merged" font="-exact-caption2" color="-exact-system-green"
 
               column flex=1 min-width=0 min-height=0 background-color="light-dark(#ffffff, #1e1e20)"
                 if workspace.authorityState == "fenced" or workspace.authorityState == "unreachable"
@@ -563,6 +936,9 @@ component C1App
                 section
                   header
                     text "Destination Core"
+                  if workspace.standbyLabel != ""
+                    row
+                      text workspace.standbyLabel font="-exact-footnote" color="-exact-system-green" testId="standby-status"
                   if coreHosts.length == 0
                     row
                       text "No peer Cores registered" font="-exact-footnote" color="-exact-secondary-label"
@@ -571,6 +947,8 @@ component C1App
                       column flex=1 min-width=0
                         text h.name font="-exact-body"
                         text `${h.hostId} · ${h.endpoint}` font="-exact-footnote" color="-exact-secondary-label" line-clamp=1
+                      button press=triggerStandbySync(h.hostId, h.endpoint) buttonStyle="bordered" testId=`standby-${h.hostId}`
+                        text "Standby"
                       button press=askRemoveHost(h.hostId) buttonStyle="bordered" testId=`remove-host-${h.hostId}`
                         text "Remove"
                       button press=askMoveTo(h.hostId, h.name, h.endpoint) appearance="none" padding="6px 12px" border-radius=8 background-color="AccentColor" testId=`move-to-${h.hostId}`
@@ -605,3 +983,267 @@ component C1App
                 text "Remove"
               button commandfor="confirm-remove-host" command="close" testId="confirm-remove-host-cancel"
                 text "Cancel"
+
+        if e.name == "forkChat"
+          column navigationKey=`${e.id}` navigationPresentation="modal" position="absolute" inset=0 background-color="-exact-background"
+            header display="flex" flex-direction="row" align-items="center" justify-content="space-between" gap=10 padding="12px 16px" border-bottom="1px solid -exact-separator" background-color="light-dark(#fafafa, #1c1c1e)"
+              button id="sheet-back" press=closeSheet buttonStyle="bordered" testId="fork-cancel"
+                text "Cancel"
+              text "Fork Chat" role="heading" aria-level=2 font="-exact-headline" color="-exact-label" flex=1 text-align="center"
+              button press=createForkAction disabled=pending(chatForked) appearance="none" padding="6px 14px" border-radius=8 background-color="AccentColor" testId="fork-create-btn"
+                text "Fork" font="-exact-subheadline" color="#ffffff"
+
+            if actionError != ""
+              row padding="8px 16px" border-bottom="1px solid -exact-separator" testId="fork-error"
+                text actionError font="-exact-footnote" color="-exact-system-red"
+
+            column flex=1 min-height=0 align-items="center"
+              list id="fork-form" appearance="auto" listStyle="inset-grouped" width="100%" max-width="40rem" flex=1 min-height=0
+                section
+                  row gap=8 align-items="center"
+                    text "Title" width="5rem"
+                    input value=forkTitleInput input=editForkTitle placeholder="Explore idea" aria-label="Fork title" testId="fork-title-input" flex=1 min-width=0
+                  row gap=8 align-items="flex-start"
+                    text "Quote" width="5rem" padding="6px 0"
+                    textarea value=forkQuoteInput input=editForkQuote rows=3 placeholder="Optional passage to quote in fork draft" aria-label="Quote" testId="fork-quote-input" flex=1 min-width=0 appearance="none" outline="none" border="none" background-color="transparent"
+
+        if e.name == "mergeFork"
+          column navigationKey=`${e.id}` navigationPresentation="modal" position="absolute" inset=0 background-color="-exact-background"
+            header display="flex" flex-direction="row" align-items="center" justify-content="space-between" gap=10 padding="12px 16px" border-bottom="1px solid -exact-separator" background-color="light-dark(#fafafa, #1c1c1e)"
+              button id="sheet-back" press=closeSheet buttonStyle="bordered" testId="merge-cancel"
+                text "Cancel"
+              text `Merge ${workspace.activeChatTitle}` role="heading" aria-level=2 font="-exact-headline" color="-exact-label" flex=1 text-align="center"
+              button commandfor="confirm-merge-fork" command="show-modal" disabled=(mergeSummaryInput.trim() == "" or pending(forkMerged)) appearance="none" padding="6px 14px" border-radius=8 background-color="AccentColor" opacity=(mergeSummaryInput.trim() == "" ? 0.35 : 1) testId="merge-submit-btn"
+                text "Merge" font="-exact-subheadline" color="#ffffff"
+
+            if actionError != ""
+              row padding="8px 16px" border-bottom="1px solid -exact-separator" testId="merge-error"
+                text actionError font="-exact-footnote" color="-exact-system-red"
+
+            column flex=1 min-height=0 align-items="center"
+              list id="merge-form" appearance="auto" listStyle="inset-grouped" width="100%" max-width="42rem" flex=1 min-height=0
+                section
+                  header
+                    text "Summary for Parent Chat"
+                  row
+                    textarea value=mergeSummaryInput input=editMergeSummary rows=5 placeholder="Decisions, findings, and open questions" aria-label="Merge summary" testId="merge-summary-input" flex=1 min-width=0 appearance="none" outline="none" border="none" background-color="transparent"
+
+            dialog id="confirm-merge-fork" role="alertdialog" aria-label="Merge findings into parent chat?"
+              text "Append this summary to the parent chat? Both histories and drafts remain preserved."
+              button press=confirmMergeForkAction commandfor="confirm-merge-fork" command="close" testId="confirm-merge-ok"
+                text "Merge"
+              button commandfor="confirm-merge-fork" command="close" testId="confirm-merge-cancel"
+                text "Cancel"
+
+        if e.name == "projectOs"
+          column navigationKey=`${e.id}` navigationPresentation="modal" position="absolute" inset=0 background-color="-exact-background"
+            header display="flex" flex-direction="row" align-items="center" justify-content="space-between" gap=10 padding="12px 16px" border-bottom="1px solid -exact-separator" background-color="light-dark(#fafafa, #1c1c1e)"
+              button id="sheet-back" press=closeSheet buttonStyle="bordered" testId="project-os-close"
+                text "Done"
+              text workspace.projectName role="heading" aria-level=2 font="-exact-headline" color="-exact-label" flex=1 text-align="center"
+              view width=56
+
+            row justify-content="center" gap=6 padding="10px 16px" border-bottom="1px solid -exact-separator" background-color="light-dark(#f4f4f6, #171719)" testId="project-os-tabs"
+              button press=pickOsTab("modules") appearance="none" padding="6px 12px" border-radius=8 background-color=(osTab == "modules" ? "AccentColor" : "transparent") testId="tab-modules"
+                text "Modules" font="-exact-subheadline" color=(osTab == "modules" ? "#ffffff" : "-exact-label")
+              button press=pickOsTab("memory") appearance="none" padding="6px 12px" border-radius=8 background-color=(osTab == "memory" ? "AccentColor" : "transparent") testId="tab-memory"
+                text "Memory" font="-exact-subheadline" color=(osTab == "memory" ? "#ffffff" : "-exact-label")
+              button press=pickOsTab("timeline") appearance="none" padding="6px 12px" border-radius=8 background-color=(osTab == "timeline" ? "AccentColor" : "transparent") testId="tab-timeline"
+                text "Timeline" font="-exact-subheadline" color=(osTab == "timeline" ? "#ffffff" : "-exact-label")
+              button press=pickOsTab("schedules") appearance="none" padding="6px 12px" border-radius=8 background-color=(osTab == "schedules" ? "AccentColor" : "transparent") testId="tab-schedules"
+                text "Schedules" font="-exact-subheadline" color=(osTab == "schedules" ? "#ffffff" : "-exact-label")
+              button press=pickOsTab("verify") appearance="none" padding="6px 12px" border-radius=8 background-color=(osTab == "verify" ? "AccentColor" : "transparent") testId="tab-verify"
+                text "Verify & Council" font="-exact-subheadline" color=(osTab == "verify" ? "#ffffff" : "-exact-label")
+
+            if actionError != ""
+              row padding="8px 16px" border-bottom="1px solid -exact-separator" testId="project-os-error"
+                text actionError font="-exact-footnote" color="-exact-system-red"
+
+            column flex=1 min-height=0 align-items="center"
+              list id="project-os-list" appearance="auto" listStyle="inset-grouped" width="100%" max-width="46rem" flex=1 min-height=0 testId="project-os-list"
+                if osTab == "modules"
+                  section
+                    header
+                      text "Installed Modules"
+                    if workspace.modules.length == 0
+                      row
+                        text "No modules installed" font="-exact-footnote" color="-exact-secondary-label"
+                    for m in workspace.modules key=m.moduleId
+                      row gap=8 align-items="center" testId=`mod-${m.moduleId}`
+                        column flex=1 min-width=0
+                          text `${m.name} (v${m.version})` font="-exact-body"
+                          text `${m.moduleId} · ${m.summary}` font="-exact-footnote" color="-exact-secondary-label" line-clamp=1
+                        if not workspace.readOnly
+                          button press=flipModuleEnabled(m.moduleId, m.enabled) buttonStyle="bordered" testId=`toggle-mod-${m.moduleId}`
+                            text (m.enabled ? "Disable" : "Enable")
+                          button press=askRemoveModule(m.moduleId) buttonStyle="bordered" destructive=true testId=`remove-mod-${m.moduleId}`
+                            text "Remove"
+
+                  if not workspace.readOnly
+                    section
+                      header
+                        text "Install Module"
+                      row gap=8 align-items="center"
+                        text "ID" width="6rem"
+                        input value=modIdInput input=editModId placeholder="release-helper" aria-label="Module ID" testId="mod-id-input" flex=1 min-width=0
+                      row gap=8 align-items="center"
+                        text "Name" width="6rem"
+                        input value=modNameInput input=editModName placeholder="Release Helper" aria-label="Module name" testId="mod-name-input" flex=1 min-width=0
+                      row gap=8 align-items="center"
+                        text "Hook" width="6rem"
+                        select value=modHookMode change=pickModHook aria-label="Module hook" testId="mod-hook-select"
+                          option "afterRun Timeline" value="afterRun"
+                          option "onYield Verifier" value="onYield"
+                          option "None" value="none"
+                      row gap=8 align-items="center"
+                        text "Prompt" width="6rem"
+                        input value=modPromptInput input=editModPrompt placeholder="Optional prompt guidance" aria-label="Prompt guidance" testId="mod-prompt-input" flex=1 min-width=0
+                      row gap=8 align-items="center"
+                        text "Tool" width="6rem"
+                        input value=modToolNameInput input=editModToolName placeholder="optional_tool" aria-label="Tool name" testId="mod-tool-name-input" flex=1 min-width=0
+                      row gap=8 align-items="center"
+                        text "Command" width="6rem"
+                        input value=modToolCmdInput input=editModToolCmd placeholder="echo {{input}}" aria-label="Command template" testId="mod-tool-cmd-input" flex=1 min-width=0
+                      row justify-content="flex-end"
+                        button press=installModuleAction disabled=(not canAddModule) appearance="none" padding="6px 14px" border-radius=8 background-color="AccentColor" opacity=(canAddModule ? 1 : 0.35) testId="install-mod-btn"
+                          text "Install" font="-exact-subheadline" color="#ffffff"
+
+                if osTab == "memory"
+                  section
+                    header
+                      text "Project Memory (FTS5)"
+                    row gap=8 align-items="center"
+                      input value=memSearchInput input=editMemSearch placeholder="Search memory" aria-label="Search memory" testId="mem-search-input" flex=1 min-width=0
+                    if workspace.memoryNodes.length == 0
+                      row
+                        text "No memory entries" font="-exact-footnote" color="-exact-secondary-label"
+                    for n in workspace.memoryNodes key=n.nodeId
+                      row gap=8 align-items="center" testId=`mem-${n.nodeId}`
+                        column flex=1 min-width=0
+                          text `${n.title} · ${n.kind}` font="-exact-body"
+                          text n.body font="-exact-footnote" color="-exact-secondary-label" line-clamp=2
+                        if not workspace.readOnly
+                          button press=askRemoveMemory(n.nodeId) buttonStyle="bordered" destructive=true testId=`remove-mem-${n.nodeId}`
+                            text "Delete"
+
+                  if not workspace.readOnly
+                    section
+                      header
+                        text "Add Memory"
+                      row gap=8 align-items="center"
+                        text "Kind" width="6rem"
+                        select value=memKindInput change=pickMemKind aria-label="Memory kind" testId="mem-kind-select"
+                          option "fact" value="fact"
+                          option "decision" value="decision"
+                          option "glossary" value="glossary"
+                          option "note" value="note"
+                      row gap=8 align-items="center"
+                        text "Title" width="6rem"
+                        input value=memTitleInput input=editMemTitle placeholder="Title" aria-label="Memory title" testId="mem-title-input" flex=1 min-width=0
+                      row gap=8 align-items="flex-start"
+                        text "Body" width="6rem" padding="6px 0"
+                        textarea value=memBodyInput input=editMemBody rows=2 placeholder="Durable detail" aria-label="Memory body" testId="mem-body-input" flex=1 min-width=0 appearance="none" outline="none" border="none" background-color="transparent"
+                      row justify-content="flex-end"
+                        button press=saveMemoryAction disabled=(not canAddMemory) appearance="none" padding="6px 14px" border-radius=8 background-color="AccentColor" opacity=(canAddMemory ? 1 : 0.35) testId="save-mem-btn"
+                          text "Save" font="-exact-subheadline" color="#ffffff"
+
+                if osTab == "timeline"
+                  section
+                    header
+                      text "Timeline"
+                    if workspace.timeline.length == 0
+                      row
+                        text "No events recorded" font="-exact-footnote" color="-exact-secondary-label"
+                    for ev in workspace.timeline key=ev.eventId
+                      row gap=8 align-items="center" testId=`evt-${ev.eventId}`
+                        column flex=1 min-width=0
+                          text ev.title font="-exact-body"
+                          text `${ev.kind} · ${ev.source}${ev.detail == "" ? "" : ` · ${ev.detail}`}` font="-exact-footnote" color="-exact-secondary-label" line-clamp=2
+
+                if osTab == "schedules"
+                  section
+                    header
+                      text "Durable Schedules"
+                    if workspace.schedules.length == 0
+                      row
+                        text "No schedules" font="-exact-footnote" color="-exact-secondary-label"
+                    for sc in workspace.schedules key=sc.scheduleId
+                      row gap=8 align-items="center" testId=`sched-${sc.scheduleId}`
+                        column flex=1 min-width=0
+                          text sc.title font="-exact-body"
+                          text `${sc.status} · ${sc.detail}` font="-exact-footnote" color="-exact-secondary-label" line-clamp=1
+                        if sc.active and not workspace.readOnly
+                          button press=askCancelSchedule(sc.scheduleId) buttonStyle="bordered" destructive=true testId=`cancel-sched-${sc.scheduleId}`
+                            text "Cancel"
+
+                  if not workspace.readOnly
+                    section
+                      header
+                        text "New Schedule"
+                      row gap=8 align-items="center"
+                        text "Title" width="6rem"
+                        input value=schedTitleInput input=editSchedTitle placeholder="Health check" aria-label="Schedule title" testId="sched-title-input" flex=1 min-width=0
+                      row gap=8 align-items="center"
+                        text "Delay (s)" width="6rem"
+                        input value=schedDelayInput input=editSchedDelay placeholder="3" aria-label="Delay seconds" testId="sched-delay-input" flex=1 min-width=0
+                      row gap=8 align-items="center"
+                        text "Action" width="6rem"
+                        select value=schedActionInput change=pickSchedAction aria-label="Schedule action" testId="sched-action-select"
+                          option "Timeline Event" value="timeline_event"
+                          option "Submit Prompt" value="submit_prompt"
+                      row gap=8 align-items="center"
+                        text "Payload" width="6rem"
+                        input value=schedPayloadInput input=editSchedPayload submit=createScheduleAction placeholder="Payload" aria-label="Schedule payload" testId="sched-payload-input" flex=1 min-width=0
+                      row justify-content="flex-end"
+                        button press=createScheduleAction disabled=(not canAddSchedule) appearance="none" padding="6px 14px" border-radius=8 background-color="AccentColor" opacity=(canAddSchedule ? 1 : 0.35) testId="create-sched-btn"
+                          text "Schedule" font="-exact-subheadline" color="#ffffff"
+
+                if osTab == "verify"
+                  section
+                    header
+                      text "Independent Verifier"
+                    if not workspace.readOnly
+                      row gap=8 align-items="center"
+                        input value=verifyGoalInput input=editVerifyGoal submit=runVerifyAction placeholder="Acceptance goal" aria-label="Verification goal" testId="verify-goal-input" flex=1 min-width=0
+                        button press=runVerifyAction disabled=(verifyGoalInput.trim() == "" or pending(verifyStarted)) appearance="none" padding="6px 14px" border-radius=8 background-color="AccentColor" opacity=(verifyGoalInput.trim() == "" ? 0.35 : 1) testId="run-verify-btn"
+                          text "Verify" font="-exact-subheadline" color="#ffffff"
+                    for v in workspace.verifications key=v.verificationId
+                      row gap=8 align-items="center" testId=`ver-${v.verificationId}`
+                        column flex=1 min-width=0
+                          text `${v.verdict} · ${v.goal}` font="-exact-body"
+                          text `${v.modelLabel} · ${v.findings}` font="-exact-footnote" color="-exact-secondary-label" line-clamp=2
+
+                  section
+                    header
+                      text "Model Council"
+                    if not workspace.readOnly
+                      row gap=8 align-items="center"
+                        input value=councilTopicInput input=editCouncilTopic submit=runCouncilAction placeholder="Decision topic" aria-label="Council topic" testId="council-topic-input" flex=1 min-width=0
+                        button press=runCouncilAction disabled=(councilTopicInput.trim() == "" or pending(councilStarted)) appearance="none" padding="6px 14px" border-radius=8 background-color="AccentColor" opacity=(councilTopicInput.trim() == "" ? 0.35 : 1) testId="run-council-btn"
+                          text "Run Council" font="-exact-subheadline" color="#ffffff"
+                    for c in workspace.councils key=c.councilId
+                      row gap=8 align-items="center" testId=`council-${c.councilId}`
+                        column flex=1 min-width=0
+                          text `${c.topic} · ${c.status}` font="-exact-body"
+                          text c.summary font="-exact-footnote" color="-exact-secondary-label" line-clamp=3
+
+            dialog id="confirm-remove-module" role="alertdialog" aria-label=confirmRemoveModLabel
+              text confirmRemoveModLabel
+              button press=confirmRemoveModule destructive=true commandfor="confirm-remove-module" command="close" testId="confirm-remove-mod-ok"
+                text "Remove"
+              button commandfor="confirm-remove-module" command="close" testId="confirm-remove-mod-cancel"
+                text "Cancel"
+
+            dialog id="confirm-remove-memory" role="alertdialog" aria-label=confirmRemoveMemLabel
+              text confirmRemoveMemLabel
+              button press=confirmRemoveMemory destructive=true commandfor="confirm-remove-memory" command="close" testId="confirm-remove-mem-ok"
+                text "Delete"
+              button commandfor="confirm-remove-memory" command="close" testId="confirm-remove-mem-cancel"
+                text "Cancel"
+
+            dialog id="confirm-cancel-schedule" role="alertdialog" aria-label=confirmCancelSchedLabel
+              text confirmCancelSchedLabel
+              button press=confirmCancelSchedule destructive=true commandfor="confirm-cancel-schedule" command="close" testId="confirm-cancel-sched-ok"
+                text "Cancel Schedule"
+              button commandfor="confirm-cancel-schedule" command="close" testId="confirm-cancel-sched-cancel"
+                text "Keep"

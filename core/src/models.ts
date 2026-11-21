@@ -48,7 +48,14 @@ export function buildC1Models(options: {
 			tokensPerSecond: 100_000,
 		});
 		const factory = (transcript: { readonly messages: readonly Message[] }) => {
-			const lastMsg = transcript.messages[transcript.messages.length - 1];
+			let lastMsg: Message | undefined;
+			for (let i = transcript.messages.length - 1; i >= 0; i--) {
+				const candidate = transcript.messages[i];
+				if (candidate !== undefined && candidate.role !== "system") {
+					lastMsg = candidate;
+					break;
+				}
+			}
 			if (lastMsg?.role === "toolResult") {
 				const text = extractMessageText(lastMsg);
 				return fauxAssistantMessage(`FINAL_SUMMARY:${text}`);
