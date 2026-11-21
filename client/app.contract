@@ -257,6 +257,11 @@ component C1App
   state pendingExecEndpoint = ""
   state glossaryStatus = ""
   state backupStatus = ""
+  state pendingRestoreBackupId = ""
+  state exportedModuleLink = ""
+  state importModuleInput = ""
+  state importPreviewSummary = ""
+  state importPreviewTitle = ""
   state feedbackMessage = ""
   state feedbackReceipt = ""
   state pendingMoveHostId = ""
@@ -348,6 +353,10 @@ component C1App
   mutation executorUpdated as shape Ack refreshes workspace then afterExecutorUpdate
   mutation backupCreated as shape VerifyReply refreshes workspace then afterBackupCreate
   mutation backupVerified as shape VerifyReply then afterBackupVerify
+  mutation backupRestored as shape VerifyReply refreshes workspace then afterBackupRestore
+  mutation moduleExported as shape VerifyReply then afterModuleExport
+  mutation importPreviewed as shape VerifyReply then afterImportPreview
+  mutation moduleImported as shape Ack refreshes workspace then afterModuleImport
   mutation screenCaptured as shape Ack refreshes workspace then afterScreenCapture
   mutation captureRemoved as shape Ack refreshes workspace then afterCaptureRemove
   mutation feedbackSent as shape VerifyReply refreshes workspace then afterFeedbackSend
@@ -367,6 +376,7 @@ component C1App
   derive confirmRemoveModLabel = pendingRemoveModId == "" ? "Remove module?" : `Remove module ${pendingRemoveModId}?`
   derive confirmRemoveMemLabel = pendingRemoveMemId == "" ? "Delete memory entry?" : `Delete memory entry ${pendingRemoveMemId}?`
   derive confirmCancelSchedLabel = pendingCancelSchedId == "" ? "Cancel schedule?" : `Cancel schedule ${pendingCancelSchedId}?`
+  derive confirmRestoreLabel = pendingRestoreBackupId == "" ? "Restore backup?" : `Restore backup ${pendingRestoreBackupId}?`
   derive coreHosts = workspace.hosts.filter(h => h.kind == "core")
   derive executorHosts = workspace.hosts.filter(h => h.kind == "executor")
   derive visibleJobs = workspace.jobs.filter(j => j.state == "running" or j.uncertain)
@@ -1125,6 +1135,69 @@ component C1App
     else
       backupStatus = match backupVerified { case some(r) => r.summary, case none => "" }
 
+  action askRestoreBackup(backupId: string)
+    pendingRestoreBackupId = backupId
+    showModal("confirm-restore-backup")
+
+  action confirmRestoreBackup
+    if pendingRestoreBackupId != ""
+      actionError = ""
+      backupStatus = ""
+      send backupRestored = restoreProjectBackup(workspace.projectId, pendingRestoreBackupId)
+      pendingRestoreBackupId = ""
+
+  action afterBackupRestore
+    let err = match backupRestored { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+    else
+      backupStatus = match backupRestored { case some(r) => r.summary, case none => "" }
+
+  action shareModuleAction(moduleId: string)
+    actionError = ""
+    exportedModuleLink = ""
+    send moduleExported = exportModule(workspace.projectId, moduleId)
+
+  action afterModuleExport
+    let err = match moduleExported { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+    else
+      exportedModuleLink = match moduleExported { case some(r) => r.summary, case none => "" }
+
+  action editImportModule(v: string)
+    importModuleInput = v
+    importPreviewSummary = ""
+    importPreviewTitle = ""
+
+  action previewImportAction
+    if importModuleInput.trim() != ""
+      actionError = ""
+      importPreviewSummary = ""
+      send importPreviewed = previewModuleImport(importModuleInput.trim())
+
+  action afterImportPreview
+    let err = match importPreviewed { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+    else
+      importPreviewSummary = match importPreviewed { case some(r) => r.summary, case none => "" }
+      importPreviewTitle = "Reviewed module capabilities"
+
+  action confirmImportModule
+    if importModuleInput.trim() != ""
+      actionError = ""
+      send moduleImported = importModule(workspace.projectId, importModuleInput.trim())
+
+  action afterModuleImport
+    let err = match moduleImported { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+    else
+      importModuleInput = ""
+      importPreviewSummary = ""
+      importPreviewTitle = ""
+
   view
     main navigationKey=`${top(nav).id}` navigationBack="sheet-back" interactive-widget="resizes-content" width="100%" height="100%" background-color="-exact-background" testId="app"
       for e in stack(nav) key=e.id
@@ -1637,11 +1710,31 @@ component C1App
                         column flex=1 min-width=0
                           text `${m.name} (v${m.version})` font="-exact-body"
                           text `${m.moduleId} · ${m.summary}` font="-exact-footnote" color="-exact-secondary-label" line-clamp=1
+                        button press=shareModuleAction(m.moduleId) buttonStyle="bordered" testId=`share-mod-${m.moduleId}`
+                          text "Share"
                         if not workspace.readOnly
                           button press=flipModuleEnabled(m.moduleId, m.enabled) buttonStyle="bordered" testId=`toggle-mod-${m.moduleId}`
                             text (m.enabled ? "Disable" : "Enable")
                           button press=askRemoveModule(m.moduleId) buttonStyle="bordered" destructive=true testId=`remove-mod-${m.moduleId}`
                             text "Remove"
+                    if exportedModuleLink != ""
+                      row gap=8 align-items="center" testId="exported-module-link"
+                        text exportedModuleLink font="-exact-caption1" color="-exact-system-green" user-select="text" line-clamp=2 flex=1 min-width=0
+
+                  if not workspace.readOnly
+                    section
+                      header
+                        text "Import Module or c1:// Link"
+                      row
+                        textarea value=importModuleInput input=editImportModule rows=2 placeholder="Paste c1://module/install?... or JSON" aria-label="Module bundle or c1 link" testId="import-mod-input" flex=1 min-width=0 appearance="none" outline="none" border="none" background-color="transparent"
+                      if importPreviewSummary != ""
+                        row testId="import-preview-summary"
+                          text importPreviewSummary font="-exact-footnote" color="-exact-label" white-space="pre-wrap" flex=1 min-width=0
+                      row justify-content="flex-end" gap=8
+                        button press=previewImportAction disabled=(importModuleInput.trim() == "" or pending(importPreviewed)) buttonStyle="bordered" testId="preview-import-btn"
+                          text "Review"
+                        button commandfor="confirm-import-module" command="show-modal" disabled=(importPreviewSummary == "" or pending(moduleImported)) appearance="none" padding="6px 14px" border-radius=8 background-color="AccentColor" opacity=(importPreviewSummary == "" ? 0.35 : 1) testId="install-import-btn"
+                          text "Install Shared" font="-exact-subheadline" color="#ffffff"
 
                   if not workspace.readOnly
                     section
@@ -1748,6 +1841,9 @@ component C1App
                           text `${b.sizeLabel} · sha256 ${b.shortSha}` font="-exact-footnote" color="-exact-secondary-label"
                         button press=verifyBackupAction(b.backupId) buttonStyle="bordered" testId=`verify-backup-${b.backupId}`
                           text "Verify"
+                        if not workspace.readOnly
+                          button press=askRestoreBackup(b.backupId) buttonStyle="bordered" testId=`restore-backup-${b.backupId}`
+                            text "Restore"
 
                   section
                     header
@@ -1854,6 +1950,20 @@ component C1App
               button press=confirmSyncGlossary commandfor="confirm-sync-glossary" command="close" testId="confirm-sync-glossary-ok"
                 text "Sync"
               button commandfor="confirm-sync-glossary" command="close" testId="confirm-sync-glossary-cancel"
+                text "Cancel"
+
+            dialog id="confirm-restore-backup" role="alertdialog" aria-label=confirmRestoreLabel
+              text "Verify checksum and restore this backup? A pre-restore safety snapshot of the current database will be created first."
+              button press=confirmRestoreBackup commandfor="confirm-restore-backup" command="close" testId="confirm-restore-ok"
+                text "Restore"
+              button commandfor="confirm-restore-backup" command="close" testId="confirm-restore-cancel"
+                text "Cancel"
+
+            dialog id="confirm-import-module" role="alertdialog" aria-label="Install reviewed module?"
+              text (importPreviewTitle == "" ? "Install this shared module into the active project? Every tool remains approval-gated." : `${importPreviewTitle}. Every tool remains approval-gated.`)
+              button press=confirmImportModule commandfor="confirm-import-module" command="close" testId="confirm-import-ok"
+                text "Install"
+              button commandfor="confirm-import-module" command="close" testId="confirm-import-cancel"
                 text "Cancel"
 
         if e.name == "attention"

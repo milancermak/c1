@@ -19,7 +19,7 @@ import {
 	type ToolRegistration,
 	type YieldDecision,
 } from "@earendil-works/pi-durable";
-import { arr, bool, obj, opt, str } from "@earendil-works/pi-schema";
+import { arr, bool, num, obj, opt, str } from "@earendil-works/pi-schema";
 import type { ExecClient } from "./exec-client.js";
 import type { ProjectMemoryStore } from "./memory.js";
 import { extractMessageText } from "./models.js";
@@ -967,6 +967,7 @@ export async function explainPassageWithModel(options: {
 export interface ModuleRuntimeDeps {
 	readonly projectId: string;
 	readonly memory: ProjectMemoryStore;
+	readonly models: Models;
 	readonly getExecClient: () => ExecClient;
 	readonly getEpoch: () => number;
 	readonly onModulesChanged: () => Promise<void>;
@@ -1253,6 +1254,102 @@ export function createC1OsExtension(deps: ModuleRuntimeDeps): Extension {
 		},
 	});
 
+	const classifyTool = defineTool({
+		name: "c1_classify",
+		description:
+			"Fast, stateless, read-only helper classifier (callable from model or Code Mode). Receives only explicit input text and allowed labels (no tools, credentials, or private chats) and returns a schema-validated label.",
+		parameters: obj({
+			text: str({ description: "Bounded input text to classify" }),
+			labels: arr(str({ description: "Allowed output label" })),
+			criteria: opt(str({ description: "Optional classification criteria" })),
+		}),
+		structuredOutputSchema: obj({
+			label: str(),
+			confidence: num(),
+			rationale: str(),
+		}),
+		callers: ["model", "tools"],
+		replay: "safe",
+		execute: async (args) => {
+			const labels = args.labels
+				.map((l) => l.trim())
+				.filter((l) => l.length > 0)
+				.slice(0, 16);
+			if (labels.length === 0) {
+				return {
+					isError: true,
+					diagnostics: [{ severity: "error", code: "invalid_argument", message: "At least one label is required" }],
+				};
+			}
+			const boundedText = args.text.trim().slice(0, 4000);
+			const evaluated = await runReadOnlyModelText(
+				deps.models,
+				undefined,
+				`You are a strict JSON classifier with zero tool authority. Respond ONLY with a single JSON object {"label":"<one of allowed labels>","confidence":0.0..1.0,"rationale":"<short reason>"}.`,
+				`Allowed labels: ${JSON.stringify(labels)}\n${args.criteria ? `Criteria: ${args.criteria}\n` : ""}Input:\n${boundedText}`,
+			);
+
+			let chosen = labels[0] ?? "";
+			let confidence = 0.5;
+			let rationale = "Selected closest label.";
+
+			if (evaluated.modelLabel.startsWith("c1-faux/") || !evaluated.ok) {
+				const lowerText = boundedText.toLowerCase();
+				let bestScore = -1;
+				for (const candidate of labels) {
+					const tokens = candidate
+						.toLowerCase()
+						.split(/[^a-z0-9]+/)
+						.filter((t) => t.length >= 2);
+					let score = lowerText.includes(candidate.toLowerCase()) ? 10 : 0;
+					for (const tok of tokens) {
+						if (lowerText.includes(tok)) score += 3;
+					}
+					if (score > bestScore) {
+						bestScore = score;
+						chosen = candidate;
+					}
+				}
+				confidence = bestScore > 0 ? 0.92 : 0.55;
+				rationale =
+					bestScore > 0
+						? `Matched "${chosen}" against bounded input text (stateless helper, zero tool authority).`
+						: `Defaulted to "${chosen}" (no strong keyword match in bounded input).`;
+			} else {
+				try {
+					const cleaned = evaluated.text
+						.trim()
+						.replace(/^```json\s*/i, "")
+						.replace(/```$/, "")
+						.trim();
+					const parsed = JSON.parse(cleaned) as { label?: unknown; confidence?: unknown; rationale?: unknown };
+					const rawLabel = typeof parsed.label === "string" ? parsed.label.trim() : "";
+					const exact = labels.find((l) => l.toLowerCase() === rawLabel.toLowerCase());
+					if (exact !== undefined) {
+						chosen = exact;
+						confidence =
+							typeof parsed.confidence === "number" && Number.isFinite(parsed.confidence)
+								? Math.max(0, Math.min(1, parsed.confidence))
+								: 0.8;
+						rationale =
+							typeof parsed.rationale === "string" && parsed.rationale.trim() ? parsed.rationale.trim() : rationale;
+					}
+				} catch {
+					// Fallback safely to validated label[0] if model produced non-JSON.
+				}
+			}
+
+			return {
+				output: [{ type: "text", text: `label=${chosen} (confidence=${confidence.toFixed(2)}): ${rationale}` }],
+				structuredOutput: {
+					label: chosen,
+					confidence,
+					rationale,
+				},
+			};
+		},
+	});
+
 	const memorySearchTool = defineTool({
 		name: "c1_memory_search",
 		description: "Search this project's durable SQLite FTS5 memory graph (read-only).",
@@ -1401,6 +1498,7 @@ export function createC1OsExtension(deps: ModuleRuntimeDeps): Extension {
 			askQuestionsTool,
 			inspectProjectTool,
 			operatorContextTool,
+			classifyTool,
 		],
 		tasks: [C1TimelineRecordTask, C1ScheduleRunnerTask, C1VerifyAnswerTask, C1CouncilRunnerTask],
 	});

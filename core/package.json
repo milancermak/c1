@@ -12,7 +12,7 @@
 		"typecheck": "tsc --noEmit",
 		"build": "node scripts/check-bundle.mjs",
 		"bundle:check": "node scripts/check-bundle.mjs",
-		"test": "node tests/mobility.test.mjs && node tests/m1-backend.test.mjs && node tests/m2-remote-move.test.mjs && node tests/m3-malleability.test.mjs && node tests/m4-daily-driver.test.mjs && node tests/m5-presets-glossary-executors.test.mjs"
+		"test": "node tests/mobility.test.mjs && node tests/m1-backend.test.mjs && node tests/m2-remote-move.test.mjs && node tests/m3-malleability.test.mjs && node tests/m4-daily-driver.test.mjs && node tests/m5-presets-glossary-executors.test.mjs && node tests/m6-restore-share-classify.test.mjs"
 	},
 	"dependencies": {
 		"@earendil-works/chord": "1.6.0",

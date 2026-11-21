@@ -147,3 +147,22 @@ export function verifyProjectBackupSync(
 		detail,
 	};
 }
+
+export function readVerifiedBackupBytesSync(
+	dataDir: string,
+	projectId: string,
+	backupId: string,
+): { readonly bytes: Buffer; readonly sha256: string; readonly backupEpoch: number } {
+	const check = verifyProjectBackupSync(dataDir, projectId, backupId);
+	if (!check.valid) {
+		throw new Error(`Refusing restore of unverified backup ${backupId}: ${check.detail}`);
+	}
+	const dir = projectBackupsDir(dataDir, projectId);
+	const meta = JSON.parse(readFileSync(join(dir, `${backupId}.meta.json`), "utf8")) as ProjectBackupView;
+	const bytes = readFileSync(join(dir, `${backupId}.sqlite`));
+	return {
+		bytes,
+		sha256: meta.sha256,
+		backupEpoch: meta.epoch,
+	};
+}

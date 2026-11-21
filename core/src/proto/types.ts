@@ -333,6 +333,17 @@ export interface ProjectBackupView {
 	readonly createdAtMs: number;
 }
 
+export interface ModuleImportPreview {
+	readonly moduleId: string;
+	readonly name: string;
+	readonly promptSection?: string;
+	readonly toolCount: number;
+	readonly hookCount: number;
+	readonly capabilities: readonly string[];
+	readonly bundleJson: string;
+	readonly deepLink: string;
+}
+
 export type C1Request =
 	| { readonly type: "hello" }
 	| { readonly type: "projects.list" }
@@ -629,6 +640,27 @@ export type C1Request =
 			readonly projectId: string;
 			readonly backupId: string;
 	  }
+	| {
+			readonly type: "project.restore_backup";
+			readonly projectId: string;
+			readonly backupId: string;
+			readonly confirmed: boolean;
+	  }
+	| {
+			readonly type: "modules.export";
+			readonly projectId: string;
+			readonly moduleId: string;
+	  }
+	| {
+			readonly type: "modules.preview_import";
+			readonly input: string;
+	  }
+	| {
+			readonly type: "modules.import";
+			readonly projectId: string;
+			readonly input: string;
+			readonly confirmed: boolean;
+	  }
 	| { readonly type: "shutdown" };
 
 export type C1Response =
@@ -724,6 +756,22 @@ export type C1Response =
 			readonly sha256Ok: boolean;
 			readonly integrityOk: boolean;
 			readonly detail: string;
+	  }
+	| {
+			readonly type: "project.restore_backup.ok";
+			readonly backupId: string;
+			readonly safetyBackupId: string;
+			readonly newEpoch: number;
+	  }
+	| {
+			readonly type: "modules.export.ok";
+			readonly moduleId: string;
+			readonly bundleJson: string;
+			readonly deepLink: string;
+	  }
+	| {
+			readonly type: "modules.preview_import.ok";
+			readonly preview: ModuleImportPreview;
 	  }
 	| {
 			readonly type: "project.status.ok";

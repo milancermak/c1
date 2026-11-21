@@ -490,6 +490,21 @@ pub struct ProjectBackupView {
     pub created_at_ms: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModuleImportPreview {
+    pub module_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_section: Option<String>,
+    pub tool_count: u64,
+    pub hook_count: u64,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+    pub bundle_json: String,
+    pub deep_link: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum C1Request {
@@ -829,6 +844,25 @@ pub enum C1Request {
         project_id: String,
         backup_id: String,
     },
+    #[serde(rename = "project.restore_backup", rename_all = "camelCase")]
+    ProjectRestoreBackup {
+        project_id: String,
+        backup_id: String,
+        confirmed: bool,
+    },
+    #[serde(rename = "modules.export", rename_all = "camelCase")]
+    ModulesExport {
+        project_id: String,
+        module_id: String,
+    },
+    #[serde(rename = "modules.preview_import", rename_all = "camelCase")]
+    ModulesPreviewImport { input: String },
+    #[serde(rename = "modules.import", rename_all = "camelCase")]
+    ModulesImport {
+        project_id: String,
+        input: String,
+        confirmed: bool,
+    },
     #[serde(rename = "shutdown")]
     Shutdown,
 }
@@ -964,6 +998,20 @@ pub enum C1Response {
         integrity_ok: bool,
         detail: String,
     },
+    #[serde(rename = "project.restore_backup.ok", rename_all = "camelCase")]
+    ProjectRestoreBackupOk {
+        backup_id: String,
+        safety_backup_id: String,
+        new_epoch: u64,
+    },
+    #[serde(rename = "modules.export.ok", rename_all = "camelCase")]
+    ModulesExportOk {
+        module_id: String,
+        bundle_json: String,
+        deep_link: String,
+    },
+    #[serde(rename = "modules.preview_import.ok", rename_all = "camelCase")]
+    ModulesPreviewImportOk { preview: ModuleImportPreview },
     #[serde(rename = "project.status.ok")]
     ProjectStatusOk(Box<ProjectStatusPayload>),
     #[serde(rename = "ok")]

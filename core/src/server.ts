@@ -30,7 +30,12 @@ import {
 	stageSnapshotSync,
 	updateAuthoritySync,
 } from "./authority.js";
-import { createProjectBackupSync, listProjectBackupsSync, verifyProjectBackupSync } from "./backups.js";
+import {
+	createProjectBackupSync,
+	listProjectBackupsSync,
+	readVerifiedBackupBytesSync,
+	verifyProjectBackupSync,
+} from "./backups.js";
 import { KeychainCredentialStore } from "./credentials.js";
 import { ExecClient, openExecTransport, parseSshRemoteSocket } from "./exec-client.js";
 import { C1_MODULE_PRESETS, findModulePreset, renderGlossaryMarkdown, scanGlossaryCandidates } from "./glossary.js";
@@ -67,6 +72,7 @@ import {
 } from "./malleability.js";
 import { ProjectMemoryStore } from "./memory.js";
 import { buildC1Models, extractMessageText } from "./models.js";
+import { exportModuleBundle, parseModuleBundleOrLink } from "./module-share.js";
 import { OAuthFlowManager } from "./oauth.js";
 import { ProfileStore } from "./profile.js";
 import type {
@@ -428,6 +434,7 @@ export class C1CoreDaemon {
 		return {
 			projectId: slot.projectId,
 			memory: slot.memory,
+			models: this.models,
 			getExecClient: () => this.getSlotExecClient(slot),
 			getEpoch: () => slot.authority?.epoch ?? 1,
 			onModulesChanged: async () => {
@@ -2717,6 +2724,159 @@ export class C1CoreDaemon {
 					type: "project.verify_backup.ok",
 					...check,
 				};
+			}
+
+			case "project.restore_backup": {
+				const resolved = await this.resolveWritableSlot(req.projectId);
+				if ("error" in resolved) return resolved.error;
+				if (!req.confirmed) {
+					return {
+						type: "error",
+						code: "confirmation_required",
+						message: "Restoring a project backup requires explicit confirmation",
+					};
+				}
+				const { slot } = resolved;
+				let verified: ReturnType<typeof readVerifiedBackupBytesSync>;
+				try {
+					verified = readVerifiedBackupBytesSync(this.config.dataDir, slot.projectId, req.backupId);
+				} catch (err) {
+					return {
+						type: "error",
+						code: "backup_invalid",
+						message: err instanceof Error ? err.message : String(err),
+					};
+				}
+
+				const liveEpoch = slot.authority?.epoch ?? 1;
+				const newEpoch = Math.max(liveEpoch, verified.backupEpoch) + 1;
+
+				// Always capture a pre-restore safety backup so the restore itself is reversible!
+				const safetyBackup = createProjectBackupSync({
+					dataDir: this.config.dataDir,
+					projectId: slot.projectId,
+					dbPath: slot.dbPath,
+					epoch: liveEpoch,
+					ownerId: this.config.ownerId,
+				});
+
+				await this.closeSlotHarness(slot);
+				stageSnapshotSync(slot.dbPath, slot.projectId, newEpoch, this.config.ownerId, verified.bytes, verified.sha256);
+				slot.authority = updateAuthoritySync(slot.dbPath, "active", {
+					epoch: newEpoch,
+					ownerId: this.config.ownerId,
+				});
+				slot.readOnly = false;
+				const existingMeta = this.profile.getProject(slot.projectId);
+				this.profile.upsertProject({
+					projectId: slot.projectId,
+					name: existingMeta?.name ?? this.config.projectName ?? slot.projectId,
+					workspacePath: existingMeta?.workspacePath ?? this.config.workspacePath ?? process.cwd(),
+					ownerId: this.config.ownerId,
+					ownerSocket: this.config.socketPath,
+					epoch: newEpoch,
+				});
+				await this.openSlotHarness(slot, false);
+				const root = await slot.harness?.root(BACKGROUND_CONTEXT);
+				if (root !== undefined) {
+					const now = Date.now();
+					await root.commit(async (tx) => {
+						const timeline = await tx.doc(C1TimelineDoc, ROOT_CONVERSATION_ID);
+						pushTimelineEvent(timeline, {
+							eventId: `evt-${randomUUID().slice(0, 8)}`,
+							kind: "backup",
+							source: "backup",
+							title: `Restored backup ${req.backupId} (e${newEpoch})`,
+							detail: `Safety snapshot: ${safetyBackup.backupId}`,
+							chatId: null,
+							entryId: null,
+							createdAtMs: now,
+						});
+					}, BACKGROUND_CONTEXT);
+				}
+				slot.harness?.resume();
+				this.scheduleStandbySync(slot);
+				return {
+					type: "project.restore_backup.ok",
+					backupId: req.backupId,
+					safetyBackupId: safetyBackup.backupId,
+					newEpoch,
+				};
+			}
+
+			case "modules.export": {
+				const resolved = await this.resolveSlot(req.projectId);
+				if ("error" in resolved) return resolved.error;
+				const harness = resolved.slot.harness;
+				if (harness === null) return { type: "error", code: "internal", message: "Harness not open" };
+				const doc = await harness.snapshot(C1ModulesDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+				const spec = doc?.items[req.moduleId.trim().toLowerCase()];
+				if (spec === undefined) {
+					return { type: "error", code: "not_found", message: `Unknown module ${req.moduleId}` };
+				}
+				try {
+					const exported = exportModuleBundle(spec);
+					return {
+						type: "modules.export.ok",
+						moduleId: spec.moduleId,
+						bundleJson: exported.bundleJson,
+						deepLink: exported.deepLink,
+					};
+				} catch (err) {
+					return {
+						type: "error",
+						code: "export_rejected",
+						message: err instanceof Error ? err.message : String(err),
+					};
+				}
+			}
+
+			case "modules.preview_import": {
+				try {
+					const parsed = parseModuleBundleOrLink(req.input);
+					return {
+						type: "modules.preview_import.ok",
+						preview: parsed.preview,
+					};
+				} catch (err) {
+					return {
+						type: "error",
+						code: "invalid_bundle",
+						message: err instanceof Error ? err.message : String(err),
+					};
+				}
+			}
+
+			case "modules.import": {
+				const resolved = await this.resolveWritableSlot(req.projectId);
+				if ("error" in resolved) return resolved.error;
+				if (!req.confirmed) {
+					return {
+						type: "error",
+						code: "confirmation_required",
+						message: "Installing a shared module or c1:// deep link requires explicit confirmation",
+					};
+				}
+				let parsed: ReturnType<typeof parseModuleBundleOrLink>;
+				try {
+					parsed = parseModuleBundleOrLink(req.input);
+				} catch (err) {
+					return {
+						type: "error",
+						code: "invalid_bundle",
+						message: err instanceof Error ? err.message : String(err),
+					};
+				}
+				return this.handleRequest({
+					type: "modules.upsert",
+					projectId: req.projectId,
+					moduleId: parsed.bundle.moduleId,
+					name: parsed.bundle.name,
+					enabled: true,
+					...(parsed.bundle.promptSection === undefined ? {} : { promptSection: parsed.bundle.promptSection }),
+					tools: parsed.bundle.tools,
+					hooks: parsed.bundle.hooks,
+				});
 			}
 
 			case "project.move": {

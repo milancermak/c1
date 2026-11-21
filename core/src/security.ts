@@ -154,10 +154,17 @@ export interface SecurityPolicyContext {
  * - `c1_memory_search` is a strictly read-only FTS5 query scoped to this project's SQLite DB.
  * - `c1_ask_questions` parks directly on explicit operator input (no external side effects).
  * - `c1_operator_context` is a strictly read-only lookup of operator local time & communication prefs.
+ * - `c1_classify` is a stateless, toolless, read-only schema-validated classifier helper (grants zero authority).
  * Every mutating, cross-project (`c1_inspect_project`), external, administrative, or hot-installed
  * module tool is ALWAYS gated below extensions.
  */
-const APPROVAL_EXEMPT_TOOLS = new Set(["codemode", "c1_memory_search", "c1_ask_questions", "c1_operator_context"]);
+const APPROVAL_EXEMPT_TOOLS = new Set([
+	"codemode",
+	"c1_memory_search",
+	"c1_ask_questions",
+	"c1_operator_context",
+	"c1_classify",
+]);
 
 /** Administrative C1 tools permitted strictly on the root conversation (Architecture §7 Layer 1). */
 const ROOT_ONLY_TOOLS = new Set(["c1_module_upsert"]);

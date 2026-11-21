@@ -1434,6 +1434,75 @@ impl C1Client {
                     Err(err) => Ok(err_verify(err)),
                 };
             }
+            "restoreProjectBackup" => {
+                let project_id = arg_str(args, 0, source)?.to_owned();
+                let backup_id = arg_str(args, 1, source)?.to_owned();
+                return match rpc::send_request(
+                    endpoint,
+                    &C1Request::ProjectRestoreBackup {
+                        project_id,
+                        backup_id,
+                        confirmed: true,
+                    },
+                ) {
+                    Ok(C1Response::ProjectRestoreBackupOk {
+                        backup_id,
+                        safety_backup_id,
+                        new_epoch,
+                    }) => {
+                        self.glossary_candidates.clear();
+                        self.native.changed(TOPIC_WORKSPACE);
+                        Ok(ok_verify(format!(
+                            "Restored {backup_id} at e{new_epoch} (safety backup: {safety_backup_id})"
+                        )))
+                    }
+                    Ok(C1Response::Error { message, .. })
+                    | Ok(C1Response::ProjectMoved { message, .. }) => Ok(err_verify(message)),
+                    Ok(_) => Ok(err_verify("Unexpected response from Core")),
+                    Err(err) => Ok(err_verify(err)),
+                };
+            }
+            "exportModule" => {
+                let project_id = arg_str(args, 0, source)?.to_owned();
+                let module_id = arg_str(args, 1, source)?.to_owned();
+                return match rpc::send_request(
+                    endpoint,
+                    &C1Request::ModulesExport {
+                        project_id,
+                        module_id,
+                    },
+                ) {
+                    Ok(C1Response::ModulesExportOk { deep_link, .. }) => Ok(ok_verify(deep_link)),
+                    Ok(C1Response::Error { message, .. })
+                    | Ok(C1Response::ProjectMoved { message, .. }) => Ok(err_verify(message)),
+                    Ok(_) => Ok(err_verify("Unexpected response from Core")),
+                    Err(err) => Ok(err_verify(err)),
+                };
+            }
+            "previewModuleImport" => {
+                let input = arg_str(args, 0, source)?.to_owned();
+                return match rpc::send_request(endpoint, &C1Request::ModulesPreviewImport { input })
+                {
+                    Ok(C1Response::ModulesPreviewImportOk { preview }) => {
+                        let caps = preview
+                            .capabilities
+                            .iter()
+                            .map(|c| format!("• {c}"))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        Ok(ok_verify(format!(
+                            "{} ({}) — {} tool(s), {} hook(s)\n{caps}",
+                            preview.name,
+                            preview.module_id,
+                            preview.tool_count,
+                            preview.hook_count
+                        )))
+                    }
+                    Ok(C1Response::Error { message, .. }) => Ok(err_verify(message)),
+                    Ok(_) => Ok(err_verify("Unexpected response from Core")),
+                    Err(err) => Ok(err_verify(err)),
+                };
+            }
             _ => {}
         }
 
@@ -1442,6 +1511,11 @@ impl C1Client {
             "installPreset" => C1Request::ModulesInstallPreset {
                 project_id: arg_str(args, 0, source)?.to_owned(),
                 preset_id: arg_str(args, 1, source)?.to_owned(),
+            },
+            "importModule" => C1Request::ModulesImport {
+                project_id: arg_str(args, 0, source)?.to_owned(),
+                input: arg_str(args, 1, source)?.to_owned(),
+                confirmed: true,
             },
             "setProjectExecutor" => {
                 let project_id = arg_str(args, 0, source)?.to_owned();
