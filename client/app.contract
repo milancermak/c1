@@ -38,6 +38,19 @@ shape ApprovalItem
   summary: string
   scopeDigest: string
   epoch: number
+  tier: number
+  tierLabel: string
+  sandbox: string
+  allowSensitive: bool
+  riskReason: string
+  canGrantEpoch: bool
+
+shape PolicyRuleRow
+  ruleId: string
+  scopeKind: string
+  scopeLabel: string
+  epoch: number
+  executorId: string
 
 shape LiveToolItem
   callId: string
@@ -199,6 +212,7 @@ shape WorkspaceSnapshot
   chats: ChatRow[]
   messages: MessageItem[]
   approvals: ApprovalItem[]
+  policyRules: PolicyRuleRow[]
   questions: QuestionItem[]
   liveTools: LiveToolItem[]
   jobs: JobItem[]
@@ -329,6 +343,7 @@ component C1App
   mutation sent as shape Ack refreshes workspace then afterSubmit
   mutation draftSaved as shape Ack
   mutation decided as shape Ack refreshes workspace then afterDecide
+  mutation policyRevoked as shape Ack refreshes workspace then afterPolicyRevoke
   mutation aborted as shape Ack refreshes workspace then afterAbort
   mutation keySaved as shape Ack refreshes workspace then afterKeySave
   mutation keyRemoved as shape Ack refreshes workspace then afterKeyRemove
@@ -439,6 +454,11 @@ component C1App
     if err != ""
       actionError = err
 
+  action afterPolicyRevoke
+    let err = match policyRevoked { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+
   action afterAbort
     let err = match aborted { case some(r) => r.error, case none => "" }
     if err != ""
@@ -491,11 +511,23 @@ component C1App
 
   action approveCall(callId: string, digest: string)
     actionError = ""
-    send decided = decideApproval(workspace.projectId, callId, "approve", digest)
+    send decided = decideApproval(workspace.projectId, callId, "approve", digest, "once")
+
+  action approveCallForSession(callId: string, digest: string)
+    actionError = ""
+    send decided = decideApproval(workspace.projectId, callId, "approve", digest, "epoch")
 
   action denyCall(callId: string, digest: string)
     actionError = ""
-    send decided = decideApproval(workspace.projectId, callId, "deny", digest)
+    send decided = decideApproval(workspace.projectId, callId, "deny", digest, "once")
+
+  action revokePolicyRule(ruleId: string)
+    actionError = ""
+    send policyRevoked = revokePolicy(workspace.projectId, ruleId)
+
+  action revokeAllPolicies
+    actionError = ""
+    send policyRevoked = revokePolicy(workspace.projectId, "")
 
   action confirmAbort
     actionError = ""
@@ -1391,17 +1423,40 @@ component C1App
                       row width="100%" max-width="48rem"
                         text workspace.runFailure font="-exact-footnote" color="text.danger"
 
+                  if workspace.policyRules.length > 0
+                    column align-items="center" padding="6px 24px" gap=6 testId="policy-rules-bar"
+                      column width="100%" max-width="48rem" box-sizing="border-box" padding="8px 12px" gap=6 border-radius=10 border="1px solid border.subtle" background-color="surface.elevated"
+                        row gap=8 align-items="center"
+                          text "Session grants" font="-exact-caption1" color="text.secondary" flex=1 min-width=0
+                          if workspace.policyRules.length > 1 and not workspace.readOnly
+                            button press=revokeAllPolicies disabled=pending(policyRevoked) buttonStyle="bordered" destructive=true testId="revoke-all-policies"
+                              text "Revoke all"
+                        for r in workspace.policyRules key=r.ruleId
+                          row gap=8 align-items="center" testId=`policy-rule-${r.ruleId}`
+                            text r.scopeLabel font="-exact-footnote" color="text.primary" flex=1 min-width=0
+                            text `e${r.epoch}` font="-exact-caption1" color="text.secondary" font-variant-numeric="tabular-nums"
+                            if not workspace.readOnly
+                              button press=revokePolicyRule(r.ruleId) disabled=pending(policyRevoked) buttonStyle="bordered" destructive=true testId=`revoke-policy-${r.ruleId}`
+                                text "Revoke"
+
                   if workspace.approvals.length > 0
                     column align-items="center" padding="8px 24px" gap=8 testId="approval-queue"
                       for a in workspace.approvals key=a.callId
-                        column width="100%" max-width="48rem" box-sizing="border-box" padding="12px 14px" gap=10 border-radius=12 border="1px solid text.warning" background-color="surface.warn" testId=`approval-${a.callId}`
+                        column width="100%" max-width="48rem" box-sizing="border-box" padding="12px 14px" gap=8 border-radius=12 border=(a.tier >= 3 or a.allowSensitive ? "1px solid text.danger" : "1px solid text.warning") background-color=(a.tier >= 3 or a.allowSensitive ? "surface.danger" : "surface.warn") testId=`approval-${a.callId}`
                           row gap=8 align-items="center"
                             text a.toolName font="-exact-headline" color="text.primary" flex=1 min-width=0
+                            if a.tierLabel != ""
+                              text a.tierLabel font="-exact-caption1" color=(a.tier >= 3 or a.allowSensitive ? "text.danger" : "text.warning") testId=`approval-badge-${a.callId}`
                             text `e${a.epoch}` font="-exact-footnote" color="text.secondary" font-variant-numeric="tabular-nums"
+                          if a.riskReason != ""
+                            text a.riskReason font="-exact-caption1" color=(a.tier >= 3 or a.allowSensitive ? "text.danger" : "text.warning") testId=`approval-risk-${a.callId}`
                           text a.summary font="-exact-footnote" color="text.primary" white-space="pre-wrap" overflow-wrap="break-word" user-select="text"
-                          row gap=8 justify-content="flex-end"
+                          row gap=8 justify-content="flex-end" flex-wrap="wrap"
                             button press=denyCall(a.callId, a.scopeDigest) buttonStyle="bordered" destructive=true testId=`deny-${a.callId}`
                               text "Deny"
+                            if a.canGrantEpoch
+                              button press=approveCallForSession(a.callId, a.scopeDigest) buttonStyle="bordered" testId=`approve-epoch-${a.callId}`
+                                text "Approve for session"
                             button press=approveCall(a.callId, a.scopeDigest) appearance="none" padding="6px 14px" border-radius=8 background-color="accent.fill" color="text.on-accent" testId=`approve-${a.callId}`
                               text "Approve" font="-exact-subheadline" color="text.on-accent"
 

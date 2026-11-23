@@ -39,9 +39,9 @@ use shapes::FeedbackAttachmentRow;
 use shapes::{
     Ack, ApprovalItem, BackupRow, ChatRow, ContractValue, CouncilRow, ExplainReply,
     GlossaryCandidateRow, HostRow, JobItem, LiveToolItem, MemoryRow, MessageItem, ModelRow,
-    ModuleRow, OAuthFlowReply, PreferenceRow, PresetRow, ProjectRow, ProviderRow, QuestionItem,
-    QuestionOption, RecoveryItem, ScheduleRow, TimelineRow, VerificationRow, VerifyReply,
-    WorkspaceSnapshot,
+    ModuleRow, OAuthFlowReply, PolicyRuleRow, PreferenceRow, PresetRow, ProjectRow, ProviderRow,
+    QuestionItem, QuestionOption, RecoveryItem, ScheduleRow, TimelineRow, VerificationRow,
+    VerifyReply, WorkspaceSnapshot,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -124,6 +124,7 @@ pub(crate) fn empty_snapshot() -> WorkspaceSnapshot {
         chats: Vec::new(),
         messages: Vec::new(),
         approvals: Vec::new(),
+        policy_rules: Vec::new(),
         questions: Vec::new(),
         live_tools: Vec::new(),
         jobs: Vec::new(),
@@ -161,6 +162,32 @@ fn format_authority_state(state: &AuthorityState) -> String {
         AuthorityState::Freezing => "freezing".to_owned(),
         AuthorityState::Fenced => "fenced".to_owned(),
         AuthorityState::Staging => "staging".to_owned(),
+    }
+}
+
+fn format_approval_tier_label(
+    tier: u8,
+    sandbox: Option<&str>,
+    allow_sensitive: bool,
+) -> String {
+    let effective_tier = if tier == 0 { 3 } else { tier };
+    let mut parts = vec![format!("Tier {effective_tier}")];
+    if let Some(sb) = sandbox {
+        if !sb.is_empty() {
+            parts.push(sb.to_owned());
+        }
+    }
+    if allow_sensitive {
+        parts.push("secrets".to_owned());
+    }
+    parts.join(" · ")
+}
+
+fn format_policy_scope_label(scope_kind: &str) -> String {
+    match scope_kind {
+        "workspace_write_files" => "Workspace file writes (no secrets/.git)".to_owned(),
+        "exec_workspace_write" => "Sandboxed workspace commands (no net/secrets)".to_owned(),
+        other => other.to_owned(),
     }
 }
 
@@ -484,12 +511,37 @@ pub(crate) fn assemble_workspace_from_responses(
             .approvals
             .into_iter()
             .filter(|a| a.status == "pending")
-            .map(|a| ApprovalItem {
-                call_id: a.call_id,
-                tool_name: a.tool_name,
-                summary: summarize_args(&a.args),
-                scope_digest: a.scope_digest,
-                epoch: a.epoch as f64,
+            .map(|a| {
+                let effective_tier = if a.tier == 0 { 3 } else { a.tier };
+                let tier_label = format_approval_tier_label(
+                    effective_tier,
+                    a.sandbox.as_deref(),
+                    a.allow_sensitive,
+                );
+                ApprovalItem {
+                    call_id: a.call_id,
+                    tool_name: a.tool_name,
+                    summary: summarize_args(&a.args),
+                    scope_digest: a.scope_digest,
+                    epoch: a.epoch as f64,
+                    tier: effective_tier as f64,
+                    tier_label,
+                    sandbox: a.sandbox.unwrap_or_default(),
+                    allow_sensitive: a.allow_sensitive,
+                    risk_reason: a.risk_reason.unwrap_or_default(),
+                    can_grant_epoch: a.can_grant_epoch && effective_tier == 2 && !a.allow_sensitive,
+                }
+            })
+            .collect();
+        snap.policy_rules = st
+            .policy_rules
+            .into_iter()
+            .map(|r| PolicyRuleRow {
+                rule_id: r.rule_id,
+                scope_label: format_policy_scope_label(&r.scope_kind),
+                scope_kind: r.scope_kind,
+                epoch: r.epoch as f64,
+                executor_id: r.executor_id,
             })
             .collect();
         snap.questions = st
@@ -914,13 +966,33 @@ impl C1Client {
                 key: arg_str(args, 0, source)?.to_owned(),
                 confirmed: true,
             },
-            "decideApproval" => C1Request::ApprovalDecide {
-                project_id: arg_str(args, 0, source)?.to_owned(),
-                conversation_id: active_conv,
-                call_id: arg_str(args, 1, source)?.to_owned(),
-                decision: arg_str(args, 2, source)?.to_owned(),
-                scope_digest: arg_str(args, 3, source)?.to_owned(),
-            },
+            "decideApproval" => {
+                let grant_scope = args
+                    .get(4)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                C1Request::ApprovalDecide {
+                    project_id: arg_str(args, 0, source)?.to_owned(),
+                    conversation_id: active_conv,
+                    call_id: arg_str(args, 1, source)?.to_owned(),
+                    decision: arg_str(args, 2, source)?.to_owned(),
+                    scope_digest: arg_str(args, 3, source)?.to_owned(),
+                    grant_scope,
+                }
+            }
+            "revokePolicy" => {
+                let raw_rule = arg_str(args, 1, source)?.trim();
+                C1Request::PolicyRevoke {
+                    project_id: arg_str(args, 0, source)?.to_owned(),
+                    rule_id: if raw_rule.is_empty() {
+                        None
+                    } else {
+                        Some(raw_rule.to_owned())
+                    },
+                }
+            }
             "abortWork" => C1Request::WorkAbort {
                 project_id: arg_str(args, 0, source)?.to_owned(),
                 conversation_id: active_conv,
@@ -2718,5 +2790,158 @@ mod tests {
         let seen = server.join().unwrap();
         assert_eq!(seen.len(), 29);
         let _ = std::fs::remove_file(&sock_str);
+    }
+
+    #[test]
+    fn projects_tiered_approvals_policy_rules_and_epoch_grant_requests() {
+        let status_json = r#"{
+            "type":"project.status.ok",
+            "authority":{"projectId":"proj-1","state":"active","epoch":3,"ownerId":"core-mac","updatedAtMs":1000},
+            "readOnly":false,
+            "conversationId":"0",
+            "draft":"",
+            "approvals":[
+                {
+                    "callId":"c-t2",
+                    "taskId":"1",
+                    "toolName":"exec_job",
+                    "args":{"command":"cargo test","sandbox":"workspace_write"},
+                    "scopeDigest":"d-t2",
+                    "epoch":3,
+                    "status":"pending",
+                    "tier":2,
+                    "sandbox":"workspace_write",
+                    "allowSensitive":false,
+                    "riskReason":"Sandboxed workspace-write command (no network, no secrets)",
+                    "canGrantEpoch":true,
+                    "policyScopeKind":"exec_workspace_write"
+                },
+                {
+                    "callId":"c-t3",
+                    "taskId":"2",
+                    "toolName":"exec_job",
+                    "args":{"command":"cat .env","allowSecrets":true},
+                    "scopeDigest":"d-t3",
+                    "epoch":3,
+                    "status":"pending",
+                    "tier":3,
+                    "sandbox":"workspace_write",
+                    "allowSensitive":true,
+                    "riskReason":"Explicitly requests workspace secret file access",
+                    "canGrantEpoch":true
+                }
+            ],
+            "policyRules":[
+                {
+                    "ruleId":"pol-1",
+                    "scopeKind":"workspace_write_files",
+                    "epoch":3,
+                    "executorId":"exec-local",
+                    "executorGeneration":"gen-1",
+                    "workspaceRoot":"/tmp/ws",
+                    "createdAtMs":1000
+                }
+            ],
+            "questions":[],
+            "jobs":[],
+            "messages":[],
+            "liveAssistantText":"",
+            "liveTools":[],
+            "isIdle":false,
+            "sleepingTasks":[],
+            "submissions":[]
+        }"#;
+        let hello_resp = C1Response::HelloOk {
+            owner_id: "core-mac".to_owned(),
+            project_id: "proj-1".to_owned(),
+            authority: None,
+            pid: 42,
+            model_mode: "live".to_owned(),
+        };
+        let status_resp: C1Response = serde_json::from_str(status_json).unwrap();
+        let snap = assemble_workspace_from_responses(
+            WorkspaceBundleResponses {
+                hello: Some(hello_resp),
+                projects: None,
+                hosts: None,
+                credentials: None,
+                preferences: None,
+                recovery: None,
+                status: Some(status_resp),
+                models: None,
+                presets: None,
+            },
+            Some("proj-1"),
+        );
+
+        assert_eq!(snap.approvals.len(), 2);
+        let t2 = snap.approvals.iter().find(|a| a.call_id == "c-t2").unwrap();
+        assert_eq!(t2.tier, 2.0);
+        assert_eq!(t2.tier_label, "Tier 2 · workspace_write");
+        assert!(t2.can_grant_epoch);
+
+        let t3 = snap.approvals.iter().find(|a| a.call_id == "c-t3").unwrap();
+        assert_eq!(t3.tier, 3.0);
+        assert_eq!(t3.tier_label, "Tier 3 · workspace_write · secrets");
+        assert!(
+            !t3.can_grant_epoch,
+            "Client UI must never render Approve for session on Tier-3 or secret-access cards"
+        );
+
+        assert_eq!(snap.policy_rules.len(), 1);
+        assert_eq!(snap.policy_rules[0].rule_id, "pol-1");
+        assert_eq!(snap.policy_rules[0].scope_kind, "workspace_write_files");
+
+        let mut client = C1Client::default();
+        let epoch_req = client
+            .build_standard_rpc_request(
+                "decideApproval",
+                &[
+                    Value::from("proj-1"),
+                    Value::from("c-t2"),
+                    Value::from("approve"),
+                    Value::from("d-t2"),
+                    Value::from("epoch"),
+                ],
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(matches!(
+            epoch_req,
+            C1Request::ApprovalDecide {
+                grant_scope: Some(ref g),
+                ..
+            } if g == "epoch"
+        ));
+
+        let revoke_one = client
+            .build_standard_rpc_request(
+                "revokePolicy",
+                &[Value::from("proj-1"), Value::from("pol-1")],
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(matches!(
+            revoke_one,
+            C1Request::PolicyRevoke {
+                rule_id: Some(ref id),
+                ..
+            } if id == "pol-1"
+        ));
+
+        let revoke_all = client
+            .build_standard_rpc_request(
+                "revokePolicy",
+                &[Value::from("proj-1"), Value::from("")],
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(matches!(
+            revoke_all,
+            C1Request::PolicyRevoke { rule_id: None, .. }
+        ));
     }
 }
