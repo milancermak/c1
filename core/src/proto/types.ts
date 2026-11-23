@@ -344,6 +344,67 @@ export interface ModuleImportPreview {
 	readonly deepLink: string;
 }
 
+export interface KvCacheTurnSampleView {
+	readonly turnIndex: number;
+	readonly modelLabel: string;
+	readonly inputTokens: number;
+	readonly cacheReadTokens: number;
+	readonly cacheWriteTokens: number;
+	readonly totalPromptTokens: number;
+	readonly hitRate: number;
+	readonly belowThreshold: boolean;
+	readonly timestampMs: number;
+}
+
+export interface KvCacheTelemetryView {
+	readonly turnCount: number;
+	readonly steadyStateTurnCount: number;
+	readonly totalInputTokens: number;
+	readonly totalCacheReadTokens: number;
+	readonly totalCacheWriteTokens: number;
+	readonly overallHitRate: number;
+	readonly steadyStateHitRate: number;
+	readonly lastTurnHitRate?: number;
+	readonly lowHitRateAlerts: number;
+	readonly alertThreshold: number;
+	readonly cacheWarm: boolean;
+	readonly cacheTtlMs?: number;
+	readonly lastResponseAtMs?: number;
+	readonly recentTurns: readonly KvCacheTurnSampleView[];
+}
+
+export interface CompactionDecisionView {
+	readonly timestampMs: number;
+	readonly reason: "manual" | "threshold" | "overflow";
+	readonly compact: boolean;
+	readonly strategy: "school_b_warm_fork" | "school_a_cold_serialized" | "decline";
+	readonly reasonCode: string;
+	readonly explanation: string;
+	readonly modelLabel: string;
+	readonly modelFamily: "anthropic" | "openai" | "google" | "deepseek" | "default";
+	readonly contextTokens: number;
+	readonly postCompactTokens: number;
+	readonly tokenReduction: number;
+	readonly cacheWarm: boolean;
+	readonly cacheDiscountRatio: number;
+	readonly nextPricingCliffTokens?: number;
+	readonly netSavingsUsd: number;
+	readonly paybackTurns?: number;
+	readonly compactionCacheReadTokens?: number;
+	readonly compactionCacheWriteTokens?: number;
+	readonly compactionInputTokens?: number;
+	readonly compactionHitRate?: number;
+}
+
+export interface CompactionStatusView {
+	readonly checkpointKind: "c1.sssm.checkpoint/1";
+	readonly checkpointCount: number;
+	readonly lastCheckpointAtMs?: number;
+	readonly lastStrategy?: "school_b_warm_fork" | "school_a_cold_serialized";
+	readonly overrideModel?: ModelSelection;
+	readonly lastDecision?: CompactionDecisionView;
+}
+
 export type C1Request =
 	| { readonly type: "hello" }
 	| { readonly type: "projects.list" }
@@ -661,6 +722,22 @@ export type C1Request =
 			readonly input: string;
 			readonly confirmed: boolean;
 	  }
+	| {
+			readonly type: "chat.compact";
+			readonly projectId: string;
+			readonly conversationId?: string;
+			readonly instructions?: string;
+	  }
+	| {
+			readonly type: "compaction.configure";
+			readonly projectId: string;
+			readonly conversationId?: string;
+			readonly enabled?: boolean;
+			readonly reserveTokens?: number;
+			readonly keepRecentTokens?: number;
+			readonly backgroundTokens?: number;
+			readonly overrideModel?: ModelSelection | null;
+	  }
 	| { readonly type: "shutdown" };
 
 export type C1Response =
@@ -804,6 +881,8 @@ export type C1Response =
 			readonly standby?: StandbyPeerView;
 			readonly executor?: ProjectExecutorView;
 			readonly backups?: readonly ProjectBackupView[];
+			readonly cacheTelemetry?: KvCacheTelemetryView;
+			readonly compaction?: CompactionStatusView;
 	  }
 	| { readonly type: "ok"; readonly data?: Record<string, unknown> }
 	| {

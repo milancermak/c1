@@ -505,6 +505,89 @@ pub struct ModuleImportPreview {
     pub deep_link: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KvCacheTurnSampleView {
+    pub turn_index: u64,
+    pub model_label: String,
+    pub input_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub total_prompt_tokens: u64,
+    pub hit_rate: f64,
+    pub below_threshold: bool,
+    pub timestamp_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KvCacheTelemetryView {
+    pub turn_count: u64,
+    pub steady_state_turn_count: u64,
+    pub total_input_tokens: u64,
+    pub total_cache_read_tokens: u64,
+    pub total_cache_write_tokens: u64,
+    pub overall_hit_rate: f64,
+    pub steady_state_hit_rate: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_hit_rate: Option<f64>,
+    pub low_hit_rate_alerts: u64,
+    pub alert_threshold: f64,
+    pub cache_warm: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_ttl_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_response_at_ms: Option<u64>,
+    #[serde(default)]
+    pub recent_turns: Vec<KvCacheTurnSampleView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactionDecisionView {
+    pub timestamp_ms: u64,
+    pub reason: String,
+    pub compact: bool,
+    pub strategy: String,
+    pub reason_code: String,
+    pub explanation: String,
+    pub model_label: String,
+    pub model_family: String,
+    pub context_tokens: u64,
+    pub post_compact_tokens: u64,
+    pub token_reduction: u64,
+    pub cache_warm: bool,
+    pub cache_discount_ratio: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_pricing_cliff_tokens: Option<u64>,
+    pub net_savings_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payback_turns: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_cache_read_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_cache_write_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_hit_rate: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactionStatusView {
+    pub checkpoint_kind: String,
+    pub checkpoint_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_checkpoint_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_strategy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_model: Option<ModelSelection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_decision: Option<CompactionDecisionView>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum C1Request {
@@ -863,6 +946,30 @@ pub enum C1Request {
         input: String,
         confirmed: bool,
     },
+    #[serde(rename = "chat.compact", rename_all = "camelCase")]
+    ChatCompact {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instructions: Option<String>,
+    },
+    #[serde(rename = "compaction.configure", rename_all = "camelCase")]
+    CompactionConfigure {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        conversation_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reserve_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keep_recent_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        background_tokens: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        override_model: Option<Option<ModelSelection>>,
+    },
     #[serde(rename = "shutdown")]
     Shutdown,
 }
@@ -912,6 +1019,10 @@ pub struct ProjectStatusPayload {
     pub executor: Option<ProjectExecutorView>,
     #[serde(default)]
     pub backups: Vec<ProjectBackupView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_telemetry: Option<KvCacheTelemetryView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<CompactionStatusView>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

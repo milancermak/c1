@@ -349,21 +349,49 @@ export function asTaskId(raw: number): TaskId {
 	return raw as TaskId;
 }
 
+const CANONICAL_BUILTIN_EXTENSION_ORDER: readonly string[] = ["codemode", "c1.exec", "c1-os", "c1-compaction"];
+
+function canonicalExtensionRank(name: string): number {
+	const idx = CANONICAL_BUILTIN_EXTENSION_ORDER.indexOf(name);
+	if (idx !== -1) return idx;
+	if (name.startsWith("c1-mod:")) return 2_000;
+	return 1_000;
+}
+
+function compareExtensionsCanonically<Tool extends ToolRegistration>(a: Extension<Tool>, b: Extension<Tool>): number {
+	const rankDiff = canonicalExtensionRank(a.name) - canonicalExtensionRank(b.name);
+	if (rankDiff !== 0) return rankDiff;
+	return a.name.localeCompare(b.name);
+}
+
 function wrapExtension<Tool extends ToolRegistration>(
 	extension: Extension<Tool>,
 	policy: SecurityPolicyContext,
 ): Extension<Tool> {
-	if (!extension.tools || extension.tools.length === 0) return extension;
+	const sortedTools =
+		extension.tools && extension.tools.length > 0
+			? [...extension.tools]
+					.sort((a, b) => a.name.localeCompare(b.name))
+					.map((tool) => wrapToolWithGateway(tool, policy))
+			: extension.tools;
+	const sortedSections =
+		extension.sections && extension.sections.length > 1
+			? [...extension.sections].sort((a, b) => a.key.localeCompare(b.key))
+			: extension.sections;
+	if (sortedTools === extension.tools && sortedSections === extension.sections) return extension;
 	return {
 		...extension,
-		tools: extension.tools.map((tool) => wrapToolWithGateway(tool, policy)),
+		...(sortedTools === undefined ? {} : { tools: sortedTools }),
+		...(sortedSections === undefined ? {} : { sections: sortedSections }),
 	};
 }
 
 /**
  * Mandatory Core-enforced RegistryReader wrapper.
  * Wraps EVERY side-effecting tool in every returned extension so no conversation's
- * `AgentDoc.extensions` configuration can ever omit or bypass C1 approval gating.
+ * `AgentDoc.extensions` configuration can ever omit or bypass C1 approval gating, and
+ * enforces canonical lexicographical extension/section/tool ordering so provider KV
+ * prefix caches stay byte-identical across hot-reloads, restarts, and Core moves.
  */
 export function createC1SecurityGate<Tool extends ToolRegistration>(
 	inner: RegistryReader<Tool>,
@@ -380,20 +408,20 @@ export function createC1SecurityGate<Tool extends ToolRegistration>(
 				cache.set(ext.name, wrapped);
 				return wrapped;
 			};
+			const orderedInstalled = (): readonly Extension<Tool>[] =>
+				[...base.installed()].sort(compareExtensionsCanonically).map(getWrapped);
 			return {
-				installed: () => base.installed().map(getWrapped),
+				installed: orderedInstalled,
 				extension: (name: string) => {
 					const found = base.extension(name);
 					return found === undefined ? undefined : getWrapped(found);
 				},
 				tools: () =>
-					base.tools().map(({ extension, tool }) => {
-						const wrappedExt = getWrapped(extension);
-						const wrappedTool =
-							wrappedExt.tools?.find((t) => t.name === tool.name) ?? wrapToolWithGateway(tool, policy);
-						return { extension: wrappedExt, tool: wrappedTool };
-					}),
-				sections: () => base.sections(),
+					orderedInstalled().flatMap((extension) => (extension.tools ?? []).map((tool) => ({ extension, tool }))),
+				sections: () =>
+					orderedInstalled().flatMap((extension) =>
+						(extension.sections ?? []).map((section) => ({ extension, section })),
+					),
 				tasks: () => base.tasks(),
 				task: (name: string) => base.task(name),
 			};

@@ -1494,13 +1494,13 @@ export function createC1OsExtension(deps: ModuleRuntimeDeps): Extension {
 		name: "c1-os",
 		sections: [operatingGuideSection],
 		tools: [
+			askQuestionsTool,
+			classifyTool,
+			inspectProjectTool,
 			memorySearchTool,
 			memoryWriteTool,
 			moduleUpsertTool,
-			askQuestionsTool,
-			inspectProjectTool,
 			operatorContextTool,
-			classifyTool,
 		],
 		tasks: [C1TimelineRecordTask, C1ScheduleRunnerTask, C1VerifyAnswerTask, C1CouncilRunnerTask],
 	});

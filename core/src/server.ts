@@ -3,10 +3,11 @@ import { chmodSync, existsSync, mkdirSync, unlinkSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import type { CredentialStore, Models } from "@earendil-works/pi-ai";
+import type { CredentialStore, Models, Usage } from "@earendil-works/pi-ai";
 import { CodemodeSandbox } from "@earendil-works/pi-codemode";
 import {
 	AgentDoc,
+	type CompactionSettings,
 	type ConversationId,
 	createRegistry,
 	type EntryId,
@@ -15,6 +16,7 @@ import {
 	LiveDoc,
 	type Registry,
 	ROOT_CONVERSATION_ID,
+	UsageDoc,
 } from "@earendil-works/pi-durable";
 import { createCodemodeExtension } from "@earendil-works/pi-durable/codemode";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
@@ -36,6 +38,13 @@ import {
 	readVerifiedBackupBytesSync,
 	verifyProjectBackupSync,
 } from "./backups.js";
+import {
+	buildHarnessCompactionSettings,
+	C1CompactionDoc,
+	compactionDocToView,
+	computeKvCacheTelemetry,
+	createC1CompactionExtension,
+} from "./compaction.js";
 import { KeychainCredentialStore } from "./credentials.js";
 import { ExecClient, openExecTransport, parseSshRemoteSocket } from "./exec-client.js";
 import { C1_MODULE_PRESETS, findModulePreset, renderGlossaryMarkdown, scanGlossaryCandidates } from "./glossary.js";
@@ -208,7 +217,47 @@ const BUSY_TRIGGER_RPC_TYPES = new Set<string>([
 	"verification.run",
 	"council.run",
 	"schedules.create",
+	"chat.compact",
 ]);
+
+function addUsageIntoDoc(totals: Record<string, Usage>, key: string, usage: Usage): void {
+	const existing = Object.hasOwn(totals, key) ? totals[key] : undefined;
+	if (existing === undefined) {
+		totals[key] = {
+			input: usage.input,
+			output: usage.output,
+			cacheRead: usage.cacheRead,
+			cacheWrite: usage.cacheWrite,
+			...(usage.cacheWrite1h === undefined ? {} : { cacheWrite1h: usage.cacheWrite1h }),
+			...(usage.reasoning === undefined ? {} : { reasoning: usage.reasoning }),
+			totalTokens: usage.totalTokens,
+			cost: {
+				input: usage.cost.input,
+				output: usage.cost.output,
+				cacheRead: usage.cost.cacheRead,
+				cacheWrite: usage.cost.cacheWrite,
+				total: usage.cost.total,
+			},
+		};
+		return;
+	}
+	existing.input += usage.input;
+	existing.output += usage.output;
+	existing.cacheRead += usage.cacheRead;
+	existing.cacheWrite += usage.cacheWrite;
+	existing.totalTokens += usage.totalTokens;
+	if (usage.cacheWrite1h !== undefined) {
+		existing.cacheWrite1h = (existing.cacheWrite1h ?? 0) + usage.cacheWrite1h;
+	}
+	if (usage.reasoning !== undefined) {
+		existing.reasoning = (existing.reasoning ?? 0) + usage.reasoning;
+	}
+	existing.cost.input += usage.cost.input;
+	existing.cost.output += usage.cost.output;
+	existing.cost.cacheRead += usage.cost.cacheRead;
+	existing.cost.cacheWrite += usage.cost.cacheWrite;
+	existing.cost.total += usage.cost.total;
+}
 
 export class C1CoreDaemon {
 	private readonly config: CoreDaemonConfig;
@@ -411,6 +460,31 @@ export class C1CoreDaemon {
 			}),
 		);
 		rawRegistry.install(createC1OsExtension(moduleDeps));
+		rawRegistry.install(
+			createC1CompactionExtension({
+				ownerLabel: `${this.config.ownerId}:${slot.projectId}`,
+				recordCompactionResult: async (conversationId, record, ctx) => {
+					if (slot.readOnly || slot.harness === null) return;
+					const conv = await slot.harness.conversation(conversationId, ctx);
+					if (conv === undefined) return;
+					await conv.commit(async (tx) => {
+						const doc = await tx.doc(C1CompactionDoc, conversationId);
+						doc.lastDecision = record.decision;
+						if (record.completedCheckpoint) {
+							doc.checkpointCount += 1;
+							doc.lastCheckpointAtMs = record.decision.timestampMs;
+							if (record.usedStrategy !== undefined) {
+								doc.lastStrategy = record.usedStrategy;
+							}
+						}
+						if (record.usage !== undefined && record.modelKey !== undefined) {
+							const usageDoc = await tx.doc(UsageDoc, conversationId);
+							addUsageIntoDoc(usageDoc.models, record.modelKey, record.usage);
+						}
+					}, ctx);
+				},
+			}),
+		);
 
 		const gatedRegistry = createC1SecurityGate(rawRegistry, {
 			projectId: slot.projectId,
@@ -430,6 +504,9 @@ export class C1CoreDaemon {
 			{
 				models: this.models,
 				registry: gatedRegistry,
+				settings: () => ({
+					compaction: buildHarnessCompactionSettings(this.models),
+				}),
 				readOnly,
 				onReport: (report) => {
 					process.stderr.write(
@@ -1375,10 +1452,19 @@ export class C1CoreDaemon {
 					BACKGROUND_CONTEXT,
 				);
 				const councilsDoc = await slot.harness.snapshot(C1CouncilsDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+				const compactionDoc = await slot.harness.snapshot(C1CompactionDoc, conv.id, BACKGROUND_CONTEXT);
 
 				const agent = await conv.agent(BACKGROUND_CONTEXT);
 				const ctxView = await conv.context(BACKGROUND_CONTEXT);
 				const inspection = await slot.harness.inspect(BACKGROUND_CONTEXT);
+				const resolvedModel =
+					agent.model === undefined ? undefined : this.models.getModel(agent.model.provider, agent.model.modelId);
+				const cacheTelemetry = computeKvCacheTelemetry({
+					messages: ctxView.messages,
+					...(resolvedModel === undefined ? {} : { model: resolvedModel }),
+					nowMs: Date.now(),
+				});
+				const compaction = compactionDocToView(compactionDoc);
 
 				const approvals: PendingApprovalView[] = Object.values(approvalsDoc?.items ?? {}).map((item) => ({
 					callId: item.callId,
@@ -1507,6 +1593,8 @@ export class C1CoreDaemon {
 					...(standby === undefined ? {} : { standby }),
 					executor,
 					backups,
+					cacheTelemetry,
+					compaction,
 				};
 			}
 
@@ -3125,6 +3213,107 @@ export class C1CoreDaemon {
 				await this.openSlotHarness(slot, false);
 				slot.harness?.resume();
 				return { type: "ok", data: { state: slot.authority.state, epoch: slot.authority.epoch } };
+			}
+
+			case "chat.compact": {
+				const resolved = await this.resolveWritableSlot(req.projectId);
+				if ("error" in resolved) return resolved.error;
+				const harness = resolved.slot.harness;
+				if (harness === null) return { type: "error", code: "internal", message: "Harness not open" };
+				const conv = await this.resolveConversation(resolved.slot, req.conversationId);
+				if (conv === undefined) return { type: "error", code: "not_found", message: "Conversation not found" };
+				const instructions =
+					req.instructions !== undefined && req.instructions.trim().length > 0 ? req.instructions.trim() : undefined;
+				const taskId = await conv.compact(instructions, BACKGROUND_CONTEXT);
+				harness.resume();
+				this.scheduleStandbySync(resolved.slot);
+				return { type: "ok", data: { taskId: String(taskId), conversationId: String(conv.id) } };
+			}
+
+			case "compaction.configure": {
+				const resolved = await this.resolveWritableSlot(req.projectId);
+				if ("error" in resolved) return resolved.error;
+				const harness = resolved.slot.harness;
+				if (harness === null) return { type: "error", code: "internal", message: "Harness not open" };
+				const conv = await this.resolveConversation(resolved.slot, req.conversationId);
+				if (conv === undefined) return { type: "error", code: "not_found", message: "Conversation not found" };
+
+				for (const [field, val] of [
+					["reserveTokens", req.reserveTokens],
+					["keepRecentTokens", req.keepRecentTokens],
+					["backgroundTokens", req.backgroundTokens],
+				] as const) {
+					if (val !== undefined && !(Number.isSafeInteger(val) && val >= 0)) {
+						return {
+							type: "error",
+							code: "invalid_argument",
+							message: `${field} must be a non-negative integer`,
+						};
+					}
+				}
+
+				if (req.overrideModel !== undefined && req.overrideModel !== null) {
+					const found = this.models.getModel(req.overrideModel.provider, req.overrideModel.modelId);
+					if (found === undefined) {
+						return {
+							type: "error",
+							code: "unknown_model",
+							message: `Unknown compaction override model ${req.overrideModel.provider}/${req.overrideModel.modelId}`,
+						};
+					}
+				}
+
+				const currentAgent = await conv.agent(BACKGROUND_CONTEXT);
+				const hasPolicyUpdate =
+					req.enabled !== undefined ||
+					req.reserveTokens !== undefined ||
+					req.keepRecentTokens !== undefined ||
+					req.backgroundTokens !== undefined;
+				if (hasPolicyUpdate) {
+					const prev = currentAgent.compaction;
+					const nextPolicy: CompactionSettings = {
+						...(prev === undefined ? {} : prev),
+						...(req.enabled === undefined ? {} : { enabled: req.enabled }),
+						...(req.reserveTokens === undefined ? {} : { reserveTokens: req.reserveTokens }),
+						...(req.keepRecentTokens === undefined ? {} : { keepRecentTokens: req.keepRecentTokens }),
+						...(req.backgroundTokens === undefined ? {} : { backgroundTokens: req.backgroundTokens }),
+						...(req.backgroundTokens !== undefined && currentAgent.model !== undefined
+							? {
+									modelOverrides: {
+										...(prev?.modelOverrides ?? {}),
+										[`${currentAgent.model.provider}/${currentAgent.model.modelId}`]: {
+											...(prev?.modelOverrides?.[`${currentAgent.model.provider}/${currentAgent.model.modelId}`] ?? {}),
+											backgroundTokens: req.backgroundTokens,
+										},
+									},
+								}
+							: {}),
+					};
+					await conv.configure({ compaction: nextPolicy }, BACKGROUND_CONTEXT);
+				}
+
+				if (req.overrideModel !== undefined) {
+					await conv.commit(async (tx) => {
+						const doc = await tx.doc(C1CompactionDoc, conv.id);
+						if (req.overrideModel === null) {
+							doc.overrideProvider = null;
+							doc.overrideModelId = null;
+						} else if (req.overrideModel !== undefined) {
+							doc.overrideProvider = req.overrideModel.provider;
+							doc.overrideModelId = req.overrideModel.modelId;
+						}
+					}, BACKGROUND_CONTEXT);
+				}
+
+				const updatedDoc = await harness.snapshot(C1CompactionDoc, conv.id, BACKGROUND_CONTEXT);
+				this.scheduleStandbySync(resolved.slot);
+				return {
+					type: "ok",
+					data: {
+						conversationId: String(conv.id),
+						compaction: compactionDocToView(updatedDoc),
+					},
+				};
 			}
 
 			case "shutdown":

@@ -75,6 +75,37 @@ export function buildC1Models(options: {
 			}
 			const turnIndex = transcript.messages.length;
 			const userText = lastMsg ? extractMessageText(lastMsg) : "";
+			if (userText.includes("[C1 HARNESS CHECKPOINT")) {
+				const modeTag = userText.includes("<conversation>") ? "school_a" : "school_b";
+				const hasPriorCheckpoint = transcript.messages.some(
+					(m) => m.role === "user" && extractMessageText(m).includes("<c1-sssm-checkpoint"),
+				);
+				return fauxAssistantMessage(
+					[
+						`- High-risk detail: preserve active file edits and operator constraints across compaction (${modeTag}).`,
+						"",
+						"## Goal & Current Phase",
+						`- Active objective compacted cleanly via ${modeTag}${hasPriorCheckpoint ? " (folded prior checkpoint forward)" : ""}.`,
+						"",
+						"## Operator Decisions, Preferences & Constraints",
+						"- Preserve operator rules and scope limits recorded in conversation history.",
+						"",
+						"## Architectural Decisions & Confirmed Facts",
+						`- Verified ${transcript.messages.length} prefix messages in active context window.`,
+						"",
+						"## Progress",
+						"- Done: Completed prior turns summarized into this checkpoint.",
+						"- In Progress: Continuing active work after compaction.",
+						"- Pending: Execute next operator instruction without re-reading preserved anchors.",
+						"",
+						"## Ruled-Out Hypotheses & Traps (Do Not Repeat)",
+						"- (none)",
+						"",
+						"## Open Questions & Blockers",
+						"- (none)",
+					].join("\n"),
+				);
+			}
 			if (userText.startsWith("Independent read-only verifier reported concerns:")) {
 				return fauxAssistantMessage("Addressed independent verifier concerns with verified evidence.");
 			}

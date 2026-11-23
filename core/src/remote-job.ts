@@ -627,6 +627,6 @@ export function createExecExtension(deps: ExecExtensionDeps): Extension {
 
 	return defineExtension({
 		name: "c1.exec",
-		tools: [execJobTool, fsReadTool, fsEditTool, fsWriteTool, fsListTool, fsSearchTool],
+		tools: [execJobTool, fsEditTool, fsListTool, fsReadTool, fsSearchTool, fsWriteTool],
 	});
 }
