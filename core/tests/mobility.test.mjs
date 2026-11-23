@@ -528,6 +528,296 @@ async function run() {
 	);
 
 	// ---------------------------------------------------------------------------
+	// TEST 3d: Pre-fence project.move failure rollback & read-only fs.read on fenced Core 1
+	// ---------------------------------------------------------------------------
+	console.log("\n[Test 3d] Pre-fence project.move failure rollback & read-only fs.read on fenced slot...");
+	const fencedReadRes = await sendRpc(CORE1_SOCK, {
+		type: "fs.read",
+		projectId: PROJECT_ID,
+		path: "hello.txt",
+	});
+	assert.equal(fencedReadRes.type, "ok", "fs.read must succeed on fenced read-only slot");
+	assert.equal(fencedReadRes.data.content, "C1_CONTAINMENT_OK");
+
+	const failedMove = await sendRpc(CORE2_SOCK, {
+		type: "project.move",
+		projectId: PROJECT_ID,
+		targetSocket: join(TMP_ROOT, "unreachable-destination.sock"),
+		targetOwnerId: "ghost-core",
+	});
+	assert.equal(failedMove.type, "error");
+	assert.equal(failedMove.code, "stage_failed");
+
+	const postRollbackStatus = await sendRpc(CORE2_SOCK, {
+		type: "project.status",
+		projectId: PROJECT_ID,
+	});
+	assert.equal(postRollbackStatus.type, "project.status.ok");
+	assert.equal(
+		postRollbackStatus.authority.state,
+		"active",
+		"Failed pre-fence project.move must roll authority back from freezing to active",
+	);
+	assert.equal(postRollbackStatus.readOnly, false);
+	console.log("  PASS: failed pre-fence project.move rolled back to active writable; fenced fs.read works.");
+
+	// ---------------------------------------------------------------------------
+	// TEST 3e: ACI Workspace Toolset (fs_list, fs_search, fs_read hashline, fs_write,
+	//          fs_edit hashline + optimistic concurrency + fuzzy, Tier-1 auto-ticket
+	//          + sensitive-path denylist, and empty-output exec_job feedback)
+	// ---------------------------------------------------------------------------
+	console.log("\n[Test 3e] First-class ACI Workspace Toolset + Tier-1 auto-ticket + sensitive-path denylist...");
+	writeFileSync(join(WORKSPACE, ".env.production"), "PROD_SECRET_KEY=do_not_leak\n", "utf8");
+
+	// 1. Tier-1 read-only fs_list auto-tickets without parking for approval.
+	const listSub = await sendRpc(CORE2_SOCK, {
+		type: "work.submit",
+		projectId: PROJECT_ID,
+		requestId: "req-aci-list-1",
+		content: 'CALL_TOOL: fs_list {"path":"."}',
+	});
+	assert.equal(listSub.type, "ok");
+	await waitUntil("Tier-1 fs_list completes without approval prompt", async () => {
+		const st = await sendRpc(CORE2_SOCK, { type: "project.status", projectId: PROJECT_ID });
+		return st.isIdle && st.messages.some((m) => m.text.includes("hello.txt"));
+	});
+
+	// 2. Sensitive path (.env.production) on fs_read MUST park for explicit operator approval!
+	const envReadSub = await sendRpc(CORE2_SOCK, {
+		type: "work.submit",
+		projectId: PROJECT_ID,
+		requestId: "req-aci-env-1",
+		content: 'CALL_TOOL: fs_read {"path":".env.production"}',
+	});
+	assert.equal(envReadSub.type, "ok");
+	const pendingEnvApproval = await waitUntil("pending approval for sensitive .env.production fs_read", async () => {
+		const st = await sendRpc(CORE2_SOCK, { type: "project.status", projectId: PROJECT_ID });
+		return st.approvals.find((a) => a.toolName === "fs_read" && a.status === "pending");
+	});
+	const denyEnv = await sendRpc(CORE2_SOCK, {
+		type: "approval.decide",
+		projectId: PROJECT_ID,
+		callId: pendingEnvApproval.callId,
+		decision: "deny",
+		scopeDigest: pendingEnvApproval.scopeDigest,
+	});
+	assert.equal(denyEnv.type, "ok");
+	await waitUntil("Core 2 idle after denying .env.production read", async () => {
+		const st = await sendRpc(CORE2_SOCK, { type: "project.status", projectId: PROJECT_ID });
+		return st.isIdle;
+	});
+
+	// 3. Atomic fs_write (approval-gated) + Tier-1 fs_read (hashline) + fs_search (hashline + skips .env*).
+	const writeSub = await sendRpc(CORE2_SOCK, {
+		type: "work.submit",
+		projectId: PROJECT_ID,
+		requestId: "req-aci-write-1",
+		content:
+			'CALL_TOOL: fs_write {"path":"src/calc.ts","content":"export function add(a: number, b: number) {\\n  return a + b;\\n}\\n"}',
+	});
+	assert.equal(writeSub.type, "ok");
+	const pendingWrite = await waitUntil("pending approval for fs_write", async () => {
+		const st = await sendRpc(CORE2_SOCK, { type: "project.status", projectId: PROJECT_ID });
+		return st.approvals.find((a) => a.toolName === "fs_write" && a.status === "pending");
+	});
+	await sendRpc(CORE2_SOCK, {
+		type: "approval.decide",
+		projectId: PROJECT_ID,
+		callId: pendingWrite.callId,
+		decision: "approve",
+		scopeDigest: pendingWrite.scopeDigest,
+	});
+	await waitUntil("fs_write completed", async () => {
+		const st = await sendRpc(CORE2_SOCK, { type: "project.status", projectId: PROJECT_ID });
+		return st.isIdle && existsSync(join(WORKSPACE, "src/calc.ts"));
+	});
+
+	// Read back via Tier-1 auto-ticketed fs_read and extract line 2's 2-char hash.
+	await sendRpc(CORE2_SOCK, {
+		type: "work.submit",
+		projectId: PROJECT_ID,
+		requestId: "req-aci-read-1",
+		content: 'CALL_TOOL: fs_read {"path":"src/calc.ts"}',
+	});
+	const readSt = await waitUntil("Tier-1 fs_read on src/calc.ts completes without approval", async () => {
+		const st = await sendRpc(CORE2_SOCK, { type: "project.status", projectId: PROJECT_ID });
+		if (!st.isIdle) return null;
+		const msg = [...st.messages].reverse().find((m) => m.text.includes("src/calc.ts lines 1-3 of 3"));
+		return msg ? msg.text : null;
+	});
+	const line2Match = readSt.match(/2:([0-9a-f]{2})\| {3}return a \+ b;/);
+	assert.ok(line2Match, `Expected hashline format 2:<hash>| in fs_read output, got:\n${readSt}`);
+	const line2Hash = line2Match[1];
+
+	// 4. Stale hash on fs_edit must be rejected by optimistic concurrency check.
+	const staleHash = line2Hash === "00" ? "ff" : "00";
+	await sendRpc(CORE2_SOCK, {
+		type: "work.submit",
+		projectId: PROJECT_ID,
+		requestId: "req-aci-edit-stale",
+		content: `CALL_TOOL: fs_edit ${JSON.stringify({
+			path: "src/calc.ts",
+			startLine: 2,
+			startHash: staleHash,
+			endLine: 2,
+			endHash: staleHash,
+			newText: "  return a * b;",
+		})}`,
+	});
+	const pendingStaleEdit = await waitUntil("pending approval for stale fs_edit", async () => {
+		const st = await sendRpc(CORE2_SOCK, { type: "project.status", projectId: PROJECT_ID });
+		return st.approvals.find((a) => a.toolName === "fs_edit" && a.status === "pending");
+	});
+	await sendRpc(CORE2_SOCK, {
+		type: "approval.decide",
+		projectId: PROJECT_ID,
+		callId: pendingStaleEdit.callId,
+		decision: "approve",
+		scopeDigest: pendingStaleEdit.scopeDigest,
+	});
+	await waitUntil("stale fs_edit rejected with hashline mismatch", async () => {
+		const st = await sendRpc(CORE2_SOCK, { type: "project.status", projectId: PROJECT_ID });
+		return st.isIdle && st.messages.some((m) => m.text.includes("hashline mismatch"));
+	});
+	assert.ok(
+		readFileSync(join(WORKSPACE, "src/calc.ts"), "utf8").includes("return a + b;"),
+		"Stale hash edit must not modify file",
+	);
+
+	// 5. Valid hashline fs_edit succeeds.
+	await sendRpc(CORE2_SOCK, {
+		type: "work.submit",
+		projectId: PROJECT_ID,
+		requestId: "req-aci-edit-valid",
+		content: `CALL_TOOL: fs_edit ${JSON.stringify({
+			path: "src/calc.ts",
+			startLine: 2,
+			startHash: line2Hash,
+			endLine: 2,
+			endHash: line2Hash,
+			newText: "  return a + b + 1;",
+		})}`,
+	});
+	const pendingValidEdit = await waitUntil("pending approval for valid fs_edit", async () => {
+		const st = await sendRpc(CORE2_SOCK, { type: "project.status", projectId: PROJECT_ID });
+		return st.approvals.find((a) => a.toolName === "fs_edit" && a.status === "pending");
+	});
+	await sendRpc(CORE2_SOCK, {
+		type: "approval.decide",
+		projectId: PROJECT_ID,
+		callId: pendingValidEdit.callId,
+		decision: "approve",
+		scopeDigest: pendingValidEdit.scopeDigest,
+	});
+	await waitUntil("valid hashline fs_edit completes", async () => {
+		const st = await sendRpc(CORE2_SOCK, { type: "project.status", projectId: PROJECT_ID });
+		return st.isIdle && readFileSync(join(WORKSPACE, "src/calc.ts"), "utf8").includes("return a + b + 1;");
+	});
+
+	// 6. Tier-1 fs_search finds updated line with hash and never leaks .env.production.
+	await sendRpc(CORE2_SOCK, {
+		type: "work.submit",
+		projectId: PROJECT_ID,
+		requestId: "req-aci-search-1",
+		content: 'CALL_TOOL: fs_search {"query":"return a + b + 1"}',
+	});
+	await waitUntil("Tier-1 fs_search completes without approval", async () => {
+		const st = await sendRpc(CORE2_SOCK, { type: "project.status", projectId: PROJECT_ID });
+		return st.isIdle && st.messages.some((m) => m.text.includes("src/calc.ts:2:"));
+	});
+
+	// 7. Empty-output exec_job returns explicit non-empty feedback.
+	await sendRpc(CORE2_SOCK, {
+		type: "work.submit",
+		projectId: PROJECT_ID,
+		requestId: "req-aci-empty-exec",
+		content: "DIRECT_EXEC: true",
+	});
+	const pendingEmptyExec = await waitUntil("pending approval for empty-output exec_job", async () => {
+		const st = await sendRpc(CORE2_SOCK, { type: "project.status", projectId: PROJECT_ID });
+		return st.approvals.find((a) => a.toolName === "exec_job" && a.status === "pending");
+	});
+	await sendRpc(CORE2_SOCK, {
+		type: "approval.decide",
+		projectId: PROJECT_ID,
+		callId: pendingEmptyExec.callId,
+		decision: "approve",
+		scopeDigest: pendingEmptyExec.scopeDigest,
+	});
+	await waitUntil("empty-output exec_job reports explicit feedback", async () => {
+		const st = await sendRpc(CORE2_SOCK, { type: "project.status", projectId: PROJECT_ID });
+		return st.isIdle && st.messages.some((m) => m.text.includes("(Command completed with no output; exit_code=0)"));
+	});
+
+	// 8. `.envrc` sensitive-path denylist on fs_read MUST also park for explicit operator approval.
+	writeFileSync(join(WORKSPACE, ".envrc"), "export DIRENV_SECRET=top_secret\n", "utf8");
+	await sendRpc(CORE2_SOCK, {
+		type: "work.submit",
+		projectId: PROJECT_ID,
+		requestId: "req-aci-envrc-1",
+		content: 'CALL_TOOL: fs_read {"path":".envrc"}',
+	});
+	const pendingEnvrcApproval = await waitUntil("pending approval for sensitive .envrc fs_read", async () => {
+		const st = await sendRpc(CORE2_SOCK, { type: "project.status", projectId: PROJECT_ID });
+		return st.approvals.find((a) => a.toolName === "fs_read" && a.status === "pending");
+	});
+	await sendRpc(CORE2_SOCK, {
+		type: "approval.decide",
+		projectId: PROJECT_ID,
+		callId: pendingEnvrcApproval.callId,
+		decision: "deny",
+		scopeDigest: pendingEnvrcApproval.scopeDigest,
+	});
+	await waitUntil("Core 2 idle after denying .envrc read", async () => {
+		const st = await sendRpc(CORE2_SOCK, { type: "project.status", projectId: PROJECT_ID });
+		return st.isIdle;
+	});
+
+	// 9. QuickJS codemode script composing Tier-1 auto-ticketed fs_search + fs_read with approval-gated fs_edit.
+	const cmAciCode = [
+		'const searchRes = await tools.fs_search({ query: "return a + b + 1" });',
+		"const hit = searchRes.matches[0];",
+		'const readRes = await tools.fs_read({ path: "src/calc.ts" });',
+		"const editRes = await tools.fs_edit({",
+		"  path: hit.path,",
+		"  startLine: hit.line,",
+		"  startHash: hit.hash,",
+		"  endLine: hit.line,",
+		"  endHash: hit.hash,",
+		'  newText: "  return a + b + 42;",',
+		"});",
+		'text("CM_ACI_OK:" + readRes.totalLines + ":" + editRes.modeUsed + ":" + editRes.replacements);',
+	].join("\n");
+	await sendRpc(CORE2_SOCK, {
+		type: "work.submit",
+		projectId: PROJECT_ID,
+		requestId: "req-aci-codemode-1",
+		content: `CALL_TOOL: codemode ${JSON.stringify({ code: cmAciCode })}`,
+	});
+	const pendingCmEdit = await waitUntil("pending approval for fs_edit called inside codemode", async () => {
+		const st = await sendRpc(CORE2_SOCK, { type: "project.status", projectId: PROJECT_ID });
+		return st.approvals.find((a) => a.toolName === "fs_edit" && a.status === "pending");
+	});
+	await sendRpc(CORE2_SOCK, {
+		type: "approval.decide",
+		projectId: PROJECT_ID,
+		callId: pendingCmEdit.callId,
+		decision: "approve",
+		scopeDigest: pendingCmEdit.scopeDigest,
+	});
+	await waitUntil("QuickJS codemode ACI composition completes", async () => {
+		const st = await sendRpc(CORE2_SOCK, { type: "project.status", projectId: PROJECT_ID });
+		return (
+			st.isIdle &&
+			st.messages.some((m) => m.text.includes("CM_ACI_OK:3:hashline:1")) &&
+			readFileSync(join(WORKSPACE, "src/calc.ts"), "utf8").includes("return a + b + 42;")
+		);
+	});
+	console.log(
+		"  PASS: ACI toolset (fs_list, fs_search, fs_read hashline, fs_write, fs_edit hashline + OCC, Tier-1 auto-ticket + .env/.envrc denylist, empty-output exec_job, QuickJS codemode ACI composition) verified.",
+	);
+
+	// ---------------------------------------------------------------------------
 	// TEST 4: Mechanical Lint Negative Verification (Biome must reject forbidden imports)
 	// ---------------------------------------------------------------------------
 	console.log("\n[Test 4] Mechanical lint negative verification (Biome bans)...");

@@ -185,33 +185,29 @@ const READONLY_RPC_TYPES = new Set<string>([
 	"projects.list",
 	"hosts.list",
 	"hosts.verify",
-	"providers.list",
+	"credentials.list",
 	"models.list",
-	"preferences.list",
+	"prefs.list",
 	"project.status",
-	"recovery.list",
-	"modules.list",
+	"recovery.summary",
+	"auth.oauth_status",
+	"memory.search",
+	"fs.read",
+	"modules.presets",
+	"glossary.scan",
+	"project.backups_list",
+	"project.verify_backup",
 	"modules.export",
 	"modules.preview_import",
-	"presets.list",
-	"memory.list",
-	"glossary.scan",
-	"timeline.list",
-	"schedules.list",
-	"verifications.list",
-	"councils.list",
-	"backups.list",
-	"oauth.status",
-	"profile.export",
-	"feedback.save",
 ]);
 
 const BUSY_TRIGGER_RPC_TYPES = new Set<string>([
-	"turn.submit",
+	"work.submit",
 	"approval.decide",
 	"question.answer",
 	"verification.run",
 	"council.run",
+	"schedules.create",
 ]);
 
 export class C1CoreDaemon {
@@ -360,9 +356,19 @@ export class C1CoreDaemon {
 			return true;
 		}
 		if (slot.authority.state === "freezing") {
-			slot.readOnly = true;
-			await this.openSlotHarness(slot, true);
-			return true;
+			const dirProj = this.profile.getProject(slot.projectId);
+			const supersededByPeer =
+				dirProj !== null && dirProj.ownerId !== this.config.ownerId && dirProj.epoch > slot.authority.epoch;
+			if (!supersededByPeer && slot.authority.ownerId === this.config.ownerId) {
+				// Phase 3 (`fenced`) was never committed before crash/restart, so destination
+				// could never have received `transfer.activate`. Safely roll back to `"active"`.
+				slot.authority = updateAuthoritySync(slot.dbPath, "active");
+			} else {
+				slot.lock.release();
+				slot.readOnly = true;
+				await this.openSlotHarness(slot, true);
+				return true;
+			}
 		}
 		slot.readOnly = false;
 		const harness = await this.openSlotHarness(slot, false);
@@ -473,6 +479,7 @@ export class C1CoreDaemon {
 			models: this.models,
 			getExecClient: () => this.getSlotExecClient(slot),
 			getEpoch: () => slot.authority?.epoch ?? 1,
+			isCoreClosing: () => slot.coreClosing,
 			onModulesChanged: async () => {
 				await this.syncSlotModules(slot);
 				this.scheduleStandbySync(slot);
@@ -2458,7 +2465,7 @@ export class C1CoreDaemon {
 			}
 
 			case "fs.read": {
-				const resolved = await this.resolveWritableSlot(req.projectId);
+				const resolved = await this.resolveSlot(req.projectId);
 				if ("error" in resolved) return resolved.error;
 				const execClient = this.getSlotExecClient(resolved.slot);
 				const hello = await execClient.hello();
@@ -2976,23 +2983,41 @@ export class C1CoreDaemon {
 
 				slot.authority = updateAuthoritySync(slot.dbPath, "freezing");
 				await this.closeSlotHarness(slot);
-				const snapshot = checkpointAndReadSnapshotSync(slot.dbPath);
 
-				const stageResp = await sendCoreRequest(req.targetSocket, {
-					type: "transfer.stage",
-					projectId: req.projectId,
-					projectName,
-					workspacePath,
-					newEpoch,
-					sourceOwnerId: this.config.ownerId,
-					sqliteBase64: snapshot.bytes.toString("base64"),
-					sha256: snapshot.sha256,
-				});
-				if (stageResp.type !== "ok") {
+				const rollbackPreFenceFreeze = async (): Promise<void> => {
+					slot.authority = updateAuthoritySync(slot.dbPath, "active");
+					slot.readOnly = false;
+					await this.openSlotHarness(slot, false);
+					slot.harness?.resume();
+				};
+
+				let stageResp: C1Response;
+				try {
+					const snapshot = checkpointAndReadSnapshotSync(slot.dbPath);
+					stageResp = await sendCoreRequest(req.targetSocket, {
+						type: "transfer.stage",
+						projectId: req.projectId,
+						projectName,
+						workspacePath,
+						newEpoch,
+						sourceOwnerId: this.config.ownerId,
+						sqliteBase64: snapshot.bytes.toString("base64"),
+						sha256: snapshot.sha256,
+					});
+				} catch (err) {
+					await rollbackPreFenceFreeze();
 					return {
 						type: "error",
 						code: "stage_failed",
-						message: `Destination staging failed: ${JSON.stringify(stageResp)}`,
+						message: `Destination staging failed (source rolled back to active): ${err instanceof Error ? err.message : String(err)}`,
+					};
+				}
+				if (stageResp.type !== "ok") {
+					await rollbackPreFenceFreeze();
+					return {
+						type: "error",
+						code: "stage_failed",
+						message: `Destination staging failed (source rolled back to active): ${JSON.stringify(stageResp)}`,
 					};
 				}
 

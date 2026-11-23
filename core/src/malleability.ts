@@ -38,6 +38,7 @@ import type {
 	TimelineEventView,
 	VerificationView,
 } from "./proto/types.js";
+import { execJobOutputSchema, runDetachedExecJob } from "./remote-job.js";
 
 const MAX_TIMELINE_EVENTS = 200;
 const SAFE_MODULE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,47}$/;
@@ -970,6 +971,7 @@ export interface ModuleRuntimeDeps {
 	readonly models: Models;
 	readonly getExecClient: () => ExecClient;
 	readonly getEpoch: () => number;
+	readonly isCoreClosing?: () => boolean;
 	readonly onModulesChanged: () => Promise<void>;
 	readonly inspectProject: (projectId: string, query?: string) => Promise<string>;
 	readonly getOperatorContext: () => {
@@ -1031,37 +1033,33 @@ function compileModuleTool(moduleId: string, spec: StoredModuleTool, deps: Modul
 	}
 
 	// `exec_template`: runs safely through c1-execd (signed ticket + workspace containment)
+	// with full C1JobsDoc durability + honest uncertainty + exitCode error semantics,
 	// AND is ALWAYS wrapped by C1SecurityGate for operator approval.
 	const template = spec.commandTemplate ?? "echo module_ok";
 	return defineTool({
 		name: spec.name,
 		description: spec.description,
 		parameters: obj({ input: opt(str({ description: "Optional input parameter (shell-escaped)" })) }),
-		replay: "unsafe",
-		execute: async (args, api, _context) => {
-			const execClient = deps.getExecClient();
+		structuredOutputSchema: execJobOutputSchema,
+		callers: ["model", "tools"],
+		replay: "safe",
+		execute: async (args, api, context) => {
 			const command = renderExecTemplate(template, args.input ?? "");
-			const hello = await execClient.hello();
-			const epoch = deps.getEpoch();
-			const started = await execClient.jobStart({
-				projectId: deps.projectId,
-				epoch,
-				idempotencyKey: `mod:${moduleId}:${api.callId}`,
-				command,
-				hello,
-			});
-			let out = "";
-			const finalJob = await execClient.jobAttach({
-				jobId: started.job.job_id,
-				epoch,
-				cursor: 0,
-				onChunk: (_offset, data) => {
-					out += data;
-					api.output(data);
+			return runDetachedExecJob(
+				{
+					projectId: deps.projectId,
+					getExecClient: deps.getExecClient,
+					getEpoch: deps.getEpoch,
+					isCoreClosing: () => deps.isCoreClosing?.() ?? false,
 				},
-			});
-			const exitCode = finalJob.state.kind === "exited" ? finalJob.state.exit_code : null;
-			return { output: [{ type: "text", text: out.trim() || `(exit=${String(exitCode)})` }] };
+				{
+					command,
+					idempotencyPrefix: `mod:${moduleId}`,
+					trimOutput: true,
+				},
+				api,
+				context,
+			);
 		},
 	});
 }
@@ -1076,7 +1074,10 @@ export function compileProjectModuleExtension(spec: StoredModuleSpec, deps: Modu
 			? [section(`c1_module_${spec.moduleId.replaceAll(/[^a-zA-Z0-9_]/g, "_")}`, () => spec.promptSection ?? undefined)]
 			: [];
 
-	const tools = spec.tools.filter((t) => isSafeToolName(t.name)).map((t) => compileModuleTool(spec.moduleId, t, deps));
+	const tools = [...spec.tools]
+		.filter((t) => isSafeToolName(t.name))
+		.sort((a, b) => a.name.localeCompare(b.name))
+		.map((t) => compileModuleTool(spec.moduleId, t, deps));
 
 	const hooks = spec.hooks.map((h) => {
 		if (h.trigger === "afterRun" && h.action === "record_timeline") {
@@ -1136,7 +1137,8 @@ export function compileProjectModuleExtension(spec: StoredModuleSpec, deps: Modu
  */
 export const C1_OPERATING_GUIDE = [
 	"You are running inside C1 (Client · Core · Executor), a local-first durable AI OS.",
-	"- Execution & safety: Shell/workspace tools (`exec_job`, `codemode`, module tools) execute in detached `c1-execd` and are gated below extensions by C1's mandatory approval boundary. Never claim an unverified side effect succeeded.",
+	"- Execution & safety: Workspace & shell tools (`fs_read`, `fs_edit`, `fs_write`, `fs_list`, `fs_search`, `exec_job`, `codemode`, module tools) execute in detached `c1-execd` and are gated below extensions by C1's mandatory approval boundary. Never claim an unverified side effect succeeded.",
+	"- ACI workspace tools: Prefer `fs_list`, `fs_search` (`<path>:<line>:<2-char-hash>| <text>`), `fs_read` (`<line>:<2-char-hash>| <content>` with pagination), `fs_edit` (hashline range replacement with optimistic concurrency check or `oldText`/`newText` fuzzy fallback), and `fs_write` (atomic sibling temp + rename) over raw shell `cat`/`sed`/`grep`. Compose multi-step reads and edits in `codemode` when appropriate.",
 	"- Project memory: Use `c1_memory_search` (read-only) to recall project facts, decisions, and glossary terms stored in SQLite FTS5; use `c1_memory_write` (approval-gated) to persist durable knowledge.",
 	"- Clarifying questions: Use `c1_ask_questions` when a structured operator choice is needed; it parks durably across restarts and Core moves.",
 	"- Cross-project visibility: Use `c1_inspect_project` (read-only, approval-gated) to inspect another project's status without acquiring write authority.",
@@ -1516,7 +1518,8 @@ export function syncModulesToRegistry(
 	deps: ModuleRuntimeDeps,
 ): void {
 	const desiredEnabled = new Set<string>();
-	for (const spec of Object.values(modules)) {
+	const sortedSpecs = Object.values(modules).sort((a, b) => a.moduleId.localeCompare(b.moduleId));
+	for (const spec of sortedSpecs) {
 		if (!spec.enabled) continue;
 		desiredEnabled.add(spec.moduleId);
 		const ext = compileProjectModuleExtension(spec, deps);

@@ -111,7 +111,7 @@ export function buildC1Models(options: {
 				stopReason: "toolUse",
 			});
 		};
-		faux.setResponses(Array.from({ length: 24 }, () => factory));
+		faux.setResponses(Array.from({ length: 128 }, () => factory));
 
 		const models = createModels({ credentials });
 		models.setProvider(faux.provider);

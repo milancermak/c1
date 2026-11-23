@@ -166,6 +166,49 @@ const APPROVAL_EXEMPT_TOOLS = new Set([
 	"c1_classify",
 ]);
 
+/**
+ * Tier-1 read-only workspace tools (`fs_read`, `fs_list`, `fs_search`) execute via signed capability
+ * tickets inside `c1-execd`'s `openat` + `O_NOFOLLOW` containment boundary without parking the
+ * operator, EXCEPT when targeting sensitive paths (`.env*`, `*.pem`, `*.key`, `*secret*`,
+ * `*credentials*`, `.ssh`, private keys), which always park for explicit operator approval.
+ */
+const TIER1_READONLY_WORKSPACE_TOOLS = new Set(["fs_read", "fs_list", "fs_search"]);
+
+export function isSensitiveWorkspacePath(requested: string): boolean {
+	for (const rawSeg of requested.split(/[/\\]/)) {
+		const seg = rawSeg.trim().toLowerCase();
+		if (seg.length === 0 || seg === ".") continue;
+		if (
+			seg.startsWith(".env") ||
+			seg.endsWith(".pem") ||
+			seg.endsWith(".key") ||
+			seg.endsWith(".p12") ||
+			seg.endsWith(".pfx") ||
+			seg.includes("secret") ||
+			seg.includes("credentials") ||
+			seg === ".ssh" ||
+			seg === "id_rsa" ||
+			seg === "id_ed25519"
+		) {
+			return true;
+		}
+	}
+	return false;
+}
+
+function requiresSensitivePathApproval(toolName: string, args: unknown): boolean {
+	if (!TIER1_READONLY_WORKSPACE_TOOLS.has(toolName)) return true;
+	if (args === null || typeof args !== "object") return false;
+	const rec = args as Record<string, unknown>;
+	if (typeof rec.path === "string" && isSensitiveWorkspacePath(rec.path)) {
+		return true;
+	}
+	if (typeof rec.filePattern === "string" && isSensitiveWorkspacePath(rec.filePattern)) {
+		return true;
+	}
+	return false;
+}
+
 /** Administrative C1 tools permitted strictly on the root conversation (Architecture §7 Layer 1). */
 const ROOT_ONLY_TOOLS = new Set(["c1_module_upsert"]);
 
@@ -179,6 +222,9 @@ function wrapToolWithGateway<Tool extends ToolRegistration>(tool: Tool, policy: 
 		api: ToolExecutionApi,
 		context: Context,
 	): Promise<ToolExecutionResult | ToolPark> => {
+		if (TIER1_READONLY_WORKSPACE_TOOLS.has(tool.name) && !requiresSensitivePathApproval(tool.name, args)) {
+			return originalExecute(args, api, context);
+		}
 		if (ROOT_ONLY_TOOLS.has(tool.name) && api.conversationId !== ROOT_CONVERSATION_ID) {
 			return {
 				isError: true,

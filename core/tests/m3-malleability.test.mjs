@@ -271,8 +271,12 @@ async function main() {
 			return hasReply && hasHookEvent && s.isIdle ? s : null;
 		});
 		assert.equal(st.draft, "Parent unsent draft preserved across hot reload");
+		assert.ok(
+			st.jobs.some((j) => j.state === "exited" && j.exitCode === 0),
+			"exec_template module tool must record durable job state in C1JobsDoc",
+		);
 		console.log(
-			"  PASS: hot-reloaded module tool gated by C1SecurityGate, safely shell-quoted, and afterRun hook logged timeline.",
+			"  PASS: hot-reloaded module tool gated by C1SecurityGate, safely shell-quoted, tracked in C1JobsDoc, and afterRun hook logged timeline.",
 		);
 
 		console.log("\n[M3-2] SQLite + FTS5 Project Memory & provenance edges...");

@@ -33,6 +33,12 @@ pub enum ExecRequest {
         epoch: u64,
         ticket: String,
         path: String,
+        #[serde(default)]
+        offset: Option<u64>,
+        #[serde(default)]
+        limit: Option<u64>,
+        #[serde(default)]
+        hashline: Option<bool>,
     },
     FsWrite {
         project_id: String,
@@ -41,6 +47,67 @@ pub enum ExecRequest {
         path: String,
         content: String,
     },
+    FsEdit {
+        project_id: String,
+        epoch: u64,
+        ticket: String,
+        path: String,
+        #[serde(default)]
+        start_line: Option<u64>,
+        #[serde(default)]
+        start_hash: Option<String>,
+        #[serde(default)]
+        end_line: Option<u64>,
+        #[serde(default)]
+        end_hash: Option<String>,
+        #[serde(default)]
+        old_text: Option<String>,
+        new_text: String,
+        #[serde(default)]
+        replace_all: Option<bool>,
+    },
+    FsList {
+        project_id: String,
+        epoch: u64,
+        ticket: String,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        max_depth: Option<u32>,
+        #[serde(default)]
+        include_hidden: Option<bool>,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    FsSearch {
+        project_id: String,
+        epoch: u64,
+        ticket: String,
+        query: String,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        case_sensitive: Option<bool>,
+        #[serde(default)]
+        file_pattern: Option<String>,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsListEntry {
+    pub path: String,
+    pub kind: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsSearchMatch {
+    pub path: String,
+    pub line: u64,
+    pub hash: String,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,10 +174,35 @@ pub enum ExecResponse {
     FsReadOk {
         path: String,
         content: String,
+        #[serde(default)]
+        total_lines: u64,
+        #[serde(default)]
+        start_line: u64,
+        #[serde(default)]
+        end_line: u64,
+        #[serde(default)]
+        truncated: bool,
     },
     FsWriteOk {
         path: String,
         bytes_written: u64,
+    },
+    FsEditOk {
+        path: String,
+        mode_used: String,
+        replacements: u64,
+        bytes_written: u64,
+        diff_preview: String,
+    },
+    FsListOk {
+        path: String,
+        entries: Vec<FsListEntry>,
+        truncated: bool,
+    },
+    FsSearchOk {
+        query: String,
+        matches: Vec<FsSearchMatch>,
+        truncated: bool,
     },
     Error {
         code: String,

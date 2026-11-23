@@ -37,6 +37,19 @@ export interface ExecJobRecord {
 	readonly state: ExecJobState;
 }
 
+export interface ExecFsListEntry {
+	readonly path: string;
+	readonly kind: string;
+	readonly size_bytes: number;
+}
+
+export interface ExecFsSearchMatch {
+	readonly path: string;
+	readonly line: number;
+	readonly hash: string;
+	readonly text: string;
+}
+
 export type ExecResponse =
 	| ExecHelloOk
 	| { readonly type: "job_started"; readonly job: ExecJobRecord; readonly deduplicated: boolean }
@@ -49,8 +62,36 @@ export type ExecResponse =
 			readonly state: ExecJobState;
 			readonly cancel_requested: boolean;
 	  }
-	| { readonly type: "fs_read_ok"; readonly path: string; readonly content: string }
+	| {
+			readonly type: "fs_read_ok";
+			readonly path: string;
+			readonly content: string;
+			readonly total_lines?: number;
+			readonly start_line?: number;
+			readonly end_line?: number;
+			readonly truncated?: boolean;
+	  }
 	| { readonly type: "fs_write_ok"; readonly path: string; readonly bytes_written: number }
+	| {
+			readonly type: "fs_edit_ok";
+			readonly path: string;
+			readonly mode_used: string;
+			readonly replacements: number;
+			readonly bytes_written: number;
+			readonly diff_preview: string;
+	  }
+	| {
+			readonly type: "fs_list_ok";
+			readonly path: string;
+			readonly entries: readonly ExecFsListEntry[];
+			readonly truncated: boolean;
+	  }
+	| {
+			readonly type: "fs_search_ok";
+			readonly query: string;
+			readonly matches: readonly ExecFsSearchMatch[];
+			readonly truncated: boolean;
+	  }
 	| { readonly type: "error"; readonly code: string; readonly message: string };
 
 export interface ExecTransport {
@@ -380,6 +421,26 @@ export class ExecClient {
 		readonly path: string;
 		readonly hello: ExecHelloOk;
 	}): Promise<string> {
+		const res = await this.fsReadSlice(params);
+		return res.content;
+	}
+
+	async fsReadSlice(params: {
+		readonly projectId: string;
+		readonly epoch: number;
+		readonly path: string;
+		readonly offset?: number;
+		readonly limit?: number;
+		readonly hashline?: boolean;
+		readonly hello: ExecHelloOk;
+	}): Promise<{
+		readonly path: string;
+		readonly content: string;
+		readonly totalLines: number;
+		readonly startLine: number;
+		readonly endLine: number;
+		readonly truncated: boolean;
+	}> {
 		const ticket = this.signTicket({
 			executorId: params.hello.executor_id,
 			generation: params.hello.generation,
@@ -396,6 +457,9 @@ export class ExecClient {
 			epoch: params.epoch,
 			ticket,
 			path: params.path,
+			...(params.offset === undefined ? {} : { offset: params.offset }),
+			...(params.limit === undefined ? {} : { limit: params.limit }),
+			...(params.hashline === undefined ? {} : { hashline: params.hashline }),
 		});
 		if (resp.type === "error") {
 			throw new Error(`execd fs.read failed (${resp.code}): ${resp.message}`);
@@ -403,7 +467,14 @@ export class ExecClient {
 		if (resp.type !== "fs_read_ok") {
 			throw new Error(`Unexpected fs.read response: ${JSON.stringify(resp)}`);
 		}
-		return resp.content;
+		return {
+			path: resp.path,
+			content: resp.content,
+			totalLines: resp.total_lines ?? 0,
+			startLine: resp.start_line ?? 0,
+			endLine: resp.end_line ?? 0,
+			truncated: resp.truncated ?? false,
+		};
 	}
 
 	async fsWrite(params: {
@@ -439,6 +510,164 @@ export class ExecClient {
 			throw new Error(`Unexpected fs.write response: ${JSON.stringify(resp)}`);
 		}
 		return { path: resp.path, bytesWritten: resp.bytes_written };
+	}
+
+	async fsEdit(params: {
+		readonly projectId: string;
+		readonly epoch: number;
+		readonly path: string;
+		readonly startLine?: number;
+		readonly startHash?: string;
+		readonly endLine?: number;
+		readonly endHash?: string;
+		readonly oldText?: string;
+		readonly newText: string;
+		readonly replaceAll?: boolean;
+		readonly hello: ExecHelloOk;
+	}): Promise<{
+		readonly path: string;
+		readonly modeUsed: string;
+		readonly replacements: number;
+		readonly bytesWritten: number;
+		readonly diffPreview: string;
+	}> {
+		const textDigest = sha256Hex(`${params.oldText ?? ""}|${params.newText}`);
+		const digest = sha256Hex(
+			`${params.path}|${params.startLine ?? 0}|${params.startHash ?? ""}|${params.endLine ?? 0}|${params.endHash ?? ""}|${textDigest}`,
+		);
+		const ticket = this.signTicket({
+			executorId: params.hello.executor_id,
+			generation: params.hello.generation,
+			workspaceRoot: params.hello.workspace_root,
+			projectId: params.projectId,
+			epoch: params.epoch,
+			action: "fs.edit",
+			idempotencyKey: params.path,
+			payloadDigest: digest,
+		});
+		const resp = await this.requestOnce({
+			op: "fs_edit",
+			project_id: params.projectId,
+			epoch: params.epoch,
+			ticket,
+			path: params.path,
+			...(params.startLine === undefined ? {} : { start_line: params.startLine }),
+			...(params.startHash === undefined ? {} : { start_hash: params.startHash }),
+			...(params.endLine === undefined ? {} : { end_line: params.endLine }),
+			...(params.endHash === undefined ? {} : { end_hash: params.endHash }),
+			...(params.oldText === undefined ? {} : { old_text: params.oldText }),
+			new_text: params.newText,
+			...(params.replaceAll === undefined ? {} : { replace_all: params.replaceAll }),
+		});
+		if (resp.type === "error") {
+			throw new Error(`execd fs.edit failed (${resp.code}): ${resp.message}`);
+		}
+		if (resp.type !== "fs_edit_ok") {
+			throw new Error(`Unexpected fs.edit response: ${JSON.stringify(resp)}`);
+		}
+		return {
+			path: resp.path,
+			modeUsed: resp.mode_used,
+			replacements: resp.replacements,
+			bytesWritten: resp.bytes_written,
+			diffPreview: resp.diff_preview,
+		};
+	}
+
+	async fsList(params: {
+		readonly projectId: string;
+		readonly epoch: number;
+		readonly path?: string;
+		readonly maxDepth?: number;
+		readonly includeHidden?: boolean;
+		readonly limit?: number;
+		readonly hello: ExecHelloOk;
+	}): Promise<{
+		readonly path: string;
+		readonly entries: readonly ExecFsListEntry[];
+		readonly truncated: boolean;
+	}> {
+		const relKey = params.path ?? ".";
+		const ticket = this.signTicket({
+			executorId: params.hello.executor_id,
+			generation: params.hello.generation,
+			workspaceRoot: params.hello.workspace_root,
+			projectId: params.projectId,
+			epoch: params.epoch,
+			action: "fs.list",
+			idempotencyKey: relKey,
+			payloadDigest: sha256Hex(relKey),
+		});
+		const resp = await this.requestOnce({
+			op: "fs_list",
+			project_id: params.projectId,
+			epoch: params.epoch,
+			ticket,
+			...(params.path === undefined ? {} : { path: params.path }),
+			...(params.maxDepth === undefined ? {} : { max_depth: params.maxDepth }),
+			...(params.includeHidden === undefined ? {} : { include_hidden: params.includeHidden }),
+			...(params.limit === undefined ? {} : { limit: params.limit }),
+		});
+		if (resp.type === "error") {
+			throw new Error(`execd fs.list failed (${resp.code}): ${resp.message}`);
+		}
+		if (resp.type !== "fs_list_ok") {
+			throw new Error(`Unexpected fs.list response: ${JSON.stringify(resp)}`);
+		}
+		return {
+			path: resp.path,
+			entries: resp.entries,
+			truncated: resp.truncated,
+		};
+	}
+
+	async fsSearch(params: {
+		readonly projectId: string;
+		readonly epoch: number;
+		readonly query: string;
+		readonly path?: string;
+		readonly caseSensitive?: boolean;
+		readonly filePattern?: string;
+		readonly limit?: number;
+		readonly hello: ExecHelloOk;
+	}): Promise<{
+		readonly query: string;
+		readonly matches: readonly ExecFsSearchMatch[];
+		readonly truncated: boolean;
+	}> {
+		const relKey = params.path ?? ".";
+		const ticket = this.signTicket({
+			executorId: params.hello.executor_id,
+			generation: params.hello.generation,
+			workspaceRoot: params.hello.workspace_root,
+			projectId: params.projectId,
+			epoch: params.epoch,
+			action: "fs.search",
+			idempotencyKey: relKey,
+			payloadDigest: sha256Hex(`${relKey}|${params.query}`),
+		});
+		const resp = await this.requestOnce({
+			op: "fs_search",
+			project_id: params.projectId,
+			epoch: params.epoch,
+			ticket,
+			query: params.query,
+			...(params.path === undefined ? {} : { path: params.path }),
+			...(params.caseSensitive === undefined ? {} : { case_sensitive: params.caseSensitive }),
+			...(params.filePattern === undefined ? {} : { file_pattern: params.filePattern }),
+			...(params.limit === undefined ? {} : { limit: params.limit }),
+		});
+		if (resp.type === "error") {
+			throw new Error(`execd fs.search failed (${resp.code}): ${resp.message}`);
+		}
+		if (resp.type !== "fs_search_ok") {
+			throw new Error(`Unexpected fs.search response: ${JSON.stringify(resp)}`);
+		}
+		return {
+			query: resp.query,
+			matches: resp.matches,
+			truncated: resp.truncated,
+		};
 	}
 
 	getEndpoint(): string {

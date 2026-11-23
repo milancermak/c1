@@ -13,7 +13,9 @@ use uuid::Uuid;
 
 use crate::jobs::{RegistryActor, RegistryCmd, SharedVerifier, read_log_range};
 use crate::security::{
-    TicketVerifier, read_contained_file, resolve_contained_dir, sha256_hex, write_contained_file,
+    FsEditParams, TicketVerifier, edit_contained_file, format_hashline_slice, list_contained_dir,
+    read_contained_file, resolve_contained_dir, search_contained_files, sha256_hex,
+    write_contained_file,
 };
 
 enum Mode {
@@ -435,6 +437,9 @@ async fn handle_client(
                 epoch,
                 ticket,
                 path,
+                offset,
+                limit,
+                hashline,
             } => {
                 let digest = sha256_hex(&path);
                 if let Err(message) =
@@ -451,7 +456,22 @@ async fn handle_client(
                     continue;
                 }
                 let resp = match read_contained_file(&workspace_root, &path) {
-                    Ok(content) => ExecResponse::FsReadOk { path, content },
+                    Ok(raw_content) => {
+                        let slice = format_hashline_slice(
+                            &raw_content,
+                            offset,
+                            limit,
+                            hashline.unwrap_or(false),
+                        );
+                        ExecResponse::FsReadOk {
+                            path,
+                            content: slice.content,
+                            total_lines: slice.total_lines,
+                            start_line: slice.start_line,
+                            end_line: slice.end_line,
+                            truncated: slice.truncated,
+                        }
+                    }
                     Err(message) => ExecResponse::Error {
                         code: "path_forbidden".to_owned(),
                         message,
@@ -487,6 +507,156 @@ async fn handle_client(
                     },
                     Err(message) => ExecResponse::Error {
                         code: "path_forbidden".to_owned(),
+                        message,
+                    },
+                };
+                let _ = send_response(&mut write_half, &resp).await;
+            }
+            ExecRequest::FsEdit {
+                project_id,
+                epoch,
+                ticket,
+                path,
+                start_line,
+                start_hash,
+                end_line,
+                end_hash,
+                old_text,
+                new_text,
+                replace_all,
+            } => {
+                let text_digest =
+                    sha256_hex(&format!("{}|{}", old_text.as_deref().unwrap_or(""), new_text));
+                let digest = sha256_hex(&format!(
+                    "{path}|{}|{}|{}|{}|{text_digest}",
+                    start_line.unwrap_or(0),
+                    start_hash.as_deref().unwrap_or(""),
+                    end_line.unwrap_or(0),
+                    end_hash.as_deref().unwrap_or(""),
+                ));
+                if let Err(message) =
+                    verifier.verify(&ticket, &project_id, epoch, "fs.edit", &path, &digest)
+                {
+                    let _ = send_response(
+                        &mut write_half,
+                        &ExecResponse::Error {
+                            code: "unauthorized".to_owned(),
+                            message,
+                        },
+                    )
+                    .await;
+                    continue;
+                }
+                let resp = match edit_contained_file(
+                    &workspace_root,
+                    &path,
+                    &FsEditParams {
+                        start_line,
+                        start_hash: start_hash.as_deref(),
+                        end_line,
+                        end_hash: end_hash.as_deref(),
+                        old_text: old_text.as_deref(),
+                        new_text: &new_text,
+                        replace_all: replace_all.unwrap_or(false),
+                    },
+                ) {
+                    Ok(outcome) => ExecResponse::FsEditOk {
+                        path,
+                        mode_used: outcome.mode_used,
+                        replacements: outcome.replacements,
+                        bytes_written: outcome.bytes_written,
+                        diff_preview: outcome.diff_preview,
+                    },
+                    Err(message) => ExecResponse::Error {
+                        code: "edit_failed".to_owned(),
+                        message,
+                    },
+                };
+                let _ = send_response(&mut write_half, &resp).await;
+            }
+            ExecRequest::FsList {
+                project_id,
+                epoch,
+                ticket,
+                path,
+                max_depth,
+                include_hidden,
+                limit,
+            } => {
+                let rel_key = path.as_deref().unwrap_or(".");
+                let digest = sha256_hex(rel_key);
+                if let Err(message) =
+                    verifier.verify(&ticket, &project_id, epoch, "fs.list", rel_key, &digest)
+                {
+                    let _ = send_response(
+                        &mut write_half,
+                        &ExecResponse::Error {
+                            code: "unauthorized".to_owned(),
+                            message,
+                        },
+                    )
+                    .await;
+                    continue;
+                }
+                let resp = match list_contained_dir(
+                    &workspace_root,
+                    path.as_deref(),
+                    max_depth.unwrap_or(3),
+                    include_hidden.unwrap_or(false),
+                    limit.unwrap_or(200) as usize,
+                ) {
+                    Ok((resolved_path, entries, truncated)) => ExecResponse::FsListOk {
+                        path: resolved_path,
+                        entries,
+                        truncated,
+                    },
+                    Err(message) => ExecResponse::Error {
+                        code: "path_forbidden".to_owned(),
+                        message,
+                    },
+                };
+                let _ = send_response(&mut write_half, &resp).await;
+            }
+            ExecRequest::FsSearch {
+                project_id,
+                epoch,
+                ticket,
+                query,
+                path,
+                case_sensitive,
+                file_pattern,
+                limit,
+            } => {
+                let rel_key = path.as_deref().unwrap_or(".");
+                let digest = sha256_hex(&format!("{rel_key}|{query}"));
+                if let Err(message) =
+                    verifier.verify(&ticket, &project_id, epoch, "fs.search", rel_key, &digest)
+                {
+                    let _ = send_response(
+                        &mut write_half,
+                        &ExecResponse::Error {
+                            code: "unauthorized".to_owned(),
+                            message,
+                        },
+                    )
+                    .await;
+                    continue;
+                }
+                let resp = match search_contained_files(
+                    &workspace_root,
+                    path.as_deref(),
+                    &query,
+                    case_sensitive.unwrap_or(false),
+                    file_pattern.as_deref(),
+                    limit.unwrap_or(100) as usize,
+                ) {
+                    Ok((matches, truncated)) => ExecResponse::FsSearchOk {
+                        query,
+                        matches,
+                        truncated,
+                    },
+                    Err(message) => ExecResponse::Error {
+                        code: "search_failed".to_owned(),
                         message,
                     },
                 };
