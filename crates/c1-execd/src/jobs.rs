@@ -12,7 +12,7 @@ use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
-use c1_proto::exec::{JobRecord, JobState};
+use c1_proto::exec::{JobRecord, JobState, SandboxTier};
 
 /// Hard disk spill cap per job so runaway output cannot fill disk or RAM.
 const MAX_SPILL_BYTES: u64 = 64 * 1024 * 1024;
@@ -37,7 +37,10 @@ pub enum RegistryCmd {
         idempotency_key: String,
         command: String,
         cwd: PathBuf,
-        reply: oneshot::Sender<Result<(JobRecord, bool), String>>,
+        sandbox: SandboxTier,
+        timeout_ms: Option<u64>,
+        allow_sensitive: bool,
+        reply: oneshot::Sender<Result<(JobRecord, bool), (String, String)>>,
     },
     AttachJob {
         job_id: String,
@@ -161,10 +164,22 @@ impl RegistryActor {
                     idempotency_key,
                     command,
                     cwd,
+                    sandbox,
+                    timeout_ms,
+                    allow_sensitive,
                     reply,
                 } => {
                     let result = self
-                        .handle_start(project_id, epoch, idempotency_key, command, cwd)
+                        .handle_start(
+                            project_id,
+                            epoch,
+                            idempotency_key,
+                            command,
+                            cwd,
+                            sandbox,
+                            timeout_ms,
+                            allow_sensitive,
+                        )
                         .await;
                     let _ = reply.send(result);
                 }
@@ -229,6 +244,7 @@ impl RegistryActor {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_start(
         &mut self,
         project_id: String,
@@ -236,7 +252,10 @@ impl RegistryActor {
         idempotency_key: String,
         command: String,
         cwd: PathBuf,
-    ) -> Result<(JobRecord, bool), String> {
+        sandbox: SandboxTier,
+        _timeout_ms: Option<u64>,
+        _allow_sensitive: bool,
+    ) -> Result<(JobRecord, bool), (String, String)> {
         let key = (project_id.clone(), idempotency_key.clone());
         if let Some(existing_id) = self.idempotency.get(&key)
             && let Some(existing) = self.jobs.get(existing_id)
@@ -252,7 +271,7 @@ impl RegistryActor {
             .truncate(true)
             .open(&log_path)
             .await
-            .map_err(|err| format!("failed to open job log file: {err}"))?;
+            .map_err(|err| ("start_failed".to_owned(), format!("failed to open job log file: {err}")))?;
 
         let mut cmd = Command::new("/bin/sh");
         cmd.arg("-c")
@@ -268,10 +287,10 @@ impl RegistryActor {
 
         let mut child = cmd
             .spawn()
-            .map_err(|err| format!("failed to spawn process: {err}"))?;
+            .map_err(|err| ("start_failed".to_owned(), format!("failed to spawn process: {err}")))?;
         let pid = child
             .id()
-            .ok_or_else(|| "spawned process had no pid".to_owned())?;
+            .ok_or_else(|| ("start_failed".to_owned(), "spawned process had no pid".to_owned()))?;
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
 
@@ -283,10 +302,12 @@ impl RegistryActor {
             owner_epoch: epoch,
             command,
             cwd: cwd.display().to_string(),
+            sandbox,
             started_at_ms: now_ms(),
             bytes_written: 0,
             truncated: false,
             cancel_requested: false,
+            timed_out: false,
             state: JobState::Running { pid },
         };
 
@@ -304,7 +325,8 @@ impl RegistryActor {
                 progress_tx,
             },
         );
-        self.persist_sync()?;
+        self.persist_sync()
+            .map_err(|err| ("start_failed".to_owned(), err))?;
 
         let notify_tx = self.cmd_tx.clone();
         tokio::spawn(pump_job(job_id, child, stdout, stderr, log_file, notify_tx));
@@ -537,6 +559,9 @@ mod tests {
             idempotency_key: "k1".to_owned(),
             command: "/bin/echo STEP_1_STARTED; sleep 2; /bin/echo STEP_2_DONE".to_owned(),
             cwd: ws,
+            sandbox: SandboxTier::WorkspaceWrite,
+            timeout_ms: None,
+            allow_sensitive: false,
             reply: rtx,
         })
         .await
@@ -600,6 +625,9 @@ mod tests {
             idempotency_key: "pgid-k1".to_owned(),
             command: cmd,
             cwd: ws,
+            sandbox: SandboxTier::WorkspaceWrite,
+            timeout_ms: None,
+            allow_sensitive: false,
             reply: rtx,
         })
         .await

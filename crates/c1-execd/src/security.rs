@@ -74,6 +74,52 @@ pub fn sha256_hex(input: &str) -> String {
     hex::encode(hasher.finalize())
 }
 
+/// Collision-free nested SHA-256 framing: hashes each field individually (64 hex chars,
+/// never containing `|`), joins with `|`, then hashes the framed sequence.
+pub fn digest_fields(fields: &[&str]) -> String {
+    let mut framed = String::with_capacity(fields.len().saturating_mul(65));
+    for (idx, field) in fields.iter().enumerate() {
+        if idx > 0 {
+            framed.push('|');
+        }
+        framed.push_str(&sha256_hex(field));
+    }
+    sha256_hex(&framed)
+}
+
+pub fn bool_field(value: bool) -> &'static str {
+    if value { "1" } else { "0" }
+}
+
+pub fn opt_str_field(value: Option<&str>) -> String {
+    match value {
+        Some(v) => format!("1:{v}"),
+        None => "0".to_owned(),
+    }
+}
+
+pub fn opt_u64_field(value: Option<u64>) -> String {
+    match value {
+        Some(v) => format!("1:{v}"),
+        None => "0".to_owned(),
+    }
+}
+
+pub fn opt_u32_field(value: Option<u32>) -> String {
+    match value {
+        Some(v) => format!("1:{v}"),
+        None => "0".to_owned(),
+    }
+}
+
+pub fn opt_bool_field(value: Option<bool>) -> &'static str {
+    match value {
+        Some(true) => "1:1",
+        Some(false) => "1:0",
+        None => "0",
+    }
+}
+
 /// Computes a deterministic 2-character lowercase hex content hash for a single line
 /// (ignoring any trailing `\r`).
 pub fn line_hash_2char(line: &str) -> String {
@@ -1330,5 +1376,44 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn digest_fields_is_collision_free_and_binds_optional_distinctions() {
+        // Delimiter injection ("a|b", "c") vs ("a", "b|c") must produce distinct digests.
+        assert_ne!(
+            digest_fields(&["job.start", "a|b", "c"]),
+            digest_fields(&["job.start", "a", "b|c"]),
+        );
+        // None vs Some("") must produce distinct encodings.
+        assert_ne!(opt_str_field(None), opt_str_field(Some("")));
+        assert_ne!(opt_bool_field(None), opt_bool_field(Some(false)));
+        // Changing allow_sensitive or sandbox flips the digest.
+        let d1 = digest_fields(&[
+            "job.start",
+            "echo hi",
+            &opt_str_field(None),
+            "workspace_write",
+            &opt_u64_field(None),
+            bool_field(false),
+        ]);
+        let d2 = digest_fields(&[
+            "job.start",
+            "echo hi",
+            &opt_str_field(None),
+            "workspace_write",
+            &opt_u64_field(None),
+            bool_field(true),
+        ]);
+        let d3 = digest_fields(&[
+            "job.start",
+            "echo hi",
+            &opt_str_field(None),
+            "unsandboxed",
+            &opt_u64_field(None),
+            bool_field(false),
+        ]);
+        assert_ne!(d1, d2);
+        assert_ne!(d1, d3);
     }
 }

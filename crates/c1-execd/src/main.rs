@@ -13,8 +13,9 @@ use uuid::Uuid;
 
 use crate::jobs::{RegistryActor, RegistryCmd, SharedVerifier, read_log_range};
 use crate::security::{
-    FsEditParams, TicketVerifier, edit_contained_file, format_hashline_slice, list_contained_dir,
-    read_contained_file, resolve_contained_dir, search_contained_files, sha256_hex,
+    FsEditParams, TicketVerifier, bool_field, digest_fields, edit_contained_file,
+    format_hashline_slice, list_contained_dir, opt_bool_field, opt_str_field, opt_u32_field,
+    opt_u64_field, read_contained_file, resolve_contained_dir, search_contained_files,
     write_contained_file,
 };
 
@@ -174,6 +175,7 @@ async fn handle_client(
                         executor_id: executor_id.to_string(),
                         generation: generation.to_string(),
                         workspace_root: workspace_root.display().to_string(),
+                        sandbox_backend: "none".to_owned(),
                     },
                 )
                 .await;
@@ -185,8 +187,20 @@ async fn handle_client(
                 ticket,
                 command,
                 cwd,
+                sandbox,
+                timeout_ms,
+                allow_sensitive,
             } => {
-                let digest = sha256_hex(&format!("{command}|{}", cwd.as_deref().unwrap_or("")));
+                let cwd_field = opt_str_field(cwd.as_deref());
+                let timeout_field = opt_u64_field(timeout_ms);
+                let digest = digest_fields(&[
+                    "job.start",
+                    &command,
+                    &cwd_field,
+                    sandbox.as_str(),
+                    &timeout_field,
+                    bool_field(allow_sensitive),
+                ]);
                 if let Err(message) = verifier.verify(
                     &ticket,
                     &project_id,
@@ -227,6 +241,9 @@ async fn handle_client(
                         idempotency_key,
                         command,
                         cwd: resolved_cwd,
+                        sandbox,
+                        timeout_ms,
+                        allow_sensitive,
                         reply: tx,
                     })
                     .await
@@ -236,10 +253,7 @@ async fn handle_client(
                 }
                 let resp = match rx.await {
                     Ok(Ok((job, deduplicated))) => ExecResponse::JobStarted { job, deduplicated },
-                    Ok(Err(message)) => ExecResponse::Error {
-                        code: "start_failed".to_owned(),
-                        message,
-                    },
+                    Ok(Err((code, message))) => ExecResponse::Error { code, message },
                     Err(_) => ExecResponse::Error {
                         code: "internal".to_owned(),
                         message: "registry dropped reply".to_owned(),
@@ -296,7 +310,7 @@ async fn handle_client(
                     .await;
                     continue;
                 };
-                let digest = sha256_hex(&job_id);
+                let digest = digest_fields(&["job.cancel", &job_id]);
                 if let Err(message) = verifier.verify(
                     &ticket,
                     &job.project_id,
@@ -440,8 +454,18 @@ async fn handle_client(
                 offset,
                 limit,
                 hashline,
+                allow_sensitive,
             } => {
-                let digest = sha256_hex(&path);
+                let offset_field = opt_u64_field(offset);
+                let limit_field = opt_u64_field(limit);
+                let digest = digest_fields(&[
+                    "fs.read",
+                    &path,
+                    &offset_field,
+                    &limit_field,
+                    opt_bool_field(hashline),
+                    bool_field(allow_sensitive),
+                ]);
                 if let Err(message) =
                     verifier.verify(&ticket, &project_id, epoch, "fs.read", &path, &digest)
                 {
@@ -485,8 +509,14 @@ async fn handle_client(
                 ticket,
                 path,
                 content,
+                allow_sensitive,
             } => {
-                let digest = sha256_hex(&format!("{path}|{}", sha256_hex(&content)));
+                let digest = digest_fields(&[
+                    "fs.write",
+                    &path,
+                    &content,
+                    bool_field(allow_sensitive),
+                ]);
                 if let Err(message) =
                     verifier.verify(&ticket, &project_id, epoch, "fs.write", &path, &digest)
                 {
@@ -524,16 +554,25 @@ async fn handle_client(
                 old_text,
                 new_text,
                 replace_all,
+                allow_sensitive,
             } => {
-                let text_digest =
-                    sha256_hex(&format!("{}|{}", old_text.as_deref().unwrap_or(""), new_text));
-                let digest = sha256_hex(&format!(
-                    "{path}|{}|{}|{}|{}|{text_digest}",
-                    start_line.unwrap_or(0),
-                    start_hash.as_deref().unwrap_or(""),
-                    end_line.unwrap_or(0),
-                    end_hash.as_deref().unwrap_or(""),
-                ));
+                let start_line_field = opt_u64_field(start_line);
+                let start_hash_field = opt_str_field(start_hash.as_deref());
+                let end_line_field = opt_u64_field(end_line);
+                let end_hash_field = opt_str_field(end_hash.as_deref());
+                let old_text_field = opt_str_field(old_text.as_deref());
+                let digest = digest_fields(&[
+                    "fs.edit",
+                    &path,
+                    &start_line_field,
+                    &start_hash_field,
+                    &end_line_field,
+                    &end_hash_field,
+                    &old_text_field,
+                    &new_text,
+                    bool_field(replace_all.unwrap_or(false)),
+                    bool_field(allow_sensitive),
+                ]);
                 if let Err(message) =
                     verifier.verify(&ticket, &project_id, epoch, "fs.edit", &path, &digest)
                 {
@@ -582,9 +621,19 @@ async fn handle_client(
                 max_depth,
                 include_hidden,
                 limit,
+                allow_sensitive,
             } => {
                 let rel_key = path.as_deref().unwrap_or(".");
-                let digest = sha256_hex(rel_key);
+                let max_depth_field = opt_u32_field(max_depth);
+                let limit_field = opt_u32_field(limit);
+                let digest = digest_fields(&[
+                    "fs.list",
+                    rel_key,
+                    &max_depth_field,
+                    bool_field(include_hidden.unwrap_or(false)),
+                    &limit_field,
+                    bool_field(allow_sensitive),
+                ]);
                 if let Err(message) =
                     verifier.verify(&ticket, &project_id, epoch, "fs.list", rel_key, &digest)
                 {
@@ -626,9 +675,20 @@ async fn handle_client(
                 case_sensitive,
                 file_pattern,
                 limit,
+                allow_sensitive,
             } => {
                 let rel_key = path.as_deref().unwrap_or(".");
-                let digest = sha256_hex(&format!("{rel_key}|{query}"));
+                let file_pattern_field = opt_str_field(file_pattern.as_deref());
+                let limit_field = opt_u32_field(limit);
+                let digest = digest_fields(&[
+                    "fs.search",
+                    rel_key,
+                    &query,
+                    bool_field(case_sensitive.unwrap_or(false)),
+                    &file_pattern_field,
+                    &limit_field,
+                    bool_field(allow_sensitive),
+                ]);
                 if let Err(message) =
                     verifier.verify(&ticket, &project_id, epoch, "fs.search", rel_key, &digest)
                 {

@@ -4,12 +4,30 @@ import { chmodSync, lstatSync, mkdirSync } from "node:fs";
 import { createConnection } from "node:net";
 import { join } from "node:path";
 
+export type SandboxTier = "read_only" | "workspace_write" | "workspace_write_net" | "unsandboxed";
+
+export const VALID_SANDBOX_TIERS: ReadonlySet<string> = new Set<SandboxTier>([
+	"read_only",
+	"workspace_write",
+	"workspace_write_net",
+	"unsandboxed",
+]);
+
+export function parseSandboxTier(raw: unknown): SandboxTier | null {
+	if (raw === undefined) return "workspace_write";
+	if (typeof raw === "string" && VALID_SANDBOX_TIERS.has(raw)) {
+		return raw as SandboxTier;
+	}
+	return null;
+}
+
 export interface ExecHelloOk {
 	readonly type: "hello_ok";
 	readonly protocol: string;
 	readonly executor_id: string;
 	readonly generation: string;
 	readonly workspace_root: string;
+	readonly sandbox_backend?: string;
 }
 
 export type ExecJobState =
@@ -30,10 +48,12 @@ export interface ExecJobRecord {
 	readonly generation: string;
 	readonly command: string;
 	readonly cwd: string;
+	readonly sandbox?: SandboxTier;
 	readonly started_at_ms: number;
 	readonly bytes_written: number;
 	readonly truncated: boolean;
 	readonly cancel_requested: boolean;
+	readonly timed_out?: boolean;
 	readonly state: ExecJobState;
 }
 
@@ -294,6 +314,27 @@ export function sha256Hex(input: string): string {
 	return createHash("sha256").update(input, "utf8").digest("hex");
 }
 
+export function digestFields(fields: readonly string[]): string {
+	return sha256Hex(fields.map((f) => sha256Hex(f)).join("|"));
+}
+
+function boolField(value: boolean): "1" | "0" {
+	return value ? "1" : "0";
+}
+
+function optStrField(value: string | undefined): string {
+	return value === undefined ? "0" : `1:${value}`;
+}
+
+function optNumField(value: number | undefined): string {
+	return value === undefined ? "0" : `1:${value}`;
+}
+
+function optBoolField(value: boolean | undefined): "0" | "1:0" | "1:1" {
+	if (value === undefined) return "0";
+	return value ? "1:1" : "1:0";
+}
+
 export class ExecClient {
 	private readonly endpoint: string;
 	private readonly secretBytes: Buffer;
@@ -341,9 +382,21 @@ export class ExecClient {
 		readonly idempotencyKey: string;
 		readonly command: string;
 		readonly cwd?: string;
+		readonly sandbox?: SandboxTier;
+		readonly timeoutMs?: number;
+		readonly allowSensitive?: boolean;
 		readonly hello: ExecHelloOk;
 	}): Promise<{ readonly job: ExecJobRecord; readonly deduplicated: boolean }> {
-		const digest = sha256Hex(`${params.command}|${params.cwd ?? ""}`);
+		const sandbox: SandboxTier = params.sandbox ?? "workspace_write";
+		const allowSensitive = params.allowSensitive === true;
+		const digest = digestFields([
+			"job.start",
+			params.command,
+			optStrField(params.cwd),
+			sandbox,
+			optNumField(params.timeoutMs),
+			boolField(allowSensitive),
+		]);
 		const ticket = this.signTicket({
 			executorId: params.hello.executor_id,
 			generation: params.hello.generation,
@@ -361,6 +414,9 @@ export class ExecClient {
 			idempotency_key: params.idempotencyKey,
 			command: params.command,
 			...(params.cwd === undefined ? {} : { cwd: params.cwd }),
+			sandbox,
+			...(params.timeoutMs === undefined ? {} : { timeout_ms: params.timeoutMs }),
+			allow_sensitive: allowSensitive,
 			ticket,
 		});
 		if (resp.type === "error") {
@@ -398,7 +454,7 @@ export class ExecClient {
 			epoch: params.epoch,
 			action: "job.cancel",
 			idempotencyKey: params.idempotencyKey,
-			payloadDigest: sha256Hex(params.jobId),
+			payloadDigest: digestFields(["job.cancel", params.jobId]),
 		});
 		const resp = await this.requestOnce({
 			op: "job_cancel",
@@ -419,6 +475,7 @@ export class ExecClient {
 		readonly projectId: string;
 		readonly epoch: number;
 		readonly path: string;
+		readonly allowSensitive?: boolean;
 		readonly hello: ExecHelloOk;
 	}): Promise<string> {
 		const res = await this.fsReadSlice(params);
@@ -432,6 +489,7 @@ export class ExecClient {
 		readonly offset?: number;
 		readonly limit?: number;
 		readonly hashline?: boolean;
+		readonly allowSensitive?: boolean;
 		readonly hello: ExecHelloOk;
 	}): Promise<{
 		readonly path: string;
@@ -441,6 +499,15 @@ export class ExecClient {
 		readonly endLine: number;
 		readonly truncated: boolean;
 	}> {
+		const allowSensitive = params.allowSensitive === true;
+		const digest = digestFields([
+			"fs.read",
+			params.path,
+			optNumField(params.offset),
+			optNumField(params.limit),
+			optBoolField(params.hashline),
+			boolField(allowSensitive),
+		]);
 		const ticket = this.signTicket({
 			executorId: params.hello.executor_id,
 			generation: params.hello.generation,
@@ -449,7 +516,7 @@ export class ExecClient {
 			epoch: params.epoch,
 			action: "fs.read",
 			idempotencyKey: params.path,
-			payloadDigest: sha256Hex(params.path),
+			payloadDigest: digest,
 		});
 		const resp = await this.requestOnce({
 			op: "fs_read",
@@ -460,6 +527,7 @@ export class ExecClient {
 			...(params.offset === undefined ? {} : { offset: params.offset }),
 			...(params.limit === undefined ? {} : { limit: params.limit }),
 			...(params.hashline === undefined ? {} : { hashline: params.hashline }),
+			allow_sensitive: allowSensitive,
 		});
 		if (resp.type === "error") {
 			throw new Error(`execd fs.read failed (${resp.code}): ${resp.message}`);
@@ -482,9 +550,11 @@ export class ExecClient {
 		readonly epoch: number;
 		readonly path: string;
 		readonly content: string;
+		readonly allowSensitive?: boolean;
 		readonly hello: ExecHelloOk;
 	}): Promise<{ readonly path: string; readonly bytesWritten: number }> {
-		const digest = sha256Hex(`${params.path}|${sha256Hex(params.content)}`);
+		const allowSensitive = params.allowSensitive === true;
+		const digest = digestFields(["fs.write", params.path, params.content, boolField(allowSensitive)]);
 		const ticket = this.signTicket({
 			executorId: params.hello.executor_id,
 			generation: params.hello.generation,
@@ -502,6 +572,7 @@ export class ExecClient {
 			ticket,
 			path: params.path,
 			content: params.content,
+			allow_sensitive: allowSensitive,
 		});
 		if (resp.type === "error") {
 			throw new Error(`execd fs.write failed (${resp.code}): ${resp.message}`);
@@ -523,6 +594,7 @@ export class ExecClient {
 		readonly oldText?: string;
 		readonly newText: string;
 		readonly replaceAll?: boolean;
+		readonly allowSensitive?: boolean;
 		readonly hello: ExecHelloOk;
 	}): Promise<{
 		readonly path: string;
@@ -531,10 +603,19 @@ export class ExecClient {
 		readonly bytesWritten: number;
 		readonly diffPreview: string;
 	}> {
-		const textDigest = sha256Hex(`${params.oldText ?? ""}|${params.newText}`);
-		const digest = sha256Hex(
-			`${params.path}|${params.startLine ?? 0}|${params.startHash ?? ""}|${params.endLine ?? 0}|${params.endHash ?? ""}|${textDigest}`,
-		);
+		const allowSensitive = params.allowSensitive === true;
+		const digest = digestFields([
+			"fs.edit",
+			params.path,
+			optNumField(params.startLine),
+			optStrField(params.startHash),
+			optNumField(params.endLine),
+			optStrField(params.endHash),
+			optStrField(params.oldText),
+			params.newText,
+			boolField(params.replaceAll ?? false),
+			boolField(allowSensitive),
+		]);
 		const ticket = this.signTicket({
 			executorId: params.hello.executor_id,
 			generation: params.hello.generation,
@@ -558,6 +639,7 @@ export class ExecClient {
 			...(params.oldText === undefined ? {} : { old_text: params.oldText }),
 			new_text: params.newText,
 			...(params.replaceAll === undefined ? {} : { replace_all: params.replaceAll }),
+			allow_sensitive: allowSensitive,
 		});
 		if (resp.type === "error") {
 			throw new Error(`execd fs.edit failed (${resp.code}): ${resp.message}`);
@@ -581,6 +663,7 @@ export class ExecClient {
 		readonly maxDepth?: number;
 		readonly includeHidden?: boolean;
 		readonly limit?: number;
+		readonly allowSensitive?: boolean;
 		readonly hello: ExecHelloOk;
 	}): Promise<{
 		readonly path: string;
@@ -588,6 +671,15 @@ export class ExecClient {
 		readonly truncated: boolean;
 	}> {
 		const relKey = params.path ?? ".";
+		const allowSensitive = params.allowSensitive === true;
+		const digest = digestFields([
+			"fs.list",
+			relKey,
+			optNumField(params.maxDepth),
+			boolField(params.includeHidden ?? false),
+			optNumField(params.limit),
+			boolField(allowSensitive),
+		]);
 		const ticket = this.signTicket({
 			executorId: params.hello.executor_id,
 			generation: params.hello.generation,
@@ -596,7 +688,7 @@ export class ExecClient {
 			epoch: params.epoch,
 			action: "fs.list",
 			idempotencyKey: relKey,
-			payloadDigest: sha256Hex(relKey),
+			payloadDigest: digest,
 		});
 		const resp = await this.requestOnce({
 			op: "fs_list",
@@ -607,6 +699,7 @@ export class ExecClient {
 			...(params.maxDepth === undefined ? {} : { max_depth: params.maxDepth }),
 			...(params.includeHidden === undefined ? {} : { include_hidden: params.includeHidden }),
 			...(params.limit === undefined ? {} : { limit: params.limit }),
+			allow_sensitive: allowSensitive,
 		});
 		if (resp.type === "error") {
 			throw new Error(`execd fs.list failed (${resp.code}): ${resp.message}`);
@@ -629,6 +722,7 @@ export class ExecClient {
 		readonly caseSensitive?: boolean;
 		readonly filePattern?: string;
 		readonly limit?: number;
+		readonly allowSensitive?: boolean;
 		readonly hello: ExecHelloOk;
 	}): Promise<{
 		readonly query: string;
@@ -636,6 +730,16 @@ export class ExecClient {
 		readonly truncated: boolean;
 	}> {
 		const relKey = params.path ?? ".";
+		const allowSensitive = params.allowSensitive === true;
+		const digest = digestFields([
+			"fs.search",
+			relKey,
+			params.query,
+			boolField(params.caseSensitive ?? false),
+			optStrField(params.filePattern),
+			optNumField(params.limit),
+			boolField(allowSensitive),
+		]);
 		const ticket = this.signTicket({
 			executorId: params.hello.executor_id,
 			generation: params.hello.generation,
@@ -644,7 +748,7 @@ export class ExecClient {
 			epoch: params.epoch,
 			action: "fs.search",
 			idempotencyKey: relKey,
-			payloadDigest: sha256Hex(`${relKey}|${params.query}`),
+			payloadDigest: digest,
 		});
 		const resp = await this.requestOnce({
 			op: "fs_search",
@@ -656,6 +760,7 @@ export class ExecClient {
 			...(params.caseSensitive === undefined ? {} : { case_sensitive: params.caseSensitive }),
 			...(params.filePattern === undefined ? {} : { file_pattern: params.filePattern }),
 			...(params.limit === undefined ? {} : { limit: params.limit }),
+			allow_sensitive: allowSensitive,
 		});
 		if (resp.type === "error") {
 			throw new Error(`execd fs.search failed (${resp.code}): ${resp.message}`);

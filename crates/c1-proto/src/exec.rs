@@ -2,6 +2,27 @@ use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: &str = "c1.exec/1";
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxTier {
+    ReadOnly,
+    #[default]
+    WorkspaceWrite,
+    WorkspaceWriteNet,
+    Unsandboxed,
+}
+
+impl SandboxTier {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::ReadOnly => "read_only",
+            Self::WorkspaceWrite => "workspace_write",
+            Self::WorkspaceWriteNet => "workspace_write_net",
+            Self::Unsandboxed => "unsandboxed",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ExecRequest {
@@ -14,6 +35,12 @@ pub enum ExecRequest {
         command: String,
         #[serde(default)]
         cwd: Option<String>,
+        #[serde(default)]
+        sandbox: SandboxTier,
+        #[serde(default)]
+        timeout_ms: Option<u64>,
+        #[serde(default)]
+        allow_sensitive: bool,
     },
     JobAttach {
         job_id: String,
@@ -39,6 +66,8 @@ pub enum ExecRequest {
         limit: Option<u64>,
         #[serde(default)]
         hashline: Option<bool>,
+        #[serde(default)]
+        allow_sensitive: bool,
     },
     FsWrite {
         project_id: String,
@@ -46,6 +75,8 @@ pub enum ExecRequest {
         ticket: String,
         path: String,
         content: String,
+        #[serde(default)]
+        allow_sensitive: bool,
     },
     FsEdit {
         project_id: String,
@@ -65,6 +96,8 @@ pub enum ExecRequest {
         new_text: String,
         #[serde(default)]
         replace_all: Option<bool>,
+        #[serde(default)]
+        allow_sensitive: bool,
     },
     FsList {
         project_id: String,
@@ -78,6 +111,8 @@ pub enum ExecRequest {
         include_hidden: Option<bool>,
         #[serde(default)]
         limit: Option<u32>,
+        #[serde(default)]
+        allow_sensitive: bool,
     },
     FsSearch {
         project_id: String,
@@ -92,6 +127,8 @@ pub enum ExecRequest {
         file_pattern: Option<String>,
         #[serde(default)]
         limit: Option<u32>,
+        #[serde(default)]
+        allow_sensitive: bool,
     },
 }
 
@@ -135,10 +172,14 @@ pub struct JobRecord {
     pub owner_epoch: u64,
     pub command: String,
     pub cwd: String,
+    #[serde(default)]
+    pub sandbox: SandboxTier,
     pub started_at_ms: u64,
     pub bytes_written: u64,
     pub truncated: bool,
     pub cancel_requested: bool,
+    #[serde(default)]
+    pub timed_out: bool,
     pub state: JobState,
 }
 
@@ -150,6 +191,8 @@ pub enum ExecResponse {
         executor_id: String,
         generation: String,
         workspace_root: String,
+        #[serde(default)]
+        sandbox_backend: String,
     },
     JobStarted {
         job: JobRecord,

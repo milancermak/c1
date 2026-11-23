@@ -26,6 +26,8 @@ export const ApprovalDecisionSignal = defineSignal({
 	}),
 });
 
+export type ApprovalGrantSource = "explicit" | "policy_rule";
+
 export interface StoredApprovalEntry extends JsonObject {
 	callId: string;
 	taskId: string;
@@ -35,6 +37,8 @@ export interface StoredApprovalEntry extends JsonObject {
 	scopeDigest: string;
 	epoch: number;
 	status: "pending" | "approved" | "denied";
+	grantSource: ApprovalGrantSource;
+	allowSensitive: boolean;
 }
 
 export interface ApprovalsState extends JsonObject {
@@ -306,6 +310,8 @@ function wrapToolWithGateway<Tool extends ToolRegistration>(tool: Tool, policy: 
 				scopeDigest,
 				epoch,
 				status: "pending",
+				grantSource: "explicit",
+				allowSensitive: requiresSensitivePathApproval(tool.name, args),
 			};
 			return "pending" as const;
 		}, context);

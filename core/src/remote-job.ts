@@ -7,16 +7,35 @@ import {
 	type ToolExecutionResult,
 } from "@earendil-works/pi-durable";
 import { arr, bool, nullable, num, obj, opt, str } from "@earendil-works/pi-schema";
-import type { ExecClient, ExecJobRecord } from "./exec-client.js";
+import { type ExecClient, type ExecJobRecord, parseSandboxTier, type SandboxTier } from "./exec-client.js";
 import { ApprovalsDoc, C1JobsDoc } from "./security.js";
 
 const MAX_IN_DOC_OUTPUT_BYTES = 256 * 1024;
 const CURSOR_COMMIT_INTERVAL_MS = 250;
 const CURSOR_COMMIT_BYTES = 256 * 1024;
+const MIN_JOB_TIMEOUT_MS = 1_000;
+const MAX_JOB_TIMEOUT_MS = 3_600_000;
 
 const execJobParams = obj({
 	command: str({ description: "Shell command to execute on the detached c1-execd daemon." }),
 	cwd: opt(str({ description: "Optional workspace-relative working directory." })),
+	sandbox: opt(
+		str({
+			description:
+				"OS sandbox tier: 'read_only', 'workspace_write' (default), 'workspace_write_net', or 'unsandboxed'.",
+		}),
+	),
+	timeoutMs: opt(
+		num({
+			description: "Optional command timeout in milliseconds (default 300000, range 1000..=3600000).",
+		}),
+	),
+	allowSecrets: opt(
+		bool({
+			description:
+				"Allow reading/writing sensitive workspace secret files (.env*, *.pem, *.key, etc.). Always requires explicit Tier-3 approval (default false).",
+		}),
+	),
 });
 
 export const execJobOutputSchema = obj({
@@ -25,6 +44,7 @@ export const execJobOutputSchema = obj({
 	exitCode: nullable(num()),
 	output: str(),
 	truncated: bool(),
+	timedOut: bool(),
 });
 
 const fsReadParams = obj({
@@ -120,17 +140,54 @@ export interface ExecExtensionDeps {
 	isCoreClosing(): boolean;
 }
 
+async function hasExplicitSensitiveApproval(api: ToolExecutionApi, context: Context): Promise<boolean> {
+	const approvals = await api.snapshot(ApprovalsDoc, api.conversationId, context);
+	const entry = approvals?.items[api.callId];
+	return (
+		entry !== undefined &&
+		entry.status === "approved" &&
+		entry.grantSource === "explicit" &&
+		entry.allowSensitive === true
+	);
+}
+
 export async function runDetachedExecJob(
 	deps: ExecExtensionDeps,
 	params: {
 		readonly command: string;
 		readonly cwd?: string;
+		readonly sandbox?: string;
+		readonly timeoutMs?: number;
+		readonly allowSecrets?: boolean;
 		readonly idempotencyPrefix?: string;
 		readonly trimOutput?: boolean;
 	},
 	api: ToolExecutionApi,
 	context: Context,
 ): Promise<ToolExecutionResult> {
+	const sandbox: SandboxTier | null = parseSandboxTier(params.sandbox);
+	if (sandbox === null) {
+		const message = `Invalid sandbox tier "${String(params.sandbox)}"; expected read_only, workspace_write, workspace_write_net, or unsandboxed`;
+		return {
+			isError: true,
+			output: [{ type: "text", text: message }],
+			diagnostics: [{ severity: "error", code: "invalid_sandbox_tier", message }],
+		};
+	}
+	if (
+		params.timeoutMs !== undefined &&
+		(!Number.isInteger(params.timeoutMs) ||
+			params.timeoutMs < MIN_JOB_TIMEOUT_MS ||
+			params.timeoutMs > MAX_JOB_TIMEOUT_MS)
+	) {
+		const message = `Invalid timeoutMs ${String(params.timeoutMs)}; expected integer in ${MIN_JOB_TIMEOUT_MS}..=${MAX_JOB_TIMEOUT_MS}`;
+		return {
+			isError: true,
+			output: [{ type: "text", text: message }],
+			diagnostics: [{ severity: "error", code: "invalid_timeout_ms", message }],
+		};
+	}
+
 	const execClient = deps.getExecClient();
 	const rawKey = params.idempotencyPrefix
 		? `${params.idempotencyPrefix}:${api.conversationId}:${api.callId}`
@@ -144,13 +201,35 @@ export async function runDetachedExecJob(
 
 	if (tracked === undefined) {
 		const approvals = await api.snapshot(ApprovalsDoc, api.conversationId, context);
-		const approvalDigest = approvals?.items[api.callId]?.scopeDigest ?? "";
+		const approvalEntry = approvals?.items[api.callId];
+		const approvalDigest = approvalEntry?.scopeDigest ?? "";
+		let allowSensitive = false;
+		if (params.allowSecrets === true) {
+			if (
+				approvalEntry === undefined ||
+				approvalEntry.status !== "approved" ||
+				approvalEntry.grantSource !== "explicit" ||
+				approvalEntry.allowSensitive !== true
+			) {
+				const message =
+					"Refusing exec_job with allowSecrets=true without an explicit sensitive-access approval for this call";
+				return {
+					isError: true,
+					output: [{ type: "text", text: message }],
+					diagnostics: [{ severity: "error", code: "sensitive_approval_required", message }],
+				};
+			}
+			allowSensitive = true;
+		}
 		const { job } = await execClient.jobStart({
 			projectId: deps.projectId,
 			epoch,
 			idempotencyKey,
 			command: params.command,
 			...(params.cwd === undefined ? {} : { cwd: params.cwd }),
+			sandbox,
+			...(params.timeoutMs === undefined ? {} : { timeoutMs: params.timeoutMs }),
+			allowSensitive,
 			hello,
 		});
 		tracked = await api.commit(async (tx) => {
@@ -202,6 +281,7 @@ export async function runDetachedExecJob(
 					exitCode: null,
 					output: tracked.accumulatedOutput,
 					truncated: false,
+					timedOut: false,
 				},
 				diagnostics: [
 					{
@@ -341,6 +421,7 @@ export async function runDetachedExecJob(
 				exitCode: null,
 				output: accumulated,
 				truncated: finalJob.truncated,
+				timedOut: false,
 			},
 			diagnostics: [
 				{
@@ -353,6 +434,7 @@ export async function runDetachedExecJob(
 	}
 
 	const exitCode = finalJob.state.kind === "exited" ? finalJob.state.exit_code : null;
+	const timedOut = finalJob.timed_out === true;
 	await api.commit(async (tx) => {
 		const doc = await tx.doc(C1JobsDoc, api.conversationId);
 		const item = doc.items[api.callId];
@@ -367,17 +449,22 @@ export async function runDetachedExecJob(
 
 	const normalizedOut = params.trimOutput ? accumulated.trim() : accumulated;
 	const displayOut =
-		normalizedOut.length > 0 ? normalizedOut : `(Command completed with no output; exit_code=${String(exitCode)})`;
+		normalizedOut.length > 0
+			? normalizedOut
+			: timedOut
+				? "(Command timed out with no output)"
+				: `(Command completed with no output; exit_code=${String(exitCode)})`;
 
 	return {
-		isError: exitCode !== 0,
+		isError: exitCode !== 0 || timedOut,
 		output: [{ type: "text", text: displayOut }],
 		structuredOutput: {
 			jobId: finalJob.job_id,
-			status: "exited",
+			status: timedOut ? "timed_out" : "exited",
 			exitCode,
 			output: accumulated,
 			truncated: finalJob.truncated,
+			timedOut,
 		},
 	};
 }
@@ -385,7 +472,8 @@ export async function runDetachedExecJob(
 export function createExecExtension(deps: ExecExtensionDeps): Extension {
 	const execJobTool = defineTool({
 		name: "exec_job",
-		description: "Run a detached shell command on c1-execd with durable re-attachment across Core moves.",
+		description:
+			"Run a detached shell command on c1-execd with OS sandboxing and durable re-attachment across Core moves.",
 		parameters: execJobParams,
 		structuredOutputSchema: execJobOutputSchema,
 		callers: ["model", "tools"],
@@ -398,6 +486,9 @@ export function createExecExtension(deps: ExecExtensionDeps): Extension {
 				{
 					command: args.command,
 					...(args.cwd === undefined ? {} : { cwd: args.cwd }),
+					...(args.sandbox === undefined ? {} : { sandbox: args.sandbox }),
+					...(args.timeoutMs === undefined ? {} : { timeoutMs: args.timeoutMs }),
+					...(args.allowSecrets === undefined ? {} : { allowSecrets: args.allowSecrets }),
 				},
 				api,
 				context,
@@ -412,10 +503,11 @@ export function createExecExtension(deps: ExecExtensionDeps): Extension {
 		structuredOutputSchema: fsReadOutputSchema,
 		callers: ["model", "tools"],
 		replay: "safe",
-		execute: async (args) => {
+		execute: async (args, api, context) => {
 			try {
 				const execClient = deps.getExecClient();
 				const hello = await execClient.hello();
+				const allowSensitive = await hasExplicitSensitiveApproval(api, context);
 				const res = await execClient.fsReadSlice({
 					projectId: deps.projectId,
 					epoch: deps.getEpoch(),
@@ -423,6 +515,7 @@ export function createExecExtension(deps: ExecExtensionDeps): Extension {
 					offset: args.offset ?? 1,
 					limit: args.limit ?? 200,
 					hashline: true,
+					allowSensitive,
 					hello,
 				});
 				const header =
@@ -453,10 +546,11 @@ export function createExecExtension(deps: ExecExtensionDeps): Extension {
 		structuredOutputSchema: fsEditOutputSchema,
 		callers: ["model", "tools"],
 		replay: "unsafe",
-		execute: async (args) => {
+		execute: async (args, api, context) => {
 			try {
 				const execClient = deps.getExecClient();
 				const hello = await execClient.hello();
+				const allowSensitive = await hasExplicitSensitiveApproval(api, context);
 				const res = await execClient.fsEdit({
 					projectId: deps.projectId,
 					epoch: deps.getEpoch(),
@@ -468,6 +562,7 @@ export function createExecExtension(deps: ExecExtensionDeps): Extension {
 					...(args.oldText === undefined ? {} : { oldText: args.oldText }),
 					newText: args.newText,
 					...(args.replaceAll === undefined ? {} : { replaceAll: args.replaceAll }),
+					allowSensitive,
 					hello,
 				});
 				const summary = `Edited ${res.path} (mode=${res.modeUsed}, replacements=${res.replacements}, bytes=${res.bytesWritten}):\n${res.diffPreview}`;
@@ -493,15 +588,17 @@ export function createExecExtension(deps: ExecExtensionDeps): Extension {
 		structuredOutputSchema: fsWriteOutputSchema,
 		callers: ["model", "tools"],
 		replay: "unsafe",
-		execute: async (args) => {
+		execute: async (args, api, context) => {
 			try {
 				const execClient = deps.getExecClient();
 				const hello = await execClient.hello();
+				const allowSensitive = await hasExplicitSensitiveApproval(api, context);
 				const res = await execClient.fsWrite({
 					projectId: deps.projectId,
 					epoch: deps.getEpoch(),
 					path: args.path,
 					content: args.content,
+					allowSensitive,
 					hello,
 				});
 				return {
@@ -527,10 +624,11 @@ export function createExecExtension(deps: ExecExtensionDeps): Extension {
 		structuredOutputSchema: fsListOutputSchema,
 		callers: ["model", "tools"],
 		replay: "safe",
-		execute: async (args) => {
+		execute: async (args, api, context) => {
 			try {
 				const execClient = deps.getExecClient();
 				const hello = await execClient.hello();
+				const allowSensitive = await hasExplicitSensitiveApproval(api, context);
 				const res = await execClient.fsList({
 					projectId: deps.projectId,
 					epoch: deps.getEpoch(),
@@ -538,6 +636,7 @@ export function createExecExtension(deps: ExecExtensionDeps): Extension {
 					...(args.maxDepth === undefined ? {} : { maxDepth: args.maxDepth }),
 					...(args.includeHidden === undefined ? {} : { includeHidden: args.includeHidden }),
 					...(args.limit === undefined ? {} : { limit: args.limit }),
+					allowSensitive,
 					hello,
 				});
 				const mappedEntries = res.entries.map((e) => ({
@@ -579,10 +678,11 @@ export function createExecExtension(deps: ExecExtensionDeps): Extension {
 		structuredOutputSchema: fsSearchOutputSchema,
 		callers: ["model", "tools"],
 		replay: "safe",
-		execute: async (args) => {
+		execute: async (args, api, context) => {
 			try {
 				const execClient = deps.getExecClient();
 				const hello = await execClient.hello();
+				const allowSensitive = await hasExplicitSensitiveApproval(api, context);
 				const res = await execClient.fsSearch({
 					projectId: deps.projectId,
 					epoch: deps.getEpoch(),
@@ -591,6 +691,7 @@ export function createExecExtension(deps: ExecExtensionDeps): Extension {
 					...(args.caseSensitive === undefined ? {} : { caseSensitive: args.caseSensitive }),
 					...(args.filePattern === undefined ? {} : { filePattern: args.filePattern }),
 					...(args.limit === undefined ? {} : { limit: args.limit }),
+					allowSensitive,
 					hello,
 				});
 				const mappedMatches = res.matches.map((m) => ({
