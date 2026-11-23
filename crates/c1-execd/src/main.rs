@@ -481,7 +481,7 @@ async fn handle_client(
                     .await;
                     continue;
                 }
-                let resp = match read_contained_file(&workspace_root, &path) {
+                let resp = match read_contained_file(&workspace_root, &path, allow_sensitive) {
                     Ok(raw_content) => {
                         let slice = format_hashline_slice(
                             &raw_content,
@@ -498,9 +498,9 @@ async fn handle_client(
                             truncated: slice.truncated,
                         }
                     }
-                    Err(message) => ExecResponse::Error {
-                        code: "path_forbidden".to_owned(),
-                        message,
+                    Err(err) => ExecResponse::Error {
+                        code: err.code().to_owned(),
+                        message: err.message(),
                     },
                 };
                 let _ = send_response(&mut write_half, &resp).await;
@@ -532,14 +532,19 @@ async fn handle_client(
                     .await;
                     continue;
                 }
-                let resp = match write_contained_file(&workspace_root, &path, &content) {
+                let resp = match write_contained_file(
+                    &workspace_root,
+                    &path,
+                    &content,
+                    allow_sensitive,
+                ) {
                     Ok(bytes_written) => ExecResponse::FsWriteOk {
                         path,
                         bytes_written,
                     },
-                    Err(message) => ExecResponse::Error {
-                        code: "path_forbidden".to_owned(),
-                        message,
+                    Err(err) => ExecResponse::Error {
+                        code: err.code().to_owned(),
+                        message: err.message(),
                     },
                 };
                 let _ = send_response(&mut write_half, &resp).await;
@@ -600,6 +605,7 @@ async fn handle_client(
                         new_text: &new_text,
                         replace_all: replace_all.unwrap_or(false),
                     },
+                    allow_sensitive,
                 ) {
                     Ok(outcome) => ExecResponse::FsEditOk {
                         path,
@@ -608,9 +614,9 @@ async fn handle_client(
                         bytes_written: outcome.bytes_written,
                         diff_preview: outcome.diff_preview,
                     },
-                    Err(message) => ExecResponse::Error {
-                        code: "edit_failed".to_owned(),
-                        message,
+                    Err(err) => ExecResponse::Error {
+                        code: err.code().to_owned(),
+                        message: err.message(),
                     },
                 };
                 let _ = send_response(&mut write_half, &resp).await;
@@ -655,15 +661,16 @@ async fn handle_client(
                     max_depth.unwrap_or(3),
                     include_hidden.unwrap_or(false),
                     limit.unwrap_or(200) as usize,
+                    allow_sensitive,
                 ) {
                     Ok((resolved_path, entries, truncated)) => ExecResponse::FsListOk {
                         path: resolved_path,
                         entries,
                         truncated,
                     },
-                    Err(message) => ExecResponse::Error {
-                        code: "path_forbidden".to_owned(),
-                        message,
+                    Err(err) => ExecResponse::Error {
+                        code: err.code().to_owned(),
+                        message: err.message(),
                     },
                 };
                 let _ = send_response(&mut write_half, &resp).await;
@@ -711,15 +718,16 @@ async fn handle_client(
                     case_sensitive.unwrap_or(false),
                     file_pattern.as_deref(),
                     limit.unwrap_or(100) as usize,
+                    allow_sensitive,
                 ) {
                     Ok((matches, truncated)) => ExecResponse::FsSearchOk {
                         query,
                         matches,
                         truncated,
                     },
-                    Err(message) => ExecResponse::Error {
-                        code: "search_failed".to_owned(),
-                        message,
+                    Err(err) => ExecResponse::Error {
+                        code: err.code().to_owned(),
+                        message: err.message(),
                     },
                 };
                 let _ = send_response(&mut write_half, &resp).await;

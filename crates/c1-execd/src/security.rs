@@ -274,8 +274,97 @@ pub fn is_sensitive_segment(raw_seg: &str) -> bool {
 }
 
 /// Checks whether a workspace-relative path targets a sensitive secret/credential file.
+#[cfg(test)]
 pub fn is_sensitive_workspace_path(requested: &str) -> bool {
     requested.split(['/', '\\']).any(is_sensitive_segment)
+}
+
+/// Checks whether a `fs_search` `file_pattern` glob explicitly targets sensitive secret files
+/// (e.g. `.env*`, `*.env`, `*.pem`, `*.key`, `*secret*.json`, `id_rsa*`).
+pub fn is_sensitive_file_pattern(pattern: &str) -> bool {
+    for raw_seg in pattern.split(['/', '\\']) {
+        let seg = raw_seg.trim().to_ascii_lowercase();
+        if seg.is_empty() || seg == "." || seg == "*" {
+            continue;
+        }
+        if is_sensitive_segment(&seg) {
+            return true;
+        }
+        if seg == ".env*" || seg.starts_with(".env*") || seg == ".env?" {
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FsError {
+    SecretPathDenied(String),
+    PathForbidden(String),
+    EditFailed(String),
+    SearchFailed(String),
+}
+
+impl FsError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::SecretPathDenied(_) => "secret_path_denied",
+            Self::PathForbidden(_) => "path_forbidden",
+            Self::EditFailed(_) => "edit_failed",
+            Self::SearchFailed(_) => "search_failed",
+        }
+    }
+
+    pub fn message(self) -> String {
+        match self {
+            Self::SecretPathDenied(m)
+            | Self::PathForbidden(m)
+            | Self::EditFailed(m)
+            | Self::SearchFailed(m) => m,
+        }
+    }
+}
+
+fn normalize_workspace_relative<'a>(
+    canonical_root: &Path,
+    requested: &'a str,
+) -> Result<Vec<&'a std::ffi::OsStr>, FsError> {
+    let req_path = Path::new(requested);
+    let relative = if req_path.is_absolute() {
+        req_path
+            .strip_prefix(canonical_root)
+            .map_err(|_| FsError::PathForbidden("path escapes workspace root".to_owned()))?
+    } else {
+        req_path
+    };
+
+    let mut segments = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(seg) => segments.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(FsError::PathForbidden(
+                    "path traversal outside workspace is forbidden".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(segments)
+}
+
+fn has_sensitive_segment(segments: &[&std::ffi::OsStr]) -> bool {
+    segments
+        .iter()
+        .any(|seg| is_sensitive_segment(&seg.to_string_lossy()))
+}
+
+fn join_display_segments(segments: &[&std::ffi::OsStr]) -> String {
+    segments
+        .iter()
+        .map(|s| s.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 /// Resolves `requested` inside `workspace_root` without allowing `..` traversal
@@ -302,30 +391,25 @@ pub fn resolve_contained_dir(workspace_root: &Path, requested: Option<&str>) -> 
 
 /// Reads a regular file inside `workspace_root` walking each segment via `openat`
 /// with `O_NOFOLLOW` so symlinks cannot escape workspace containment.
-pub fn read_contained_file(workspace_root: &Path, requested: &str) -> Result<String, String> {
+/// Independently denies sensitive secret/credential paths unless `allow_sensitive == true`.
+pub fn read_contained_file(
+    workspace_root: &Path,
+    requested: &str,
+    allow_sensitive: bool,
+) -> Result<String, FsError> {
     let canonical_root = std::fs::canonicalize(workspace_root)
-        .map_err(|err| format!("failed to canonicalize workspace root: {err}"))?;
-    let req_path = Path::new(requested);
-    let relative = if req_path.is_absolute() {
-        req_path
-            .strip_prefix(&canonical_root)
-            .map_err(|_| "path escapes workspace root".to_owned())?
-    } else {
-        req_path
-    };
-
-    let mut segments = Vec::new();
-    for component in relative.components() {
-        match component {
-            Component::Normal(seg) => segments.push(seg),
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err("path traversal outside workspace is forbidden".to_owned());
-            }
-        }
+        .map_err(|err| FsError::PathForbidden(format!("failed to canonicalize workspace root: {err}")))?;
+    let segments = normalize_workspace_relative(&canonical_root, requested)?;
+    if !allow_sensitive && has_sensitive_segment(&segments) {
+        return Err(FsError::SecretPathDenied(format!(
+            "access to sensitive workspace path '{}' requires explicit approval",
+            join_display_segments(&segments)
+        )));
     }
     let Some((leaf, dirs)) = segments.split_last() else {
-        return Err("cannot read workspace root directory as file".to_owned());
+        return Err(FsError::PathForbidden(
+            "cannot read workspace root directory as file".to_owned(),
+        ));
     };
 
     let mut dir_fd = openat(
@@ -334,7 +418,7 @@ pub fn read_contained_file(workspace_root: &Path, requested: &str) -> Result<Str
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|err| format!("open workspace root failed: {err}"))?;
+    .map_err(|err| FsError::PathForbidden(format!("open workspace root failed: {err}")))?;
 
     for seg in dirs {
         dir_fd = openat(
@@ -343,7 +427,11 @@ pub fn read_contained_file(workspace_root: &Path, requested: &str) -> Result<Str
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )
-        .map_err(|err| format!("open directory segment failed (symlinks forbidden): {err}"))?;
+        .map_err(|err| {
+            FsError::PathForbidden(format!(
+                "open directory segment failed (symlinks forbidden): {err}"
+            ))
+        })?;
     }
 
     let file_fd = openat(
@@ -352,64 +440,65 @@ pub fn read_contained_file(workspace_root: &Path, requested: &str) -> Result<Str
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|err| format!("open file failed (symlinks forbidden): {err}"))?;
+    .map_err(|err| {
+        FsError::PathForbidden(format!("open file failed (symlinks forbidden): {err}"))
+    })?;
 
     let file = File::from(file_fd);
     let metadata = file
         .metadata()
-        .map_err(|err| format!("stat failed: {err}"))?;
+        .map_err(|err| FsError::PathForbidden(format!("stat failed: {err}")))?;
     if !metadata.is_file() {
-        return Err("target is not a regular file".to_owned());
+        return Err(FsError::PathForbidden(
+            "target is not a regular file".to_owned(),
+        ));
     }
     if metadata.len() > MAX_READ_BYTES {
-        return Err(format!("file exceeds {MAX_READ_BYTES} byte read limit"));
+        return Err(FsError::PathForbidden(format!(
+            "file exceeds {MAX_READ_BYTES} byte read limit"
+        )));
     }
     let mut content = String::new();
     file.take(MAX_READ_BYTES)
         .read_to_string(&mut content)
-        .map_err(|err| format!("utf-8 read failed: {err}"))?;
+        .map_err(|err| FsError::PathForbidden(format!("utf-8 read failed: {err}")))?;
     Ok(content)
 }
 
 /// Writes a regular file inside `workspace_root` walking each segment via `openat`
 /// with `O_NOFOLLOW` so symlinks and `..` cannot escape workspace containment.
-/// Also refuses direct writes inside `.git`.
+/// Also refuses direct writes inside `.git` and sensitive secret paths unless `allow_sensitive == true`.
 pub fn write_contained_file(
     workspace_root: &Path,
     requested: &str,
     content: &str,
-) -> Result<u64, String> {
+    allow_sensitive: bool,
+) -> Result<u64, FsError> {
     if content.len() > MAX_WRITE_BYTES {
-        return Err(format!("payload exceeds {MAX_WRITE_BYTES} byte write limit"));
+        return Err(FsError::PathForbidden(format!(
+            "payload exceeds {MAX_WRITE_BYTES} byte write limit"
+        )));
     }
     let canonical_root = std::fs::canonicalize(workspace_root)
-        .map_err(|err| format!("failed to canonicalize workspace root: {err}"))?;
-    let req_path = Path::new(requested);
-    let relative = if req_path.is_absolute() {
-        req_path
-            .strip_prefix(&canonical_root)
-            .map_err(|_| "path escapes workspace root".to_owned())?
-    } else {
-        req_path
-    };
-
-    let mut segments = Vec::new();
-    for component in relative.components() {
-        match component {
-            Component::Normal(seg) => {
-                if seg == ".git" {
-                    return Err("direct writes into .git are forbidden".to_owned());
-                }
-                segments.push(seg);
-            }
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err("path traversal outside workspace is forbidden".to_owned());
-            }
+        .map_err(|err| FsError::PathForbidden(format!("failed to canonicalize workspace root: {err}")))?;
+    let segments = normalize_workspace_relative(&canonical_root, requested)?;
+    for seg in &segments {
+        if seg.to_string_lossy().eq_ignore_ascii_case(".git") {
+            return Err(FsError::PathForbidden(
+                "direct writes into .git are forbidden".to_owned(),
+            ));
         }
     }
+    if !allow_sensitive && has_sensitive_segment(&segments) {
+        return Err(FsError::SecretPathDenied(format!(
+            "writing sensitive workspace path '{}' requires explicit approval",
+            join_display_segments(&segments)
+        )));
+    }
     let Some((leaf, dirs)) = segments.split_last() else {
-        return Err("cannot write workspace root directory as file".to_owned());
+        return Err(FsError::PathForbidden(
+            "cannot write workspace root directory as file".to_owned(),
+        ));
     };
 
     let mut dir_fd = openat(
@@ -418,7 +507,7 @@ pub fn write_contained_file(
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|err| format!("open workspace root failed: {err}"))?;
+    .map_err(|err| FsError::PathForbidden(format!("open workspace root failed: {err}")))?;
 
     for seg in dirs {
         match openat(
@@ -430,19 +519,25 @@ pub fn write_contained_file(
             Ok(next) => dir_fd = next,
             Err(rustix::io::Errno::NOENT) => {
                 mkdirat(&dir_fd, *seg, Mode::from_bits_truncate(0o755))
-                    .map_err(|err| format!("create directory segment failed: {err}"))?;
+                    .map_err(|err| {
+                        FsError::PathForbidden(format!("create directory segment failed: {err}"))
+                    })?;
                 dir_fd = openat(
                     &dir_fd,
                     *seg,
                     OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                     Mode::empty(),
                 )
-                .map_err(|err| format!("open created directory segment failed: {err}"))?;
+                .map_err(|err| {
+                    FsError::PathForbidden(format!(
+                        "open created directory segment failed: {err}"
+                    ))
+                })?;
             }
             Err(err) => {
-                return Err(format!(
+                return Err(FsError::PathForbidden(format!(
                     "open directory segment failed (symlinks forbidden): {err}"
-                ));
+                )));
             }
         }
     }
@@ -452,10 +547,10 @@ pub fn write_contained_file(
     let target_mode = match statat(&dir_fd, *leaf, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(st) => {
             if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
-                return Err(
+                return Err(FsError::PathForbidden(
                     "open file for write failed (symlinks and non-regular files forbidden)"
                         .to_owned(),
-                );
+                ));
             }
             let perm = Mode::from_raw_mode(st.st_mode) & Mode::from_bits_truncate(0o777);
             if perm.is_empty() {
@@ -466,7 +561,9 @@ pub fn write_contained_file(
         }
         Err(rustix::io::Errno::NOENT) => Mode::from_bits_truncate(0o644),
         Err(err) => {
-            return Err(format!("stat target file failed: {err}"));
+            return Err(FsError::PathForbidden(format!(
+                "stat target file failed: {err}"
+            )));
         }
     };
 
@@ -481,7 +578,11 @@ pub fn write_contained_file(
         OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         target_mode,
     )
-    .map_err(|err| format!("open sibling temp file for atomic write failed: {err}"))?;
+    .map_err(|err| {
+        FsError::PathForbidden(format!(
+            "open sibling temp file for atomic write failed: {err}"
+        ))
+    })?;
 
     let mut tmp_file = File::from(tmp_fd);
     if let Err(err) = tmp_file
@@ -490,18 +591,23 @@ pub fn write_contained_file(
     {
         drop(tmp_file);
         let _ = unlinkat(&dir_fd, &tmp_name, AtFlags::empty());
-        return Err(format!("write contained file failed: {err}"));
+        return Err(FsError::PathForbidden(format!(
+            "write contained file failed: {err}"
+        )));
     }
     drop(tmp_file);
 
     if let Err(err) = renameat(&dir_fd, &tmp_name, &dir_fd, *leaf) {
         let _ = unlinkat(&dir_fd, &tmp_name, AtFlags::empty());
-        return Err(format!("atomic rename contained file failed: {err}"));
+        return Err(FsError::PathForbidden(format!(
+            "atomic rename contained file failed: {err}"
+        )));
     }
     let _ = File::from(dir_fd).sync_all();
     Ok(content.len() as u64)
 }
 
+#[derive(Debug)]
 pub struct FsEditOutcome {
     pub mode_used: String,
     pub replacements: u64,
@@ -599,8 +705,9 @@ pub fn edit_contained_file(
     workspace_root: &Path,
     requested: &str,
     params: &FsEditParams<'_>,
-) -> Result<FsEditOutcome, String> {
-    let original = read_contained_file(workspace_root, requested)?;
+    allow_sensitive: bool,
+) -> Result<FsEditOutcome, FsError> {
+    let original = read_contained_file(workspace_root, requested, allow_sensitive)?;
     let line_ending = if original.contains("\r\n") {
         "\r\n"
     } else {
@@ -613,28 +720,34 @@ pub fn edit_contained_file(
         && (params.start_hash.is_some() || params.old_text.is_none())
     {
         if start_line == 0 {
-            return Err("start_line is 1-indexed and must be >= 1".to_owned());
+            return Err(FsError::EditFailed(
+                "start_line is 1-indexed and must be >= 1".to_owned(),
+            ));
         }
         let end_line = params.end_line.unwrap_or(start_line);
         if end_line < start_line {
-            return Err(format!(
+            return Err(FsError::EditFailed(format!(
                 "end_line ({end_line}) must be >= start_line ({start_line})"
-            ));
+            )));
         }
         let Some(raw_start_hash) = params.start_hash else {
-            return Err("hashline edit requires start_hash from fs_read".to_owned());
+            return Err(FsError::EditFailed(
+                "hashline edit requires start_hash from fs_read".to_owned(),
+            ));
         };
         let expected_start = normalize_hash_arg(raw_start_hash);
         if expected_start.is_empty() {
-            return Err("hashline edit requires non-empty start_hash".to_owned());
+            return Err(FsError::EditFailed(
+                "hashline edit requires non-empty start_hash".to_owned(),
+            ));
         }
         let expected_end = match params.end_hash {
             Some(h) if !h.trim().is_empty() => normalize_hash_arg(h),
             _ if end_line == start_line => expected_start.clone(),
             _ => {
-                return Err(
+                return Err(FsError::EditFailed(
                     "multi-line hashline edit (end_line > start_line) requires end_hash".to_owned(),
-                );
+                ));
             }
         };
 
@@ -647,10 +760,10 @@ pub fn edit_contained_file(
             || (end_line as usize) > lines.len()
         {
             let preview = render_window_preview(&lines, 0, lines.len().saturating_sub(1));
-            return Err(format!(
+            return Err(FsError::EditFailed(format!(
                 "line range {start_line}..={end_line} out of bounds for {requested} (total_lines={}). Current lines:\n{preview}",
                 lines.len()
-            ));
+            )));
         }
 
         let start_idx = (start_line - 1) as usize;
@@ -659,9 +772,9 @@ pub fn edit_contained_file(
         let actual_end = line_hash_2char(&lines[end_idx]);
         if expected_start != actual_start || expected_end != actual_end {
             let preview = render_window_preview(&lines, start_idx, end_idx);
-            return Err(format!(
+            return Err(FsError::EditFailed(format!(
                 "hashline mismatch on {requested} (expected {start_line}:{expected_start}..{end_line}:{expected_end}, actual {start_line}:{actual_start}..{end_line}:{actual_end}). File changed or stale line numbers; current lines:\n{preview}"
-            ));
+            )));
         }
 
         let replacement_lines: Vec<String> = split_content_lines(&cleaned_new)
@@ -675,7 +788,8 @@ pub fn edit_contained_file(
         if (had_trailing_newline || original.is_empty()) && !updated.is_empty() {
             updated.push_str(line_ending);
         }
-        let bytes_written = write_contained_file(workspace_root, requested, &updated)?;
+        let bytes_written =
+            write_contained_file(workspace_root, requested, &updated, allow_sensitive)?;
         let diff_preview = render_window_preview(
             &lines,
             start_idx,
@@ -690,10 +804,14 @@ pub fn edit_contained_file(
     }
 
     let Some(raw_old_text) = params.old_text else {
-        return Err("fs_edit requires either (start_line, start_hash) or old_text".to_owned());
+        return Err(FsError::EditFailed(
+            "fs_edit requires either (start_line, start_hash) or old_text".to_owned(),
+        ));
     };
     if raw_old_text.is_empty() {
-        return Err("old_text must not be empty".to_owned());
+        return Err(FsError::EditFailed(
+            "old_text must not be empty".to_owned(),
+        ));
     }
     let cleaned_old =
         normalize_line_endings(&strip_accidental_hashline_prefixes(raw_old_text), line_ending);
@@ -706,10 +824,10 @@ pub fn edit_contained_file(
         .collect();
     if !exact_matches.is_empty() {
         if exact_matches.len() > 1 && !params.replace_all {
-            return Err(format!(
+            return Err(FsError::EditFailed(format!(
                 "old_text matched {} locations in {requested}; pass start_line/start_hash or replace_all=true",
                 exact_matches.len()
-            ));
+            )));
         }
         let first_byte = exact_matches[0];
         let first_line_idx = original[..first_byte].matches('\n').count();
@@ -723,7 +841,8 @@ pub fn edit_contained_file(
         } else {
             1
         };
-        let bytes_written = write_contained_file(workspace_root, requested, &updated)?;
+        let bytes_written =
+            write_contained_file(workspace_root, requested, &updated, allow_sensitive)?;
         let updated_lines: Vec<String> = split_content_lines(&updated)
             .into_iter()
             .map(str::to_owned)
@@ -752,7 +871,9 @@ pub fn edit_contained_file(
         || needle_lines.len() > orig_lines.len()
         || needle_lines.iter().all(|l| l.trim().is_empty())
     {
-        return Err(format!("old_text not found in {requested}"));
+        return Err(FsError::EditFailed(format!(
+            "old_text not found in {requested}"
+        )));
     }
 
     let mut matched_starts = Vec::new();
@@ -772,15 +893,15 @@ pub fn edit_contained_file(
     }
 
     if matched_starts.is_empty() {
-        return Err(format!(
+        return Err(FsError::EditFailed(format!(
             "old_text not found in {requested} (neither exact nor whitespace-normalized fuzzy match)"
-        ));
+        )));
     }
     if matched_starts.len() > 1 && !params.replace_all {
-        return Err(format!(
+        return Err(FsError::EditFailed(format!(
             "old_text fuzzy-matched {} locations in {requested}; use hashline start_line/start_hash or replace_all=true",
             matched_starts.len()
-        ));
+        )));
     }
 
     let replacement_lines: Vec<String> = split_content_lines(&cleaned_new)
@@ -802,7 +923,7 @@ pub fn edit_contained_file(
     if (had_trailing_newline || original.is_empty()) && !updated.is_empty() {
         updated.push_str(line_ending);
     }
-    let bytes_written = write_contained_file(workspace_root, requested, &updated)?;
+    let bytes_written = write_contained_file(workspace_root, requested, &updated, allow_sensitive)?;
     let diff_preview = render_window_preview(
         &orig_lines,
         first_start,
@@ -819,32 +940,18 @@ pub fn edit_contained_file(
 fn open_contained_dir_fd(
     workspace_root: &Path,
     requested: Option<&str>,
-) -> Result<(OwnedFd, String), String> {
+    allow_sensitive: bool,
+) -> Result<(OwnedFd, String), FsError> {
     let canonical_root = std::fs::canonicalize(workspace_root)
-        .map_err(|err| format!("failed to canonicalize workspace root: {err}"))?;
+        .map_err(|err| FsError::PathForbidden(format!("failed to canonicalize workspace root: {err}")))?;
     let raw = requested.unwrap_or(".").trim();
-    let req_path = Path::new(if raw.is_empty() { "." } else { raw });
-    let relative = if req_path.is_absolute() {
-        req_path
-            .strip_prefix(&canonical_root)
-            .map_err(|_| "path escapes workspace root".to_owned())?
-    } else {
-        req_path
-    };
-
-    let mut segments = Vec::new();
-    let mut rel_parts = Vec::new();
-    for component in relative.components() {
-        match component {
-            Component::Normal(seg) => {
-                segments.push(seg);
-                rel_parts.push(seg.to_string_lossy().into_owned());
-            }
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err("path traversal outside workspace is forbidden".to_owned());
-            }
-        }
+    let target = if raw.is_empty() { "." } else { raw };
+    let segments = normalize_workspace_relative(&canonical_root, target)?;
+    if !allow_sensitive && has_sensitive_segment(&segments) {
+        return Err(FsError::SecretPathDenied(format!(
+            "access to sensitive workspace directory '{}' requires explicit approval",
+            join_display_segments(&segments)
+        )));
     }
 
     let mut dir_fd = openat(
@@ -853,23 +960,34 @@ fn open_contained_dir_fd(
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|err| format!("open workspace root failed: {err}"))?;
+    .map_err(|err| FsError::PathForbidden(format!("open workspace root failed: {err}")))?;
 
+    let mut rel_parts = Vec::with_capacity(segments.len());
     for seg in segments {
+        rel_parts.push(seg.to_string_lossy().into_owned());
         dir_fd = openat(
             &dir_fd,
             seg,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )
-        .map_err(|err| format!("open directory segment failed (symlinks forbidden): {err}"))?;
+        .map_err(|err| {
+            FsError::PathForbidden(format!(
+                "open directory segment failed (symlinks forbidden): {err}"
+            ))
+        })?;
     }
 
     Ok((dir_fd, rel_parts.join("/")))
 }
 
 fn should_skip_dir(name: &str, include_hidden: bool) -> bool {
-    if name == "." || name == ".." || name == ".git" || name == "node_modules" || name == "target" {
+    if name == "."
+        || name == ".."
+        || name.eq_ignore_ascii_case(".git")
+        || name == "node_modules"
+        || name == "target"
+    {
         return true;
     }
     if !include_hidden && name.starts_with('.') {
@@ -880,14 +998,16 @@ fn should_skip_dir(name: &str, include_hidden: bool) -> bool {
 
 /// Lists workspace-contained directory entries using `openat` + `OFlags::NOFOLLOW`
 /// and `statat(..., AtFlags::SYMLINK_NOFOLLOW)` so symlinks are never traversed.
+/// Skips sensitive entries unless `allow_sensitive == true`.
 pub fn list_contained_dir(
     workspace_root: &Path,
     requested: Option<&str>,
     max_depth: u32,
     include_hidden: bool,
     limit: usize,
-) -> Result<(String, Vec<FsListEntry>, bool), String> {
-    let (root_fd, rel_prefix) = open_contained_dir_fd(workspace_root, requested)?;
+    allow_sensitive: bool,
+) -> Result<(String, Vec<FsListEntry>, bool), FsError> {
+    let (root_fd, rel_prefix) = open_contained_dir_fd(workspace_root, requested, allow_sensitive)?;
     let bounded_depth = max_depth.clamp(1, 8);
     let bounded_limit = limit.clamp(1, 1000);
     let mut entries = Vec::new();
@@ -900,12 +1020,13 @@ pub fn list_contained_dir(
         depth: u32,
         max_depth: u32,
         include_hidden: bool,
+        allow_sensitive: bool,
         limit: usize,
         out: &mut Vec<FsListEntry>,
         truncated: &mut bool,
-    ) -> Result<(), String> {
-        let mut dir =
-            Dir::read_from(&dir_fd).map_err(|err| format!("read_dir failed: {err}"))?;
+    ) -> Result<(), FsError> {
+        let mut dir = Dir::read_from(&dir_fd)
+            .map_err(|err| FsError::PathForbidden(format!("read_dir failed: {err}")))?;
         let mut child_names = Vec::new();
         for item in &mut dir {
             let Ok(entry) = item else {
@@ -915,7 +1036,10 @@ pub fn list_contained_dir(
             if name == "." || name == ".." {
                 continue;
             }
-            if !include_hidden && name.starts_with('.') {
+            if !include_hidden && !allow_sensitive && name.starts_with('.') {
+                continue;
+            }
+            if !include_hidden && allow_sensitive && name.starts_with('.') && !is_sensitive_segment(&name) {
                 continue;
             }
             child_names.push(name);
@@ -926,6 +1050,9 @@ pub fn list_contained_dir(
             if out.len() >= limit {
                 *truncated = true;
                 return Ok(());
+            }
+            if !allow_sensitive && is_sensitive_segment(&name) {
+                continue;
             }
             let Ok(st) = statat(&dir_fd, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) else {
                 continue;
@@ -945,7 +1072,7 @@ pub fn list_contained_dir(
                     });
                 }
                 FileType::Directory => {
-                    if should_skip_dir(&name, include_hidden) {
+                    if should_skip_dir(&name, include_hidden || allow_sensitive) {
                         continue;
                     }
                     out.push(FsListEntry {
@@ -970,6 +1097,7 @@ pub fn list_contained_dir(
                             depth + 1,
                             max_depth,
                             include_hidden,
+                            allow_sensitive,
                             limit,
                             out,
                             truncated,
@@ -990,6 +1118,7 @@ pub fn list_contained_dir(
         1,
         bounded_depth,
         include_hidden,
+        allow_sensitive,
         bounded_limit,
         &mut entries,
         &mut truncated,
@@ -1019,7 +1148,7 @@ fn matches_file_pattern(file_name: &str, rel_path: &str, pattern: &str) -> bool 
 
 /// Searches contained workspace files for `query` using `openat` + `OFlags::NOFOLLOW`,
 /// returning `<path>:<line>:<2-char-hash>| <text>` matches while skipping sensitive
-/// files (`.env*`, `*.pem`, `*.key`, `*secret*`, `*credentials*`) and symlinks.
+/// files and symlinks unless `allow_sensitive == true`.
 pub fn search_contained_files(
     workspace_root: &Path,
     requested: Option<&str>,
@@ -1027,11 +1156,22 @@ pub fn search_contained_files(
     case_sensitive: bool,
     file_pattern: Option<&str>,
     limit: usize,
-) -> Result<(Vec<FsSearchMatch>, bool), String> {
+    allow_sensitive: bool,
+) -> Result<(Vec<FsSearchMatch>, bool), FsError> {
     if query.is_empty() {
-        return Err("search query must not be empty".to_owned());
+        return Err(FsError::SearchFailed(
+            "search query must not be empty".to_owned(),
+        ));
     }
-    let (root_fd, rel_prefix) = open_contained_dir_fd(workspace_root, requested)?;
+    if !allow_sensitive
+        && let Some(pat) = file_pattern
+        && is_sensitive_file_pattern(pat)
+    {
+        return Err(FsError::SecretPathDenied(format!(
+            "searching sensitive file pattern '{pat}' requires explicit approval"
+        )));
+    }
+    let (root_fd, rel_prefix) = open_contained_dir_fd(workspace_root, requested, allow_sensitive)?;
     let bounded_limit = limit.clamp(1, 500);
     let needle = if case_sensitive {
         query.to_owned()
@@ -1049,12 +1189,13 @@ pub fn search_contained_files(
         needle: &str,
         case_sensitive: bool,
         file_pattern: Option<&str>,
+        allow_sensitive: bool,
         limit: usize,
         out: &mut Vec<FsSearchMatch>,
         truncated: &mut bool,
-    ) -> Result<(), String> {
-        let mut dir =
-            Dir::read_from(&dir_fd).map_err(|err| format!("read_dir failed: {err}"))?;
+    ) -> Result<(), FsError> {
+        let mut dir = Dir::read_from(&dir_fd)
+            .map_err(|err| FsError::SearchFailed(format!("read_dir failed: {err}")))?;
         let mut child_names = Vec::new();
         for item in &mut dir {
             let Ok(entry) = item else {
@@ -1073,6 +1214,9 @@ pub fn search_contained_files(
                 *truncated = true;
                 return Ok(());
             }
+            if !allow_sensitive && is_sensitive_segment(&name) {
+                continue;
+            }
             let Ok(st) = statat(&dir_fd, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) else {
                 continue;
             };
@@ -1082,9 +1226,6 @@ pub fn search_contained_files(
             } else {
                 format!("{prefix}/{name}")
             };
-            if is_sensitive_workspace_path(&rel_path) {
-                continue;
-            }
             match ftype {
                 FileType::RegularFile => {
                     if let Some(pat) = file_pattern
@@ -1135,7 +1276,7 @@ pub fn search_contained_files(
                     }
                 }
                 FileType::Directory => {
-                    if should_skip_dir(&name, false) || depth >= 8 {
+                    if should_skip_dir(&name, allow_sensitive) || depth >= 8 {
                         continue;
                     }
                     if let Ok(sub_fd) = openat(
@@ -1154,6 +1295,7 @@ pub fn search_contained_files(
                             needle,
                             case_sensitive,
                             file_pattern,
+                            allow_sensitive,
                             limit,
                             out,
                             truncated,
@@ -1173,6 +1315,7 @@ pub fn search_contained_files(
         &needle,
         case_sensitive,
         file_pattern,
+        allow_sensitive,
         bounded_limit,
         &mut matches,
         &mut truncated,
@@ -1195,22 +1338,23 @@ mod tests {
         std::fs::write(ws.join("ok.txt"), "hello").unwrap();
         symlink(&outside, ws.join("escape-link")).unwrap();
 
-        assert_eq!(read_contained_file(&ws, "ok.txt").unwrap(), "hello");
-        assert!(read_contained_file(&ws, "../secret.txt").is_err());
-        assert!(read_contained_file(&ws, "escape-link").is_err());
+        assert_eq!(read_contained_file(&ws, "ok.txt", false).unwrap(), "hello");
+        assert!(read_contained_file(&ws, "../secret.txt", false).is_err());
+        assert!(read_contained_file(&ws, "escape-link", false).is_err());
         assert!(resolve_contained_dir(&ws, Some("..")).is_err());
 
         assert_eq!(
-            write_contained_file(&ws, "docs/GLOSSARY.md", "# Glossary\n").unwrap(),
+            write_contained_file(&ws, "docs/GLOSSARY.md", "# Glossary\n", false).unwrap(),
             11
         );
         assert_eq!(
-            read_contained_file(&ws, "docs/GLOSSARY.md").unwrap(),
+            read_contained_file(&ws, "docs/GLOSSARY.md", false).unwrap(),
             "# Glossary\n"
         );
-        assert!(write_contained_file(&ws, "../escape.txt", "nope").is_err());
-        assert!(write_contained_file(&ws, "escape-link", "nope").is_err());
-        assert!(write_contained_file(&ws, ".git/config", "nope").is_err());
+        assert!(write_contained_file(&ws, "../escape.txt", "nope", false).is_err());
+        assert!(write_contained_file(&ws, "escape-link", "nope", false).is_err());
+        assert!(write_contained_file(&ws, ".git/config", "nope", false).is_err());
+        assert!(write_contained_file(&ws, ".GIT/config", "nope", false).is_err());
         assert_eq!(std::fs::read_to_string(&outside).unwrap(), "top-secret");
 
         let _ = std::fs::remove_dir_all(&base);
@@ -1222,10 +1366,10 @@ mod tests {
         let ws = base.join("ws");
         std::fs::create_dir_all(ws.join("src")).unwrap();
         let initial = "fn alpha() {\n    println!(\"old\");\n}\nfn beta() {}\n";
-        write_contained_file(&ws, "src/lib.rs", initial).unwrap();
-        write_contained_file(&ws, ".env.local", "SECRET_TOKEN=shh\n").unwrap();
+        write_contained_file(&ws, "src/lib.rs", initial, false).unwrap();
+        std::fs::write(ws.join(".env.local"), "SECRET_TOKEN=shh\n").unwrap();
 
-        let raw_read = read_contained_file(&ws, "src/lib.rs").unwrap();
+        let raw_read = read_contained_file(&ws, "src/lib.rs", false).unwrap();
         let slice = format_hashline_slice(&raw_read, Some(1), Some(2), true);
         assert_eq!(slice.total_lines, 4);
         assert_eq!(slice.start_line, 1);
@@ -1249,9 +1393,10 @@ mod tests {
                 new_text: "    println!(\"wrong\");",
                 replace_all: false,
             },
+            false,
         );
         assert!(mismatch.is_err());
-        assert_eq!(read_contained_file(&ws, "src/lib.rs").unwrap(), initial);
+        assert_eq!(read_contained_file(&ws, "src/lib.rs", false).unwrap(), initial);
 
         // 2. Valid hashline edit (even if model echoes `<line>:<hash>| ` prefix in new_text) succeeds.
         let edited = edit_contained_file(
@@ -1266,12 +1411,13 @@ mod tests {
                 new_text: &format!("2:{h2}|     println!(\"new_hashline\");"),
                 replace_all: false,
             },
+            false,
         )
         .unwrap();
         assert_eq!(edited.mode_used, "hashline");
         assert_eq!(edited.replacements, 1);
         assert!(
-            read_contained_file(&ws, "src/lib.rs")
+            read_contained_file(&ws, "src/lib.rs", false)
                 .unwrap()
                 .contains("println!(\"new_hashline\");")
         );
@@ -1289,23 +1435,30 @@ mod tests {
                 new_text: "    println!(\"fuzzy_ok\");\n}",
                 replace_all: false,
             },
+            false,
         )
         .unwrap();
         assert_eq!(fuzzy.mode_used, "fuzzy");
         assert!(
-            read_contained_file(&ws, "src/lib.rs")
+            read_contained_file(&ws, "src/lib.rs", false)
                 .unwrap()
                 .contains("println!(\"fuzzy_ok\");")
         );
 
-        // 4. List & Search (must skip .env.local during workspace search).
-        let (_, entries, list_trunc) = list_contained_dir(&ws, None, 3, false, 100).unwrap();
+        // 4. List & Search (must skip .env.local when allow_sensitive=false).
+        let (_, entries, list_trunc) = list_contained_dir(&ws, None, 3, false, 100, false).unwrap();
         assert!(!list_trunc);
         assert!(entries.iter().any(|e| e.path == "src/lib.rs" && e.kind == "file"));
         assert!(!entries.iter().any(|e| e.path.contains(".env")));
 
+        let (_, hidden_entries, _) = list_contained_dir(&ws, None, 3, true, 100, false).unwrap();
+        assert!(
+            !hidden_entries.iter().any(|e| e.path.contains(".env")),
+            "fs_list with include_hidden=true must still hide sensitive files unless allow_sensitive=true"
+        );
+
         let (matches, search_trunc) =
-            search_contained_files(&ws, None, "fuzzy_ok", false, Some("*.rs"), 50).unwrap();
+            search_contained_files(&ws, None, "fuzzy_ok", false, Some("*.rs"), 50, false).unwrap();
         assert!(!search_trunc);
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].path, "src/lib.rs");
@@ -1313,7 +1466,7 @@ mod tests {
         assert_eq!(matches[0].hash, line_hash_2char("    println!(\"fuzzy_ok\");"));
 
         let (secret_matches, _) =
-            search_contained_files(&ws, None, "SECRET_TOKEN", false, None, 50).unwrap();
+            search_contained_files(&ws, None, "SECRET_TOKEN", false, None, 50, false).unwrap();
         assert!(
             secret_matches.is_empty(),
             "Workspace search must skip sensitive .env* files"
@@ -1330,7 +1483,7 @@ mod tests {
 
         // 1. CRLF file without trailing newline: multi-line hashline replacement expanding 2 lines -> 3 lines.
         let crlf_no_eof = "const a: u32 = 1;\r\nconst b: u32 = 2;\r\nconst c: u32 = 3;\r\nconst d: u32 = 4;";
-        write_contained_file(&ws, "src/crlf.ts", crlf_no_eof).unwrap();
+        write_contained_file(&ws, "src/crlf.ts", crlf_no_eof, false).unwrap();
         let h2 = line_hash_2char("const b: u32 = 2;");
         let h3 = line_hash_2char("const c: u32 = 3;");
         // Pass full copied hashline with colons inside code to verify normalize_hash_arg handles `|` before `:`.
@@ -1346,11 +1499,12 @@ mod tests {
                 new_text: "const b1: u32 = 20;\nconst b2: u32 = 25;\nconst c1: u32 = 30;",
                 replace_all: false,
             },
+            false,
         )
         .unwrap();
         assert_eq!(res_hashline.mode_used, "hashline");
         assert_eq!(
-            read_contained_file(&ws, "src/crlf.ts").unwrap(),
+            read_contained_file(&ws, "src/crlf.ts", false).unwrap(),
             "const a: u32 = 1;\r\nconst b1: u32 = 20;\r\nconst b2: u32 = 25;\r\nconst c1: u32 = 30;\r\nconst d: u32 = 4;"
         );
 
@@ -1371,16 +1525,17 @@ mod tests {
                 new_text: "const b_merged: u32 = 45;",
                 replace_all: false,
             },
+            false,
         )
         .unwrap();
         assert_eq!(res_exact_crlf.mode_used, "exact");
         assert_eq!(
-            read_contained_file(&ws, "src/crlf.ts").unwrap(),
+            read_contained_file(&ws, "src/crlf.ts", false).unwrap(),
             "const a: u32 = 1;\r\nconst b_merged: u32 = 45;\r\nconst c1: u32 = 30;\r\nconst d: u32 = 4;"
         );
 
         // 3. Overlapping multi-line fuzzy match with replace_all=true and empty/shrinking replacement must never panic.
-        write_contained_file(&ws, "src/repeat.txt", "  dup\n  dup\n  dup\n").unwrap();
+        write_contained_file(&ws, "src/repeat.txt", "  dup\n  dup\n  dup\n", false).unwrap();
         let res_fuzzy_overlap = edit_contained_file(
             &ws,
             "src/repeat.txt",
@@ -1393,11 +1548,12 @@ mod tests {
                 new_text: "",
                 replace_all: true,
             },
+            false,
         )
         .unwrap();
         assert_eq!(res_fuzzy_overlap.mode_used, "fuzzy");
         assert_eq!(res_fuzzy_overlap.replacements, 1);
-        assert_eq!(read_contained_file(&ws, "src/repeat.txt").unwrap(), "  dup\n");
+        assert_eq!(read_contained_file(&ws, "src/repeat.txt", false).unwrap(), "  dup\n");
 
         // 4. Sensitive path check covers `.envrc` as well as `.env` and `.env.production`.
         assert!(is_sensitive_workspace_path(".envrc"));
@@ -1405,13 +1561,124 @@ mod tests {
         assert!(is_sensitive_workspace_path(".env.production"));
 
         // 5. list_contained_dir reports truncated=true when limit is reached on a directory entry with children.
-        write_contained_file(&ws, "README.md", "# Readme\n").unwrap();
-        let (_, entries, truncated) = list_contained_dir(&ws, None, 3, false, 2).unwrap();
+        write_contained_file(&ws, "README.md", "# Readme\n", false).unwrap();
+        let (_, entries, truncated) = list_contained_dir(&ws, None, 3, false, 2, false).unwrap();
         assert_eq!(entries.len(), 2);
         assert!(
             truncated,
             "list_contained_dir must report truncated=true when children inside src/ were omitted due to limit"
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dual_layer_secret_denylist_blocks_secrets_honors_allow_sensitive_and_ignores_workspace_ancestors() {
+        // Put the workspace inside an ancestor directory containing "secret" and "credentials"
+        // to prove ancestor path segments never false-positive.
+        let base = std::env::temp_dir().join(format!(
+            "c1-secret-credentials-ancestor-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let ws = base.join("ws");
+        std::fs::create_dir_all(ws.join("core/src")).unwrap();
+        std::fs::create_dir_all(ws.join(".secrets")).unwrap();
+        std::fs::write(ws.join("core/src/credentials.ts"), "export const ok = 1;\n").unwrap();
+        std::fs::write(ws.join(".env.example"), "API_KEY=changeme\n").unwrap();
+        std::fs::write(ws.join(".env.sample"), "API_KEY=sample\n").unwrap();
+        std::fs::write(ws.join("prod.env"), "LIVE=1\n").unwrap();
+        std::fs::write(ws.join(".npmrc"), "//registry.npmjs.org/:_authToken=x\n").unwrap();
+        std::fs::write(ws.join("gcp-credentials.json"), "{\"type\":\"service_account\"}\n").unwrap();
+        std::fs::write(ws.join(".secrets/db.conf"), "pw=123\n").unwrap();
+
+        let canonical_ws = std::fs::canonicalize(&ws).unwrap();
+
+        // Source files like core/src/credentials.ts stay readable (relative AND absolute under ws).
+        assert!(read_contained_file(&ws, "core/src/credentials.ts", false).is_ok());
+        assert!(
+            read_contained_file(
+                &ws,
+                &canonical_ws.join("core/src/credentials.ts").to_string_lossy(),
+                false
+            )
+            .is_ok()
+        );
+
+        // Sensitive files must fail with SecretPathDenied when allow_sensitive=false.
+        for path in [
+            ".env.example",
+            ".env.sample",
+            "prod.env",
+            ".npmrc",
+            "gcp-credentials.json",
+            ".secrets/db.conf",
+        ] {
+            let r = read_contained_file(&ws, path, false).unwrap_err();
+            assert_eq!(r.code(), "secret_path_denied", "read {path}");
+            let w = write_contained_file(&ws, path, "x", false).unwrap_err();
+            assert_eq!(w.code(), "secret_path_denied", "write {path}");
+            let e = edit_contained_file(
+                &ws,
+                path,
+                &FsEditParams {
+                    start_line: None,
+                    start_hash: None,
+                    end_line: None,
+                    end_hash: None,
+                    old_text: Some("a"),
+                    new_text: "b",
+                    replace_all: false,
+                },
+                false,
+            )
+            .unwrap_err();
+            assert_eq!(e.code(), "secret_path_denied", "edit {path}");
+        }
+
+        // fs_list / fs_search targeting sensitive dir or pattern fail with SecretPathDenied.
+        assert_eq!(
+            list_contained_dir(&ws, Some(".secrets"), 2, true, 50, false)
+                .unwrap_err()
+                .code(),
+            "secret_path_denied"
+        );
+        assert_eq!(
+            search_contained_files(&ws, Some(".secrets"), "pw", false, None, 50, false)
+                .unwrap_err()
+                .code(),
+            "secret_path_denied"
+        );
+        assert_eq!(
+            search_contained_files(&ws, None, "API_KEY", false, Some(".env*"), 50, false)
+                .unwrap_err()
+                .code(),
+            "secret_path_denied"
+        );
+
+        // When explicitly authorized (allow_sensitive=true), all 5 ops succeed!
+        assert!(read_contained_file(&ws, ".env.example", true).unwrap().contains("changeme"));
+        write_contained_file(&ws, ".env.example", "API_KEY=updated\n", true).unwrap();
+        let edited = edit_contained_file(
+            &ws,
+            ".env.example",
+            &FsEditParams {
+                start_line: None,
+                start_hash: None,
+                end_line: None,
+                end_hash: None,
+                old_text: Some("updated"),
+                new_text: "edited",
+                replace_all: false,
+            },
+            true,
+        )
+        .unwrap();
+        assert_eq!(edited.replacements, 1);
+        let (_, sec_list, _) = list_contained_dir(&ws, Some(".secrets"), 2, true, 50, true).unwrap();
+        assert!(sec_list.iter().any(|e| e.path == ".secrets/db.conf"));
+        let (sec_hits, _) =
+            search_contained_files(&ws, None, "edited", false, Some(".env*"), 50, true).unwrap();
+        assert!(sec_hits.iter().any(|m| m.path == ".env.example"));
 
         let _ = std::fs::remove_dir_all(&base);
     }

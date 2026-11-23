@@ -178,36 +178,108 @@ const APPROVAL_EXEMPT_TOOLS = new Set([
  */
 const TIER1_READONLY_WORKSPACE_TOOLS = new Set(["fs_read", "fs_list", "fs_search"]);
 
-export function isSensitiveWorkspacePath(requested: string): boolean {
-	for (const rawSeg of requested.split(/[/\\]/)) {
-		const seg = rawSeg.trim().toLowerCase();
-		if (seg.length === 0 || seg === ".") continue;
-		if (
-			seg.startsWith(".env") ||
-			seg.endsWith(".pem") ||
-			seg.endsWith(".key") ||
-			seg.endsWith(".p12") ||
-			seg.endsWith(".pfx") ||
-			seg.includes("secret") ||
-			seg.includes("credentials") ||
-			seg === ".ssh" ||
-			seg === "id_rsa" ||
-			seg === "id_ed25519"
-		) {
-			return true;
-		}
+const SECRET_CONFIG_EXTENSIONS: readonly string[] = [
+	".json",
+	".yaml",
+	".yml",
+	".toml",
+	".ini",
+	".conf",
+	".txt",
+	".xml",
+	".properties",
+];
+
+/**
+ * Built-in C1 secret/credential segment floor denylist — mirrors `crates/c1-execd/src/security.rs`
+ * and `crates/c1-execd/src/sandbox.rs`.
+ */
+export function isSensitiveSegment(rawSeg: string): boolean {
+	const seg = rawSeg.trim().toLowerCase();
+	if (seg.length === 0 || seg === ".") return false;
+	if (seg === ".env" || seg.startsWith(".env.") || seg === ".envrc" || seg.endsWith(".env")) {
+		return true;
+	}
+	if (seg.endsWith(".pem") || seg.endsWith(".key") || seg.endsWith(".p12") || seg.endsWith(".pfx")) {
+		return true;
+	}
+	if (seg === ".npmrc" || seg === ".netrc" || seg === ".pypirc") {
+		return true;
+	}
+	if (seg === ".ssh" || seg === ".secrets" || seg.startsWith("id_rsa") || seg.startsWith("id_ed25519")) {
+		return true;
+	}
+	if (seg === "credentials" || seg === "secrets") {
+		return true;
+	}
+	if (
+		(seg.includes("credentials") || seg.includes("secret")) &&
+		SECRET_CONFIG_EXTENSIONS.some((ext) => seg.endsWith(ext))
+	) {
+		return true;
 	}
 	return false;
 }
 
-function requiresSensitivePathApproval(toolName: string, args: unknown): boolean {
+/**
+ * Normalizes a requested path strictly relative to `workspaceRoot` (when provided)
+ * so workspace ancestor directory names never cause false positives.
+ * Returns `null` when an absolute path escapes `workspaceRoot` or contains `..` traversal.
+ */
+export function normalizeWorkspaceRelativeSegments(
+	requested: string,
+	workspaceRoot?: string,
+): readonly string[] | null {
+	let target = requested.replaceAll("\\", "/");
+	if (target.startsWith("/")) {
+		if (!workspaceRoot) {
+			return null;
+		}
+		const normRoot = workspaceRoot.replaceAll("\\", "/").replace(/\/+$/, "");
+		if (target === normRoot) {
+			target = "";
+		} else if (target.startsWith(`${normRoot}/`)) {
+			target = target.slice(normRoot.length + 1);
+		} else {
+			return null;
+		}
+	}
+	const segments: string[] = [];
+	for (const part of target.split("/")) {
+		if (part.length === 0 || part === ".") continue;
+		if (part === "..") return null;
+		segments.push(part);
+	}
+	return segments;
+}
+
+export function isSensitiveWorkspacePath(requested: string, workspaceRoot?: string): boolean {
+	const segments = normalizeWorkspaceRelativeSegments(requested, workspaceRoot);
+	if (segments !== null) {
+		return segments.some(isSensitiveSegment);
+	}
+	// Fallback for uncontained/traversal paths when caller checks raw relative strings:
+	return requested.split(/[/\\]/).some(isSensitiveSegment);
+}
+
+export function isSensitiveFilePattern(pattern: string): boolean {
+	for (const rawSeg of pattern.split(/[/\\]/)) {
+		const seg = rawSeg.trim().toLowerCase();
+		if (seg.length === 0 || seg === "." || seg === "*") continue;
+		if (isSensitiveSegment(seg)) return true;
+		if (seg === ".env*" || seg.startsWith(".env*") || seg === ".env?") return true;
+	}
+	return false;
+}
+
+function requiresSensitivePathApproval(toolName: string, args: unknown, workspaceRoot?: string): boolean {
 	if (!TIER1_READONLY_WORKSPACE_TOOLS.has(toolName)) return true;
 	if (args === null || typeof args !== "object") return false;
 	const rec = args as Record<string, unknown>;
-	if (typeof rec.path === "string" && isSensitiveWorkspacePath(rec.path)) {
+	if (typeof rec.path === "string" && isSensitiveWorkspacePath(rec.path, workspaceRoot)) {
 		return true;
 	}
-	if (typeof rec.filePattern === "string" && isSensitiveWorkspacePath(rec.filePattern)) {
+	if (typeof rec.filePattern === "string" && isSensitiveFilePattern(rec.filePattern)) {
 		return true;
 	}
 	return false;

@@ -63,7 +63,8 @@ export const C1_MODULE_PRESETS: readonly PresetModuleDefinition[] = [
 				name: "audit_workspace_files",
 				description: "Inspect tracked workspace status and detect stray .env files (read-only).",
 				kind: "exec_template",
-				commandTemplate: "ls -la .env* 2>/dev/null || echo 'No .env files in workspace root'",
+				commandTemplate:
+					"git status --short 2>/dev/null || true; found=$(ls -1a . 2>/dev/null | grep -E '^\\.env($|\\.|rc$)|\\.env$' || true); if [ -n \"$found\" ]; then printf 'Detected .env files (contents blocked by sandbox):\\n%s\\n' \"$found\"; else echo 'No .env files in workspace root'; fi",
 			},
 		],
 		hooks: [
