@@ -1518,7 +1518,9 @@ export function syncModulesToRegistry(
 	deps: ModuleRuntimeDeps,
 ): void {
 	const desiredEnabled = new Set<string>();
-	const sortedSpecs = Object.values(modules).sort((a, b) => a.moduleId.localeCompare(b.moduleId));
+	const sortedSpecs = Object.values(modules).sort((a, b) =>
+		a.moduleId < b.moduleId ? -1 : a.moduleId > b.moduleId ? 1 : 0,
+	);
 	for (const spec of sortedSpecs) {
 		if (!spec.enabled) continue;
 		desiredEnabled.add(spec.moduleId);

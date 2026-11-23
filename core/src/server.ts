@@ -469,6 +469,12 @@ export class C1CoreDaemon {
 					if (conv === undefined) return;
 					await conv.commit(async (tx) => {
 						const doc = await tx.doc(C1CompactionDoc, conversationId);
+						if (record.taskId !== undefined && (doc.lastRecordedTaskId ?? null) === record.taskId) {
+							return;
+						}
+						if (record.taskId !== undefined) {
+							doc.lastRecordedTaskId = record.taskId;
+						}
 						doc.lastDecision = record.decision;
 						if (record.completedCheckpoint) {
 							doc.checkpointCount += 1;
@@ -499,14 +505,16 @@ export class C1CoreDaemon {
 			},
 		});
 
+		const harnessSettings = {
+			compaction: buildHarnessCompactionSettings(this.models),
+		};
+
 		const harness = await Harness.open(
 			storage,
 			{
 				models: this.models,
 				registry: gatedRegistry,
-				settings: () => ({
-					compaction: buildHarnessCompactionSettings(this.models),
-				}),
+				settings: harnessSettings,
 				readOnly,
 				onReport: (report) => {
 					process.stderr.write(
@@ -1462,6 +1470,7 @@ export class C1CoreDaemon {
 				const cacheTelemetry = computeKvCacheTelemetry({
 					messages: ctxView.messages,
 					...(resolvedModel === undefined ? {} : { model: resolvedModel }),
+					models: this.models,
 					nowMs: Date.now(),
 				});
 				const compaction = compactionDocToView(compactionDoc);
@@ -3222,6 +3231,9 @@ export class C1CoreDaemon {
 				if (harness === null) return { type: "error", code: "internal", message: "Harness not open" };
 				const conv = await this.resolveConversation(resolved.slot, req.conversationId);
 				if (conv === undefined) return { type: "error", code: "not_found", message: "Conversation not found" };
+				if (req.instructions !== undefined && typeof req.instructions !== "string") {
+					return { type: "error", code: "invalid_argument", message: "instructions must be a string" };
+				}
 				const instructions =
 					req.instructions !== undefined && req.instructions.trim().length > 0 ? req.instructions.trim() : undefined;
 				const taskId = await conv.compact(instructions, BACKGROUND_CONTEXT);
@@ -3238,6 +3250,10 @@ export class C1CoreDaemon {
 				const conv = await this.resolveConversation(resolved.slot, req.conversationId);
 				if (conv === undefined) return { type: "error", code: "not_found", message: "Conversation not found" };
 
+				if (req.enabled !== undefined && typeof req.enabled !== "boolean") {
+					return { type: "error", code: "invalid_argument", message: "enabled must be a boolean" };
+				}
+
 				for (const [field, val] of [
 					["reserveTokens", req.reserveTokens],
 					["keepRecentTokens", req.keepRecentTokens],
@@ -3253,6 +3269,20 @@ export class C1CoreDaemon {
 				}
 
 				if (req.overrideModel !== undefined && req.overrideModel !== null) {
+					if (
+						typeof req.overrideModel !== "object" ||
+						Array.isArray(req.overrideModel) ||
+						typeof req.overrideModel.provider !== "string" ||
+						req.overrideModel.provider.trim().length === 0 ||
+						typeof req.overrideModel.modelId !== "string" ||
+						req.overrideModel.modelId.trim().length === 0
+					) {
+						return {
+							type: "error",
+							code: "invalid_argument",
+							message: "overrideModel must be null or { provider, modelId }",
+						};
+					}
 					const found = this.models.getModel(req.overrideModel.provider, req.overrideModel.modelId);
 					if (found === undefined) {
 						return {

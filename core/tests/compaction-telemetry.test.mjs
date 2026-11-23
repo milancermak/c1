@@ -155,13 +155,17 @@ async function runUnitAndHarnessTests(compactionMod, securityMod) {
 		buildHarnessCompactionSettings,
 		buildWarmForkMessages,
 		computeKvCacheTelemetry,
+		computeSchoolABudget,
+		computeSchoolBMaxTokens,
 		createC1CompactionExtension,
 		extractDeterministicState,
+		isPromptCacheWarm,
 		isToolChoiceNoneCacheSafe,
 		normalizeCheckpointMarkdown,
 		parsePriorCheckpointDeterministicState,
 		renderSssmCheckpoint,
 		resolveCompactionReasoning,
+		resolveDefaultCacheRetention,
 		resolveModelFamily,
 		serializeTranscriptForSchoolA,
 		shouldCompact,
@@ -395,6 +399,60 @@ async function runUnitAndHarnessTests(compactionMod, securityMod) {
 	assert.equal(tinyReduction.compact, false);
 	assert.equal(tinyReduction.reasonCode, "insufficient_reduction_declined");
 
+	// 1h2. Cold cache at clean phaseBoundary accounts for Turn-1 write savings (positive ROI) via School A,
+	//      while cold cache mid-pause (!phaseBoundary) STILL strictly declines!
+	const coldPhaseBoundary = shouldCompact({
+		model: opus55,
+		reason: "threshold",
+		contextTokens: 60_000,
+		postCompactTokens: 10_000,
+		summarizedTokens: 50_000,
+		phaseBoundary: true,
+		expectedRemainingTurns: 6,
+		lastResponseAtMs: nowMs - 400_000, // cold!
+		nowMs,
+	});
+	assert.equal(coldPhaseBoundary.compact, true);
+	assert.equal(coldPhaseBoundary.strategy, "school_a_cold_serialized");
+	assert.equal(coldPhaseBoundary.reasonCode, "phase_boundary_positive_roi");
+	assert.ok(coldPhaseBoundary.metrics.netSavingsUsd > 0);
+
+	// 1h3. PI_CACHE_RETENTION=long honored by resolveDefaultCacheRetention() & isPromptCacheWarm().
+	const prevRetentionEnv = process.env.PI_CACHE_RETENTION;
+	try {
+		process.env.PI_CACHE_RETENTION = "long";
+		assert.equal(resolveDefaultCacheRetention(), "long");
+		const warmLong = isPromptCacheWarm(opus55, nowMs - 1_800_000, nowMs);
+		assert.equal(warmLong.warm, true);
+		assert.equal(warmLong.ttlMs, 3_600_000);
+		delete process.env.PI_CACHE_RETENTION;
+		assert.equal(resolveDefaultCacheRetention(), "short");
+		const coldShort = isPromptCacheWarm(opus55, nowMs - 1_800_000, nowMs);
+		assert.equal(coldShort.warm, false);
+		assert.equal(coldShort.ttlMs, 300_000);
+	} finally {
+		if (prevRetentionEnv === undefined) delete process.env.PI_CACHE_RETENTION;
+		else process.env.PI_CACHE_RETENTION = prevRetentionEnv;
+	}
+
+	// 1h4. Small-window School A budget & near-limit School B maxTokens never overflow contextWindow!
+	const gpt4 = catalog.getModel("openai", "gpt-4"); // 8192 contextWindow
+	assert.ok(gpt4);
+	const smallBudget = computeSchoolABudget(gpt4);
+	assert.ok(smallBudget.maxTokens <= 2048);
+	assert.ok(smallBudget.maxSerialChars / 2.5 + smallBudget.maxTokens < gpt4.contextWindow);
+	assert.ok(computeSchoolBMaxTokens(sonnet45, 195_000) <= 3_500);
+	const tightHeadroom = shouldCompact({
+		model: sonnet45,
+		reason: "manual",
+		contextTokens: 198_000,
+		postCompactTokens: 20_000,
+		summarizedTokens: 178_000,
+		lastResponseAtMs: nowMs - 5_000,
+		nowMs,
+	});
+	assert.equal(tightHeadroom.strategy, "school_a_cold_serialized");
+
 	// 1i. Harness compaction settings auto-generate cliff-aligned modelOverrides.
 	const harnessSettings = buildHarnessCompactionSettings(catalog);
 	assert.ok(harnessSettings.modelOverrides);
@@ -441,13 +499,43 @@ async function runUnitAndHarnessTests(compactionMod, securityMod) {
 	assert.equal(isToolChoiceNoneCacheSafe(opus55), false);
 	assert.equal(isToolChoiceNoneCacheSafe({ api: "bedrock-converse-stream" }), false);
 
-	// Reasoning safety: legacy budget-based Anthropic keeps active level in School B; adaptive uses "low".
-	assert.equal(resolveCompactionReasoning(sonnet45, "high", "school_b_warm_fork"), "high");
+	// Reasoning safety (verified against real pi-ai wire adapters):
+	// - Mid-convo effort models (Claude 5/5.5, GPT-6*) keep effort markers active with "low" in School B
+	//   when active thinking is enabled, and keep undefined when active thinking is "off" (unless Anthropic off===null).
+	// - Non-mid-convo Anthropic/OpenAI/DeepSeek models keep active thinking level in School B to avoid prefix bust.
+	// - School A always minimizes reasoning to "off" (undefined) or lowest supported level.
+	const opus47 = catalog.getModel("anthropic", "claude-opus-4-7");
+	const gpt6Sol = catalog.getModel("openai", "gpt-6-sol");
+	const gpt54 = catalog.getModel("openai", "gpt-5.4");
+	const gpt51 = catalog.getModel("openai", "gpt-5.1");
+	const deepseekFlash = catalog.getModel("deepseek", "deepseek-flash");
+	const gemini25Flash = catalog.getModel("google", "gemini-2.5-flash");
+	assert.ok(opus47 && gpt6Sol && gpt54 && gpt51 && deepseekFlash && gemini25Flash);
+
+	assert.equal(resolveCompactionReasoning(haiku55, "high", "school_b_warm_fork"), "low");
+	assert.equal(resolveCompactionReasoning(haiku55, "off", "school_b_warm_fork"), undefined);
+	assert.equal(resolveCompactionReasoning(haiku55, "high", "school_a_cold_serialized"), undefined);
 	assert.equal(resolveCompactionReasoning(opus55, "high", "school_b_warm_fork"), "low");
+	assert.equal(resolveCompactionReasoning(opus55, "off", "school_b_warm_fork"), "low");
+	assert.equal(resolveCompactionReasoning(opus47, "high", "school_b_warm_fork"), "high");
+	assert.equal(resolveCompactionReasoning(opus47, "off", "school_b_warm_fork"), undefined);
+	assert.equal(resolveCompactionReasoning(opus47, "high", "school_a_cold_serialized"), undefined);
+	assert.equal(resolveCompactionReasoning(sonnet45, "high", "school_b_warm_fork"), "high");
+	assert.equal(resolveCompactionReasoning(sonnet45, "off", "school_b_warm_fork"), undefined);
+	assert.equal(resolveCompactionReasoning(gpt6Sol, "high", "school_b_warm_fork"), "low");
+	assert.equal(resolveCompactionReasoning(gpt6Sol, "off", "school_b_warm_fork"), undefined);
+	assert.equal(resolveCompactionReasoning(gpt6Sol, "high", "school_a_cold_serialized"), undefined);
 	assert.equal(resolveCompactionReasoning(gpt62Sol, "high", "school_b_warm_fork"), "low");
-	const gpt51 = catalog.getModel("openai", "gpt-5.1"); // supports off: "none"
-	assert.ok(gpt51);
-	assert.equal(resolveCompactionReasoning(gpt51, "high", "school_b_warm_fork"), undefined);
+	assert.equal(resolveCompactionReasoning(gpt62Sol, "off", "school_b_warm_fork"), undefined);
+	assert.equal(resolveCompactionReasoning(gpt54, "high", "school_b_warm_fork"), "high");
+	assert.equal(resolveCompactionReasoning(gpt54, "high", "school_a_cold_serialized"), undefined);
+	assert.equal(resolveCompactionReasoning(gpt51, "high", "school_b_warm_fork"), "high");
+	assert.equal(resolveCompactionReasoning(gpt51, "off", "school_b_warm_fork"), undefined);
+	assert.equal(resolveCompactionReasoning(gpt51, "high", "school_a_cold_serialized"), undefined);
+	assert.equal(resolveCompactionReasoning(deepseekFlash, "high", "school_b_warm_fork"), "high");
+	assert.equal(resolveCompactionReasoning(deepseekFlash, "high", "school_a_cold_serialized"), undefined);
+	assert.equal(resolveCompactionReasoning(gemini31Pro, "high", "school_b_warm_fork"), "low");
+	assert.equal(resolveCompactionReasoning(gemini25Flash, "high", "school_b_warm_fork"), undefined);
 	console.log("  PASS: per-model-family templates & cache-safe toolChoice/reasoning verified.");
 
 	// ---------- 3. Deterministic extraction, anchor invalidation, XML injection defense & multi-compaction fold ----------
@@ -724,7 +812,126 @@ async function runUnitAndHarnessTests(compactionMod, securityMod) {
 	assert.ok(det2.modifiedFiles.some((f) => f.path === "core/src/security.ts" && f.action === "edited"));
 	assert.equal(normalizeCheckpointMarkdown("plain text").includes("## Open Questions & Blockers"), true);
 	assert.ok(serializeTranscriptForSchoolA(flatMessages, 300).includes("middle transcript characters omitted"));
-	console.log("  PASS: deterministic extraction, anchor invalidation, tag defense & multi-compaction fold verified.");
+
+	// 3b. QuickJS `codemode` `details.calls` extraction (with 200-char truncated args preview),
+	//     `./` path normalization, `C1JobsDoc` `<toolCallId>/c<id>` lookup, and file-shrinkage anchor pruning!
+	const codemodeMessages = [
+		{
+			role: "assistant",
+			content: [
+				fauxToolCall("fs_read", { path: "./alpha.txt" }, { id: "cm-read-1" }),
+				fauxToolCall("fs_read", { path: "shrink.txt" }, { id: "cm-read-2" }),
+				fauxToolCall("codemode", { code: "// nested edits + exec" }, { id: "cm-call-1" }),
+				fauxToolCall("fs_read", { path: "shrink.txt" }, { id: "cm-read-3" }),
+			],
+			api: "faux",
+			provider: "c1-faux",
+			model: "faux-1",
+			usage: {
+				input: 10,
+				output: 10,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 20,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "toolUse",
+			timestamp: 3000,
+		},
+		{
+			role: "toolResult",
+			toolCallId: "cm-read-1",
+			toolName: "fs_read",
+			content: [{ type: "text", text: "[alpha.txt lines 1-2 of 2]\n1:aa| stale one\n2:bb| stale two" }],
+			isError: false,
+			timestamp: 3001,
+		},
+		{
+			role: "toolResult",
+			toolCallId: "cm-read-2",
+			toolName: "fs_read",
+			content: [
+				{ type: "text", text: "[shrink.txt lines 1-4 of 4]\n1:1a| keep1\n2:2b| keep2\n3:3c| gone3\n4:4d| gone4" },
+			],
+			isError: false,
+			timestamp: 3002,
+		},
+		{
+			role: "toolResult",
+			toolCallId: "cm-call-1",
+			toolName: "codemode",
+			content: [{ type: "text", text: "codemode finished" }],
+			details: {
+				calls: [
+					{
+						id: 1,
+						name: "fs_edit",
+						args: `{"path":"./alpha.txt","startLine":1,"newText":"${"z".repeat(180)}...`,
+						status: "ok",
+					},
+					{
+						id: 2,
+						name: "fs_write",
+						args: '{"path":"./created.ts","content":"export const ok = 1;"}',
+						status: "ok",
+					},
+					{
+						id: 3,
+						name: "exec_job",
+						args: '{"command":"cargo test --workspace"}',
+						status: "error",
+					},
+				],
+			},
+			isError: false,
+			timestamp: 3003,
+		},
+		{
+			role: "toolResult",
+			toolCallId: "cm-read-3",
+			toolName: "fs_read",
+			content: [{ type: "text", text: "[shrink.txt lines 1-2 of 2]\n1:1a| keep1\n2:2e| new2" }],
+			isError: false,
+			timestamp: 3004,
+		},
+	];
+	const detCm = extractDeterministicState({
+		messages: codemodeMessages,
+		jobs: {
+			"cm-call-1/c3": {
+				callId: "cm-call-1/c3",
+				idempotencyKey: "k-cm3",
+				jobId: "job-cm3",
+				executorId: "exec-1",
+				executorGeneration: "g1",
+				startedAtEpoch: 1,
+				cursor: 5,
+				state: "exited",
+				exitCode: 101,
+				truncated: false,
+				approvedScopeDigest: "d",
+				accumulatedOutput: "fail",
+			},
+		},
+	});
+	assert.deepEqual(detCm.modifiedFiles, [
+		{ path: "alpha.txt", action: "edited" },
+		{ path: "created.ts", action: "written" },
+	]);
+	assert.equal(
+		detCm.verifiedAnchors["alpha.txt"],
+		undefined,
+		"codemode fs_edit must invalidate stale ./alpha.txt hash",
+	);
+	assert.deepEqual(
+		detCm.verifiedAnchors["shrink.txt"],
+		["1:1a| keep1", "2:2e| new2"],
+		"fs_read reporting smaller totalLines must prune phantom lines > totalLines",
+	);
+	assert.equal(detCm.commandExits.length, 1);
+	assert.equal(detCm.commandExits[0].command, "cargo test --workspace");
+	assert.equal(detCm.commandExits[0].exitCode, 101);
+	console.log("  PASS: deterministic extraction, codemode details.calls, path normalization & fold verified.");
 
 	// ---------- 4. School B warm-prefix cache hit + toolCall fallback-to-School-A + canonical ordering + alerts ----------
 	console.log(
@@ -1147,11 +1354,395 @@ async function runUnitAndHarnessTests(compactionMod, securityMod) {
 			callsBeforeThreshold,
 			"Declined threshold compaction must make ZERO LLM calls",
 		);
+
+		// 4d. Mid-chat model switch telemetry MUST NOT emit false-positive low-hit alerts on Turn 1 of new model
+		//     nor leak cacheObserved from a cached model onto an uncached model (gpt-5-pro), AND active model
+		//     cacheWarm must be false when the active model has never been called yet!
+		const switchedTelemetry = computeKvCacheTelemetry({
+			messages: [
+				{
+					role: "assistant",
+					content: [{ type: "text", text: "a1" }],
+					api: "anthropic-messages",
+					provider: "anthropic",
+					model: "claude-opus-5-5",
+					usage: {
+						input: 0,
+						output: 50,
+						cacheRead: 0,
+						cacheWrite: 4000,
+						totalTokens: 4050,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					stopReason: "stop",
+					timestamp: nowMs - 20_000,
+				},
+				{
+					role: "assistant",
+					content: [{ type: "text", text: "a2" }],
+					api: "anthropic-messages",
+					provider: "anthropic",
+					model: "claude-opus-5-5",
+					usage: {
+						input: 100,
+						output: 50,
+						cacheRead: 3900,
+						cacheWrite: 0,
+						totalTokens: 4050,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					stopReason: "stop",
+					timestamp: nowMs - 15_000,
+				},
+				{
+					role: "assistant",
+					content: [{ type: "text", text: "b1-cold-switch" }],
+					api: "openai-responses",
+					provider: "openai",
+					model: "gpt-6.2-sol",
+					usage: {
+						input: 4500,
+						output: 50,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 4550,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					stopReason: "stop",
+					timestamp: nowMs - 10_000,
+				},
+				{
+					role: "assistant",
+					content: [{ type: "text", text: "c1-uncached" }],
+					api: "openai-responses",
+					provider: "openai",
+					model: "gpt-5-pro",
+					usage: {
+						input: 5000,
+						output: 50,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 5050,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					stopReason: "stop",
+					timestamp: nowMs - 5_000,
+				},
+				{
+					role: "assistant",
+					content: [{ type: "text", text: "c2-uncached" }],
+					api: "openai-responses",
+					provider: "openai",
+					model: "gpt-5-pro",
+					usage: {
+						input: 5500,
+						output: 50,
+						cacheRead: 0,
+						cacheWrite: 0,
+						totalTokens: 5550,
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					},
+					stopReason: "stop",
+					timestamp: nowMs - 2_000,
+				},
+			],
+			model: gemini31Pro, // active model never called yet -> cacheWarm MUST be false!
+			models: catalog,
+			nowMs,
+		});
+		assert.equal(switchedTelemetry.lowHitRateAlerts, 0, "Model switch & uncached model must not emit false alerts");
+		assert.equal(switchedTelemetry.cacheWarm, false, "Untouched active model must not inherit warmth from prior model");
 	} finally {
 		await harness.close(BACKGROUND_CONTEXT);
 	}
+
+	// 4e. Compaction #2 when post-compaction baseline SystemEntry sits at id >= firstKept MUST STILL hit School B
+	//     warm prefix cache; plus real GenerationTask overflow -> automatic School A recovery; plus conv.reset()
+	//     isolation (zero false-positive alerts after reset) and >64-entry tail pagination!
+	const edgeCompactions = [];
+	const edgeLowHitAlerts = [];
+	const edgeCalls = [];
+	let triggerOverflowOnce = false;
+	const edgeFaux = fauxProvider({
+		provider: "edge-faux",
+		models: [{ id: "edge-1", name: "Edge 1", contextWindow: 128_000 }],
+		tokensPerSecond: 100_000,
+	});
+	edgeFaux.setResponses(
+		Array.from({ length: 128 }, () => (transcript, options) => {
+			const last = transcript.messages.at(-1);
+			const lastText =
+				last?.role === "user" && Array.isArray(last.content)
+					? last.content.map((b) => (b.type === "text" ? b.text : "")).join("")
+					: typeof last?.content === "string"
+						? last.content
+						: "";
+			if (lastText.includes("[C1 HARNESS CHECKPOINT")) {
+				const isSchoolA = lastText.includes("<conversation>");
+				const leadingSys = transcript.messages[0]?.role === "system" ? transcript.messages[0] : undefined;
+				edgeCalls.push({
+					mode: isSchoolA ? "school_a" : "school_b",
+					hasLeadingSystem: leadingSys !== undefined,
+					toolCount: leadingSys?.toolsAdded?.length ?? 0,
+					cacheRetention: options?.cacheRetention,
+				});
+				return fauxAssistantMessage(
+					[
+						"## Goal & Current Phase",
+						`- Edge checkpoint via ${isSchoolA ? "school_a" : "school_b"}`,
+						"## Operator Decisions, Preferences & Constraints",
+						"- Preserve edge invariants.",
+						"## Architectural Decisions & Confirmed Facts",
+						"- Verified baseline recovery & overflow recovery.",
+						"## Progress",
+						"- Done: prior turns.",
+						"- In Progress: active.",
+						"- Pending: continue.",
+						"## Ruled-Out Hypotheses & Traps (Do Not Repeat)",
+						"- (none)",
+						"## Open Questions & Blockers",
+						"- (none)",
+					].join("\n"),
+				);
+			}
+			if (triggerOverflowOnce) {
+				triggerOverflowOnce = false;
+				return fauxAssistantMessage("", {
+					stopReason: "error",
+					errorMessage: "prompt is too long: 140000 tokens > 128000 maximum",
+				});
+			}
+			return fauxAssistantMessage(`EDGE_OK:${"B".repeat(360)}`);
+		}),
+	);
+	const edgeModels = createModels();
+	edgeModels.setProvider(edgeFaux.provider);
+	const edgeReg = createRegistry();
+	edgeReg.install(
+		defineExtension({
+			name: "edge-tools",
+			sections: [section("edge_guide", () => `Static edge guide ${"G".repeat(1600)}`)],
+			tools: [
+				defineTool({
+					name: "edge_tool",
+					description: "Edge test tool",
+					parameters: obj({}),
+					execute: async () => ({ output: [{ type: "text", text: "ok" }] }),
+				}),
+			],
+		}),
+	);
+	edgeReg.install(
+		createC1CompactionExtension({
+			warnOnLowCacheHitRate: (info) => edgeLowHitAlerts.push(info),
+			recordCompactionResult: async (_convId, rec) => {
+				edgeCompactions.push(rec);
+			},
+		}),
+	);
+	const edgeHarness = await Harness.open(
+		new MemoryStorage(),
+		{ models: edgeModels, registry: edgeReg },
+		BACKGROUND_CONTEXT,
+	);
+	try {
+		const conv = await edgeHarness.root(BACKGROUND_CONTEXT, {
+			agent: {
+				model: { provider: "edge-faux", modelId: "edge-1" },
+				compaction: { enabled: true, keepRecentTokens: 150, reserveTokens: 2048, backgroundTokens: 0 },
+			},
+		});
+		for (let i = 1; i <= 3; i++) {
+			const s = await conv.submit(
+				{ type: "input", content: `Phase 1 turn ${i}: ${"P".repeat(400)}` },
+				BACKGROUND_CONTEXT,
+			);
+			await s.wait(BACKGROUND_CONTEXT);
+		}
+		// Compaction #1 keeps Turn 3 verbatim.
+		const c1 = await conv.compact(undefined, BACKGROUND_CONTEXT);
+		assert.equal((await edgeHarness.waitForTask(c1, BACKGROUND_CONTEXT)).state.outcome.status, "completed");
+
+		// Turn 4 appends User (id U4) followed by post-compaction baseline SystemEntry (id S4 > Compaction #1)!
+		// Set keepRecentTokens large enough so Compaction #2 chooses firstKept = U4 (BEFORE S4!), meaning
+		// compaction.entries contains ZERO SystemEntry — School B MUST recover baseline S4 from the kept tail!
+		await conv.configure(
+			{ compaction: { enabled: true, keepRecentTokens: 250, reserveTokens: 2048, backgroundTokens: 0 } },
+			BACKGROUND_CONTEXT,
+		);
+		const s4 = await conv.submit({ type: "input", content: `Phase 2 turn 4: ${"Q".repeat(600)}` }, BACKGROUND_CONTEXT);
+		await s4.wait(BACKGROUND_CONTEXT);
+		const ctxBeforeC2 = await conv.context(BACKGROUND_CONTEXT);
+		const headIdx = ctxBeforeC2.entries.findIndex((e) => e.head !== undefined);
+		assert.equal(headIdx, 0, "Compaction #1 must be active head");
+
+		const c2 = await conv.compact(undefined, BACKGROUND_CONTEXT);
+		assert.equal((await edgeHarness.waitForTask(c2, BACKGROUND_CONTEXT)).state.outcome.status, "completed");
+		assert.equal(edgeCalls.length, 2);
+		assert.equal(
+			edgeCalls[1].mode,
+			"school_b",
+			"Compaction #2 with baseline SystemEntry after firstKept MUST stay on School B warm fork",
+		);
+		assert.equal(edgeCalls[1].hasLeadingSystem, true);
+		assert.equal(edgeCalls[1].toolCount, 1);
+		assert.ok(
+			(edgeCompactions.at(-1)?.decision.compactionCacheReadTokens ?? 0) > 0,
+			"Compaction #2 recovered baseline must hit warm prefix cache",
+		);
+
+		// Real GenerationTask overflow trigger -> MUST auto-run reason="overflow" via School A and succeed on retry!
+		await conv.configure(
+			{ compaction: { enabled: true, keepRecentTokens: 120, reserveTokens: 2048, backgroundTokens: 0 } },
+			BACKGROUND_CONTEXT,
+		);
+		const s5 = await conv.submit(
+			{ type: "input", content: `Pre-overflow turn: ${"R".repeat(500)}` },
+			BACKGROUND_CONTEXT,
+		);
+		await s5.wait(BACKGROUND_CONTEXT);
+		triggerOverflowOnce = true;
+		const overflowSub = await conv.submit(
+			{ type: "input", content: `Trigger overflow turn: ${"O".repeat(500)}` },
+			BACKGROUND_CONTEXT,
+		);
+		const overflowSettled = await overflowSub.wait(BACKGROUND_CONTEXT);
+		assert.equal(overflowSettled.status, "done", "GenerationTask must recover from context overflow via School A");
+		const overflowRec = edgeCompactions.find((r) => r.decision.reason === "overflow");
+		assert.ok(overflowRec, "Overflow compaction record must be recorded");
+		assert.equal(overflowRec.usedStrategy, "school_a_cold_serialized");
+		assert.equal(overflowRec.decision.reasonCode, "overflow_required");
+
+		// conv.reset() MUST NOT trigger a false-positive low-cache alert on Turn 1 after reset!
+		const alertsBeforeReset = edgeLowHitAlerts.length;
+		await conv.reset("Fresh handoff after reset", BACKGROUND_CONTEXT);
+		const sReset = await conv.submit(
+			{ type: "input", content: `First post-reset turn: ${"N".repeat(600)}` },
+			BACKGROUND_CONTEXT,
+		);
+		await sReset.wait(BACKGROUND_CONTEXT);
+		assert.equal(
+			edgeLowHitAlerts.length,
+			alertsBeforeReset,
+			"Turn 1 after conv.reset() must NOT trigger a false-positive KV cache low-hit alert",
+		);
+
+		// >64 entries after firstKept (long kept tail pagination test): add 40 short user+assistant turns (80+ entries)
+		// with keepRecentTokens keeping ~34 turns (~68+ entries > 64) and verify manual compaction paginates accurately!
+		await conv.configure(
+			{ compaction: { enabled: true, keepRecentTokens: 3_300, reserveTokens: 2048, backgroundTokens: 0 } },
+			BACKGROUND_CONTEXT,
+		);
+		for (let i = 1; i <= 40; i++) {
+			const s = await conv.submit({ type: "input", content: `Short tail turn ${i}` }, BACKGROUND_CONTEXT);
+			await s.wait(BACKGROUND_CONTEXT);
+		}
+		const compactionsBeforeLongTail = edgeCompactions.length;
+		const longTailCompact = await conv.compact(undefined, BACKGROUND_CONTEXT);
+		const longTailSettled = await edgeHarness.waitForTask(longTailCompact, BACKGROUND_CONTEXT);
+		assert.equal(longTailSettled.state.outcome.status, "completed");
+		assert.equal(
+			edgeCompactions.length,
+			compactionsBeforeLongTail + 1,
+			"Long-tail compaction must invoke beforeCompact",
+		);
+		const longTailRec = edgeCompactions.at(-1);
+		assert.ok(longTailRec?.completedCheckpoint);
+		assert.equal(longTailRec.usedStrategy, "school_b_warm_fork");
+		assert.ok(
+			longTailRec.decision.postCompactTokens > 4_000,
+			`Expected paginated >64-entry kept tail + checkpoint tokens > 4000, got ${longTailRec.decision.postCompactTokens}`,
+		);
+	} finally {
+		await edgeHarness.close(BACKGROUND_CONTEXT);
+	}
+
+	// 4f. Crash-window idempotency (`api.memo` + `lastRecordedTaskId`): re-invoking beforeCompact for the
+	//     same taskId after a crash between `recordCompactionResult` and `place()` makes ZERO duplicate LLM calls
+	//     and does NOT double-increment checkpointCount!
+	let memoLlmCalls = 0;
+	let memoCheckpointCount = 0;
+	let lastRecordedTaskId = null;
+	const memoStore = new Map();
+	const memoFaux = fauxProvider({
+		provider: "memo-faux",
+		models: [{ id: "memo-1", name: "Memo 1", contextWindow: 128_000 }],
+		tokensPerSecond: 100_000,
+	});
+	memoFaux.setResponses([
+		() => {
+			memoLlmCalls += 1;
+			return fauxAssistantMessage(
+				[
+					"## Goal & Current Phase",
+					"- Memoized checkpoint",
+					"## Operator Decisions, Preferences & Constraints",
+					"- (none)",
+					"## Architectural Decisions & Confirmed Facts",
+					"- (none)",
+					"## Progress",
+					"- Done: step 1",
+					"- In Progress: (none)",
+					"- Pending: (none)",
+					"## Ruled-Out Hypotheses & Traps (Do Not Repeat)",
+					"- (none)",
+					"## Open Questions & Blockers",
+					"- (none)",
+				].join("\n"),
+			);
+		},
+	]);
+	const memoModels = createModels();
+	memoModels.setProvider(memoFaux.provider);
+	const memoExt = createC1CompactionExtension({
+		recordCompactionResult: async (_convId, rec) => {
+			if (rec.taskId !== undefined && lastRecordedTaskId === rec.taskId) return;
+			lastRecordedTaskId = rec.taskId ?? null;
+			if (rec.completedCheckpoint) memoCheckpointCount += 1;
+		},
+	});
+	const beforeCompactHandler = memoExt.hooks[0].handlers.beforeCompact;
+	const fakeHookApi = {
+		taskId: 42,
+		conversationId: "root",
+		models: memoModels,
+		now: () => nowMs,
+		memo: async (...args) => {
+			const [key, candidateOrCtx] = args;
+			if (args.length === 2 && candidateOrCtx === BACKGROUND_CONTEXT) {
+				return memoStore.get(key);
+			}
+			if (!memoStore.has(key)) memoStore.set(key, candidateOrCtx);
+			return memoStore.get(key);
+		},
+		snapshot: async (doc) => {
+			if (doc.definition?.kind === "pi.agent") {
+				return { model: { provider: "memo-faux", modelId: "memo-1" }, thinkingLevel: "off" };
+			}
+			return undefined;
+		},
+		entries: async () => ({ items: [] }),
+	};
+	const memoCompactionInput = {
+		reason: "manual",
+		firstKept: 3,
+		entries: [
+			{ id: 1, kind: UserEntry.kind, model: [{ role: "user", content: "Goal A", timestamp: nowMs - 2000 }] },
+			{ id: 2, kind: SystemEntry.kind, model: [{ role: "system", content: "sys", timestamp: nowMs - 1900 }] },
+		],
+		messages: [
+			{ role: "user", content: "Goal A", timestamp: nowMs - 2000 },
+			{ role: "system", content: "sys", timestamp: nowMs - 1900 },
+		],
+	};
+	const firstHookResult = await beforeCompactHandler(memoCompactionInput, fakeHookApi, BACKGROUND_CONTEXT);
+	const secondHookResult = await beforeCompactHandler(memoCompactionInput, fakeHookApi, BACKGROUND_CONTEXT);
+	assert.ok(firstHookResult?.summary?.includes("Memoized checkpoint"));
+	assert.equal(secondHookResult?.summary, firstHookResult.summary);
+	assert.equal(memoLlmCalls, 1, "Re-entering beforeCompact after crash must make ZERO duplicate LLM calls");
+	assert.equal(memoCheckpointCount, 1, "Re-entering beforeCompact after crash must NOT double-count checkpoints");
 	console.log(
-		"  PASS: School B warm-prefix cache hit, School B->A rogue-tool fallback, canonical ordering & alerts verified.",
+		"  PASS: School B warm-prefix cache hit, baseline recovery, overflow recovery, reset isolation, >64-entry tail, crash idempotency & alerts verified.",
 	);
 }
 
@@ -1203,7 +1794,7 @@ async function runRealConsumerE2ETest() {
 					"--mode",
 					"active",
 					"--faux",
-					"--worker-url",
+					"--worker",
 					WORKER_BIN,
 				],
 				"core",
@@ -1218,7 +1809,7 @@ async function runRealConsumerE2ETest() {
 		};
 		core = await startCore();
 
-		// Validate error paths on compaction.configure.
+		// Validate error paths on compaction.configure & chat.compact.
 		const badKeep = await sendJsonLine(coreSock, {
 			type: "compaction.configure",
 			projectId: "proj-compact",
@@ -1227,6 +1818,22 @@ async function runRealConsumerE2ETest() {
 		assert.equal(badKeep.type, "error");
 		assert.equal(badKeep.code, "invalid_argument");
 
+		const badEnabled = await sendJsonLine(coreSock, {
+			type: "compaction.configure",
+			projectId: "proj-compact",
+			enabled: "yes",
+		});
+		assert.equal(badEnabled.type, "error");
+		assert.equal(badEnabled.code, "invalid_argument");
+
+		const badOverrideShape = await sendJsonLine(coreSock, {
+			type: "compaction.configure",
+			projectId: "proj-compact",
+			overrideModel: { provider: "", modelId: "x" },
+		});
+		assert.equal(badOverrideShape.type, "error");
+		assert.equal(badOverrideShape.code, "invalid_argument");
+
 		const badModel = await sendJsonLine(coreSock, {
 			type: "compaction.configure",
 			projectId: "proj-compact",
@@ -1234,6 +1841,30 @@ async function runRealConsumerE2ETest() {
 		});
 		assert.equal(badModel.type, "error");
 		assert.equal(badModel.code, "unknown_model");
+
+		const badCompactInstr = await sendJsonLine(coreSock, {
+			type: "chat.compact",
+			projectId: "proj-compact",
+			instructions: 123,
+		});
+		assert.equal(badCompactInstr.type, "error");
+		assert.equal(badCompactInstr.code, "invalid_argument");
+
+		// Verify setting and clearing overrideModel via null round-trips cleanly.
+		const setOverride = await sendJsonLine(coreSock, {
+			type: "compaction.configure",
+			projectId: "proj-compact",
+			overrideModel: { provider: "c1-faux", modelId: "faux-1" },
+		});
+		assert.equal(setOverride.type, "ok");
+		assert.deepEqual(setOverride.data?.compaction?.overrideModel, { provider: "c1-faux", modelId: "faux-1" });
+		const clearOverride = await sendJsonLine(coreSock, {
+			type: "compaction.configure",
+			projectId: "proj-compact",
+			overrideModel: null,
+		});
+		assert.equal(clearOverride.type, "ok");
+		assert.equal(clearOverride.data?.compaction?.overrideModel, undefined);
 
 		// Configure small keepRecentTokens so real multi-turn compaction cuts cleanly after our workspace turns.
 		const cfgResp = await sendJsonLine(coreSock, {
@@ -1396,18 +2027,100 @@ async function runRealConsumerE2ETest() {
 			const st = await sendJsonLine(coreSock, { type: "project.status", projectId: "proj-compact" });
 			return st.isIdle && st.compaction?.checkpointCount === 2 ? st : null;
 		});
+		assert.equal(
+			afterCompact2.compaction.lastStrategy,
+			"school_b_warm_fork",
+			"Compaction #2 must stay on School B warm fork via baseline SystemEntry recovery",
+		);
 		const cpMsg2 = afterCompact2.messages.find((m) => m.text.includes("<c1-sssm-checkpoint"));
 		assert.ok(cpMsg2);
 		assert.ok(cpMsg2.text.includes("- alpha.txt (edited)"), "Compaction #2 must carry forward modified file alpha.txt");
 		assert.ok(cpMsg2.text.includes("beta.txt"), "Compaction #2 must include new beta.txt anchors");
 		assert.ok(cpMsg2.text.includes("folded prior checkpoint forward"), "Compaction #2 must see prior checkpoint");
 
+		// Turn 7: Real QuickJS `codemode` calling `tools.fs_edit` on beta.txt + `tools.exec_job` (exit 11),
+		//         then Turn 8 (plain tail) + Compaction #3 -> verify real QuickJS `details.calls` extraction
+		//         records beta.txt (edited), invalidates beta.txt's stale pre-edit anchors, AND records exit=11!
+		const cmCode = [
+			'await tools.fs_edit({ path: "./beta.txt", oldText: "beta two", newText: "beta two CODEMODE" });',
+			'const r = await tools.exec_job({ command: "echo cm_check && exit 11" });',
+			'text("CM_DONE " + JSON.stringify(r));',
+		].join("\n");
+		const req7Resp = await sendJsonLine(coreSock, {
+			type: "work.submit",
+			projectId: "proj-compact",
+			requestId: "req-7",
+			content: `CALL_TOOL: codemode ${JSON.stringify({ code: cmCode })}`,
+		});
+		assert.equal(req7Resp.type, "ok", `req-7 failed: ${JSON.stringify(req7Resp)}`);
+		const pendingCmEdit = await waitUntil("pending codemode fs_edit approval", async () => {
+			const st = await sendJsonLine(coreSock, { type: "project.status", projectId: "proj-compact" });
+			return st.approvals.find((a) => a.toolName === "fs_edit" && a.status === "pending");
+		});
+		await sendJsonLine(coreSock, {
+			type: "approval.decide",
+			projectId: "proj-compact",
+			callId: pendingCmEdit.callId,
+			decision: "approve",
+			scopeDigest: pendingCmEdit.scopeDigest,
+		});
+		const pendingCmExec = await waitUntil("pending codemode exec_job approval", async () => {
+			const st = await sendJsonLine(coreSock, { type: "project.status", projectId: "proj-compact" });
+			return st.approvals.find((a) => a.toolName === "exec_job" && a.status === "pending");
+		});
+		await sendJsonLine(coreSock, {
+			type: "approval.decide",
+			projectId: "proj-compact",
+			callId: pendingCmExec.callId,
+			decision: "approve",
+			scopeDigest: pendingCmExec.scopeDigest,
+		});
+		await waitUntil("Turn 7 codemode completes", async () => {
+			const st = await sendJsonLine(coreSock, { type: "project.status", projectId: "proj-compact" });
+			return st.isIdle && st.messages.some((m) => m.text.includes("CM_DONE")) ? st : null;
+		});
+		await sendJsonLine(coreSock, {
+			type: "work.submit",
+			projectId: "proj-compact",
+			requestId: "req-8",
+			content: `PLAIN_REPLY: Third phase tail ${"z".repeat(480)}`,
+		});
+		await waitUntil("Turn 8 completes", async () => {
+			const st = await sendJsonLine(coreSock, { type: "project.status", projectId: "proj-compact" });
+			return st.isIdle && st.messages.some((m) => m.text.includes("Third phase tail")) ? st : null;
+		});
+		const compactResp3 = await sendJsonLine(coreSock, {
+			type: "chat.compact",
+			projectId: "proj-compact",
+		});
+		assert.equal(compactResp3.type, "ok");
+		const afterCompact3 = await waitUntil("SSSM compaction #3 finishes", async () => {
+			const st = await sendJsonLine(coreSock, { type: "project.status", projectId: "proj-compact" });
+			return st.isIdle && st.compaction?.checkpointCount === 3 ? st : null;
+		});
+		assert.equal(
+			afterCompact3.compaction.lastStrategy,
+			"school_b_warm_fork",
+			"Compaction #3 must stay on School B warm fork",
+		);
+		const cpMsg3 = afterCompact3.messages.find((m) => m.text.includes("<c1-sssm-checkpoint"));
+		assert.ok(cpMsg3);
+		assert.ok(cpMsg3.text.includes("- beta.txt (edited)"), "Compaction #3 must capture codemode fs_edit on beta.txt");
+		assert.ok(
+			!cpMsg3.text.includes("beta two\n") && !cpMsg3.text.includes("| beta two"),
+			"Compaction #3 must invalidate stale pre-codemode-edit anchor for beta.txt",
+		);
+		assert.ok(
+			cpMsg3.text.includes("[exit=11, status=exited] echo cm_check && exit 11"),
+			`Compaction #3 must capture codemode nested exec_job exit=11 from C1JobsDoc, got:\n${cpMsg3.text}`,
+		);
+
 		// Kill and restart c1-cored -> verify C1CompactionDoc + KV telemetry survive restart in SQLite!
 		await killProc(core);
 		core = await startCore();
 		const afterRestart = await sendJsonLine(coreSock, { type: "project.status", projectId: "proj-compact" });
 		assert.equal(afterRestart.type, "project.status.ok");
-		assert.equal(afterRestart.compaction?.checkpointCount, 2);
+		assert.equal(afterRestart.compaction?.checkpointCount, 3);
 		assert.equal(afterRestart.compaction?.checkpointKind, "c1.sssm.checkpoint/1");
 		assert.ok(afterRestart.cacheTelemetry);
 		assert.ok(afterRestart.cacheTelemetry.turnCount >= 1);

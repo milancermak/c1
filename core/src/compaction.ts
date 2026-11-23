@@ -20,6 +20,7 @@ import {
 	type Usage,
 } from "@earendil-works/pi-ai";
 import { calculateContextTokens, estimateMessageTokens } from "@earendil-works/pi-ai/utils/estimate";
+import { getCurrentSystemMessage } from "@earendil-works/pi-ai/utils/transcript";
 import {
 	AgentDoc,
 	CompactionEntry,
@@ -27,11 +28,14 @@ import {
 	type CompactionSettings,
 	CompactionTask,
 	type ConversationId,
+	type Cursor,
 	defineDoc,
 	defineExtension,
+	type EntryId,
 	type EntryRecord,
 	type Extension,
 	GenerationTask,
+	type HookApi,
 	hook,
 	type JsonObject,
 	ProviderDoc,
@@ -54,6 +58,7 @@ export const KV_CACHE_MIN_ALERT_TOKENS = 256;
 
 const DEFAULT_IMPLICIT_CACHE_TTL_MS = 300_000;
 const CACHE_WARM_SAFETY_MARGIN_MS = 10_000;
+const SCHOOL_B_MIN_HEADROOM_TOKENS = 3_072;
 const DEFAULT_RESERVE_TOKENS = 16_384;
 const DEFAULT_KEEP_RECENT_TOKENS = 20_000;
 const DEFAULT_BACKGROUND_TOKENS = 32_768;
@@ -71,6 +76,15 @@ const MAX_ANCHORS_PER_FILE = 16;
 const MAX_ANCHOR_LINE_CHARS = 140;
 const MAX_COMMAND_EXITS = 15;
 const MAX_SCHOOL_A_TOOL_RESULT_CHARS = 1_500;
+const COMPACTION_MEMO_KEY = "c1.compaction.result";
+
+function compareCodeUnits(a: string, b: string): number {
+	return a < b ? -1 : a > b ? 1 : 0;
+}
+
+export function resolveDefaultCacheRetention(): CacheRetention {
+	return process.env.PI_CACHE_RETENTION === "long" ? "long" : "short";
+}
 
 export type ModelFamily = "anthropic" | "openai" | "google" | "deepseek" | "default";
 export type CompactionStrategy = "school_b_warm_fork" | "school_a_cold_serialized";
@@ -126,6 +140,7 @@ export interface CompactionDocState extends JsonObject {
 	checkpointCount: number;
 	lastCheckpointAtMs: number | null;
 	lastStrategy: CompactionStrategy | null;
+	lastRecordedTaskId: number | null;
 	lastDecision: StoredCompactionDecision | null;
 }
 
@@ -141,6 +156,7 @@ export const C1CompactionDoc = defineDoc<CompactionDocState>({
 		checkpointCount: 0,
 		lastCheckpointAtMs: null,
 		lastStrategy: null,
+		lastRecordedTaskId: null,
 		lastDecision: null,
 	}),
 	checkpointWhen: () => false,
@@ -251,24 +267,58 @@ export function resolveCompactionReasoning(
 ): ThinkingLevel | undefined {
 	if (!model.reasoning) return undefined;
 
-	// Legacy budget-based Anthropic models key message-level prompt caches on `thinking.budget_tokens`.
-	// Changing thinking on/off during a warm School B fork would bust the cached prefix.
+	const supported = getSupportedThinkingLevels(model);
+	const canDisableThinking = supported.includes("off") && model.thinkingLevelMap?.off !== null;
+	const lowClamped = clampThinkingLevel(model, "low");
+	const lowestEnabled: ThinkingLevel | undefined = lowClamped === "off" ? undefined : lowClamped;
+
+	// School A runs a cold, uncached request (`cacheRetention: "none"`), so minimize thinking tokens freely.
+	if (strategy === "school_a_cold_serialized") {
+		return canDisableThinking ? undefined : lowestEnabled;
+	}
+
+	const activeIsOff = activeThinkingLevel === undefined || activeThinkingLevel === "off";
+	const supportsMidConvoEffort =
+		(hasApi(model, "anthropic-messages") ||
+			hasApi(model, "openai-responses") ||
+			hasApi(model, "openai-codex-responses") ||
+			hasApi(model, "azure-openai-responses")) &&
+		model.compat?.supportsMidConvoEffort === true;
+
+	// Models with mid-conversation effort markers (`output_config` / `configuration_update`) keep
+	// top-level thinking/reasoning fixed ONLY while thinking stays enabled. Toggling enabled <-> disabled
+	// changes top-level thinking/reasoning and drops historical effort markers, busting the prefix cache.
+	if (supportsMidConvoEffort) {
+		if (activeIsOff) {
+			// Anthropic models with `thinkingLevelMap.off === null` (e.g. Claude Opus 5.5) still run
+			// adaptive thinking + effort messages when GenerationTask omits `reasoning`; dropping effort
+			// to `"low"` keeps the exact same top-level config while minimizing compaction thinking tokens.
+			if (hasApi(model, "anthropic-messages") && !canDisableThinking) {
+				return lowestEnabled;
+			}
+			return undefined;
+		}
+		return lowestEnabled;
+	}
+
+	// APIs where top-level `thinking` / `output_config.effort` / `reasoning.effort` is part of the
+	// cached prompt must keep the active thinking configuration during a warm School B fork.
 	if (
-		strategy === "school_b_warm_fork" &&
-		hasApi(model, "anthropic-messages") &&
-		model.compat?.forceAdaptiveThinking !== true
+		hasApi(model, "anthropic-messages") ||
+		hasApi(model, "openai-responses") ||
+		hasApi(model, "openai-codex-responses") ||
+		hasApi(model, "azure-openai-responses") ||
+		(hasApi(model, "openai-completions") && model.compat?.thinkingFormat === "deepseek")
 	) {
-		if (activeThinkingLevel === undefined || activeThinkingLevel === "off") return undefined;
+		if (activeIsOff) {
+			return undefined;
+		}
 		const clamped = clampThinkingLevel(model, activeThinkingLevel);
 		return clamped === "off" ? undefined : clamped;
 	}
 
-	const supported = getSupportedThinkingLevels(model);
-	if (supported.includes("off") && model.thinkingLevelMap?.off !== null) {
-		return undefined;
-	}
-	const lowClamped = clampThinkingLevel(model, "low");
-	return lowClamped === "off" ? undefined : lowClamped;
+	// Google Gemini & other APIs where output thinkingConfig does not invalidate the cached prefix:
+	return canDisableThinking ? undefined : lowestEnabled;
 }
 
 export function resolveTierRates(model: Model<Api>, inputTokens: number): ModelCostRates {
@@ -311,7 +361,7 @@ export function findNextPricingCliff(
 
 export function resolvePromptCacheTtlMs(
 	model: Model<Api>,
-	cacheRetention: CacheRetention | undefined = "short",
+	cacheRetention: CacheRetention | undefined = resolveDefaultCacheRetention(),
 	cacheObserved = false,
 ): number | null {
 	if (cacheRetention === "none") return null;
@@ -332,7 +382,7 @@ export function isPromptCacheWarm(
 	model: Model<Api>,
 	lastResponseAtMs: number | undefined,
 	nowMs: number,
-	cacheRetention: CacheRetention | undefined = "short",
+	cacheRetention: CacheRetention | undefined = resolveDefaultCacheRetention(),
 	cacheObserved = false,
 ): { readonly warm: boolean; readonly ttlMs: number | null; readonly elapsedMs: number | null } {
 	const ttlMs = resolvePromptCacheTtlMs(model, cacheRetention, cacheObserved);
@@ -395,8 +445,8 @@ export function shouldCompact(input: ShouldCompactInput): ShouldCompactDecision 
 	const summaryOutputTokens = input.summaryOutputTokens ?? DEFAULT_SUMMARY_OUTPUT_TOKENS;
 	const rereadRiskTokens = input.rereadRiskTokens ?? DEFAULT_REREAD_RISK_TOKENS;
 	const phaseBoundary = input.phaseBoundary === true;
-	const expectedRemainingTurns = input.expectedRemainingTurns ?? (phaseBoundary ? 6 : 6);
-	const cacheRetention = input.cacheRetention ?? "short";
+	const expectedRemainingTurns = Math.max(1, input.expectedRemainingTurns ?? 6);
+	const cacheRetention = input.cacheRetention ?? resolveDefaultCacheRetention();
 
 	const warmth = isPromptCacheWarm(
 		input.model,
@@ -409,7 +459,7 @@ export function shouldCompact(input: ShouldCompactInput): ShouldCompactDecision 
 		warmth.warm &&
 		input.reason !== "overflow" &&
 		input.hasOverrideModel !== true &&
-		(input.model.contextWindow <= 0 || contextTokens + 1_500 < input.model.contextWindow);
+		(input.model.contextWindow <= 0 || contextTokens + SCHOOL_B_MIN_HEADROOM_TOKENS < input.model.contextWindow);
 	const activeStrategy: CompactionStrategy = canUseWarmFork ? "school_b_warm_fork" : "school_a_cold_serialized";
 
 	const rates = resolveTierRates(input.model, contextTokens);
@@ -419,24 +469,50 @@ export function shouldCompact(input: ShouldCompactInput): ShouldCompactDecision 
 
 	const cliff = findNextPricingCliff(input.model, contextTokens, postCompactTokens);
 
+	const isLongAnthropicWrite =
+		cacheRetention === "long" &&
+		hasApi(input.model, "anthropic-messages") &&
+		input.model.promptCache?.long !== undefined;
+	const effectiveWriteRate = (tierRates: ModelCostRates): number => {
+		if (isLongAnthropicWrite) return tierRates.input * 2;
+		return tierRates.cacheWrite > 0 ? tierRates.cacheWrite : tierRates.input;
+	};
+
 	const pInput = rates.input / 1_000_000;
 	const pOutput = rates.output / 1_000_000;
 	const pCacheRead = (rates.cacheRead > 0 ? rates.cacheRead : rates.input) / 1_000_000;
+	const pCacheWrite = effectiveWriteRate(rates) / 1_000_000;
 	const pPostCacheRead = (postRates.cacheRead > 0 ? postRates.cacheRead : postRates.input) / 1_000_000;
-	const pPostCacheWrite = (postRates.cacheWrite > 0 ? postRates.cacheWrite : postRates.input) / 1_000_000;
+	const pPostCacheWrite = effectiveWriteRate(postRates) / 1_000_000;
 
 	const summarizeInputCost = canUseWarmFork
-		? summarizedTokens * pCacheRead + 1_000 * pInput
+		? summarizedTokens * pCacheRead + 1_000 * pCacheWrite
 		: Math.min(summarizedTokens, 32_000) * pInput;
 	const summarizeOutputCost = summaryOutputTokens * pOutput;
-	const reanchorCost = postCompactTokens * Math.max(0, pPostCacheWrite - pPostCacheRead);
 	const rereadRiskCost = rereadRiskTokens * pInput;
+
+	// Warm cache: compacting resets the cached suffix, incurring a re-anchor cache-write delta on the next turn.
+	// Cold cache: the next turn must pay a full cache write either way, so compacting saves Turn-1 write tokens directly.
+	const reanchorCost = warmth.warm ? postCompactTokens * Math.max(0, pPostCacheWrite - pPostCacheRead) : 0;
+	const coldTurnOneWriteSavings = warmth.warm
+		? 0
+		: Math.max(0, contextTokens * pCacheWrite - postCompactTokens * pPostCacheWrite);
 	const upfrontCostUsd = summarizeInputCost + summarizeOutputCost + reanchorCost + rereadRiskCost;
 
 	const perTurnSavingsUsd = Math.max(0, contextTokens * pCacheRead - postCompactTokens * pPostCacheRead);
-	const expectedSavingsUsd = expectedRemainingTurns * perTurnSavingsUsd;
+	const expectedSavingsUsd = warmth.warm
+		? expectedRemainingTurns * perTurnSavingsUsd
+		: coldTurnOneWriteSavings + Math.max(0, expectedRemainingTurns - 1) * perTurnSavingsUsd;
 	const netSavingsUsd = expectedSavingsUsd - upfrontCostUsd;
-	const paybackTurns = perTurnSavingsUsd > 0 ? upfrontCostUsd / perTurnSavingsUsd : Number.POSITIVE_INFINITY;
+	const paybackTurns = warmth.warm
+		? perTurnSavingsUsd > 0
+			? upfrontCostUsd / perTurnSavingsUsd
+			: Number.POSITIVE_INFINITY
+		: coldTurnOneWriteSavings >= upfrontCostUsd
+			? 1
+			: perTurnSavingsUsd > 0
+				? 1 + (upfrontCostUsd - coldTurnOneWriteSavings) / perTurnSavingsUsd
+				: Number.POSITIVE_INFINITY;
 
 	const metrics = {
 		contextTokens,
@@ -881,6 +957,38 @@ export function parsePriorCheckpointDeterministicState(text: string): Determinis
 	return { operatorMessages, modifiedFiles, verifiedAnchors, commandExits };
 }
 
+function normalizeWorkspacePath(raw: string): string {
+	let normalized = raw.trim().replaceAll("\\", "/");
+	while (normalized.startsWith("./")) {
+		normalized = normalized.slice(2);
+	}
+	return normalized.replace(/\/{2,}/g, "/");
+}
+
+function extractStringFieldFromArgsPreview(raw: string, field: string): string | undefined {
+	const trimmed = raw.trim();
+	if (trimmed.length === 0) return undefined;
+	try {
+		const parsed = JSON.parse(trimmed) as unknown;
+		if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+			const val = (parsed as Record<string, unknown>)[field];
+			if (typeof val === "string") return val;
+		}
+		return undefined;
+	} catch {
+		// Codemode truncates `details.calls[].args` at 200 chars; recover string field from partial JSON.
+		const re = new RegExp(`"${field}"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)(?:"|\\.\\.\\.$|$)`);
+		const match = re.exec(trimmed);
+		if (match?.[1] === undefined) return undefined;
+		const captured = match[1].replace(/\\$/, "");
+		try {
+			return JSON.parse(`"${captured}"`) as string;
+		} catch {
+			return captured;
+		}
+	}
+}
+
 function truncateInline(text: string, maxChars: number): string {
 	const singleLine = text.replace(/\r?\n/g, " ").trim();
 	if (singleLine.length <= maxChars) return singleLine;
@@ -948,11 +1056,15 @@ export function extractDeterministicState(input: {
 			if (op.length > 0 && !operatorMessages.includes(op)) operatorMessages.push(op);
 		}
 		for (const mod of prior.modifiedFiles) {
-			modifiedByPath.set(mod.path, mod.action);
-			touchFile(mod.path);
+			const normPath = normalizeWorkspacePath(mod.path);
+			if (normPath.length === 0) continue;
+			modifiedByPath.set(normPath, mod.action);
+			touchFile(normPath);
 		}
 		for (const [filePath, lines] of Object.entries(prior.verifiedAnchors)) {
-			mergeAnchors(filePath, parseHashlineAnchorsFromLines(lines), false);
+			const normPath = normalizeWorkspacePath(filePath);
+			if (normPath.length === 0) continue;
+			mergeAnchors(normPath, parseHashlineAnchorsFromLines(lines), false);
 		}
 		for (const cmd of prior.commandExits) {
 			commandExits.push(cmd);
@@ -965,7 +1077,7 @@ export function extractDeterministicState(input: {
 			if (entry.kind === CompactionEntry.kind) continue;
 			for (const msg of entry.model ?? []) {
 				if (msg.role !== "user") continue;
-				const text = extractMessageText(msg).trim();
+				const text = extractMessageText(msg).replaceAll("\r\n", "\n").trim();
 				if (text.length === 0 || isSyntheticCompactionText(text)) continue;
 				if (entry.kind === UserEntry.kind || !entry.kind.startsWith("pi.")) {
 					const bounded =
@@ -979,7 +1091,7 @@ export function extractDeterministicState(input: {
 	} else {
 		for (const msg of input.messages) {
 			if (msg.role !== "user") continue;
-			const text = extractMessageText(msg).trim();
+			const text = extractMessageText(msg).replaceAll("\r\n", "\n").trim();
 			if (text.length === 0 || isSyntheticCompactionText(text)) continue;
 			const bounded =
 				text.length > MAX_OPERATOR_MESSAGE_CHARS ? `${text.slice(0, MAX_OPERATOR_MESSAGE_CHARS)}...` : text;
@@ -1000,53 +1112,110 @@ export function extractDeterministicState(input: {
 		}
 	}
 
+	const recordNestedToolEffect = (nested: {
+		readonly name: string;
+		readonly status: string;
+		readonly path?: string;
+		readonly command?: string;
+		readonly job?: StoredJobRecord;
+	}): void => {
+		const nestedPath = nested.path === undefined ? "" : normalizeWorkspacePath(nested.path);
+		if (nested.name === "fs_edit" && nested.status === "ok" && nestedPath.length > 0) {
+			modifiedByPath.set(nestedPath, "edited");
+			anchorsByFile.delete(nestedPath);
+			touchFile(nestedPath);
+		} else if (nested.name === "fs_write" && nested.status === "ok" && nestedPath.length > 0) {
+			modifiedByPath.set(nestedPath, "written");
+			anchorsByFile.delete(nestedPath);
+			touchFile(nestedPath);
+		} else if (nested.name === "exec_job" || nested.job !== undefined) {
+			const cmd = nested.command !== undefined && nested.command.trim().length > 0 ? nested.command : nested.name;
+			const exitCode = nested.job?.exitCode ?? (nested.status === "ok" ? 0 : null);
+			const status = nested.job?.state ?? nested.status;
+			commandExits.push({
+				command: truncateInline(cmd, 120),
+				exitCode,
+				status,
+				isError:
+					nested.status !== "ok" || (exitCode !== null && exitCode !== 0) || status === "lost_on_executor_restart",
+			});
+		}
+	};
+
 	// 4. Replay tool results in chronological order so latest edits invalidate stale pre-edit anchors.
 	for (const msg of input.messages) {
 		if (msg.role !== "toolResult") continue;
 		const call = callsById.get(msg.toolCallId);
 		const text = extractToolResultText(msg);
 
-		// Also inspect nested calls made from QuickJS `codemode`.
+		// Inspect nested calls from either `ToolResultMessage.nestedCalls` or `pi-durable` QuickJS `codemode` `details.calls`.
 		if (msg.nestedCalls !== undefined) {
 			for (const nested of msg.nestedCalls.calls) {
-				const nestedPath =
-					nested.arguments !== undefined && typeof nested.arguments.path === "string"
-						? nested.arguments.path.trim()
-						: "";
-				if (nested.name === "fs_edit" && nested.status === "ok" && nestedPath.length > 0) {
-					modifiedByPath.set(nestedPath, "edited");
-					anchorsByFile.delete(nestedPath);
-					touchFile(nestedPath);
-				} else if (nested.name === "fs_write" && nested.status === "ok" && nestedPath.length > 0) {
-					modifiedByPath.set(nestedPath, "written");
-					anchorsByFile.delete(nestedPath);
-					touchFile(nestedPath);
-				} else if (nested.name === "exec_job") {
-					const job = input.jobs?.[nested.id];
-					const cmd =
-						nested.arguments !== undefined && typeof nested.arguments.command === "string"
-							? nested.arguments.command
-							: nested.name;
-					const exitCode = job?.exitCode ?? (nested.status === "ok" ? 0 : null);
-					const status = job?.state ?? nested.status;
-					commandExits.push({
-						command: truncateInline(cmd, 120),
-						exitCode,
-						status,
-						isError: nested.status !== "ok" || (exitCode !== null && exitCode !== 0),
-					});
-				}
+				const job = input.jobs?.[`${msg.toolCallId}/${nested.id}`] ?? input.jobs?.[nested.id];
+				recordNestedToolEffect({
+					name: nested.name,
+					status: nested.status,
+					...(nested.arguments !== undefined && typeof nested.arguments.path === "string"
+						? { path: nested.arguments.path }
+						: {}),
+					...(nested.arguments !== undefined && typeof nested.arguments.command === "string"
+						? { command: nested.arguments.command }
+						: {}),
+					...(job === undefined ? {} : { job }),
+				});
+			}
+		} else if (
+			msg.toolName === "codemode" &&
+			msg.details !== null &&
+			typeof msg.details === "object" &&
+			!Array.isArray(msg.details) &&
+			Array.isArray((msg.details as Record<string, unknown>).calls)
+		) {
+			const rows = (msg.details as { calls: unknown[] }).calls;
+			for (const rawRow of rows) {
+				if (rawRow === null || typeof rawRow !== "object" || Array.isArray(rawRow)) continue;
+				const row = rawRow as Record<string, unknown>;
+				if (typeof row.name !== "string" || typeof row.status !== "string") continue;
+				const rawArgs = typeof row.args === "string" ? row.args : "";
+				const nestedCallId =
+					typeof row.id === "number" || typeof row.id === "string" ? `${msg.toolCallId}/c${String(row.id)}` : "";
+				const job = nestedCallId.length > 0 ? input.jobs?.[nestedCallId] : undefined;
+				const parsedPath = extractStringFieldFromArgsPreview(rawArgs, "path");
+				const parsedCommand = extractStringFieldFromArgsPreview(rawArgs, "command");
+				recordNestedToolEffect({
+					name: row.name,
+					status: row.status,
+					...(parsedPath === undefined ? {} : { path: parsedPath }),
+					...(parsedCommand === undefined ? {} : { command: parsedCommand }),
+					...(job === undefined ? {} : { job }),
+				});
 			}
 		}
 
 		if (msg.toolName === "fs_read" && !msg.isError) {
 			const lines = text.split("\n");
-			const headerMatch = /^\[(.+?)\s+(?:lines\s+\d+-\d+\s+of\s+\d+|\(empty file)/.exec(lines[0] ?? "");
+			const header = lines[0] ?? "";
+			const rangeMatch = /^\[(.+?)\s+lines\s+\d+-\d+\s+of\s+(\d+)/.exec(header);
+			const emptyMatch = /^\[(.+?)\s+\(empty file/.exec(header);
 			const pathFromArgs =
 				call !== undefined && typeof call.arguments.path === "string" ? call.arguments.path.trim() : "";
-			const filePath = headerMatch?.[1]?.trim() || pathFromArgs;
+			const filePath = normalizeWorkspacePath(rangeMatch?.[1] || emptyMatch?.[1] || pathFromArgs);
 			if (filePath.length > 0) {
-				mergeAnchors(filePath, parseHashlineAnchorsFromLines(lines.slice(1)), false);
+				if (emptyMatch !== null) {
+					anchorsByFile.delete(filePath);
+					touchFile(filePath);
+				} else {
+					const totalLines = rangeMatch?.[2] === undefined ? undefined : Number(rangeMatch[2]);
+					if (totalLines !== undefined && Number.isFinite(totalLines)) {
+						const existing = anchorsByFile.get(filePath);
+						if (existing !== undefined) {
+							for (const lineNum of [...existing.keys()]) {
+								if (lineNum > totalLines) existing.delete(lineNum);
+							}
+						}
+					}
+					mergeAnchors(filePath, parseHashlineAnchorsFromLines(lines.slice(1)), false);
+				}
 			}
 			continue;
 		}
@@ -1056,7 +1225,8 @@ export function extractDeterministicState(input: {
 			for (const line of text.split("\n")) {
 				const m = /^(.+?):(\d+):([0-9a-f]{2})\|\s?(.*)$/.exec(line);
 				if (m === null || !m[1]) continue;
-				const filePath = m[1].trim();
+				const filePath = normalizeWorkspacePath(m[1]);
+				if (filePath.length === 0) continue;
 				const lineNum = Number(m[2]);
 				const hash = m[3] ?? "";
 				const snippet = truncateInline(m[4] ?? "", MAX_ANCHOR_LINE_CHARS);
@@ -1078,7 +1248,7 @@ export function extractDeterministicState(input: {
 			const headerMatch = /^Edited\s+(.+?)\s+\(/.exec(lines[0] ?? "");
 			const pathFromArgs =
 				call !== undefined && typeof call.arguments.path === "string" ? call.arguments.path.trim() : "";
-			const filePath = headerMatch?.[1]?.trim() || pathFromArgs;
+			const filePath = normalizeWorkspacePath(headerMatch?.[1] || pathFromArgs);
 			if (filePath.length > 0) {
 				modifiedByPath.set(filePath, "edited");
 				// Invalidate pre-edit anchors and replace with the fresh diffPreview anchors from `fs_edit`.
@@ -1092,7 +1262,7 @@ export function extractDeterministicState(input: {
 			const headerMatch = /^Wrote\s+(.+?)\s+\(\d+\s+bytes\)/.exec(text.trim());
 			const pathFromArgs =
 				call !== undefined && typeof call.arguments.path === "string" ? call.arguments.path.trim() : "";
-			const filePath = headerMatch?.[1]?.trim() || pathFromArgs;
+			const filePath = normalizeWorkspacePath(headerMatch?.[1] || pathFromArgs);
 			if (filePath.length > 0) {
 				modifiedByPath.set(filePath, "written");
 				// File contents were replaced wholesale; drop stale pre-write line hashes.
@@ -1135,7 +1305,7 @@ export function extractDeterministicState(input: {
 	const boundedOperatorMessages = boundOperatorMessages(operatorMessages);
 
 	const modifiedFiles: DeterministicModifiedFile[] = [...modifiedByPath.entries()]
-		.sort(([a], [b]) => a.localeCompare(b))
+		.sort(([a], [b]) => compareCodeUnits(a, b))
 		.map(([path, action]) => ({ path, action }));
 
 	// Prioritize modified files + most recently touched files for anchors.
@@ -1227,7 +1397,7 @@ export function renderSssmCheckpoint(params: {
 			? "(none)"
 			: params.deterministic.modifiedFiles.map((f) => `- ${sanitizeReservedTags(f.path)} (${f.action})`).join("\n");
 
-	const anchorEntries = Object.entries(params.deterministic.verifiedAnchors).sort(([a], [b]) => a.localeCompare(b));
+	const anchorEntries = Object.entries(params.deterministic.verifiedAnchors).sort(([a], [b]) => compareCodeUnits(a, b));
 	const anchorBlock =
 		anchorEntries.length === 0
 			? "(none)"
@@ -1273,40 +1443,78 @@ export function renderSssmCheckpoint(params: {
 
 // ---------- School B Warm-Prefix & School A Serialized Message Builders ----------
 
-function findBaselineSystemMessage(entries: readonly EntryRecord[]): SystemMessage | undefined {
+type EntryEdit = NonNullable<EntryRecord["edits"]>[number];
+
+const EXCLUDED_CONTEXT_STOP_REASONS = new Set(["aborted", "error", "deferred"]);
+
+function contributeEntryMessages(entry: EntryRecord, edit: EntryEdit | undefined): readonly Message[] {
+	if (edit?.action === "omit") return [];
+	const contributed = edit?.action === "replace" ? edit.messages : (entry.model ?? []);
+	return contributed.filter((msg) => msg.role !== "assistant" || !EXCLUDED_CONTEXT_STOP_REASONS.has(msg.stopReason));
+}
+
+function findBaselineSystemMessage(
+	entries: readonly EntryRecord[],
+	edits?: ReadonlyMap<EntryId, EntryEdit>,
+): SystemMessage | undefined {
 	const head = entries[0]?.head !== undefined ? entries[0] : undefined;
 	for (const entry of entries) {
 		if (head !== undefined && entry.id <= head.id) continue;
+		const edit = edits?.get(entry.id);
+		const contributed = contributeEntryMessages(entry, edit);
 		if (entry.kind === SystemEntry.kind) {
-			return entry.model?.find((m): m is SystemMessage => m.role === "system");
+			return contributed.find((m): m is SystemMessage => m.role === "system");
 		}
-		if (head === undefined && entry.model?.some((m) => m.role === "system")) {
+		if (head === undefined && contributed.some((m) => m.role === "system")) {
 			return undefined;
 		}
 	}
 	return undefined;
 }
 
+function modelSupportsMidConvoSystemMessages(model: Model<Api>): boolean {
+	if (
+		hasApi(model, "anthropic-messages") ||
+		hasApi(model, "openai-responses") ||
+		hasApi(model, "openai-codex-responses") ||
+		hasApi(model, "azure-openai-responses") ||
+		hasApi(model, "openai-completions")
+	) {
+		return model.compat?.supportsMidConvoSystemMessages === true;
+	}
+	return false;
+}
+
 /**
  * Reconstruct the exact warm KV-cached prefix (`[leadingSystem(tools+sections), ...prefixMessages, checkpointPrompt]`)
  * matching `pi-durable`'s `leadWithSystem` ordering so Anthropic, OpenAI, Google, and DeepSeek
  * hit 90–98% of the cached prefix on the forked School B compaction call.
- * Returns `undefined` when no leading system message is available in the prefix.
+ * Accepts an optional `baselineSystem` recovered from the kept tail (e.g., on Compaction #2+ when
+ * the post-compaction baseline `SystemEntry` has `id >= compaction.firstKept`) and an optional
+ * `collapsedSystem` for models that collapse mid-conversation system updates into index 0.
+ * Returns `undefined` when no leading system message is available.
  */
 export function buildWarmForkMessages(
 	entries: readonly EntryRecord[],
 	messages: readonly Message[],
 	checkpointPrompt: string,
 	nowMs: number,
+	options?: {
+		readonly baselineSystem?: SystemMessage;
+		readonly collapsedSystem?: SystemMessage;
+	},
 ): Message[] | undefined {
 	if (messages.length === 0) return undefined;
 
-	const baseline = findBaselineSystemMessage(entries);
+	const baseline = options?.baselineSystem ?? findBaselineSystemMessage(entries);
 	let ordered = [...messages];
 	const sysIdx = ordered.findIndex((m) => m.role === "system");
-	if (sysIdx === -1) return undefined;
 
-	if (sysIdx > 0) {
+	if (sysIdx === -1) {
+		const leading = options?.collapsedSystem ?? baseline;
+		if (leading === undefined) return undefined;
+		ordered = [leading, ...ordered];
+	} else if (sysIdx > 0) {
 		const sysMsg = ordered[sysIdx];
 		const onlyUsersBefore = ordered.slice(0, sysIdx).every((m) => m.role === "user");
 		const matchesBaseline =
@@ -1318,6 +1526,10 @@ export function buildWarmForkMessages(
 		if (sysMsg !== undefined && (onlyUsersBefore || matchesBaseline)) {
 			ordered = [sysMsg, ...ordered.slice(0, sysIdx), ...ordered.slice(sysIdx + 1)];
 		}
+	}
+
+	if (options?.collapsedSystem !== undefined && ordered[0]?.role === "system") {
+		ordered = [options.collapsedSystem, ...ordered.slice(1).filter((m) => m.role !== "system")];
 	}
 
 	if (ordered[0]?.role !== "system") return undefined;
@@ -1385,11 +1597,17 @@ export function computeTurnCacheHitRate(usage: Usage): {
 export function computeKvCacheTelemetry(input: {
 	readonly messages: readonly Message[];
 	readonly model?: Model<Api>;
+	readonly models?: Models;
 	readonly cacheRetention?: CacheRetention;
 	readonly nowMs: number;
 }): KvCacheTelemetryView {
 	const recentTurns: KvCacheTurnSampleView[] = [];
+	const retention = input.cacheRetention ?? resolveDefaultCacheRetention();
+	const activeModelLabel = input.model !== undefined ? `${input.model.provider}/${input.model.id}` : undefined;
+	const cacheObservedByModel = new Set<string>();
 	let turnIndex = 0;
+	let sameModelTurnCount = 0;
+	let prevModelLabel: string | undefined;
 	let steadyStateTurnCount = 0;
 	let totalInputTokens = 0;
 	let totalCacheReadTokens = 0;
@@ -1399,36 +1617,54 @@ export function computeKvCacheTelemetry(input: {
 	let steadyCacheWriteTokens = 0;
 	let lowHitRateAlerts = 0;
 	let lastResponseAtMs: number | undefined;
-	let cacheObserved = false;
-
-	const cacheApplicable =
-		input.model !== undefined
-			? resolvePromptCacheTtlMs(input.model, input.cacheRetention ?? "short", cacheObserved) !== null
-			: cacheObserved;
+	let lastActiveModelResponseAtMs: number | undefined;
 
 	for (const msg of input.messages) {
 		if (msg.role !== "assistant") continue;
-		if (msg.stopReason === "error" || msg.stopReason === "aborted" || msg.stopReason === "pending") continue;
+		if (
+			msg.stopReason === "error" ||
+			msg.stopReason === "aborted" ||
+			msg.stopReason === "pending" ||
+			msg.stopReason === "deferred"
+		) {
+			continue;
+		}
 		const { totalPromptTokens, hitRate } = computeTurnCacheHitRate(msg.usage);
 		if (totalPromptTokens <= 0) continue;
 
+		const modelLabel = `${msg.provider}/${msg.model}`;
 		turnIndex += 1;
+		sameModelTurnCount = modelLabel === prevModelLabel ? sameModelTurnCount + 1 : 1;
+		prevModelLabel = modelLabel;
+
 		totalInputTokens += msg.usage.input;
 		totalCacheReadTokens += msg.usage.cacheRead;
 		totalCacheWriteTokens += msg.usage.cacheWrite;
 		if (msg.usage.cacheRead > 0 || msg.usage.cacheWrite > 0) {
-			cacheObserved = true;
+			cacheObservedByModel.add(modelLabel);
 		}
-		lastResponseAtMs = msg.timestamp + (msg.durationMs ?? 0);
+		const responseEndMs = msg.timestamp + (msg.durationMs ?? 0);
+		lastResponseAtMs = responseEndMs;
+		if (activeModelLabel === undefined || modelLabel === activeModelLabel) {
+			lastActiveModelResponseAtMs = responseEndMs;
+		}
 
-		const isSteadyState = turnIndex >= 2;
+		const isSteadyState = sameModelTurnCount >= 2;
 		if (isSteadyState) {
 			steadyStateTurnCount += 1;
 			steadyInputTokens += msg.usage.input;
 			steadyCacheReadTokens += msg.usage.cacheRead;
 			steadyCacheWriteTokens += msg.usage.cacheWrite;
 		}
-		const turnCacheApplicable = cacheApplicable || cacheObserved;
+		const turnModel =
+			input.model !== undefined && modelLabel === activeModelLabel
+				? input.model
+				: input.models?.getModel(msg.provider, msg.model);
+		const modelCacheObserved = cacheObservedByModel.has(modelLabel);
+		const turnCacheApplicable =
+			turnModel !== undefined
+				? resolvePromptCacheTtlMs(turnModel, retention, modelCacheObserved) !== null
+				: modelCacheObserved;
 		const belowThreshold =
 			turnCacheApplicable &&
 			isSteadyState &&
@@ -1440,7 +1676,7 @@ export function computeKvCacheTelemetry(input: {
 
 		recentTurns.push({
 			turnIndex,
-			modelLabel: `${msg.provider}/${msg.model}`,
+			modelLabel,
 			inputTokens: msg.usage.input,
 			cacheReadTokens: msg.usage.cacheRead,
 			cacheWriteTokens: msg.usage.cacheWrite,
@@ -1457,9 +1693,10 @@ export function computeKvCacheTelemetry(input: {
 	const steadyStateHitRate = steadyPromptTokens > 0 ? steadyCacheReadTokens / steadyPromptTokens : 0;
 	const lastTurnHitRate = recentTurns.at(-1)?.hitRate;
 
+	const activeCacheObserved = activeModelLabel !== undefined && cacheObservedByModel.has(activeModelLabel);
 	const warmth =
 		input.model !== undefined
-			? isPromptCacheWarm(input.model, lastResponseAtMs, input.nowMs, input.cacheRetention ?? "short", cacheObserved)
+			? isPromptCacheWarm(input.model, lastActiveModelResponseAtMs, input.nowMs, retention, activeCacheObserved)
 			: { warm: false, ttlMs: null, elapsedMs: null };
 
 	return {
@@ -1493,6 +1730,214 @@ function extractValidSummaryText(message: AssistantMessage): string | undefined 
 	return text.length > 0 ? text : undefined;
 }
 
+export function computeSchoolBMaxTokens(model: Model<Api>, contextTokens: number): number {
+	const modelCap = model.maxTokens > 0 ? model.maxTokens : 8_192;
+	if (model.contextWindow <= 0) return Math.min(8_192, modelCap);
+	const remainingHeadroom = Math.max(1_024, model.contextWindow - contextTokens - 1_500);
+	return Math.min(8_192, modelCap, remainingHeadroom);
+}
+
+export function computeSchoolABudget(model: Model<Api>): {
+	readonly maxTokens: number;
+	readonly maxSerialChars: number;
+} {
+	const modelCap = model.maxTokens > 0 ? model.maxTokens : 8_192;
+	if (model.contextWindow <= 0) {
+		return { maxTokens: Math.min(8_192, modelCap), maxSerialChars: 80_000 };
+	}
+	const maxTokens = Math.min(8_192, modelCap, Math.max(1_024, Math.floor(model.contextWindow * 0.25)));
+	const inputTokenBudget = Math.max(1_024, model.contextWindow - maxTokens - 2_048);
+	const maxSerialChars = Math.min(120_000, Math.max(2_500, Math.floor(inputTokenBudget * 2.5)));
+	return { maxTokens, maxSerialChars };
+}
+
+interface ActiveTailScan {
+	readonly keptRecentTokens: number;
+	readonly lastResponseAtMs?: number;
+	readonly cacheObserved: boolean;
+	readonly measuredContextTokens: number;
+	readonly baselineSystem?: SystemMessage;
+	readonly collapsedSystem?: SystemMessage;
+	readonly hasTailSystemMutation: boolean;
+}
+
+async function scanActiveTailForCompaction(
+	api: HookApi,
+	compaction: {
+		readonly entries: readonly EntryRecord[];
+		readonly firstKept: EntryId;
+	},
+	activeModel: Model<Api>,
+	context: Context,
+): Promise<ActiveTailScan> {
+	const activeHead = compaction.entries[0]?.head !== undefined ? compaction.entries[0] : undefined;
+	const keptDesc: EntryRecord[] = [];
+	let cursor: Cursor | undefined;
+	let stopScanning = false;
+
+	while (!stopScanning) {
+		const page = await api.entries({ order: "descending" }, 128, cursor, context);
+		if (page.items.length === 0) break;
+		for (const entry of page.items) {
+			if (entry.head !== undefined) {
+				if (activeHead !== undefined && entry.id === activeHead.id) {
+					stopScanning = true;
+					break;
+				}
+				// Stop at any other head marker (e.g. an older ResetEntry or a concurrent head marker).
+				stopScanning = true;
+				break;
+			}
+			if (entry.id < compaction.firstKept) {
+				stopScanning = true;
+				break;
+			}
+			keptDesc.push(entry);
+		}
+		if (page.next === undefined) break;
+		cursor = page.next;
+	}
+
+	const keptEntries = keptDesc.reverse();
+	const allActiveEntries = [...compaction.entries, ...keptEntries];
+	const edits = new Map<EntryId, EntryEdit>();
+	for (const entry of allActiveEntries) {
+		for (const edit of entry.edits ?? []) {
+			edits.set(edit.target, edit);
+		}
+	}
+
+	let keptRecentTokens = 0;
+	for (const entry of keptEntries) {
+		for (const msg of contributeEntryMessages(entry, edits.get(entry.id))) {
+			keptRecentTokens += estimateMessageTokens(msg);
+		}
+	}
+
+	const activeModelLabel = `${activeModel.provider}/${activeModel.id}`;
+	const activeMessages = allActiveEntries.flatMap((entry) => contributeEntryMessages(entry, edits.get(entry.id)));
+	const headId = activeHead?.id ?? Number.NEGATIVE_INFINITY;
+	let measured: AssistantMessage | undefined;
+	let lastResponseAtMs: number | undefined;
+	let cacheObserved = false;
+
+	for (let i = allActiveEntries.length - 1; i >= 0; i--) {
+		const entry = allActiveEntries[i];
+		if (entry === undefined || entry.id <= headId) continue;
+		const msgs = contributeEntryMessages(entry, edits.get(entry.id));
+		for (let j = msgs.length - 1; j >= 0; j--) {
+			const msg = msgs[j];
+			if (msg === undefined || msg.role !== "assistant") continue;
+			if (msg.stopReason === "pending") continue;
+			const msgLabel = `${msg.provider}/${msg.model}`;
+			if (msgLabel === activeModelLabel) {
+				if (lastResponseAtMs === undefined) {
+					lastResponseAtMs = msg.timestamp + (msg.durationMs ?? 0);
+				}
+				if (msg.usage.cacheRead > 0 || msg.usage.cacheWrite > 0) {
+					cacheObserved = true;
+				}
+			}
+			if (measured === undefined && calculateContextTokens(msg.usage) > 0) {
+				measured = msg;
+			}
+		}
+	}
+
+	let measuredContextTokens = 0;
+	if (measured !== undefined) {
+		const fromIdx = activeMessages.lastIndexOf(measured);
+		measuredContextTokens = calculateContextTokens(measured.usage);
+		if (fromIdx !== -1) {
+			for (const trailing of activeMessages.slice(fromIdx + 1)) {
+				measuredContextTokens += estimateMessageTokens(trailing);
+			}
+		}
+	}
+
+	const baselineSystem = findBaselineSystemMessage(allActiveEntries, edits);
+	const hasTailSystemMutation = keptEntries.some((entry) => {
+		if (entry.kind !== SystemEntry.kind) return false;
+		const sysMsgs = contributeEntryMessages(entry, edits.get(entry.id)).filter(
+			(m): m is SystemMessage => m.role === "system",
+		);
+		return sysMsgs.some((m) => m !== baselineSystem && JSON.stringify(m) !== JSON.stringify(baselineSystem));
+	});
+	const collapsedSystem =
+		hasTailSystemMutation && !modelSupportsMidConvoSystemMessages(activeModel)
+			? getCurrentSystemMessage(activeMessages)
+			: undefined;
+
+	return {
+		keptRecentTokens,
+		...(lastResponseAtMs === undefined ? {} : { lastResponseAtMs }),
+		cacheObserved,
+		measuredContextTokens,
+		...(baselineSystem === undefined ? {} : { baselineSystem }),
+		...(collapsedSystem === undefined ? {} : { collapsedSystem }),
+		hasTailSystemMutation,
+	};
+}
+
+interface MemoizedUsage extends JsonObject {
+	readonly input: number;
+	readonly output: number;
+	readonly cacheRead: number;
+	readonly cacheWrite: number;
+	readonly cacheWrite1h: number | null;
+	readonly reasoning: number | null;
+	readonly totalTokens: number;
+	readonly cost: {
+		readonly input: number;
+		readonly output: number;
+		readonly cacheRead: number;
+		readonly cacheWrite: number;
+		readonly total: number;
+	};
+}
+
+interface MemoizedCompactionOutcome extends JsonObject {
+	readonly decline: boolean;
+	readonly summary: string | null;
+	readonly decision: StoredCompactionDecision;
+	readonly completedCheckpoint: boolean;
+	readonly usedStrategy: CompactionStrategy | null;
+	readonly modelKey: string | null;
+	readonly usage: MemoizedUsage | null;
+}
+
+function toJsonUsage(usage: Usage): MemoizedUsage {
+	return {
+		input: usage.input,
+		output: usage.output,
+		cacheRead: usage.cacheRead,
+		cacheWrite: usage.cacheWrite,
+		cacheWrite1h: usage.cacheWrite1h ?? null,
+		reasoning: usage.reasoning ?? null,
+		totalTokens: usage.totalTokens,
+		cost: {
+			input: usage.cost.input,
+			output: usage.cost.output,
+			cacheRead: usage.cost.cacheRead,
+			cacheWrite: usage.cost.cacheWrite,
+			total: usage.cost.total,
+		},
+	};
+}
+
+function fromJsonUsage(usage: MemoizedUsage): Usage {
+	return {
+		input: usage.input,
+		output: usage.output,
+		cacheRead: usage.cacheRead,
+		cacheWrite: usage.cacheWrite,
+		...(usage.cacheWrite1h === null ? {} : { cacheWrite1h: usage.cacheWrite1h }),
+		...(usage.reasoning === null ? {} : { reasoning: usage.reasoning }),
+		totalTokens: usage.totalTokens,
+		cost: { ...usage.cost },
+	};
+}
+
 export interface C1CompactionExtensionDeps {
 	readonly ownerLabel?: string;
 	readonly warnOnLowCacheHitRate?: (info: {
@@ -1508,6 +1953,7 @@ export interface C1CompactionExtensionDeps {
 	readonly recordCompactionResult?: (
 		conversationId: ConversationId,
 		record: {
+			readonly taskId?: number;
 			readonly decision: StoredCompactionDecision;
 			readonly completedCheckpoint: boolean;
 			readonly usedStrategy?: CompactionStrategy;
@@ -1520,11 +1966,35 @@ export interface C1CompactionExtensionDeps {
 }
 
 export function createC1CompactionExtension(deps: C1CompactionExtensionDeps = {}): Extension {
-	// Track steady-state turn counters per conversation (reset when a head marker advances) for live alerts.
-	const seenTurnCountByConv = new Map<string, number>();
+	// Track steady-state turn streak per conversation keyed on active head marker + model so
+	// resets, compactions, and mid-chat model switches never emit false-positive alerts.
+	const turnStateByConv = new Map<string, { headId: number | null; modelLabel: string; turnCount: number }>();
 
 	const beforeCompactHook = hook(CompactionTask, {
 		beforeCompact: async (compaction, api, context) => {
+			// Crash-window idempotency: if a previous attempt already computed and memoized this
+			// compaction task's result before `pi-durable` committed `place()`, reuse it with 0 extra LLM calls.
+			const memoized = await api.memo<MemoizedCompactionOutcome>(COMPACTION_MEMO_KEY, context);
+			if (memoized !== undefined) {
+				await deps.recordCompactionResult?.(
+					api.conversationId,
+					{
+						taskId: Number(api.taskId),
+						decision: memoized.decision,
+						completedCheckpoint: memoized.completedCheckpoint,
+						...(memoized.usedStrategy === null ? {} : { usedStrategy: memoized.usedStrategy }),
+						...(memoized.modelKey === null ? {} : { modelKey: memoized.modelKey }),
+						...(memoized.usage === null ? {} : { usage: fromJsonUsage(memoized.usage) }),
+					},
+					context,
+				);
+				return memoized.decline
+					? { decline: true }
+					: memoized.summary !== null
+						? { summary: memoized.summary }
+						: undefined;
+			}
+
 			const agent = await api.snapshot(AgentDoc, api.conversationId, context);
 			const activeRef = agent?.model;
 			const activeModel =
@@ -1541,45 +2011,18 @@ export function createC1CompactionExtension(deps: C1CompactionExtensionDeps = {}
 					? api.models.getModel(compactionDoc.overrideProvider, compactionDoc.overrideModelId)
 					: undefined;
 
-			// Inspect recent committed entries to measure last response warmth, cache activity, and kept tail size.
-			const recentPage = await api.entries({ order: "descending" }, 64, undefined, context);
-			let lastResponseAtMs: number | undefined;
-			let cacheObserved = false;
-			let measuredContextTokens = 0;
-			let keptRecentTokens = 0;
-			for (const entry of recentPage.items) {
-				const entryMessages = entry.model ?? [];
-				if (entry.id >= compaction.firstKept) {
-					for (const msg of entryMessages) {
-						if (msg.role === "assistant" && (msg.stopReason === "error" || msg.stopReason === "aborted")) continue;
-						keptRecentTokens += estimateMessageTokens(msg);
-					}
-				}
-				if (lastResponseAtMs === undefined) {
-					for (let i = entryMessages.length - 1; i >= 0; i--) {
-						const msg = entryMessages[i];
-						if (msg === undefined || msg.role !== "assistant") continue;
-						if (msg.stopReason === "error" || msg.stopReason === "aborted" || msg.stopReason === "pending") continue;
-						lastResponseAtMs = msg.timestamp + (msg.durationMs ?? 0);
-						if (msg.usage.cacheRead > 0 || msg.usage.cacheWrite > 0) cacheObserved = true;
-						const ctxTokens = calculateContextTokens(msg.usage);
-						if (ctxTokens > 0) measuredContextTokens = ctxTokens;
-						break;
-					}
-				}
-				if (entry.id < compaction.firstKept && lastResponseAtMs !== undefined) {
-					break;
-				}
-			}
+			// Scan the full kept tail (paginated, head-marker-bounded, edit-aware) to measure warmth,
+			// context depth, and any baseline SystemEntry placed at id >= compaction.firstKept.
+			const tailScan = await scanActiveTailForCompaction(api, compaction, activeModel, context);
 
 			let summarizedTokens = 0;
 			for (const msg of compaction.messages) {
 				summarizedTokens += estimateMessageTokens(msg);
 			}
-			const contextTokens = Math.max(measuredContextTokens, summarizedTokens + keptRecentTokens);
-			const postCompactTokens = keptRecentTokens + ESTIMATED_CHECKPOINT_TOKENS;
+			const contextTokens = Math.max(tailScan.measuredContextTokens, summarizedTokens + tailScan.keptRecentTokens);
+			const postCompactTokens = tailScan.keptRecentTokens + ESTIMATED_CHECKPOINT_TOKENS;
 			const nowMs = api.now();
-			const cacheRetention = deps.getStreamCacheRetention?.() ?? "short";
+			const cacheRetention = deps.getStreamCacheRetention?.() ?? resolveDefaultCacheRetention();
 			const reserveTokens = agent?.compaction?.reserveTokens ?? DEFAULT_RESERVE_TOKENS;
 
 			const gate = shouldCompact({
@@ -1588,10 +2031,10 @@ export function createC1CompactionExtension(deps: C1CompactionExtensionDeps = {}
 				contextTokens,
 				postCompactTokens,
 				summarizedTokens,
-				...(lastResponseAtMs === undefined ? {} : { lastResponseAtMs }),
+				...(tailScan.lastResponseAtMs === undefined ? {} : { lastResponseAtMs: tailScan.lastResponseAtMs }),
 				nowMs,
 				cacheRetention,
-				cacheObserved,
+				cacheObserved: tailScan.cacheObserved,
 				reserveTokens,
 				hasOverrideModel: overrideModel !== undefined,
 			});
@@ -1622,9 +2065,22 @@ export function createC1CompactionExtension(deps: C1CompactionExtensionDeps = {}
 					compactionInputTokens: null,
 					compactionHitRate: null,
 				};
+				await api.memo<MemoizedCompactionOutcome>(
+					COMPACTION_MEMO_KEY,
+					{
+						decline: true,
+						summary: null,
+						decision: declinedRecord,
+						completedCheckpoint: false,
+						usedStrategy: null,
+						modelKey: null,
+						usage: null,
+					},
+					context,
+				);
 				await deps.recordCompactionResult?.(
 					api.conversationId,
-					{ decision: declinedRecord, completedCheckpoint: false },
+					{ taskId: Number(api.taskId), decision: declinedRecord, completedCheckpoint: false },
 					context,
 				);
 				return { decline: true };
@@ -1648,14 +2104,17 @@ export function createC1CompactionExtension(deps: C1CompactionExtensionDeps = {}
 			// 1. Attempt School B (warm-prefix fork on primary flagship model) when eligible.
 			if (usedStrategy === "school_b_warm_fork") {
 				const prompt = buildCompactionPrompt(activeFamily, compaction.instructions);
-				const warmMessages = buildWarmForkMessages(compaction.entries, compaction.messages, prompt, nowMs);
+				const warmMessages = buildWarmForkMessages(compaction.entries, compaction.messages, prompt, nowMs, {
+					...(tailScan.baselineSystem === undefined ? {} : { baselineSystem: tailScan.baselineSystem }),
+					...(tailScan.collapsedSystem === undefined ? {} : { collapsedSystem: tailScan.collapsedSystem }),
+				});
 				if (warmMessages === undefined) {
 					usedStrategy = "school_a_cold_serialized";
 					usedModel = overrideModel ?? activeModel;
 					usedFamily = resolveModelFamily(usedModel);
 				} else {
 					const reasoning = resolveCompactionReasoning(activeModel, agent?.thinkingLevel, "school_b_warm_fork");
-					const maxTokens = Math.min(8_192, activeModel.maxTokens > 0 ? activeModel.maxTokens : 8_192);
+					const maxTokens = computeSchoolBMaxTokens(activeModel, contextTokens);
 					const options: SimpleStreamOptions = {
 						cacheRetention,
 						disableContinuation: true,
@@ -1688,14 +2147,10 @@ export function createC1CompactionExtension(deps: C1CompactionExtensionDeps = {}
 
 			// 2. Run School A (truncated serialization on primary or configured override model) if chosen or as fallback.
 			if (semanticMarkdown === undefined) {
-				const maxSerialChars =
-					usedModel.contextWindow > 0
-						? Math.min(120_000, Math.max(16_000, Math.floor((usedModel.contextWindow - 8_192) * 3)))
-						: 80_000;
+				const { maxTokens, maxSerialChars } = computeSchoolABudget(usedModel);
 				const serialized = serializeTranscriptForSchoolA(compaction.messages, maxSerialChars);
 				const prompt = buildCompactionPrompt(usedFamily, compaction.instructions);
 				const reasoning = resolveCompactionReasoning(usedModel, agent?.thinkingLevel, "school_a_cold_serialized");
-				const maxTokens = Math.min(8_192, usedModel.maxTokens > 0 ? usedModel.maxTokens : 8_192);
 				const options: SimpleStreamOptions = {
 					cacheRetention: "none",
 					disableContinuation: true,
@@ -1757,9 +2212,24 @@ export function createC1CompactionExtension(deps: C1CompactionExtensionDeps = {}
 					compactionInputTokens: replyUsage?.input ?? null,
 					compactionHitRate: replyUsage !== undefined ? computeTurnCacheHitRate(replyUsage).hitRate : null,
 				};
+				const failedMemo: MemoizedCompactionOutcome = {
+					decline: true,
+					summary: null,
+					decision: failedRecord,
+					completedCheckpoint: false,
+					usedStrategy: null,
+					modelKey: replyUsage === undefined ? null : usedModelLabel,
+					usage: replyUsage === undefined ? null : toJsonUsage(replyUsage),
+				};
+				await api.memo<MemoizedCompactionOutcome>(COMPACTION_MEMO_KEY, failedMemo, context);
 				await deps.recordCompactionResult?.(
 					api.conversationId,
-					{ decision: failedRecord, completedCheckpoint: false },
+					{
+						taskId: Number(api.taskId),
+						decision: failedRecord,
+						completedCheckpoint: false,
+						...(replyUsage === undefined ? {} : { modelKey: usedModelLabel, usage: replyUsage }),
+					},
 					context,
 				);
 				return { decline: true };
@@ -1773,15 +2243,15 @@ export function createC1CompactionExtension(deps: C1CompactionExtensionDeps = {}
 					"- Continue from the deterministic state preserved below.",
 					"",
 					"## Operator Decisions, Preferences & Constraints",
-					"- See verbatim `<c1-operator-messages>` preserved below.",
+					"- See the verbatim operator messages block preserved below.",
 					"",
 					"## Architectural Decisions & Confirmed Facts",
 					"- (none)",
 					"",
 					"## Progress",
-					"- Done: See `<c1-modified-files>` and `<c1-command-exits>` preserved below.",
+					"- Done: See the modified files and command exits blocks preserved below.",
 					"- In Progress: Resuming after compaction fallback.",
-					"- Pending: Continue active task using preserved `<c1-verified-anchors>`.",
+					"- Pending: Continue active task using the verified file anchors preserved below.",
 					"",
 					"## Ruled-Out Hypotheses & Traps (Do Not Repeat)",
 					"- (none)",
@@ -1823,9 +2293,20 @@ export function createC1CompactionExtension(deps: C1CompactionExtensionDeps = {}
 				compactionHitRate: usageHit?.hitRate ?? null,
 			};
 
+			const completedMemo: MemoizedCompactionOutcome = {
+				decline: false,
+				summary,
+				decision: completedRecord,
+				completedCheckpoint: true,
+				usedStrategy,
+				modelKey: usedModelLabel,
+				usage: replyUsage === undefined ? null : toJsonUsage(replyUsage),
+			};
+			await api.memo<MemoizedCompactionOutcome>(COMPACTION_MEMO_KEY, completedMemo, context);
 			await deps.recordCompactionResult?.(
 				api.conversationId,
 				{
+					taskId: Number(api.taskId),
 					decision: completedRecord,
 					completedCheckpoint: true,
 					usedStrategy,
@@ -1834,16 +2315,19 @@ export function createC1CompactionExtension(deps: C1CompactionExtensionDeps = {}
 				},
 				context,
 			);
-			// Reset steady-state turn counter so the first post-compaction re-anchor turn is treated as Turn 1.
-			seenTurnCountByConv.set(String(api.conversationId), 0);
 
 			return { summary };
 		},
 	});
 
 	const afterResponseHook = hook(GenerationTask, {
-		afterResponse: async (message, api) => {
-			if (message.stopReason === "error" || message.stopReason === "aborted" || message.stopReason === "pending") {
+		afterResponse: async (message, api, context) => {
+			if (
+				message.stopReason === "error" ||
+				message.stopReason === "aborted" ||
+				message.stopReason === "pending" ||
+				message.stopReason === "deferred"
+			) {
 				return;
 			}
 			const { totalPromptTokens, hitRate } = computeTurnCacheHitRate(message.usage);
@@ -1851,15 +2335,37 @@ export function createC1CompactionExtension(deps: C1CompactionExtensionDeps = {}
 
 			const resolvedModel = api.models.getModel(message.provider, message.model);
 			const cacheObservedOnTurn = message.usage.cacheRead > 0 || message.usage.cacheWrite > 0;
+			const retention = deps.getStreamCacheRetention?.() ?? resolveDefaultCacheRetention();
 			const cacheApplicable =
 				resolvedModel !== undefined
-					? resolvePromptCacheTtlMs(resolvedModel, deps.getStreamCacheRetention?.() ?? "short", cacheObservedOnTurn) !==
-						null
+					? resolvePromptCacheTtlMs(resolvedModel, retention, cacheObservedOnTurn) !== null
 					: cacheObservedOnTurn;
 
+			// Detect newly placed CompactionEntry / ResetEntry head markers so Turn 1 after compaction
+			// or reset is never mistaken for a steady-state prefix-cache regression.
+			const recentWindow = await api.entries({ order: "descending" }, 16, undefined, context);
+			const newestHead = recentWindow.items.find((entry) => entry.head !== undefined);
+			const newestHeadId = newestHead === undefined ? undefined : Number(newestHead.id);
+
 			const convKey = String(api.conversationId);
-			const nextTurn = (seenTurnCountByConv.get(convKey) ?? 0) + 1;
-			seenTurnCountByConv.set(convKey, nextTurn);
+			const modelLabel = `${message.provider}/${message.model}`;
+			const prev = turnStateByConv.get(convKey);
+			let nextTurn: number;
+			let trackedHeadId: number | null;
+			if (prev === undefined) {
+				nextTurn = 1;
+				trackedHeadId = newestHeadId ?? null;
+			} else if (newestHeadId !== undefined && newestHeadId !== prev.headId) {
+				nextTurn = 1;
+				trackedHeadId = newestHeadId;
+			} else if (prev.modelLabel !== modelLabel) {
+				nextTurn = 1;
+				trackedHeadId = prev.headId;
+			} else {
+				nextTurn = prev.turnCount + 1;
+				trackedHeadId = prev.headId;
+			}
+			turnStateByConv.set(convKey, { headId: trackedHeadId, modelLabel, turnCount: nextTurn });
 
 			if (
 				cacheApplicable &&
@@ -1867,7 +2373,6 @@ export function createC1CompactionExtension(deps: C1CompactionExtensionDeps = {}
 				totalPromptTokens >= KV_CACHE_MIN_ALERT_TOKENS &&
 				hitRate < KV_CACHE_ALERT_THRESHOLD
 			) {
-				const modelLabel = `${message.provider}/${message.model}`;
 				if (deps.warnOnLowCacheHitRate !== undefined) {
 					deps.warnOnLowCacheHitRate({
 						conversationId: api.conversationId,

@@ -351,6 +351,10 @@ export function asTaskId(raw: number): TaskId {
 
 const CANONICAL_BUILTIN_EXTENSION_ORDER: readonly string[] = ["codemode", "c1.exec", "c1-os", "c1-compaction"];
 
+function compareCodeUnits(a: string, b: string): number {
+	return a < b ? -1 : a > b ? 1 : 0;
+}
+
 function canonicalExtensionRank(name: string): number {
 	const idx = CANONICAL_BUILTIN_EXTENSION_ORDER.indexOf(name);
 	if (idx !== -1) return idx;
@@ -361,7 +365,7 @@ function canonicalExtensionRank(name: string): number {
 function compareExtensionsCanonically<Tool extends ToolRegistration>(a: Extension<Tool>, b: Extension<Tool>): number {
 	const rankDiff = canonicalExtensionRank(a.name) - canonicalExtensionRank(b.name);
 	if (rankDiff !== 0) return rankDiff;
-	return a.name.localeCompare(b.name);
+	return compareCodeUnits(a.name, b.name);
 }
 
 function wrapExtension<Tool extends ToolRegistration>(
@@ -371,12 +375,12 @@ function wrapExtension<Tool extends ToolRegistration>(
 	const sortedTools =
 		extension.tools && extension.tools.length > 0
 			? [...extension.tools]
-					.sort((a, b) => a.name.localeCompare(b.name))
+					.sort((a, b) => compareCodeUnits(a.name, b.name))
 					.map((tool) => wrapToolWithGateway(tool, policy))
 			: extension.tools;
 	const sortedSections =
 		extension.sections && extension.sections.length > 1
-			? [...extension.sections].sort((a, b) => a.key.localeCompare(b.key))
+			? [...extension.sections].sort((a, b) => compareCodeUnits(a.key, b.key))
 			: extension.sections;
 	if (sortedTools === extension.tools && sortedSections === extension.sections) return extension;
 	return {

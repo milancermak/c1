@@ -1,7 +1,15 @@
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 pub const PROTOCOL_VERSION: &str = "c1.proto/1";
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -967,7 +975,11 @@ pub enum C1Request {
         keep_recent_tokens: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         background_tokens: Option<u64>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "deserialize_double_option"
+        )]
         override_model: Option<Option<ModelSelection>>,
     },
     #[serde(rename = "shutdown")]
@@ -1138,4 +1150,136 @@ pub enum C1Response {
     },
     #[serde(rename = "error")]
     Error { code: String, message: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compaction_configure_preserves_omitted_vs_null_vs_set_override_model() {
+        let omitted: C1Request =
+            serde_json::from_str(r#"{"type":"compaction.configure","projectId":"p1"}"#).unwrap();
+        assert!(matches!(
+            omitted,
+            C1Request::CompactionConfigure {
+                override_model: None,
+                ..
+            }
+        ));
+
+        let clear = C1Request::CompactionConfigure {
+            project_id: "p1".to_owned(),
+            conversation_id: None,
+            enabled: None,
+            reserve_tokens: None,
+            keep_recent_tokens: None,
+            background_tokens: None,
+            override_model: Some(None),
+        };
+        let clear_json = serde_json::to_string(&clear).unwrap();
+        assert!(clear_json.contains(r#""overrideModel":null"#), "got {clear_json}");
+        let clear_back: C1Request = serde_json::from_str(&clear_json).unwrap();
+        assert!(matches!(
+            clear_back,
+            C1Request::CompactionConfigure {
+                override_model: Some(None),
+                ..
+            }
+        ));
+
+        let set_json = r#"{"type":"compaction.configure","projectId":"p1","overrideModel":{"provider":"openai","modelId":"gpt-6.2-sol"}}"#;
+        let set_req: C1Request = serde_json::from_str(set_json).unwrap();
+        let expected = Some(Some(ModelSelection {
+            provider: "openai".to_owned(),
+            model_id: "gpt-6.2-sol".to_owned(),
+        }));
+        assert!(matches!(
+            set_req,
+            C1Request::CompactionConfigure { override_model, .. } if override_model == expected
+        ));
+    }
+
+    #[test]
+    fn project_status_deserializes_cache_telemetry_and_compaction() {
+        let json = r#"{
+            "type": "project.status.ok",
+            "authority": null,
+            "readOnly": false,
+            "conversationId": "root",
+            "draft": "",
+            "approvals": [],
+            "jobs": [],
+            "messages": [],
+            "isIdle": true,
+            "submissions": [],
+            "cacheTelemetry": {
+                "turnCount": 2,
+                "steadyStateTurnCount": 1,
+                "totalInputTokens": 100,
+                "totalCacheReadTokens": 900,
+                "totalCacheWriteTokens": 1000,
+                "overallHitRate": 0.45,
+                "steadyStateHitRate": 0.9,
+                "lastTurnHitRate": 0.9,
+                "lowHitRateAlerts": 0,
+                "alertThreshold": 0.85,
+                "cacheWarm": true,
+                "cacheTtlMs": 300000,
+                "lastResponseAtMs": 1700000000000,
+                "recentTurns": [{
+                    "turnIndex": 2,
+                    "modelLabel": "anthropic/claude-opus-5-5",
+                    "inputTokens": 100,
+                    "cacheReadTokens": 900,
+                    "cacheWriteTokens": 0,
+                    "totalPromptTokens": 1000,
+                    "hitRate": 0.9,
+                    "belowThreshold": false,
+                    "timestampMs": 1700000000000
+                }]
+            },
+            "compaction": {
+                "checkpointKind": "c1.sssm.checkpoint/1",
+                "checkpointCount": 1,
+                "lastCheckpointAtMs": 1700000000100,
+                "lastStrategy": "school_b_warm_fork",
+                "lastDecision": {
+                    "timestampMs": 1700000000100,
+                    "reason": "manual",
+                    "compact": true,
+                    "strategy": "school_b_warm_fork",
+                    "reasonCode": "manual_override",
+                    "explanation": "warm fork",
+                    "modelLabel": "anthropic/claude-opus-5-5",
+                    "modelFamily": "anthropic",
+                    "contextTokens": 80000,
+                    "postCompactTokens": 12000,
+                    "tokenReduction": 68000,
+                    "cacheWarm": true,
+                    "cacheDiscountRatio": 0.05,
+                    "netSavingsUsd": 0.12,
+                    "compactionCacheReadTokens": 65000,
+                    "compactionHitRate": 0.92
+                }
+            }
+        }"#;
+        let resp: C1Response = serde_json::from_str(json).unwrap();
+        let payload = match resp {
+            C1Response::ProjectStatusOk(payload) => Some(payload),
+            _ => None,
+        }
+        .expect("ProjectStatusOk");
+        let telem = payload.cache_telemetry.expect("cacheTelemetry");
+        assert_eq!(telem.turn_count, 2);
+        assert!(telem.cache_warm);
+        assert_eq!(telem.recent_turns.len(), 1);
+        let comp = payload.compaction.expect("compaction");
+        assert_eq!(comp.checkpoint_kind, "c1.sssm.checkpoint/1");
+        assert_eq!(comp.checkpoint_count, 1);
+        assert_eq!(
+            comp.last_decision.expect("lastDecision").compaction_cache_read_tokens,
+            Some(65000)
+        );
+    }
 }
