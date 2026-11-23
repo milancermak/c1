@@ -215,29 +215,67 @@ pub fn format_hashline_slice(
     }
 }
 
-/// Checks whether a workspace-relative path targets a sensitive secret/credential file
-/// (`.env*`, `*.pem`, `*.key`, `*secret*`, `*credentials*`, `.ssh`, private keys).
-pub fn is_sensitive_workspace_path(requested: &str) -> bool {
-    for raw_seg in requested.split(['/', '\\']) {
-        let seg = raw_seg.trim().to_ascii_lowercase();
-        if seg.is_empty() || seg == "." {
-            continue;
-        }
-        if seg.starts_with(".env")
-            || seg.ends_with(".pem")
-            || seg.ends_with(".key")
-            || seg.ends_with(".p12")
-            || seg.ends_with(".pfx")
-            || seg.contains("secret")
-            || seg.contains("credentials")
-            || seg == ".ssh"
-            || seg == "id_rsa"
-            || seg == "id_ed25519"
-        {
-            return true;
-        }
+const SECRET_CONFIG_EXTENSIONS: &[&str] = &[
+    ".json",
+    ".yaml",
+    ".yml",
+    ".toml",
+    ".ini",
+    ".conf",
+    ".txt",
+    ".xml",
+    ".properties",
+];
+
+/// Checks whether a single normalized workspace-relative path segment matches the
+/// built-in C1 secret/credential floor denylist.
+pub fn is_sensitive_segment(raw_seg: &str) -> bool {
+    let seg = raw_seg.trim().to_ascii_lowercase();
+    if seg.is_empty() || seg == "." {
+        return false;
+    }
+    // .env, .env.*, .envrc, *.env (including .env.example / .env.sample)
+    if seg == ".env" || seg.starts_with(".env.") || seg == ".envrc" || seg.ends_with(".env") {
+        return true;
+    }
+    // Key/certificate archives
+    if seg.ends_with(".pem")
+        || seg.ends_with(".key")
+        || seg.ends_with(".p12")
+        || seg.ends_with(".pfx")
+    {
+        return true;
+    }
+    // Package / netrc auth dotfiles
+    if matches!(seg.as_str(), ".npmrc" | ".netrc" | ".pypirc") {
+        return true;
+    }
+    // SSH & secret dirs / private keys
+    if seg == ".ssh"
+        || seg == ".secrets"
+        || seg.starts_with("id_rsa")
+        || seg.starts_with("id_ed25519")
+    {
+        return true;
+    }
+    // Extensionless `credentials` / `secrets` (file or directory)
+    if seg == "credentials" || seg == "secrets" {
+        return true;
+    }
+    // *credentials*.<config-ext> or *secret*.<config-ext> (source files like credentials.ts stay readable)
+    if (seg.contains("credentials") || seg.contains("secret"))
+        && SECRET_CONFIG_EXTENSIONS
+            .iter()
+            .any(|ext| seg.ends_with(ext))
+    {
+        return true;
     }
     false
+}
+
+/// Checks whether a workspace-relative path targets a sensitive secret/credential file.
+pub fn is_sensitive_workspace_path(requested: &str) -> bool {
+    requested.split(['/', '\\']).any(is_sensitive_segment)
 }
 
 /// Resolves `requested` inside `workspace_root` without allowing `..` traversal

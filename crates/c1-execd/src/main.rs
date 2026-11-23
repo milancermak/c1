@@ -1,4 +1,5 @@
 mod jobs;
+mod sandbox;
 mod security;
 
 use std::os::unix::fs::PermissionsExt;
@@ -137,6 +138,7 @@ async fn handle_client(
     executor_id: Arc<str>,
     generation: Arc<str>,
     workspace_root: Arc<PathBuf>,
+    sandbox_backend: Arc<str>,
 ) {
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
@@ -175,7 +177,7 @@ async fn handle_client(
                         executor_id: executor_id.to_string(),
                         generation: generation.to_string(),
                         workspace_root: workspace_root.display().to_string(),
-                        sandbox_backend: "none".to_owned(),
+                        sandbox_backend: sandbox_backend.to_string(),
                     },
                 )
                 .await;
@@ -738,21 +740,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Mode::Serve(cfg) => cfg,
     };
     let workspace_root = Arc::new(std::fs::canonicalize(&config.workspace)?);
+    std::fs::create_dir_all(&config.state_dir)?;
+    let canonical_state_dir = std::fs::canonicalize(&config.state_dir)?;
+    let canonical_socket_path = {
+        let parent = config
+            .socket
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let canonical_parent = std::fs::canonicalize(parent)?;
+        let file_name = config
+            .socket
+            .file_name()
+            .ok_or_else(|| format!("socket path has no file name: {}", config.socket.display()))?;
+        canonical_parent.join(file_name)
+    };
     let generation: Arc<str> = Arc::from(Uuid::now_v7().to_string());
     let executor_id: Arc<str> = Arc::from(config.executor_id.clone());
+    let sandbox_backend: Arc<str> = Arc::from(sandbox::detect_sandbox_backend().as_str());
 
-    let (actor, registry_tx) = RegistryActor::open(config.state_dir, generation.to_string())?;
+    let (actor, registry_tx) = RegistryActor::open(
+        canonical_state_dir,
+        (*workspace_root).clone(),
+        canonical_socket_path.clone(),
+        generation.to_string(),
+    )?;
     tokio::spawn(actor.run());
 
-    if let Some(parent) = config.socket.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    if config.socket.exists() {
-        let _ = std::fs::remove_file(&config.socket);
+    if canonical_socket_path.exists() {
+        let _ = std::fs::remove_file(&canonical_socket_path);
     }
 
-    let listener = UnixListener::bind(&config.socket)?;
-    std::fs::set_permissions(&config.socket, std::fs::Permissions::from_mode(0o600))?;
+    let listener = UnixListener::bind(&canonical_socket_path)?;
+    std::fs::set_permissions(
+        &canonical_socket_path,
+        std::fs::Permissions::from_mode(0o600),
+    )?;
 
     let verifier = Arc::new(TicketVerifier::new(
         config.secret,
@@ -766,8 +790,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "ready": true,
         "executor_id": executor_id.as_ref(),
         "generation": generation.as_ref(),
-        "socket": config.socket.display().to_string(),
+        "socket": canonical_socket_path.display().to_string(),
         "workspace_root": workspace_root.display().to_string(),
+        "sandbox_backend": sandbox_backend.as_ref(),
     });
     println!("{ready}");
 
@@ -782,6 +807,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Arc::clone(&executor_id),
                         Arc::clone(&generation),
                         Arc::clone(&workspace_root),
+                        Arc::clone(&sandbox_backend),
                     ));
                 }
             }
@@ -791,7 +817,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let _ = std::fs::remove_file(&config.socket);
+    let _ = std::fs::remove_file(&canonical_socket_path);
     Ok(())
 }
 

@@ -1,18 +1,18 @@
 use std::collections::HashMap;
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustix::process::{Pid, Signal, kill_process_group};
 use tokio::fs::{File, OpenOptions};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
-use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
 use c1_proto::exec::{JobRecord, JobState, SandboxTier};
+
+use crate::sandbox::{SandboxContext, prepare_job_command};
 
 /// Hard disk spill cap per job so runaway output cannot fill disk or RAM.
 const MAX_SPILL_BYTES: u64 = 64 * 1024 * 1024;
@@ -77,6 +77,7 @@ struct LiveJob {
 pub struct RegistryActor {
     state_dir: PathBuf,
     logs_dir: PathBuf,
+    sandbox_ctx: SandboxContext,
     generation: String,
     jobs: HashMap<String, LiveJob>,
     idempotency: HashMap<(String, String), String>,
@@ -94,11 +95,22 @@ pub fn now_ms() -> u64 {
 impl RegistryActor {
     pub fn open(
         state_dir: PathBuf,
+        workspace_root: PathBuf,
+        socket_path: PathBuf,
         generation: String,
     ) -> Result<(Self, mpsc::Sender<RegistryCmd>), String> {
         let logs_dir = state_dir.join("logs");
         std::fs::create_dir_all(&logs_dir)
             .map_err(|err| format!("failed to create logs dir: {err}"))?;
+        let canonical_state_dir =
+            std::fs::canonicalize(&state_dir).unwrap_or_else(|_| state_dir.clone());
+        let canonical_workspace_root =
+            std::fs::canonicalize(&workspace_root).unwrap_or(workspace_root);
+        let sandbox_ctx = SandboxContext {
+            workspace_root: canonical_workspace_root,
+            state_dir: canonical_state_dir.clone(),
+            socket_path,
+        };
 
         let (cmd_tx, cmd_rx) = mpsc::channel(256);
         let mut jobs = HashMap::new();
@@ -141,8 +153,9 @@ impl RegistryActor {
         }
 
         let actor = Self {
-            state_dir,
+            state_dir: canonical_state_dir,
             logs_dir,
+            sandbox_ctx,
             generation,
             jobs,
             idempotency,
@@ -254,7 +267,7 @@ impl RegistryActor {
         cwd: PathBuf,
         sandbox: SandboxTier,
         _timeout_ms: Option<u64>,
-        _allow_sensitive: bool,
+        allow_sensitive: bool,
     ) -> Result<(JobRecord, bool), (String, String)> {
         let key = (project_id.clone(), idempotency_key.clone());
         if let Some(existing_id) = self.idempotency.get(&key)
@@ -264,33 +277,56 @@ impl RegistryActor {
         }
 
         let job_id = format!("job_{}", Uuid::now_v7());
+        let mut prepared = prepare_job_command(
+            &self.sandbox_ctx,
+            &job_id,
+            &command,
+            &cwd,
+            sandbox,
+            allow_sensitive,
+        )?;
+
         let log_path = self.logs_dir.join(format!("{job_id}.log"));
-        let log_file = OpenOptions::new()
+        let log_file = match OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
             .open(&log_path)
             .await
-            .map_err(|err| ("start_failed".to_owned(), format!("failed to open job log file: {err}")))?;
+        {
+            Ok(f) => f,
+            Err(err) => {
+                if let Some(dir) = prepared.job_tmp_dir {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+                return Err((
+                    "start_failed".to_owned(),
+                    format!("failed to open job log file: {err}"),
+                ));
+            }
+        };
 
-        let mut cmd = Command::new("/bin/sh");
-        cmd.arg("-c")
-            .arg(&command)
-            .current_dir(&cwd)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(false)
-            // Safe Rust stdlib setsid/setpgid equivalent: puts child in its own
-            // process group so Core disconnects never SIGHUP it and cancel kills the tree.
-            .process_group(0);
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|err| ("start_failed".to_owned(), format!("failed to spawn process: {err}")))?;
-        let pid = child
-            .id()
-            .ok_or_else(|| ("start_failed".to_owned(), "spawned process had no pid".to_owned()))?;
+        let mut child = match prepared.command.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                if let Some(dir) = prepared.job_tmp_dir {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+                return Err((
+                    "start_failed".to_owned(),
+                    format!("failed to spawn process: {err}"),
+                ));
+            }
+        };
+        let pid = match child.id() {
+            Some(pid) => pid,
+            None => {
+                if let Some(dir) = prepared.job_tmp_dir {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+                return Err(("start_failed".to_owned(), "spawned process had no pid".to_owned()));
+            }
+        };
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
 
@@ -329,7 +365,15 @@ impl RegistryActor {
             .map_err(|err| ("start_failed".to_owned(), err))?;
 
         let notify_tx = self.cmd_tx.clone();
-        tokio::spawn(pump_job(job_id, child, stdout, stderr, log_file, notify_tx));
+        tokio::spawn(pump_job(
+            job_id,
+            prepared.job_tmp_dir,
+            child,
+            stdout,
+            stderr,
+            log_file,
+            notify_tx,
+        ));
 
         Ok((record, false))
     }
@@ -434,6 +478,7 @@ impl RegistryActor {
 /// holding O(1) memory regardless of how much output a command emits.
 async fn pump_job(
     job_id: String,
+    job_tmp_dir: Option<PathBuf>,
     mut child: tokio::process::Child,
     stdout: Option<tokio::process::ChildStdout>,
     stderr: Option<tokio::process::ChildStderr>,
@@ -501,6 +546,9 @@ async fn pump_job(
 
     let _ = log_file.sync_data().await;
     let status = child.wait().await.ok();
+    if let Some(dir) = job_tmp_dir {
+        let _ = tokio::fs::remove_dir_all(dir).await;
+    }
     let exit_code = status.and_then(|s| s.code());
     #[cfg(unix)]
     let signal = {
@@ -546,9 +594,17 @@ mod tests {
     #[tokio::test]
     async fn streams_first_chunk_before_sleep_finishes() {
         let dir = std::env::temp_dir().join(format!("c1-execd-stream-{}", Uuid::now_v7()));
+        let state_dir = dir.join("state");
         let ws = dir.join("ws");
         std::fs::create_dir_all(&ws).unwrap();
-        let (actor, tx) = RegistryActor::open(dir.clone(), "gen-1".to_owned()).unwrap();
+        let canonical_ws = std::fs::canonicalize(&ws).unwrap();
+        let (actor, tx) = RegistryActor::open(
+            state_dir.clone(),
+            canonical_ws.clone(),
+            state_dir.join("execd.sock"),
+            "gen-1".to_owned(),
+        )
+        .unwrap();
         tokio::spawn(actor.run());
 
         let t0 = std::time::Instant::now();
@@ -558,7 +614,7 @@ mod tests {
             epoch: 1,
             idempotency_key: "k1".to_owned(),
             command: "/bin/echo STEP_1_STARTED; sleep 2; /bin/echo STEP_2_DONE".to_owned(),
-            cwd: ws,
+            cwd: canonical_ws,
             sandbox: SandboxTier::WorkspaceWrite,
             timeout_ms: None,
             allow_sensitive: false,
@@ -607,10 +663,18 @@ mod tests {
     #[tokio::test]
     async fn cancel_terminates_entire_process_group_including_grandchildren() {
         let dir = std::env::temp_dir().join(format!("c1-execd-pgid-{}", Uuid::now_v7()));
+        let state_dir = dir.join("state");
         let ws = dir.join("ws");
         std::fs::create_dir_all(&ws).unwrap();
-        let child_pid_file = ws.join("grandchild.pid");
-        let (actor, tx) = RegistryActor::open(dir.clone(), "gen-pgid".to_owned()).unwrap();
+        let canonical_ws = std::fs::canonicalize(&ws).unwrap();
+        let child_pid_file = canonical_ws.join("grandchild.pid");
+        let (actor, tx) = RegistryActor::open(
+            state_dir.clone(),
+            canonical_ws.clone(),
+            state_dir.join("execd.sock"),
+            "gen-pgid".to_owned(),
+        )
+        .unwrap();
         tokio::spawn(actor.run());
 
         // Spawn a shell that forks a background grandchild holding stdout open.
@@ -624,7 +688,7 @@ mod tests {
             epoch: 1,
             idempotency_key: "pgid-k1".to_owned(),
             command: cmd,
-            cwd: ws,
+            cwd: canonical_ws,
             sandbox: SandboxTier::WorkspaceWrite,
             timeout_ms: None,
             allow_sensitive: false,
