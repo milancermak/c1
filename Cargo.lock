@@ -96,6 +96,7 @@ name = "c1-execd"
 version = "0.1.0"
 dependencies = [
  "c1-proto",
+ "c1-sys",
  "hex",
  "hmac 0.12.1",
  "rustix",
@@ -123,6 +124,13 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "c1-sys"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

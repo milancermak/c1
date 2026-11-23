@@ -18,6 +18,23 @@ use crate::sandbox::{SandboxContext, prepare_job_command};
 const MAX_SPILL_BYTES: u64 = 64 * 1024 * 1024;
 const READ_CHUNK_BYTES: usize = 16 * 1024;
 
+pub const DEFAULT_JOB_TIMEOUT_MS: u64 = 300_000;
+pub const MIN_JOB_TIMEOUT_MS: u64 = 1_000;
+pub const MAX_JOB_TIMEOUT_MS: u64 = 3_600_000;
+
+pub fn validate_timeout_ms(timeout_ms: Option<u64>) -> Result<u64, (String, String)> {
+    let effective = timeout_ms.unwrap_or(DEFAULT_JOB_TIMEOUT_MS);
+    if !(MIN_JOB_TIMEOUT_MS..=MAX_JOB_TIMEOUT_MS).contains(&effective) {
+        return Err((
+            "invalid_request".to_owned(),
+            format!(
+                "timeout_ms {effective} out of allowed range {MIN_JOB_TIMEOUT_MS}..={MAX_JOB_TIMEOUT_MS}"
+            ),
+        ));
+    }
+    Ok(effective)
+}
+
 #[derive(Debug)]
 pub struct JobSubscription {
     pub log_path: PathBuf,
@@ -65,6 +82,7 @@ pub enum RegistryCmd {
         job_id: String,
         exit_code: Option<i32>,
         signal: Option<i32>,
+        timed_out: bool,
     },
 }
 
@@ -239,8 +257,10 @@ impl RegistryActor {
                     job_id,
                     exit_code,
                     signal,
+                    timed_out,
                 } => {
                     if let Some(entry) = self.jobs.get_mut(&job_id) {
+                        entry.record.timed_out = timed_out;
                         entry.record.state = JobState::Exited {
                             exit_code,
                             signal,
@@ -266,7 +286,7 @@ impl RegistryActor {
         command: String,
         cwd: PathBuf,
         sandbox: SandboxTier,
-        _timeout_ms: Option<u64>,
+        timeout_ms: Option<u64>,
         allow_sensitive: bool,
     ) -> Result<(JobRecord, bool), (String, String)> {
         let key = (project_id.clone(), idempotency_key.clone());
@@ -275,6 +295,10 @@ impl RegistryActor {
         {
             return Ok((existing.record.clone(), true));
         }
+
+        let effective_timeout_ms = validate_timeout_ms(timeout_ms)?;
+        let rlimits = c1_sys::resolve_default_job_rlimits()
+            .map_err(|err| ("start_failed".to_owned(), format!("failed to resolve rlimits: {err}")))?;
 
         let job_id = format!("job_{}", Uuid::now_v7());
         let mut prepared = prepare_job_command(
@@ -285,6 +309,7 @@ impl RegistryActor {
             sandbox,
             allow_sensitive,
         )?;
+        c1_sys::apply_pre_exec_rlimits(prepared.command.as_std_mut(), rlimits);
 
         let log_path = self.logs_dir.join(format!("{job_id}.log"));
         let log_file = match OpenOptions::new()
@@ -367,6 +392,8 @@ impl RegistryActor {
         let notify_tx = self.cmd_tx.clone();
         tokio::spawn(pump_job(
             job_id,
+            pid,
+            effective_timeout_ms,
             prepared.job_tmp_dir,
             child,
             stdout,
@@ -474,10 +501,35 @@ impl RegistryActor {
     }
 }
 
+async fn terminate_pgid_and_reap(
+    pid: u32,
+    child: &mut tokio::process::Child,
+) -> Option<std::process::ExitStatus> {
+    if let Ok(raw_pid) = i32::try_from(pid)
+        && let Some(pgid) = Pid::from_raw(raw_pid)
+    {
+        let _ = kill_process_group(pgid, Signal::TERM);
+        match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+            Ok(Ok(status)) => return Some(status),
+            Ok(Err(_)) => return None,
+            Err(_) => {
+                let _ = kill_process_group(pgid, Signal::KILL);
+            }
+        }
+    } else {
+        let _ = child.kill().await;
+    }
+    child.wait().await.ok()
+}
+
 /// Streams stdout + stderr straight into a bounded disk spill file in fixed 16 KiB chunks,
-/// holding O(1) memory regardless of how much output a command emits.
+/// holding O(1) memory regardless of how much output a command emits, and enforces wall-clock
+/// job timeout across both streaming and post-EOF wait phases.
+#[allow(clippy::too_many_arguments)]
 async fn pump_job(
     job_id: String,
+    pid: u32,
+    timeout_ms: u64,
     job_tmp_dir: Option<PathBuf>,
     mut child: tokio::process::Child,
     stdout: Option<tokio::process::ChildStdout>,
@@ -517,23 +569,81 @@ async fn pump_job(
     }
     drop(chunk_tx);
 
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    let sleep = tokio::time::sleep_until(deadline);
+    tokio::pin!(sleep);
+
     let mut written: u64 = 0;
     let mut truncated = false;
-    while let Some(chunk) = chunk_rx.recv().await {
+    let mut timed_out = false;
+
+    loop {
+        tokio::select! {
+            biased;
+            () = &mut sleep => {
+                timed_out = true;
+                break;
+            }
+            maybe_chunk = chunk_rx.recv() => {
+                let Some(chunk) = maybe_chunk else {
+                    break;
+                };
+                if written < MAX_SPILL_BYTES {
+                    let remaining = usize::try_from(MAX_SPILL_BYTES - written).unwrap_or(usize::MAX);
+                    let slice = if chunk.len() > remaining {
+                        truncated = true;
+                        &chunk[..remaining]
+                    } else {
+                        &chunk[..]
+                    };
+                    if !slice.is_empty() && log_file.write_all(slice).await.is_ok() {
+                        let _ = log_file.flush().await;
+                        written = written.saturating_add(u64::try_from(slice.len()).unwrap_or(0));
+                    }
+                } else {
+                    truncated = true;
+                }
+                let _ = notify_tx
+                    .send(RegistryCmd::InternalBytesWritten {
+                        job_id: job_id.clone(),
+                        bytes_written: written,
+                        truncated,
+                    })
+                    .await;
+            }
+        }
+    }
+
+    let status = if timed_out {
+        terminate_pgid_and_reap(pid, &mut child).await
+    } else {
+        tokio::select! {
+            biased;
+            () = &mut sleep => {
+                timed_out = true;
+                terminate_pgid_and_reap(pid, &mut child).await
+            }
+            res = child.wait() => res.ok(),
+        }
+    };
+
+    if timed_out {
+        let diag = format!(
+            "\n[c1-execd] job timed out after {timeout_ms}ms; terminated process group\n"
+        );
         if written < MAX_SPILL_BYTES {
             let remaining = usize::try_from(MAX_SPILL_BYTES - written).unwrap_or(usize::MAX);
-            let slice = if chunk.len() > remaining {
+            let bytes = diag.as_bytes();
+            let slice = if bytes.len() > remaining {
                 truncated = true;
-                &chunk[..remaining]
+                &bytes[..remaining]
             } else {
-                &chunk[..]
+                bytes
             };
             if !slice.is_empty() && log_file.write_all(slice).await.is_ok() {
                 let _ = log_file.flush().await;
                 written = written.saturating_add(u64::try_from(slice.len()).unwrap_or(0));
             }
-        } else {
-            truncated = true;
         }
         let _ = notify_tx
             .send(RegistryCmd::InternalBytesWritten {
@@ -545,7 +655,6 @@ async fn pump_job(
     }
 
     let _ = log_file.sync_data().await;
-    let status = child.wait().await.ok();
     if let Some(dir) = job_tmp_dir {
         let _ = tokio::fs::remove_dir_all(dir).await;
     }
@@ -563,6 +672,7 @@ async fn pump_job(
             job_id,
             exit_code,
             signal,
+            timed_out,
         })
         .await;
 }
@@ -750,5 +860,114 @@ mod tests {
         let still_alive = rustix::process::test_kill_process(Pid::from_raw(gpid).unwrap()).is_ok();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(!still_alive, "grandchild pid {gpid} leaked after job.cancel");
+    }
+
+    #[tokio::test]
+    async fn timeout_kills_pgid_logs_diagnostic_cleans_job_tmp_and_sets_timed_out() {
+        let dir = std::env::temp_dir().join(format!("c1-execd-timeout-{}", Uuid::now_v7()));
+        let state_dir = dir.join("state");
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let canonical_ws = std::fs::canonicalize(&ws).unwrap();
+        let tmp_marker = canonical_ws.join("tmpdir.txt");
+        let (actor, tx) = RegistryActor::open(
+            state_dir.clone(),
+            canonical_ws.clone(),
+            state_dir.join("execd.sock"),
+            "gen-timeout".to_owned(),
+        )
+        .unwrap();
+        tokio::spawn(actor.run());
+
+        // Reject out-of-range timeout_ms fail-closed.
+        let (bad_tx, bad_rx) = oneshot::channel();
+        tx.send(RegistryCmd::StartJob {
+            project_id: "p1".to_owned(),
+            epoch: 1,
+            idempotency_key: "bad-timeout".to_owned(),
+            command: "echo hi".to_owned(),
+            cwd: canonical_ws.clone(),
+            sandbox: SandboxTier::WorkspaceWrite,
+            timeout_ms: Some(100),
+            allow_sensitive: false,
+            reply: bad_tx,
+        })
+        .await
+        .unwrap();
+        let bad_err = bad_rx.await.unwrap().unwrap_err();
+        assert_eq!(bad_err.0, "invalid_request");
+
+        // Start a job that records its $TMPDIR and sleeps past 1000ms timeout (even with stdout closed!).
+        let cmd = format!(
+            "printf '%s' \"$TMPDIR\" > '{}'; echo BEFORE_TIMEOUT; sleep 30",
+            tmp_marker.display()
+        );
+        let (rtx, rrx) = oneshot::channel();
+        tx.send(RegistryCmd::StartJob {
+            project_id: "p1".to_owned(),
+            epoch: 1,
+            idempotency_key: "timeout-k1".to_owned(),
+            command: cmd,
+            cwd: canonical_ws.clone(),
+            sandbox: SandboxTier::WorkspaceWrite,
+            timeout_ms: Some(1_000),
+            allow_sensitive: false,
+            reply: rtx,
+        })
+        .await
+        .unwrap();
+        let (job, _) = rrx.await.unwrap().unwrap();
+
+        let (atx, arx) = oneshot::channel();
+        tx.send(RegistryCmd::AttachJob {
+            job_id: job.job_id.clone(),
+            epoch: 1,
+            reply: atx,
+        })
+        .await
+        .unwrap();
+        let mut sub = arx.await.unwrap().unwrap();
+
+        let finished = tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                if !matches!(sub.progress_rx.borrow_and_update().state, JobState::Running { .. }) {
+                    return true;
+                }
+                if sub.progress_rx.changed().await.is_err() {
+                    return true;
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(finished, "timed-out job must terminate promptly");
+
+        let (stx, srx) = oneshot::channel();
+        tx.send(RegistryCmd::GetStatus {
+            job_id: job.job_id.clone(),
+            reply: stx,
+        })
+        .await
+        .unwrap();
+        let final_rec = srx.await.unwrap().unwrap();
+        assert!(final_rec.timed_out, "timed_out must be true on JobRecord");
+
+        let log_bytes = read_log_range(&sub.log_path, 0, final_rec.bytes_written)
+            .await
+            .unwrap();
+        let log_text = String::from_utf8_lossy(&log_bytes);
+        assert!(
+            log_text.contains("job timed out after 1000ms"),
+            "expected timeout diagnostic in log, got: {log_text}"
+        );
+
+        let recorded_tmp = std::fs::read_to_string(&tmp_marker).unwrap();
+        assert!(!recorded_tmp.is_empty());
+        assert!(
+            !Path::new(&recorded_tmp).exists(),
+            "per-job isolated TMPDIR {recorded_tmp} must be cleaned up after timeout"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

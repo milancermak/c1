@@ -6,6 +6,7 @@ rust-version.workspace = true
 
 [dependencies]
 c1-proto.workspace = true
+c1-sys.workspace = true
 hex.workspace = true
 hmac.workspace = true
 rustix.workspace = true

@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/c1-proto",
+    "crates/c1-sys",
     "crates/c1-execd",
     "crates/c1-keychain",
 ]
@@ -13,8 +14,10 @@ rust-version = "1.99"
 
 [workspace.dependencies]
 c1-proto = { path = "crates/c1-proto" }
+c1-sys = { path = "crates/c1-sys" }
 hex = "0.4.3"
 hmac = "0.12.1"
+libc = "0.2.191"
 rustix = { version = "1.0.7", features = ["fs", "process"] }
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.140"
