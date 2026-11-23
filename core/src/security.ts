@@ -356,6 +356,7 @@ const TIER2_WORKSPACE_WRITE_TOOLS = new Set(["fs_edit", "fs_write"]);
 const COMMAND_SECRET_REF_PATTERNS: readonly RegExp[] = [
 	/(?:^|[\s"'`=:/\\])(\.env(?:\.[^\s"'`]+|rc)?|[^\s"'`/\\]+\.env)(?:$|[\s"'`:/\\;|&)>])/i,
 	/(?:^|[\s"'`=:/\\])(\.npmrc|\.netrc|\.pypirc|\.ssh|\.secrets|id_rsa[^\s"'`/\\]*|id_ed25519[^\s"'`/\\]*)(?:$|[\s"'`:/\\;|&)>])/i,
+	/(?:^|[\s"'`=:/\\])(credentials|secrets)(?:$|[\s"'`:/\\;|&)>])/i,
 	/\.(?:pem|key|p12|pfx)(?:$|[\s"'`;&|)>])/i,
 	/(?:~|\$HOME)\/\.(?:ssh|aws|gnupg|kube)/i,
 	/Library\/Keychains|Application Support\/c1|c1-keychain|C1_EXECD_SECRET|C1_WEB_PAIR_TOKEN/i,
@@ -490,14 +491,17 @@ export function classifyToolCall(toolName: string, args: unknown, workspaceRoot?
 		}
 
 		if (allowSecrets) {
+			const riskReason =
+				sandbox === "unsandboxed"
+					? "Unsandboxed command explicitly requesting workspace secret access (allowSecrets=true)"
+					: sandbox === "workspace_write_net"
+						? "Sandboxed command with outbound network AND workspace secret access (allowSecrets=true)"
+						: "Explicitly requests workspace secret file access (allowSecrets=true)";
 			return {
 				tier: 3,
 				sandbox,
 				allowSensitive: true,
-				riskReason:
-					sandbox === "unsandboxed"
-						? "Unsandboxed command explicitly requesting workspace secret access (allowSecrets=true)"
-						: "Explicitly requests workspace secret file access (allowSecrets=true)",
+				riskReason,
 				canGrantEpoch: false,
 			};
 		}

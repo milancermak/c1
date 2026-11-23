@@ -394,6 +394,32 @@ async function run() {
 		});
 		assert.equal(deniedDirectFsRead.type, "error");
 		assert.equal(deniedDirectFsRead.code, "secret_path_denied");
+
+		// Valid job_start ticket targeting sensitive cwd (.secrets) with allow_sensitive=false fails with secret_path_denied!
+		const sensCwdDigest = digestFields(["job.start", "pwd", "1:.secrets", "workspace_write", "0", "0"]);
+		const sensCwdTicket = signTicket(EXECD_SECRET, {
+			projectId: PROJECT_ID,
+			epoch: 1,
+			executorId: helloA.executor_id,
+			generation: helloA.generation,
+			workspaceRoot: helloA.workspace_root,
+			action: "job.start",
+			idempotencyKey: "sens-cwd-1",
+			payloadDigest: sensCwdDigest,
+		});
+		const deniedSensCwd = await sendRpc(EXECD_A_SOCK, {
+			op: "job_start",
+			project_id: PROJECT_ID,
+			epoch: 1,
+			idempotency_key: "sens-cwd-1",
+			command: "pwd",
+			cwd: ".secrets",
+			sandbox: "workspace_write",
+			allow_sensitive: false,
+			ticket: sensCwdTicket,
+		});
+		assert.equal(deniedSensCwd.type, "error");
+		assert.equal(deniedSensCwd.code, "secret_path_denied");
 		console.log(
 			"  PASS: ticket framing rejects sandbox/allow_sensitive tampering; c1-execd rejects secrets independently",
 		);
@@ -498,6 +524,7 @@ async function run() {
 			`echo bad > ${JSON.stringify(join(TMP_ROOT, "outside-host.txt"))} 2>/dev/null && echo LEAK_OUT || echo BLK_OUT`,
 			"echo bad > .git/hooks/pre-commit 2>/dev/null && echo LEAK_HOOK || echo BLK_HOOK",
 			"echo bad > .git/config 2>/dev/null && echo LEAK_GITCFG || echo BLK_GITCFG",
+			"mv .git .git_moved 2>/dev/null && echo LEAK_MVGIT || echo BLK_MVGIT",
 			"cat .env.local 2>/dev/null && echo LEAK_ENV || echo BLK_ENV",
 			`cat ${JSON.stringify(join(EXECD_A_STATE, "jobs.json"))} 2>/dev/null && echo LEAK_STATE || echo BLK_STATE`,
 			`/usr/bin/curl -sS --max-time 2 http://127.0.0.1:${httpPort} 2>/dev/null && echo LEAK_NET || echo BLK_NET`,
@@ -526,6 +553,7 @@ async function run() {
 		assert.ok(wwText.includes("BLK_OUT"), `expected outside write blocked: ${wwText}`);
 		assert.ok(wwText.includes("BLK_HOOK"), `expected .git/hooks write blocked: ${wwText}`);
 		assert.ok(wwText.includes("BLK_GITCFG"), `expected .git/config write blocked: ${wwText}`);
+		assert.ok(wwText.includes("BLK_MVGIT"), `expected mv .git bypass blocked: ${wwText}`);
 		assert.ok(wwText.includes("BLK_ENV"), `expected .env.local read blocked: ${wwText}`);
 		assert.ok(wwText.includes("BLK_STATE"), `expected state dir read blocked: ${wwText}`);
 		assert.ok(wwText.includes("BLK_NET"), `expected network blocked: ${wwText}`);
@@ -763,6 +791,52 @@ async function run() {
 		});
 		await waitIdle(CORE1_SOCK, "denied destructive exec_job settles");
 
+		await submitTool(CORE1_SOCK, "exec_job", { command: "cat credentials" }, "t3-cred-ref");
+		const credRefApp = await waitPendingApproval(CORE1_SOCK, "exec_job", seenApprovals);
+		seenApprovals.add(credRefApp.callId);
+		assert.equal(credRefApp.tier, 3);
+		assert.equal(credRefApp.canGrantEpoch, false);
+		assert.equal(credRefApp.allowSensitive, false);
+		// Reject `deny + epoch` and invalid decision cleanly!
+		const badDenyEpoch = await sendRpc(CORE1_SOCK, {
+			type: "approval.decide",
+			projectId: PROJECT_ID,
+			callId: credRefApp.callId,
+			decision: "deny",
+			scopeDigest: credRefApp.scopeDigest,
+			grantScope: "epoch",
+		});
+		assert.equal(badDenyEpoch.type, "error");
+		assert.equal(badDenyEpoch.code, "invalid_grant_scope");
+		const badDecision = await sendRpc(CORE1_SOCK, {
+			type: "approval.decide",
+			projectId: PROJECT_ID,
+			callId: credRefApp.callId,
+			decision: "maybe",
+			scopeDigest: credRefApp.scopeDigest,
+		});
+		assert.equal(badDecision.type, "error");
+		assert.equal(badDecision.code, "invalid_decision");
+		await sendRpc(CORE1_SOCK, {
+			type: "approval.decide",
+			projectId: PROJECT_ID,
+			callId: credRefApp.callId,
+			decision: "deny",
+			scopeDigest: credRefApp.scopeDigest,
+		});
+		await waitIdle(CORE1_SOCK, "denied extensionless credentials exec_job settles");
+
+		// Flipping an already-denied approval to approve must fail with already_decided!
+		const flipDenied = await sendRpc(CORE1_SOCK, {
+			type: "approval.decide",
+			projectId: PROJECT_ID,
+			callId: credRefApp.callId,
+			decision: "approve",
+			scopeDigest: credRefApp.scopeDigest,
+		});
+		assert.equal(flipDenied.type, "error");
+		assert.equal(flipDenied.code, "already_decided");
+
 		await submitTool(CORE1_SOCK, "exec_job", { command: "cat .env.local" }, "t3-secret-ref");
 		const secRefApp = await waitPendingApproval(CORE1_SOCK, "exec_job", seenApprovals);
 		seenApprovals.add(secRefApp.callId);
@@ -778,7 +852,8 @@ async function run() {
 		});
 		await waitIdle(CORE1_SOCK, "denied secret-ref exec_job settles");
 
-		// 4e. Manual revocation via `policy.revoke` immediately stops auto-approval!
+		// 4e. Manual revocation via `policy.revoke` immediately stops auto-approval
+		//     AND historical `policy_rule` audit entries cannot be replayed to re-mint revoked rules!
 		const revOne = await sendRpc(CORE1_SOCK, {
 			type: "policy.revoke",
 			projectId: PROJECT_ID,
@@ -786,6 +861,17 @@ async function run() {
 		});
 		assert.equal(revOne.type, "ok");
 		assert.equal(revOne.data.revokedCount, 1);
+
+		const replayAuditMint = await sendRpc(CORE1_SOCK, {
+			type: "approval.decide",
+			projectId: PROJECT_ID,
+			callId: autoAuditEntry.callId,
+			decision: "approve",
+			scopeDigest: autoAuditEntry.scopeDigest,
+			grantScope: "epoch",
+		});
+		assert.equal(replayAuditMint.type, "error");
+		assert.equal(replayAuditMint.code, "already_decided");
 
 		await submitTool(CORE1_SOCK, "exec_job", { command: "echo AFTER_REVOKE" }, "t2-exec-revoked");
 		const execAfterRevoke = await waitPendingApproval(CORE1_SOCK, "exec_job", seenApprovals);
@@ -926,6 +1012,14 @@ async function run() {
 		await new Promise((r) => setTimeout(r, 300));
 		execdA = await spawnDaemon("execd-a-restarted", EXECD_BIN, execdAArgs, injectedSecretEnv);
 		assert.notEqual(execdA.info.generation, oldGen);
+
+		// project.status must IMMEDIATELY stop reporting prior-generation policy rules after executor restart!
+		const stImmediatelyAfterRestart = await sendRpc(CORE1_SOCK, { type: "project.status", projectId: PROJECT_ID });
+		assert.equal(
+			stImmediatelyAfterRestart.policyRules.length,
+			0,
+			"project.status must not report stale prior-generation policy rules after executor restart",
+		);
 
 		// Attempting to grant an epoch rule from the pre-restart parked call must fail with executor_mismatch!
 		const staleGrantErr = await sendRpc(CORE1_SOCK, {

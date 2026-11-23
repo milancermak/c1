@@ -1484,13 +1484,28 @@ export class C1CoreDaemon {
 
 				const currentEpoch = slot.authority?.epoch ?? 1;
 				const activeExecutorId = slot.executorView?.executorId;
-				const policyRules: PolicyRuleView[] = Object.values(policyRulesDoc?.items ?? {})
-					.filter(
-						(rule) =>
-							rule.revokedAtMs === null &&
-							rule.projectId === slot.projectId &&
-							rule.epoch === currentEpoch &&
-							(activeExecutorId === undefined || rule.executorId === activeExecutorId),
+				const candidateRules = Object.values(policyRulesDoc?.items ?? {}).filter(
+					(rule) =>
+						rule.revokedAtMs === null &&
+						rule.projectId === slot.projectId &&
+						rule.epoch === currentEpoch &&
+						(activeExecutorId === undefined || rule.executorId === activeExecutorId),
+				);
+				let livePolicyHello: Awaited<ReturnType<ExecClient["hello"]>> | null = null;
+				if (candidateRules.length > 0 && !slot.readOnly) {
+					try {
+						livePolicyHello = await this.getSlotExecClient(slot).hello();
+					} catch {
+						livePolicyHello = null;
+					}
+				}
+				const policyRules: PolicyRuleView[] = candidateRules
+					.filter((rule) =>
+						livePolicyHello === null
+							? true
+							: rule.executorId === livePolicyHello.executor_id &&
+								rule.executorGeneration === livePolicyHello.generation &&
+								rule.workspaceRoot === livePolicyHello.workspace_root,
 					)
 					.sort((a, b) => a.createdAtMs - b.createdAtMs)
 					.map(policyRuleToView);
@@ -1884,6 +1899,13 @@ export class C1CoreDaemon {
 				const conv = await this.resolveConversation(slot, req.conversationId);
 				if (conv === undefined) return { type: "error", code: "not_found", message: "Conversation not found" };
 
+				if (req.decision !== "approve" && req.decision !== "deny") {
+					return {
+						type: "error",
+						code: "invalid_decision",
+						message: `Unsupported decision "${String(req.decision)}"; expected "approve" or "deny"`,
+					};
+				}
 				const grantScope = req.grantScope ?? "once";
 				if (grantScope !== "once" && grantScope !== "epoch") {
 					return {
@@ -1919,6 +1941,13 @@ export class C1CoreDaemon {
 					const entry = doc.items[req.callId];
 					if (entry === undefined) {
 						return { ok: false as const, code: "not_found", message: `Unknown approval callId ${req.callId}` };
+					}
+					if (entry.status !== "pending") {
+						return {
+							ok: false as const,
+							code: "already_decided",
+							message: `Approval ${req.callId} is already ${entry.status}`,
+						};
 					}
 					if (entry.scopeDigest !== req.scopeDigest) {
 						return {

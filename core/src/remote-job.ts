@@ -7,7 +7,13 @@ import {
 	type ToolExecutionResult,
 } from "@earendil-works/pi-durable";
 import { arr, bool, nullable, num, obj, opt, str } from "@earendil-works/pi-schema";
-import { type ExecClient, type ExecJobRecord, parseSandboxTier, type SandboxTier } from "./exec-client.js";
+import {
+	type ExecClient,
+	type ExecHelloOk,
+	type ExecJobRecord,
+	parseSandboxTier,
+	type SandboxTier,
+} from "./exec-client.js";
 import { ApprovalsDoc, C1JobsDoc } from "./security.js";
 
 const MAX_IN_DOC_OUTPUT_BYTES = 256 * 1024;
@@ -140,14 +146,22 @@ export interface ExecExtensionDeps {
 	isCoreClosing(): boolean;
 }
 
-async function hasExplicitSensitiveApproval(api: ToolExecutionApi, context: Context): Promise<boolean> {
+async function hasExplicitSensitiveApproval(
+	api: ToolExecutionApi,
+	context: Context,
+	live: { readonly epoch: number; readonly hello: ExecHelloOk },
+): Promise<boolean> {
 	const approvals = await api.snapshot(ApprovalsDoc, api.conversationId, context);
 	const entry = approvals?.items[api.callId];
 	return (
 		entry !== undefined &&
 		entry.status === "approved" &&
 		entry.grantSource === "explicit" &&
-		entry.allowSensitive === true
+		entry.allowSensitive === true &&
+		entry.epoch === live.epoch &&
+		entry.executorId === live.hello.executor_id &&
+		entry.executorGeneration === live.hello.generation &&
+		entry.workspaceRoot === live.hello.workspace_root
 	);
 }
 
@@ -209,7 +223,11 @@ export async function runDetachedExecJob(
 				approvalEntry === undefined ||
 				approvalEntry.status !== "approved" ||
 				approvalEntry.grantSource !== "explicit" ||
-				approvalEntry.allowSensitive !== true
+				approvalEntry.allowSensitive !== true ||
+				approvalEntry.epoch !== epoch ||
+				approvalEntry.executorId !== hello.executor_id ||
+				approvalEntry.executorGeneration !== hello.generation ||
+				approvalEntry.workspaceRoot !== hello.workspace_root
 			) {
 				const message =
 					"Refusing exec_job with allowSecrets=true without an explicit sensitive-access approval for this call";
@@ -506,11 +524,12 @@ export function createExecExtension(deps: ExecExtensionDeps): Extension {
 		execute: async (args, api, context) => {
 			try {
 				const execClient = deps.getExecClient();
+				const epoch = deps.getEpoch();
 				const hello = await execClient.hello();
-				const allowSensitive = await hasExplicitSensitiveApproval(api, context);
+				const allowSensitive = await hasExplicitSensitiveApproval(api, context, { epoch, hello });
 				const res = await execClient.fsReadSlice({
 					projectId: deps.projectId,
-					epoch: deps.getEpoch(),
+					epoch,
 					path: args.path,
 					offset: args.offset ?? 1,
 					limit: args.limit ?? 200,
@@ -549,11 +568,12 @@ export function createExecExtension(deps: ExecExtensionDeps): Extension {
 		execute: async (args, api, context) => {
 			try {
 				const execClient = deps.getExecClient();
+				const epoch = deps.getEpoch();
 				const hello = await execClient.hello();
-				const allowSensitive = await hasExplicitSensitiveApproval(api, context);
+				const allowSensitive = await hasExplicitSensitiveApproval(api, context, { epoch, hello });
 				const res = await execClient.fsEdit({
 					projectId: deps.projectId,
-					epoch: deps.getEpoch(),
+					epoch,
 					path: args.path,
 					...(args.startLine === undefined ? {} : { startLine: args.startLine }),
 					...(args.startHash === undefined ? {} : { startHash: args.startHash }),
@@ -591,11 +611,12 @@ export function createExecExtension(deps: ExecExtensionDeps): Extension {
 		execute: async (args, api, context) => {
 			try {
 				const execClient = deps.getExecClient();
+				const epoch = deps.getEpoch();
 				const hello = await execClient.hello();
-				const allowSensitive = await hasExplicitSensitiveApproval(api, context);
+				const allowSensitive = await hasExplicitSensitiveApproval(api, context, { epoch, hello });
 				const res = await execClient.fsWrite({
 					projectId: deps.projectId,
-					epoch: deps.getEpoch(),
+					epoch,
 					path: args.path,
 					content: args.content,
 					allowSensitive,
@@ -627,11 +648,12 @@ export function createExecExtension(deps: ExecExtensionDeps): Extension {
 		execute: async (args, api, context) => {
 			try {
 				const execClient = deps.getExecClient();
+				const epoch = deps.getEpoch();
 				const hello = await execClient.hello();
-				const allowSensitive = await hasExplicitSensitiveApproval(api, context);
+				const allowSensitive = await hasExplicitSensitiveApproval(api, context, { epoch, hello });
 				const res = await execClient.fsList({
 					projectId: deps.projectId,
-					epoch: deps.getEpoch(),
+					epoch,
 					...(args.path === undefined ? {} : { path: args.path }),
 					...(args.maxDepth === undefined ? {} : { maxDepth: args.maxDepth }),
 					...(args.includeHidden === undefined ? {} : { includeHidden: args.includeHidden }),
@@ -681,11 +703,12 @@ export function createExecExtension(deps: ExecExtensionDeps): Extension {
 		execute: async (args, api, context) => {
 			try {
 				const execClient = deps.getExecClient();
+				const epoch = deps.getEpoch();
 				const hello = await execClient.hello();
-				const allowSensitive = await hasExplicitSensitiveApproval(api, context);
+				const allowSensitive = await hasExplicitSensitiveApproval(api, context, { epoch, hello });
 				const res = await execClient.fsSearch({
 					projectId: deps.projectId,
-					epoch: deps.getEpoch(),
+					epoch,
 					query: args.query,
 					...(args.path === undefined ? {} : { path: args.path }),
 					...(args.caseSensitive === undefined ? {} : { caseSensitive: args.caseSensitive }),

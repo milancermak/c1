@@ -237,14 +237,19 @@ async function main() {
 		const betaProjectId = created.data?.project?.projectId ?? "alpha";
 		await page.locator('[data-testid="project-title"]', { hasText: "Beta From Mac" }).waitFor({ timeout: 10_000 });
 
-		// 7. Send a real message from Chrome Web Client -> approve real c1-execd job in Chrome -> assistant completes!
+		// 7. Send a real message from Chrome Web Client -> verify Tier-2 badge + "Approve for session" ->
+		//    verify real c1-execd job completion -> verify "Session grants" bar + live "Revoke"!
 		await page.locator('[data-testid="composer"]').fill("Hello from Chrome Web Client");
 		await page.locator('[data-testid="send"]').click();
 		await page.locator('[data-testid="transcript"]', { hasText: "Hello from Chrome Web Client" }).waitFor({ timeout: 10_000 });
-		const approveBtn = page.locator('[data-testid^="approve-"]').first();
-		await approveBtn.waitFor({ timeout: 10_000 });
+		const badgeEl = page.locator('[data-testid^="approval-badge-"]').first();
+		await badgeEl.waitFor({ timeout: 10_000 });
+		const badgeText = (await badgeEl.textContent())?.trim() ?? "";
+		assert.match(badgeText, /^Tier 2/, `Expected Tier 2 badge on default exec_job card, got "${badgeText}"`);
+		const epochApproveBtn = page.locator('[data-testid^="grant-epoch-"]').first();
+		await epochApproveBtn.waitFor({ timeout: 10_000 });
 		await page.screenshot({ path: join(SCREENSHOT_DIR, "web-workspace-dracula.png") });
-		await approveBtn.click();
+		await epochApproveBtn.click();
 		// Wait for real c1-execd execution & faux assistant final response to complete and stream back!
 		let unixSawCompleted = false;
 		for (let i = 0; i < 60; i++) {
@@ -256,6 +261,14 @@ async function main() {
 			await sleep(200);
 		}
 		assert.ok(unixSawCompleted, "Expected real c1-execd job completion after approving from Chrome Web Client");
+		// Verify active session policy grant bar renders and revoking clears it live!
+		await page.locator('[data-testid="policy-rules-bar"]').waitFor({ timeout: 10_000 });
+		const revokeBtn = page.locator('[data-testid^="revoke-policy-"]').first();
+		await revokeBtn.waitFor({ timeout: 10_000 });
+		await revokeBtn.click();
+		await page.locator('[data-testid="policy-rules-bar"]').waitFor({ state: "detached", timeout: 10_000 });
+		const stAfterRevoke = await sendJsonLine(coreSock, { type: "project.status", projectId: betaProjectId });
+		assert.equal(stAfterRevoke.policyRules?.length ?? 0, 0, "Expected 0 active policyRules after Chrome Revoke click");
 
 		// 8. Sign Out from Web Settings -> returns to Pair Gate cleanly.
 		await page.locator('[data-testid="settings-btn"]').click();

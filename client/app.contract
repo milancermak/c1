@@ -1452,12 +1452,12 @@ component C1App
                             text a.riskReason font="-exact-caption1" color=(a.tier >= 3 or a.allowSensitive ? "text.danger" : "text.warning") testId=`approval-risk-${a.callId}`
                           text a.summary font="-exact-footnote" color="text.primary" white-space="pre-wrap" overflow-wrap="break-word" user-select="text"
                           row gap=8 justify-content="flex-end" flex-wrap="wrap"
-                            button press=denyCall(a.callId, a.scopeDigest) buttonStyle="bordered" destructive=true testId=`deny-${a.callId}`
+                            button press=denyCall(a.callId, a.scopeDigest) disabled=(workspace.readOnly or pending(decided)) buttonStyle="bordered" destructive=true testId=`deny-${a.callId}`
                               text "Deny"
-                            if a.canGrantEpoch
-                              button press=approveCallForSession(a.callId, a.scopeDigest) buttonStyle="bordered" testId=`approve-epoch-${a.callId}`
+                            if a.canGrantEpoch and not workspace.readOnly
+                              button press=approveCallForSession(a.callId, a.scopeDigest) disabled=pending(decided) buttonStyle="bordered" testId=`grant-epoch-${a.callId}`
                                 text "Approve for session"
-                            button press=approveCall(a.callId, a.scopeDigest) appearance="none" padding="6px 14px" border-radius=8 background-color="accent.fill" color="text.on-accent" testId=`approve-${a.callId}`
+                            button press=approveCall(a.callId, a.scopeDigest) disabled=(workspace.readOnly or pending(decided)) appearance="none" padding="6px 14px" border-radius=8 background-color="accent.fill" color="text.on-accent" opacity=(workspace.readOnly or pending(decided) ? 0.35 : 1) testId=`approve-${a.callId}`
                               text "Approve" font="-exact-subheadline" color="text.on-accent"
 
                   if workspace.questions.length > 0
