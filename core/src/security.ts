@@ -614,6 +614,22 @@ function wrapToolWithGateway<Tool extends ToolRegistration>(tool: Tool, policy: 
 			return originalExecute(args, api, context);
 		}
 
+		// An explicit operator denial for this callId is terminal even if the executor
+		// restarted (changing executorGeneration/scopeDigest) or a policy rule was added later.
+		const existingApprovals = await api.snapshot(ApprovalsDoc, api.conversationId, context);
+		if (existingApprovals?.items[api.callId]?.status === "denied") {
+			return {
+				isError: true,
+				diagnostics: [
+					{
+						severity: "error",
+						code: "approval_denied",
+						message: `Operator denied tool call ${tool.name} (${api.callId})`,
+					},
+				],
+			};
+		}
+
 		const epoch = policy.getEpoch();
 		const execId = await policy.getExecutorIdentity();
 		const classification = classifyToolCall(tool.name, args, execId.workspaceRoot);
