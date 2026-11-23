@@ -219,8 +219,12 @@ export const COMPACTION_PROMPT_HEADERS: readonly string[] = [
 	LEGACY_CHECKPOINT_HEADER,
 ];
 
+const COMPACTION_PROMPT_TEMPLATES: readonly string[] = Object.values(COMPACTION_PROMPTS);
+
 export function resolveCompactionPromptSpec(family: ModelFamily): CompactionPromptSpec {
-	return COMPACTION_PROMPT_SPECS[family] ?? COMPACTION_PROMPT_SPECS.default;
+	return Object.hasOwn(COMPACTION_PROMPT_SPECS, family)
+		? COMPACTION_PROMPT_SPECS[family]
+		: COMPACTION_PROMPT_SPECS.default;
 }
 
 export function isCompactionPromptHeader(text: string): boolean {
@@ -228,12 +232,33 @@ export function isCompactionPromptHeader(text: string): boolean {
 	return COMPACTION_PROMPT_HEADERS.some((header) => trimmed.startsWith(header));
 }
 
-export function isCompactionPromptText(text: string): boolean {
+function matchesFullCompactionPrompt(text: string): boolean {
 	const trimmed = text.trimStart();
-	if (isCompactionPromptHeader(trimmed)) return true;
-	if (!trimmed.startsWith("<conversation>\n")) return false;
+	for (const template of COMPACTION_PROMPT_TEMPLATES) {
+		if (trimmed === template || trimmed.startsWith(`${template}\n\nAdditional operator focus:`)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+export function isCompactionPromptText(text: string): boolean {
+	const normalized = text.replaceAll("\r\n", "\n").trimStart();
+	if (isCompactionPromptHeader(normalized)) return true;
+	if (!normalized.startsWith("<conversation>\n")) return false;
 	const marker = "\n</conversation>\n\n";
-	const idx = trimmed.lastIndexOf(marker);
+	let idx = normalized.lastIndexOf(marker);
 	if (idx === -1) return false;
-	return isCompactionPromptHeader(trimmed.slice(idx + marker.length));
+	if (isCompactionPromptHeader(normalized.slice(idx + marker.length))) return true;
+
+	// If operator focus instructions themselves contain `\n</conversation>\n\n`, scan earlier
+	// boundaries and accept only an exact calibrated prompt template (never arbitrary quoted headers).
+	while (idx > 0) {
+		idx = normalized.lastIndexOf(marker, idx - 1);
+		if (idx === -1) return false;
+		if (matchesFullCompactionPrompt(normalized.slice(idx + marker.length))) {
+			return true;
+		}
+	}
+	return false;
 }

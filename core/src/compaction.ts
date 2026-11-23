@@ -228,38 +228,48 @@ export function compactionDocToView(doc: CompactionDocState | undefined): Compac
 
 // ---------- Provider / Model-Family Helpers ----------
 
+const DIRECT_PROVIDER_FAMILIES: Readonly<Record<string, ModelFamily>> = {
+	anthropic: "anthropic",
+	openai: "openai",
+	"openai-codex": "openai",
+	"azure-openai": "openai",
+	google: "google",
+	"google-gemini-cli": "google",
+	deepseek: "deepseek",
+	zai: "zai",
+	"zai-coding": "zai",
+	"zai-coding-cn": "zai",
+	"z-ai": "zai",
+	zhipu: "zai",
+	zhipuai: "zai",
+};
+
 export function resolveModelFamily(model: Pick<Model<Api>, "provider" | "id" | "api">): ModelFamily {
-	const provider = model.provider.toLowerCase();
-	const id = model.id.toLowerCase();
-	const api = model.api.toLowerCase();
+	const provider = model.provider.trim().toLowerCase();
+	const id = model.id.trim().toLowerCase();
+	const api = model.api.trim().toLowerCase();
 
-	if (provider === "anthropic") return "anthropic";
-	if (provider === "openai" || provider === "openai-codex") return "openai";
-	if (provider === "deepseek") return "deepseek";
-	if (
-		provider === "zai" ||
-		provider === "zai-coding-cn" ||
-		provider === "z-ai" ||
-		provider === "zhipu" ||
-		provider === "zhipuai"
-	) {
-		return "zai";
-	}
+	const directFamily = Object.hasOwn(DIRECT_PROVIDER_FAMILIES, provider)
+		? DIRECT_PROVIDER_FAMILIES[provider]
+		: undefined;
+	if (directFamily !== undefined) return directFamily;
 
-	// Match upstream model family from ID before multi-vendor host/API fallbacks so gateways
-	// (openrouter, github-copilot, amazon-bedrock, azure, fireworks, vercel-ai-gateway) route accurately.
-	if (/(^|[/:_.\-~])(anthropic|claude)/.test(id)) return "anthropic";
-	if (/(^|[/:_.\-~])deepseek/.test(id)) return "deepseek";
-	if (/(^|[/:_.\-~])(zai|z-ai|zai-org|zhipu|chatglm|glm)([/:_.\-~0-9]|$)/.test(id)) return "zai";
-	if (/(^|[/:_.\-~])(google|gemini|gemma)/.test(id)) return "google";
-	if (/(^|[/:_.\-~])(openai|chatgpt-|gpt-|gpt\.|o[134]([-:]|$)|codex)/.test(id)) return "openai";
+	// Check explicit upstream vendor segments in multi-vendor gateway IDs (e.g. `openai/...`,
+	// `~z-ai/...`, `us.anthropic.claude-...`) before model-name tokens so vendor always wins.
+	if (/(^|[/:.~])anthropic[/.]/.test(id)) return "anthropic";
+	if (/(^|[/:.~])deepseek(-ai)?[/.]/.test(id)) return "deepseek";
+	if (/(^|[/:.~])(zai|z-ai|zai-org|zhipu|zhipuai)[/.]/.test(id)) return "zai";
+	if (/(^|[/:.~])google[/.]/.test(id)) return "google";
+	if (/(^|[/:.~])openai[/.]/.test(id)) return "openai";
 
-	if (
-		provider === "google" ||
-		provider === "google-vertex" ||
-		api === "google-generative-ai" ||
-		api === "google-vertex"
-	) {
+	// Match upstream model-family tokens on strict boundaries before wire-API fallbacks.
+	if (/(^|[/:_.\-~])(anthropic|claude)([/:_.\-~0-9]|$)/.test(id)) return "anthropic";
+	if (/(^|[/:_.\-~])deepseek([/:_.\-~0-9]|$)/.test(id)) return "deepseek";
+	if (/(^|[/:_.\-~])(zai|z-ai|zai-org|zhipu|zhipuai|chatglm|glm)([/:_.\-~0-9]|$)/.test(id)) return "zai";
+	if (/(^|[/:_.\-~])(google|gemini|gemma)([/:_.\-~0-9]|$)/.test(id)) return "google";
+	if (/(^|[/:_.\-~])((openai|chatgpt|gpt|codex)([/:_.\-~0-9]|$)|o[134]([/:_.\-~]|$))/.test(id)) return "openai";
+
+	if (api === "google-generative-ai" || api === "google-vertex") {
 		return "google";
 	}
 	if (api === "azure-openai-responses" || api === "openai-codex-responses") {
@@ -338,7 +348,10 @@ export function resolveCompactionReasoning(
 		hasApi(model, "openai-responses") ||
 		hasApi(model, "openai-codex-responses") ||
 		hasApi(model, "azure-openai-responses") ||
-		(hasApi(model, "openai-completions") && model.compat?.thinkingFormat === "deepseek")
+		(hasApi(model, "openai-completions") &&
+			(model.compat?.thinkingFormat === "deepseek" ||
+				model.compat?.thinkingFormat === "zai" ||
+				(model.compat?.thinkingFormat === "openrouter" && resolveModelFamily(model) !== "google")))
 	) {
 		if (activeIsOff) {
 			return undefined;
@@ -936,7 +949,13 @@ export function extractDeterministicState(input: {
 	};
 
 	// 1. Seed from any prior `c1.sssm.checkpoint/1` compaction entry at the start of history.
-	for (const message of input.messages) {
+	// When `entries` are provided, only trust authoritative `CompactionEntry` records so pasted
+	// checkpoint text inside regular operator `UserEntry` turns cannot spoof deterministic state.
+	const priorSeedMessages =
+		input.entries !== undefined && input.entries.length > 0
+			? input.entries.flatMap((entry) => (entry.kind === CompactionEntry.kind ? (entry.model ?? []) : []))
+			: input.messages;
+	for (const message of priorSeedMessages) {
 		if (message.role !== "user") continue;
 		const text = extractMessageText(message);
 		const prior = parsePriorCheckpointDeterministicState(text);
