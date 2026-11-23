@@ -42,6 +42,17 @@ import {
 	SystemEntry,
 	UserEntry,
 } from "@earendil-works/pi-durable";
+import {
+	COMPACTION_PROMPT_HEADERS,
+	COMPACTION_PROMPT_SPECS,
+	COMPACTION_PROMPTS,
+	type CompactionPromptId,
+	type CompactionPromptSpec,
+	isCompactionPromptHeader,
+	isCompactionPromptText,
+	type ModelFamily,
+	resolveCompactionPromptSpec,
+} from "./compaction-prompts.js";
 import { extractMessageText } from "./models.js";
 import type {
 	CompactionDecisionView,
@@ -86,7 +97,17 @@ export function resolveDefaultCacheRetention(): CacheRetention {
 	return process.env.PI_CACHE_RETENTION === "long" ? "long" : "short";
 }
 
-export type ModelFamily = "anthropic" | "openai" | "google" | "deepseek" | "default";
+export {
+	COMPACTION_PROMPT_HEADERS,
+	COMPACTION_PROMPT_SPECS,
+	COMPACTION_PROMPTS,
+	type CompactionPromptId,
+	type CompactionPromptSpec,
+	isCompactionPromptHeader,
+	isCompactionPromptText,
+	type ModelFamily,
+	resolveCompactionPromptSpec,
+};
 export type CompactionStrategy = "school_b_warm_fork" | "school_a_cold_serialized";
 export type CompactionGateStrategy = CompactionStrategy | "decline";
 
@@ -212,30 +233,39 @@ export function resolveModelFamily(model: Pick<Model<Api>, "provider" | "id" | "
 	const id = model.id.toLowerCase();
 	const api = model.api.toLowerCase();
 
-	if (provider === "anthropic" || api === "anthropic-messages" || id.includes("claude")) {
-		return "anthropic";
-	}
+	if (provider === "anthropic") return "anthropic";
+	if (provider === "openai" || provider === "openai-codex") return "openai";
+	if (provider === "deepseek") return "deepseek";
 	if (
-		provider === "openai" ||
-		provider === "openai-codex" ||
-		provider === "azure" ||
-		/(^|[/:_-])(gpt-|o[134](-|$)|codex)/.test(id)
+		provider === "zai" ||
+		provider === "zai-coding-cn" ||
+		provider === "z-ai" ||
+		provider === "zhipu" ||
+		provider === "zhipuai"
 	) {
-		return "openai";
+		return "zai";
 	}
+
+	// Match upstream model family from ID before multi-vendor host/API fallbacks so gateways
+	// (openrouter, github-copilot, amazon-bedrock, azure, fireworks, vercel-ai-gateway) route accurately.
+	if (/(^|[/:_.\-~])(anthropic|claude)/.test(id)) return "anthropic";
+	if (/(^|[/:_.\-~])deepseek/.test(id)) return "deepseek";
+	if (/(^|[/:_.\-~])(zai|z-ai|zai-org|zhipu|chatglm|glm)([/:_.\-~0-9]|$)/.test(id)) return "zai";
+	if (/(^|[/:_.\-~])(google|gemini|gemma)/.test(id)) return "google";
+	if (/(^|[/:_.\-~])(openai|chatgpt-|gpt-|gpt\.|o[134]([-:]|$)|codex)/.test(id)) return "openai";
+
 	if (
 		provider === "google" ||
 		provider === "google-vertex" ||
 		api === "google-generative-ai" ||
-		api === "google-vertex" ||
-		id.includes("gemini") ||
-		id.includes("gemma")
+		api === "google-vertex"
 	) {
 		return "google";
 	}
-	if (provider === "deepseek" || id.includes("deepseek")) {
-		return "deepseek";
+	if (api === "azure-openai-responses" || api === "openai-codex-responses") {
+		return "openai";
 	}
+
 	return "default";
 }
 
@@ -689,154 +719,13 @@ export function buildHarnessCompactionSettings(models: Models): CompactionSettin
 
 // ---------- Per-Model-Family Compaction Prompt Templates ----------
 
-const CHECKPOINT_HEADER = "[C1 HARNESS CHECKPOINT — DO NOT CONTINUE THE TASK OR CALL ANY TOOLS]";
-
-const SESSION_RISK_ADAPTATION_LINE =
-	"Before writing the sections, identify in 2-3 bullets the highest-risk details in this specific conversation that would cause rework if forgotten, then make sure every one appears in the sections below.";
-
-const REQUIRED_SECTIONS_SPEC = [
-	"## Goal & Current Phase",
-	"- Active objective and where we are right now.",
-	"",
-	"## Operator Decisions, Preferences & Constraints",
-	"- Explicit rules, trade-offs, scope limits, and preferences the operator stated (include the *why* when given).",
-	"",
-	"## Architectural Decisions & Confirmed Facts",
-	"- Verified findings from code/docs/tests and design choices already settled (cite exact file paths and symbol names, not line numbers).",
-	"",
-	"## Progress",
-	"- Done: verified completed work.",
-	"- In Progress: partially completed changes or unverified edits.",
-	"- Pending: concrete next steps in order.",
-	"",
-	"## Ruled-Out Hypotheses & Traps (Do Not Repeat)",
-	"- Approaches tried and rejected, failing assumptions, or subtle gotchas we hit.",
-	"",
-	"## Open Questions & Blockers",
-	"- Unresolved ambiguities, pending approvals, or unverified risks.",
-].join("\n");
-
 export function buildCompactionPrompt(family: ModelFamily, instructions?: string): string {
+	const spec = resolveCompactionPromptSpec(family);
 	const focus =
 		instructions !== undefined && instructions.trim().length > 0
 			? `\n\nAdditional operator focus: ${instructions.trim()}`
 			: "";
-
-	switch (family) {
-		case "anthropic":
-			return [
-				CHECKPOINT_HEADER,
-				"",
-				"<checkpoint_instructions>",
-				"Pause execution immediately. Your sole job right now is to emit a concise, high-fidelity working-memory checkpoint so you can resume cleanly after older turns are compacted.",
-				"If an earlier checkpoint appears near the start of the conversation, fold every still-active item forward so nothing unresolved is lost.",
-				"</checkpoint_instructions>",
-				"",
-				"<negative_constraints>",
-				"- Do NOT call any tools.",
-				"- Do NOT continue the task or answer earlier questions.",
-				"- Do NOT paste raw file contents, full diffs, line hashes, or long logs: C1 Core separately preserves verbatim operator messages, modified file paths, latest `<line>:<hash>` file anchors, and command exit statuses.",
-				"- Do NOT omit any required heading; write `- (none)` if empty.",
-				"</negative_constraints>",
-				"",
-				"<session_risk_scan>",
-				SESSION_RISK_ADAPTATION_LINE,
-				"</session_risk_scan>",
-				"",
-				"<output_format>",
-				"Write ONLY the checkpoint in Markdown using these exact section headings:",
-				"",
-				REQUIRED_SECTIONS_SPEC,
-				"</output_format>",
-				focus,
-			]
-				.join("\n")
-				.trim();
-
-		case "openai":
-			return [
-				CHECKPOINT_HEADER,
-				"",
-				"Pause task execution and generate a working-memory checkpoint for continuation after context compaction.",
-				"",
-				"MANDATORY RULES:",
-				"1. Call ZERO tools.",
-				"2. Do NOT continue work, answer prior prompts, or dump raw file contents, diffs, line hashes, or verbose logs.",
-				"3. C1 Core separately preserves verbatim operator messages, modified file paths, latest `<line>:<hash>` file anchors, and command exit statuses — focus strictly on semantic working memory.",
-				"4. If a prior checkpoint appears at the start of history, fold all still-active items forward without losing unresolved constraints or blockers.",
-				"5. Emit every required heading below verbatim; write `- (none)` when empty.",
-				"",
-				"STEP 1 — Session Risk Scan:",
-				SESSION_RISK_ADAPTATION_LINE,
-				"",
-				"STEP 2 — Checkpoint Output (exact Markdown sections only):",
-				"",
-				REQUIRED_SECTIONS_SPEC,
-				focus,
-			]
-				.join("\n")
-				.trim();
-
-		case "google":
-			return [
-				CHECKPOINT_HEADER,
-				"",
-				"Pause execution. Produce a concise, high-signal working-memory checkpoint in Markdown so execution resumes cleanly after older turns are compacted.",
-				"",
-				"### Guardrails",
-				"- Do NOT invoke any tools or continue the task.",
-				"- Do NOT answer earlier questions or copy raw file contents, diffs, line hashes, or long command logs (C1 Core already retains verbatim operator messages, modified file paths, latest `<line>:<hash>` anchors, and command exit codes separately).",
-				"- Fold any still-active items from an earlier checkpoint near the start of the transcript forward so nothing active is dropped.",
-				"- Keep every section heading exact; write `- (none)` for empty sections.",
-				"",
-				"### Pre-Section Risk Check",
-				SESSION_RISK_ADAPTATION_LINE,
-				"",
-				"### Required Checkpoint Sections",
-				"",
-				REQUIRED_SECTIONS_SPEC,
-				focus,
-			]
-				.join("\n")
-				.trim();
-
-		case "deepseek":
-			return [
-				CHECKPOINT_HEADER,
-				"",
-				"Stop and output ONLY a structured working-memory checkpoint for post-compaction continuation.",
-				"Constraints: NO tool calls; NO task continuation; NO raw file dumps, diffs, line hashes, or long logs (C1 Core separately stores verbatim operator messages, modified paths, latest `<line>:<hash>` anchors, and command exit codes). Fold forward still-active items from any earlier checkpoint.",
-				"",
-				SESSION_RISK_ADAPTATION_LINE,
-				"",
-				"Output exact Markdown headings below (write `- (none)` if empty):",
-				"",
-				REQUIRED_SECTIONS_SPEC,
-				focus,
-			]
-				.join("\n")
-				.trim();
-
-		default:
-			return [
-				CHECKPOINT_HEADER,
-				"",
-				"Pause execution. Your only job right now is to write a concise, high-fidelity working-memory checkpoint so you can continue this work cleanly after older turns are compacted.",
-				"",
-				"Do NOT call any tools, do NOT answer earlier questions, and do NOT repeat raw file contents or diffs. C1 Core is already preserving verbatim operator messages, modified file paths, latest `<line>:<hash>` file anchors, and command exit statuses separately — do NOT waste space manually listing line hashes or copying long logs.",
-				"",
-				"If an earlier checkpoint appears near the start of the conversation, fold any still-active items forward so nothing unresolved is lost.",
-				"",
-				SESSION_RISK_ADAPTATION_LINE,
-				"",
-				"Write ONLY the checkpoint using these exact sections (omit nothing that is still active; write `(none)` if empty):",
-				"",
-				REQUIRED_SECTIONS_SPEC,
-				focus,
-			]
-				.join("\n")
-				.trim();
-	}
+	return `${spec.template}${focus}`;
 }
 
 // ---------- Deterministic Core State Extraction & Checkpoint Rendering ----------
@@ -872,7 +761,7 @@ function isSyntheticCompactionText(text: string): boolean {
 	return (
 		trimmed.startsWith("The conversation history before this point was compacted") ||
 		trimmed.startsWith("<c1-sssm-checkpoint") ||
-		trimmed.startsWith(CHECKPOINT_HEADER)
+		isCompactionPromptText(trimmed)
 	);
 }
 
@@ -1418,8 +1307,10 @@ export function renderSssmCheckpoint(params: {
 					})
 					.join("\n");
 
+	const promptId = resolveCompactionPromptSpec(params.family).id;
+
 	return [
-		`<c1-sssm-checkpoint version="${SSSM_CHECKPOINT_KIND}" strategy="${params.strategy}" model="${sanitizeReservedTags(params.modelLabel)}" family="${params.family}" reason="${params.reason}">`,
+		`<c1-sssm-checkpoint version="${SSSM_CHECKPOINT_KIND}" strategy="${params.strategy}" model="${sanitizeReservedTags(params.modelLabel)}" family="${params.family}" prompt="${promptId}" reason="${params.reason}">`,
 		normalizedSemantic,
 		"",
 		"<c1-operator-messages>",

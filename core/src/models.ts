@@ -16,6 +16,7 @@ import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
 import { openrouterProvider } from "@earendil-works/pi-ai/providers/openrouter";
 import type { JsonObject } from "@earendil-works/pi-durable";
+import { isCompactionPromptText } from "./compaction-prompts.js";
 import type { ModelSelection } from "./proto/types.js";
 
 /**
@@ -75,8 +76,8 @@ export function buildC1Models(options: {
 			}
 			const turnIndex = transcript.messages.length;
 			const userText = lastMsg ? extractMessageText(lastMsg) : "";
-			if (userText.includes("[C1 HARNESS CHECKPOINT")) {
-				const modeTag = userText.includes("<conversation>") ? "school_a" : "school_b";
+			if (isCompactionPromptText(userText)) {
+				const modeTag = userText.trimStart().startsWith("<conversation>\n") ? "school_a" : "school_b";
 				const hasPriorCheckpoint = transcript.messages.some(
 					(m) => m.role === "user" && extractMessageText(m).includes("<c1-sssm-checkpoint"),
 				);

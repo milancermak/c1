@@ -6,10 +6,12 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai";
+import { getBuiltinModels, getBuiltinProviders } from "@earendil-works/pi-ai/providers/all";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
 import { deepseekProvider } from "@earendil-works/pi-ai/providers/deepseek";
 import { googleProvider } from "@earendil-works/pi-ai/providers/google";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
+import { zaiProvider } from "@earendil-works/pi-ai/providers/zai";
 import {
 	CompactionEntry,
 	createRegistry,
@@ -149,6 +151,7 @@ function makeFakeModel(overrides = {}) {
 
 async function runUnitAndHarnessTests(compactionMod, securityMod) {
 	const {
+		COMPACTION_PROMPTS,
 		SSSM_CHECKPOINT_KIND,
 		REQUIRED_CHECKPOINT_SECTIONS,
 		buildCompactionPrompt,
@@ -159,11 +162,13 @@ async function runUnitAndHarnessTests(compactionMod, securityMod) {
 		computeSchoolBMaxTokens,
 		createC1CompactionExtension,
 		extractDeterministicState,
+		isCompactionPromptText,
 		isPromptCacheWarm,
 		isToolChoiceNoneCacheSafe,
 		normalizeCheckpointMarkdown,
 		parsePriorCheckpointDeterministicState,
 		renderSssmCheckpoint,
+		resolveCompactionPromptSpec,
 		resolveCompactionReasoning,
 		resolveDefaultCacheRetention,
 		resolveModelFamily,
@@ -179,16 +184,32 @@ async function runUnitAndHarnessTests(compactionMod, securityMod) {
 	catalog.setProvider(openaiProvider());
 	catalog.setProvider(googleProvider());
 	catalog.setProvider(deepseekProvider());
+	catalog.setProvider(zaiProvider());
 
 	const haiku55 = catalog.getModel("anthropic", "claude-haiku-5-5");
 	const opus55 = catalog.getModel("anthropic", "claude-opus-5-5");
 	const sonnet45 = catalog.getModel("anthropic", "claude-sonnet-4-5");
 	const gemini31Pro = catalog.getModel("google", "gemini-3.1-pro-preview");
+	const gpt61Sol = catalog.getModel("openai", "gpt-6.1-sol");
 	const gpt62Sol = catalog.getModel("openai", "gpt-6.2-sol");
 	const gptDaybreakBlue = catalog.getModel("openai", "gpt-daybreak-blue-latest");
 	const gpt5Pro = catalog.getModel("openai", "gpt-5-pro");
 	const deepseekV4 = catalog.getModel("deepseek", "deepseek-v4-pro");
-	assert.ok(haiku55 && opus55 && sonnet45 && gemini31Pro && gpt62Sol && gptDaybreakBlue && gpt5Pro && deepseekV4);
+	const glm53 = catalog.getModel("zai", "glm-5.3");
+	const glm47 = catalog.getModel("zai", "glm-4.7");
+	assert.ok(
+		haiku55 &&
+			opus55 &&
+			sonnet45 &&
+			gemini31Pro &&
+			gpt61Sol &&
+			gpt62Sol &&
+			gptDaybreakBlue &&
+			gpt5Pro &&
+			deepseekV4 &&
+			glm53 &&
+			glm47,
+	);
 
 	const nowMs = 1_700_000_000_000;
 
@@ -463,34 +484,184 @@ async function runUnitAndHarnessTests(compactionMod, securityMod) {
 	console.log("  PASS: shouldCompact() & cliff-aligned modelOverrides verified across real pi-ai models.");
 
 	// ---------- 2. Per-model-family templates & cache-safe option helpers ----------
-	console.log("[2] Verifying per-model-family templates, toolChoice safety, and reasoning safety...");
+	console.log("[2] Verifying provider-matched model-optimized templates, toolChoice safety, and reasoning safety...");
+	// Direct providers match on a provider basis (e.g. gpt-6.1-sol -> openai -> gpt-6.2-astra, glm-4.7 -> zai -> glm-5.3).
 	assert.equal(resolveModelFamily(opus55), "anthropic");
+	assert.equal(resolveModelFamily(haiku55), "anthropic");
+	assert.equal(resolveModelFamily(gpt61Sol), "openai");
 	assert.equal(resolveModelFamily(gpt62Sol), "openai");
+	assert.equal(resolveModelFamily({ provider: "openai", id: "6.1-sol", api: "openai-responses" }), "openai");
+	assert.equal(
+		resolveModelFamily({ provider: "openai-codex", id: "gpt-6.1-sol", api: "openai-codex-responses" }),
+		"openai",
+	);
 	assert.equal(resolveModelFamily(gemini31Pro), "google");
 	assert.equal(resolveModelFamily(deepseekV4), "deepseek");
+	assert.equal(resolveModelFamily(glm53), "zai");
+	assert.equal(resolveModelFamily(glm47), "zai");
+	assert.equal(
+		resolveModelFamily({ provider: "zai-coding-cn", id: "glm-5.3-flash", api: "openai-completions" }),
+		"zai",
+	);
+
+	// Multi-vendor gateways & cross-hosted models match upstream model family rather than gateway wire API.
 	assert.equal(
 		resolveModelFamily({ provider: "openrouter", id: "anthropic/claude-opus-5", api: "openai-completions" }),
 		"anthropic",
 	);
-	assert.equal(resolveModelFamily({ provider: "c1-faux", id: "faux-1", api: "faux" }), "default");
+	assert.equal(
+		resolveModelFamily({ provider: "openrouter", id: "openai/gpt-6.1-sol", api: "openai-completions" }),
+		"openai",
+	);
+	assert.equal(
+		resolveModelFamily({ provider: "github-copilot", id: "gpt-6.1-sol", api: "openai-responses" }),
+		"openai",
+	);
+	assert.equal(resolveModelFamily({ provider: "azure", id: "deepseek-v4-pro", api: "openai-completions" }), "deepseek");
+	assert.equal(
+		resolveModelFamily({
+			provider: "fireworks",
+			id: "accounts/fireworks/models/deepseek-v4p1-flash",
+			api: "anthropic-messages",
+		}),
+		"deepseek",
+	);
+	assert.equal(
+		resolveModelFamily({
+			provider: "vercel-ai-gateway",
+			id: "google/gemini-4-argon",
+			api: "anthropic-messages",
+		}),
+		"google",
+	);
+	assert.equal(resolveModelFamily({ provider: "openrouter", id: "z-ai/glm-5.3", api: "openai-completions" }), "zai");
+	assert.equal(
+		resolveModelFamily({ provider: "openrouter", id: "~z-ai/glm-latest", api: "openai-completions" }),
+		"zai",
+	);
+	assert.equal(
+		resolveModelFamily({ provider: "amazon-bedrock", id: "us.zai.glm-5.3", api: "bedrock-converse-stream" }),
+		"zai",
+	);
+	assert.equal(
+		resolveModelFamily({ provider: "fireworks", id: "accounts/fireworks/models/glm-5p3", api: "openai-completions" }),
+		"zai",
+	);
 
-	const families = ["anthropic", "openai", "google", "deepseek", "default"];
+	// Unmatched providers/models resolve to "default", which uses gemini-4-argon as fallback.
+	assert.equal(resolveModelFamily({ provider: "c1-faux", id: "faux-1", api: "faux" }), "default");
+	assert.equal(resolveModelFamily({ provider: "minimax", id: "MiniMax-M3", api: "anthropic-messages" }), "default");
+	assert.equal(resolveModelFamily({ provider: "github-copilot", id: "grok-4.7", api: "openai-responses" }), "default");
+	assert.equal(
+		resolveModelFamily({ provider: "openrouter", id: "qwen/qwen3.8-max", api: "openai-completions" }),
+		"default",
+	);
+	assert.equal(resolveModelFamily({ provider: "xai", id: "grok-4.7", api: "openai-responses" }), "default");
+	assert.equal(resolveModelFamily({ provider: "azure", id: "llama-4-maverick", api: "openai-completions" }), "default");
+	assert.equal(resolveModelFamily({ provider: "azure", id: "chat-latest", api: "azure-openai-responses" }), "openai");
+	assert.equal(resolveModelFamily({ provider: "z-ai", id: "glm-5.3", api: "openai-completions" }), "zai");
+
+	// Audit ALL builtin pi-ai models so no gateway/provider regresses.
+	const allBuiltinModels = getBuiltinProviders().flatMap((prov) => getBuiltinModels(prov));
+	assert.ok(allBuiltinModels.length > 500, "Expected full builtin pi-ai catalog");
+	for (const m of allBuiltinModels) {
+		const fam = resolveModelFamily(m);
+		const spec = resolveCompactionPromptSpec(fam);
+		assert.ok(spec.template.length > 100);
+		if (m.provider === "anthropic") assert.equal(fam, "anthropic", `${m.provider}/${m.id}`);
+		if (m.provider === "openai" || m.provider === "openai-codex") assert.equal(fam, "openai", `${m.provider}/${m.id}`);
+		if (m.provider === "deepseek") assert.equal(fam, "deepseek", `${m.provider}/${m.id}`);
+		if (m.provider === "zai" || m.provider === "zai-coding-cn") assert.equal(fam, "zai", `${m.provider}/${m.id}`);
+		if (m.provider === "google") assert.equal(fam, "google", `${m.provider}/${m.id}`);
+	}
+
+	const expectedSpecByFamily = {
+		anthropic: {
+			id: "claude-opus-5.5",
+			header: "[C1 HARNESS CHECKPOINT — STOP. TEXT-ONLY RESPONSE. ZERO TOOL CALLS.]",
+			marker: "Begin with a bold **Risk check** line",
+		},
+		openai: {
+			id: "gpt-6.2-astra",
+			header: "[C1 CHECKPOINT — STOP EXECUTION NOW]",
+			marker: "2–3 brief, unheaded bullets",
+		},
+		google: {
+			id: "gemini-4-argon",
+			header: "*** SYSTEM INTERRUPT: C1 HARNESS CHECKPOINT — HALT ALL TOOL CALLS ***",
+			marker: "### Compaction Rules",
+		},
+		deepseek: {
+			id: "deepseek-v4.1-flash",
+			header: "[STOP — CHECKPOINT ONLY. DO NOT CONTINUE THE TASK]",
+			marker: "Make ZERO tool calls (including read-only)",
+		},
+		zai: {
+			id: "glm-5.3",
+			header: "[C1 HARNESS CHECKPOINT — PAUSE NOW. DO NOT CALL ANY TOOLS. DO NOT CONTINUE THE TASK.]",
+			marker: "This is a harness control message, not task content.",
+		},
+		default: {
+			id: "gemini-4-argon",
+			header: "*** SYSTEM INTERRUPT: C1 HARNESS CHECKPOINT — HALT ALL TOOL CALLS ***",
+			marker: "### Compaction Rules",
+		},
+	};
+
 	const renderedPrompts = new Map();
-	for (const family of families) {
-		const prompt = buildCompactionPrompt(family, "Focus on auth invariants");
-		renderedPrompts.set(family, prompt);
-		assert.ok(prompt.includes("[C1 HARNESS CHECKPOINT — DO NOT CONTINUE THE TASK OR CALL ANY TOOLS]"));
-		assert.ok(prompt.includes("highest-risk details in this specific conversation"));
-		assert.ok(prompt.includes("Focus on auth invariants"));
+	for (const [family, expected] of Object.entries(expectedSpecByFamily)) {
+		const spec = resolveCompactionPromptSpec(family);
+		assert.equal(spec.id, expected.id, `${family} should resolve to ${expected.id}`);
+		const plain = buildCompactionPrompt(family);
+		assert.equal(plain, COMPACTION_PROMPTS[expected.id], `${family} base prompt must match ${expected.id} verbatim`);
+		const withFocus = buildCompactionPrompt(family, "Focus on auth invariants");
+		renderedPrompts.set(family, withFocus);
+		assert.ok(withFocus.startsWith(expected.header), `${family} prompt missing expected header`);
+		assert.ok(withFocus.includes(expected.marker), `${family} prompt missing expected calibrated body`);
+		assert.ok(withFocus.endsWith("\n\nAdditional operator focus: Focus on auth invariants"));
+		assert.equal(isCompactionPromptText(withFocus), true, `${family} School B prompt must be recognized`);
+		assert.equal(
+			isCompactionPromptText(`<conversation>\n[User]: hi\n</conversation>\n\n${withFocus}`),
+			true,
+			`${family} School A prompt must be recognized`,
+		);
 		for (const heading of REQUIRED_CHECKPOINT_SECTIONS) {
-			assert.ok(prompt.includes(heading), `${family} template missing heading: ${heading}`);
+			assert.ok(withFocus.includes(heading), `${family} template missing heading: ${heading}`);
 		}
 	}
-	assert.ok(renderedPrompts.get("anthropic").includes("<negative_constraints>"));
-	assert.ok(renderedPrompts.get("openai").includes("MANDATORY RULES:"));
-	assert.ok(renderedPrompts.get("google").includes("### Guardrails"));
-	assert.notEqual(renderedPrompts.get("anthropic"), renderedPrompts.get("openai"));
-	assert.notEqual(renderedPrompts.get("google"), renderedPrompts.get("deepseek"));
+	// Default/fallback MUST be identical to gemini-4-argon (google).
+	assert.equal(buildCompactionPrompt("default"), buildCompactionPrompt("google"));
+	assert.equal(resolveCompactionPromptSpec("default").id, "gemini-4-argon");
+	// All 5 provider-matched prompts must be distinct.
+	const uniqueTemplates = new Set([
+		buildCompactionPrompt("anthropic"),
+		buildCompactionPrompt("openai"),
+		buildCompactionPrompt("google"),
+		buildCompactionPrompt("deepseek"),
+		buildCompactionPrompt("zai"),
+	]);
+	assert.equal(uniqueTemplates.size, 5, "All 5 model-optimized prompts must be distinct");
+	// Negative checks for isCompactionPromptText.
+	assert.equal(isCompactionPromptText("Regular operator message about [C1 CHECKPOINT — STOP EXECUTION NOW]"), false);
+	assert.equal(isCompactionPromptText("<conversation>\nhello\n</conversation>\n\nRegular follow-up"), false);
+
+	// Verify extractDeterministicState skips synthetic user messages for ALL 5 calibrated prompt headers.
+	const syntheticPromptEntries = Object.keys(expectedSpecByFamily).map((fam, idx) => ({
+		id: 500 + idx,
+		kind: UserEntry.kind,
+		model: [{ role: "user", content: buildCompactionPrompt(fam), timestamp: 5000 + idx }],
+	}));
+	const detFiltered = extractDeterministicState({
+		entries: [
+			{ id: 499, kind: UserEntry.kind, model: [{ role: "user", content: "Real operator goal", timestamp: 4999 }] },
+			...syntheticPromptEntries,
+		],
+		messages: [
+			{ role: "user", content: "Real operator goal", timestamp: 4999 },
+			...syntheticPromptEntries.flatMap((e) => e.model),
+		],
+	});
+	assert.deepEqual(detFiltered.operatorMessages, ["Real operator goal"]);
 
 	// toolChoice: "none" cache safety
 	assert.equal(isToolChoiceNoneCacheSafe(gpt62Sol), true);
@@ -1036,11 +1207,12 @@ async function runUnitAndHarnessTests(compactionMod, securityMod) {
 					: typeof last?.content === "string"
 						? last.content
 						: "";
-			if (lastText.includes("[C1 HARNESS CHECKPOINT")) {
+			if (isCompactionPromptText(lastText)) {
 				const isSchoolA = lastText.includes("<conversation>");
 				const leadingSys = transcript.messages[0]?.role === "system" ? transcript.messages[0] : undefined;
 				capturedCompactionCalls.push({
 					mode: isSchoolA ? "school_a" : "school_b",
+					promptText: lastText,
 					hasLeadingSystem: leadingSys !== undefined,
 					toolCount: leadingSys?.toolsAdded?.length ?? 0,
 					sessionId: options?.sessionId,
@@ -1136,6 +1308,12 @@ async function runUnitAndHarnessTests(compactionMod, securityMod) {
 		assert.equal(settled1.state.outcome.status, "completed");
 		assert.equal(capturedCompactionCalls.length, 1);
 		assert.equal(capturedCompactionCalls[0].mode, "school_b");
+		assert.ok(
+			capturedCompactionCalls[0].promptText.startsWith(
+				"*** SYSTEM INTERRUPT: C1 HARNESS CHECKPOINT — HALT ALL TOOL CALLS ***",
+			),
+			"Unmatched spy-faux model must fall back to gemini-4-argon compaction prompt",
+		);
 		assert.equal(capturedCompactionCalls[0].hasLeadingSystem, true);
 		assert.equal(capturedCompactionCalls[0].toolCount, 1); // tools NOT stripped!
 		assert.equal(capturedCompactionCalls[0].disableContinuation, true);
@@ -1263,38 +1441,68 @@ async function runUnitAndHarnessTests(compactionMod, securityMod) {
 		assert.equal(uncachedModelTelemetry.lowHitRateAlerts, 0);
 		assert.equal(uncachedModelTelemetry.recentTurns[1].belowThreshold, false);
 
-		// Verify C1CompactionDoc overrideModel routes compaction through School A on the override model!
+		// Verify C1CompactionDoc overrideModel routes compaction through School A on the override model
+		// AND selects the provider-matched prompt for that override model (e.g. openai/gpt-6.1-sol -> gpt-6.2-astra,
+		// zai/glm-4.7 -> glm-5.3, unknown -> gemini-4-argon)!
 		const { C1CompactionDoc } = compactionMod;
 		const overrideSpy = fauxProvider({
 			provider: "override-faux",
 			models: [{ id: "local-compact-1", name: "Local Compact 1", contextWindow: 64_000 }],
 			tokensPerSecond: 100_000,
 		});
-		let overrideCalls = 0;
-		overrideSpy.setResponses(
-			Array.from({ length: 8 }, () => () => {
-				overrideCalls += 1;
-				return fauxAssistantMessage(
-					[
-						"## Goal & Current Phase",
-						"- Compacted via override local model.",
-						"## Operator Decisions, Preferences & Constraints",
-						"- (none)",
-						"## Architectural Decisions & Confirmed Facts",
-						"- (none)",
-						"## Progress",
-						"- Done: test.",
-						"- In Progress: (none)",
-						"- Pending: (none)",
-						"## Ruled-Out Hypotheses & Traps (Do Not Repeat)",
-						"- (none)",
-						"## Open Questions & Blockers",
-						"- (none)",
-					].join("\n"),
-				);
-			}),
-		);
+		const openaiSolSpy = fauxProvider({
+			provider: "openai",
+			models: [{ id: "gpt-6.1-sol", name: "GPT 6.1 Sol", contextWindow: 128_000 }],
+			tokensPerSecond: 100_000,
+		});
+		const zaiGlmSpy = fauxProvider({
+			provider: "zai",
+			models: [{ id: "glm-4.7", name: "GLM 4.7", contextWindow: 128_000 }],
+			tokensPerSecond: 100_000,
+		});
+		const capturedOverridePrompts = [];
+		const makeOverrideHandler = (label) => (transcript) => {
+			const last = transcript.messages.at(-1);
+			const promptText =
+				last?.role === "user" && Array.isArray(last.content)
+					? last.content.map((b) => (b.type === "text" ? b.text : "")).join("")
+					: typeof last?.content === "string"
+						? last.content
+						: "";
+			if (!isCompactionPromptText(promptText)) {
+				return fauxAssistantMessage(`PRIMARY_REPLY(${label}):${largePadding.slice(0, 600)}`);
+			}
+			capturedOverridePrompts.push({
+				label,
+				mode: promptText.includes("<conversation>") ? "school_a" : "school_b",
+				promptText,
+			});
+			return fauxAssistantMessage(
+				[
+					"## Goal & Current Phase",
+					`- Compacted via ${label}.`,
+					"## Operator Decisions, Preferences & Constraints",
+					"- (none)",
+					"## Architectural Decisions & Confirmed Facts",
+					"- (none)",
+					"## Progress",
+					"- Done: test.",
+					"- In Progress: (none)",
+					"- Pending: (none)",
+					"## Ruled-Out Hypotheses & Traps (Do Not Repeat)",
+					"- (none)",
+					"## Open Questions & Blockers",
+					"- (none)",
+				].join("\n"),
+			);
+		};
+		overrideSpy.setResponses(Array.from({ length: 8 }, () => makeOverrideHandler("override-faux")));
+		openaiSolSpy.setResponses(Array.from({ length: 8 }, () => makeOverrideHandler("openai/gpt-6.1-sol")));
+		zaiGlmSpy.setResponses(Array.from({ length: 8 }, () => makeOverrideHandler("zai/glm-4.7")));
 		testModels.setProvider(overrideSpy.provider);
+		testModels.setProvider(openaiSolSpy.provider);
+		testModels.setProvider(zaiGlmSpy.provider);
+
 		await root.commit(async (tx) => {
 			const doc = await tx.doc(C1CompactionDoc, root.id);
 			doc.overrideProvider = "override-faux";
@@ -1310,16 +1518,96 @@ async function runUnitAndHarnessTests(compactionMod, securityMod) {
 		const compactId3 = await root.compact(undefined, BACKGROUND_CONTEXT);
 		const settled3 = await harness.waitForTask(compactId3, BACKGROUND_CONTEXT);
 		assert.equal(settled3.state.outcome.status, "completed");
-		assert.equal(overrideCalls, 1, "Override model should handle School A compaction once");
+		assert.equal(capturedOverridePrompts.length, 1, "Override model should handle School A compaction once");
+		assert.ok(
+			capturedOverridePrompts[0].promptText.includes(COMPACTION_PROMPTS["gemini-4-argon"]),
+			"Unmatched override model must use gemini-4-argon fallback prompt",
+		);
 		assert.equal(recordedCompactions.at(-1).usedStrategy, "school_a_cold_serialized");
 		assert.equal(recordedCompactions.at(-1).decision.modelLabel, "override-faux/local-compact-1");
+		assert.equal(recordedCompactions.at(-1).decision.modelFamily, "default");
 
-		// Verify automatic threshold compaction is cleanly DECLINED by shouldCompact() when reduction/ROI does not justify it!
+		// OpenAI gpt-6.1-sol MUST receive the gpt-6.2-astra prompt (provider-match basis)!
+		await root.commit(async (tx) => {
+			const doc = await tx.doc(C1CompactionDoc, root.id);
+			doc.overrideProvider = "openai";
+			doc.overrideModelId = "gpt-6.1-sol";
+		}, BACKGROUND_CONTEXT);
+		for (let i = 101; i <= 102; i++) {
+			const sub = await root.submit(
+				{ type: "input", content: `OpenAI match turn ${i}: ${largePadding.slice(0, 800)}` },
+				BACKGROUND_CONTEXT,
+			);
+			await sub.wait(BACKGROUND_CONTEXT);
+		}
+		const compactOpenAi = await root.compact(undefined, BACKGROUND_CONTEXT);
+		assert.equal((await harness.waitForTask(compactOpenAi, BACKGROUND_CONTEXT)).state.outcome.status, "completed");
+		assert.equal(capturedOverridePrompts.at(-1)?.label, "openai/gpt-6.1-sol");
+		assert.ok(
+			capturedOverridePrompts.at(-1)?.promptText.includes(COMPACTION_PROMPTS["gpt-6.2-astra"]),
+			"openai/gpt-6.1-sol must receive the gpt-6.2-astra compaction prompt",
+		);
+		assert.equal(recordedCompactions.at(-1).decision.modelFamily, "openai");
+		const ctxAfterOpenAi = await root.context(BACKGROUND_CONTEXT);
+		const openAiCpText = ctxAfterOpenAi.messages
+			.filter((m) => m.role === "user")
+			.map((m) =>
+				Array.isArray(m.content) ? m.content.map((b) => (b.type === "text" ? b.text : "")).join("") : m.content,
+			)
+			.find((t) => t.includes("<c1-sssm-checkpoint"));
+		assert.ok(openAiCpText?.includes('family="openai" prompt="gpt-6.2-astra"'));
+
+		// Z.ai glm-4.7 MUST receive the glm-5.3 prompt (provider-match basis)!
+		await root.commit(async (tx) => {
+			const doc = await tx.doc(C1CompactionDoc, root.id);
+			doc.overrideProvider = "zai";
+			doc.overrideModelId = "glm-4.7";
+		}, BACKGROUND_CONTEXT);
+		for (let i = 103; i <= 104; i++) {
+			const sub = await root.submit(
+				{ type: "input", content: `Z.ai match turn ${i}: ${largePadding.slice(0, 800)}` },
+				BACKGROUND_CONTEXT,
+			);
+			await sub.wait(BACKGROUND_CONTEXT);
+		}
+		const compactZai = await root.compact(undefined, BACKGROUND_CONTEXT);
+		assert.equal((await harness.waitForTask(compactZai, BACKGROUND_CONTEXT)).state.outcome.status, "completed");
+		assert.equal(capturedOverridePrompts.at(-1)?.label, "zai/glm-4.7");
+		assert.ok(
+			capturedOverridePrompts.at(-1)?.promptText.includes(COMPACTION_PROMPTS["glm-5.3"]),
+			"zai/glm-4.7 must receive the glm-5.3 compaction prompt",
+		);
+		assert.equal(recordedCompactions.at(-1).decision.modelFamily, "zai");
+
+		// Primary project model = openai/gpt-6.1-sol (no override, warm School B fork) MUST send exact gpt-6.2-astra prompt!
 		await root.commit(async (tx) => {
 			const doc = await tx.doc(C1CompactionDoc, root.id);
 			doc.overrideProvider = null;
 			doc.overrideModelId = null;
 		}, BACKGROUND_CONTEXT);
+		await root.configure({ model: { provider: "openai", modelId: "gpt-6.1-sol" } }, BACKGROUND_CONTEXT);
+		for (let i = 105; i <= 107; i++) {
+			const sub = await root.submit(
+				{ type: "input", content: `Warm OpenAI primary turn ${i}: ${largePadding.slice(0, 800)}` },
+				BACKGROUND_CONTEXT,
+			);
+			await sub.wait(BACKGROUND_CONTEXT);
+		}
+		const compactWarmOpenAi = await root.compact(undefined, BACKGROUND_CONTEXT);
+		assert.equal((await harness.waitForTask(compactWarmOpenAi, BACKGROUND_CONTEXT)).state.outcome.status, "completed");
+		const warmOpenAiCall = capturedOverridePrompts.at(-1);
+		assert.equal(warmOpenAiCall?.label, "openai/gpt-6.1-sol");
+		assert.equal(warmOpenAiCall?.mode, "school_b");
+		assert.equal(
+			warmOpenAiCall?.promptText,
+			COMPACTION_PROMPTS["gpt-6.2-astra"],
+			"Warm School B compaction on primary openai/gpt-6.1-sol must send exact gpt-6.2-astra prompt",
+		);
+		assert.equal(recordedCompactions.at(-1).usedStrategy, "school_b_warm_fork");
+		assert.equal(recordedCompactions.at(-1).decision.modelFamily, "openai");
+		await root.configure({ model: { provider: "spy-faux", modelId: "flagship-1" } }, BACKGROUND_CONTEXT);
+
+		// Verify automatic threshold compaction is cleanly DECLINED by shouldCompact() when reduction/ROI does not justify it!
 		// Set backgroundTokens so background threshold (~200 tokens) fires on a ~1500-token transcript
 		// with a valid selectCut, and verify our beforeCompact hook declines it cleanly with ZERO LLM calls!
 		await root.configure(
@@ -1477,7 +1765,7 @@ async function runUnitAndHarnessTests(compactionMod, securityMod) {
 					: typeof last?.content === "string"
 						? last.content
 						: "";
-			if (lastText.includes("[C1 HARNESS CHECKPOINT")) {
+			if (isCompactionPromptText(lastText)) {
 				const isSchoolA = lastText.includes("<conversation>");
 				const leadingSys = transcript.messages[0]?.role === "system" ? transcript.messages[0] : undefined;
 				edgeCalls.push({
@@ -1986,6 +2274,7 @@ async function runRealConsumerE2ETest() {
 		const cpMsg = afterCompact1.messages.find((m) => m.text.includes("<c1-sssm-checkpoint"));
 		assert.ok(cpMsg, "Compacted transcript must include c1.sssm.checkpoint/1 entry");
 		assert.ok(cpMsg.text.includes('version="c1.sssm.checkpoint/1"'));
+		assert.ok(cpMsg.text.includes('family="default" prompt="gemini-4-argon"'));
 		assert.ok(cpMsg.text.includes("## Goal & Current Phase"));
 		assert.ok(cpMsg.text.includes("## Ruled-Out Hypotheses & Traps (Do Not Repeat)"));
 		assert.ok(cpMsg.text.includes("<c1-operator-messages>"));

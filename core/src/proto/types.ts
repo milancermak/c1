@@ -401,7 +401,7 @@ export interface CompactionDecisionView {
 	readonly reasonCode: string;
 	readonly explanation: string;
 	readonly modelLabel: string;
-	readonly modelFamily: "anthropic" | "openai" | "google" | "deepseek" | "default";
+	readonly modelFamily: "anthropic" | "openai" | "google" | "deepseek" | "zai" | "default";
 	readonly contextTokens: number;
 	readonly postCompactTokens: number;
 	readonly tokenReduction: number;
