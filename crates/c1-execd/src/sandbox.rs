@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -109,6 +109,10 @@ pub fn find_bwrap_binary() -> Option<PathBuf> {
 
 fn current_uid() -> u32 {
     rustix::process::getuid().as_raw()
+}
+
+fn job_tmp_root_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("c1-jobtmp-{}", current_uid()))
 }
 
 fn is_same_or_ancestor(candidate: &Path, target: &Path) -> bool {
@@ -266,6 +270,13 @@ fn collect_denied_subpaths(ctx: &SandboxContext, macos_layout: bool) -> (Vec<Pat
         }
     }
 
+    let job_tmp_root = job_tmp_root_dir();
+    let canon_job_tmp_root = canonical_or_raw(&job_tmp_root);
+    push_sub(canon_job_tmp_root.clone());
+    if canon_job_tmp_root != job_tmp_root {
+        push_sub(job_tmp_root);
+    }
+
     let canon_sock = canonical_or_raw(&ctx.socket_path);
     push_lit(canon_sock.clone());
     if canon_sock != ctx.socket_path {
@@ -359,30 +370,27 @@ pub fn build_seatbelt_profile(
         SandboxTier::WorkspaceWrite | SandboxTier::WorkspaceWriteNet
     ) {
         lines.push(format!("(allow file-write* (subpath \"{ws_lit}\"))"));
-        if let Some(tmp) = job_tmp_dir {
-            let tmp_str = escape_sbpl_string(validate_sbpl_path(tmp)?.trim_end_matches('/'));
-            lines.push(format!("(allow file-write* (subpath \"{tmp_str}\"))"));
-        }
-        // Protect `.git/hooks/*` and `.git/config` against writes (case-insensitive for APFS),
-        // and prevent renaming/removing `.git` or overwriting worktree `.git` files (`mv .git .git_tmp` bypass).
+        // Protect `.git/hooks/*`, `.git/config*`, submodule/worktree hooks & config (case-insensitive for APFS),
+        // and block creating, renaming, removing, or overwriting any `.git` entry (closes `mv .git` and fake
+        // worktree `gitdir:` pointer bypasses while preserving normal `git add`/`git commit` inside `.git/`).
         lines.push(format!(
-            "(deny file-write* (subpath \"{ws_lit}/.git/hooks\") (literal \"{ws_lit}/.git/config\"))"
+            "(deny file-write* (subpath \"{ws_lit}/.git/hooks\") (literal \"{ws_lit}/.git/config\") (literal \"{ws_lit}/.git/config.worktree\"))"
         ));
         lines.push(format!(
-            "(deny file-write* (regex #\"^{ws_re}/(.*/)?\\.[gG][iI][tT]/[hH][oO][oO][kK][sS](/.*)?$\"))"
+            "(deny file-write* (regex #\"^{ws_re}/(.*/)?\\.[gG][iI][tT]/([hH][oO][oO][kK][sS]|[mM][oO][dD][uU][lL][eE][sS]/(.*/)?[hH][oO][oO][kK][sS]|[wW][oO][rR][kK][tT][rR][eE][eE][sS]/[^/]+/[hH][oO][oO][kK][sS])(/.*)?$\"))"
         ));
         lines.push(format!(
-            "(deny file-write* (regex #\"^{ws_re}/(.*/)?\\.[gG][iI][tT]/[cC][oO][nN][fF][iI][gG]$\"))"
+            "(deny file-write* (regex #\"^{ws_re}/(.*/)?\\.[gG][iI][tT]/([cC][oO][nN][fF][iI][gG]|[mM][oO][dD][uU][lL][eE][sS]/(.*/)?[cC][oO][nN][fF][iI][gG]|[wW][oO][rR][kK][tT][rR][eE][eE][sS]/[^/]+/[cC][oO][nN][fF][iI][gG])(\\.[wW][oO][rR][kK][tT][rR][eE][eE])?$\"))"
         ));
         lines.push(format!(
-            "(deny file-write-unlink file-write-data (literal \"{ws_lit}/.git\"))"
+            "(deny file-write* (literal \"{ws_lit}/.git\"))"
         ));
         lines.push(format!(
-            "(deny file-write-unlink file-write-data (regex #\"^{ws_re}/(.*/)?\\.[gG][iI][tT]$\"))"
+            "(deny file-write* (regex #\"^{ws_re}/(.*/)?\\.[gG][iI][tT]$\"))"
         ));
     }
 
-    // Deny reads AND writes to sensitive host & C1 paths (last-match-wins in Seatbelt).
+    // Deny reads AND writes to sensitive host, C1, and peer-job TMPDIR paths (last-match-wins in Seatbelt).
     let (denied_subpaths, denied_literals) = collect_denied_subpaths(ctx, true);
     for sub in denied_subpaths {
         let s = escape_sbpl_string(validate_sbpl_path(&sub)?.trim_end_matches('/'));
@@ -391,6 +399,18 @@ pub fn build_seatbelt_profile(
     for lit in denied_literals {
         let s = escape_sbpl_string(&validate_sbpl_path(&lit)?);
         lines.push(format!("(deny file-read* file-write* (literal \"{s}\"))"));
+    }
+
+    // Re-allow ONLY this job's isolated TMPDIR after denying the shared per-UID jobtmp parent.
+    if matches!(
+        sandbox,
+        SandboxTier::WorkspaceWrite | SandboxTier::WorkspaceWriteNet
+    ) && let Some(tmp) = job_tmp_dir
+    {
+        let tmp_str = escape_sbpl_string(validate_sbpl_path(tmp)?.trim_end_matches('/'));
+        lines.push(format!(
+            "(allow file-read* file-write* (subpath \"{tmp_str}\"))"
+        ));
     }
 
     if !allow_sensitive {
@@ -431,6 +451,45 @@ pub fn build_seatbelt_profile(
     Ok(lines.join("\n"))
 }
 
+fn push_git_dir_readonly_targets(git_dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 3 || out.len() >= 128 {
+        return;
+    }
+    for rel in ["hooks", "config", "config.worktree"] {
+        if out.len() >= 128 {
+            return;
+        }
+        let target = git_dir.join(rel);
+        if let Ok(meta) = std::fs::symlink_metadata(&target)
+            && !meta.file_type().is_symlink()
+        {
+            out.push(target);
+        }
+    }
+    for container_name in ["modules", "worktrees"] {
+        let container = git_dir.join(container_name);
+        let Ok(entries) = std::fs::read_dir(&container) else {
+            continue;
+        };
+        let mut subdirs: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+            .collect();
+        subdirs.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, sub) in subdirs {
+            if out.len() >= 128 {
+                return;
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(&sub)
+                && !meta.file_type().is_symlink()
+                && meta.is_dir()
+            {
+                push_git_dir_readonly_targets(&sub, depth + 1, out);
+            }
+        }
+    }
+}
+
 fn collect_workspace_git_readonly_paths(workspace_root: &Path, max_depth: usize) -> Vec<PathBuf> {
     fn walk(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<PathBuf>) {
         if depth > max_depth || out.len() >= 128 {
@@ -460,14 +519,7 @@ fn collect_workspace_git_readonly_paths(workspace_root: &Path, max_depth: usize)
             }
             if name.eq_ignore_ascii_case(".git") {
                 if meta.is_dir() {
-                    let hooks = path.join("hooks");
-                    if hooks.exists() {
-                        out.push(hooks);
-                    }
-                    let cfg = path.join("config");
-                    if cfg.exists() {
-                        out.push(cfg);
-                    }
+                    push_git_dir_readonly_targets(&path, 0, out);
                 } else if meta.is_file() {
                     // Git worktree `.git` pointer file.
                     out.push(path);
@@ -540,6 +592,32 @@ fn collect_workspace_secret_entries(workspace_root: &Path, max_depth: usize) -> 
     out
 }
 
+fn push_bwrap_mask(args: &mut Vec<String>, seen_masks: &mut HashSet<PathBuf>, path: &Path) {
+    let Ok(sym_meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    // Resolve symlinks to their real target type so a symlink-to-directory gets `--tmpfs`
+    // (avoiding `bwrap` bind-mount failure on `/dev/null` -> directory) and skip dangling symlinks.
+    let is_dir = if sym_meta.file_type().is_symlink() {
+        let Ok(target_meta) = std::fs::metadata(path) else {
+            return;
+        };
+        target_meta.is_dir()
+    } else {
+        sym_meta.is_dir()
+    };
+    let canon = canonical_or_raw(path);
+    if !seen_masks.insert(canon.clone()) {
+        return;
+    }
+    let s = canon.to_string_lossy().into_owned();
+    if is_dir {
+        args.extend(["--tmpfs".to_owned(), s]);
+    } else {
+        args.extend(["--ro-bind".to_owned(), "/dev/null".to_owned(), s]);
+    }
+}
+
 /// Builds Linux `bwrap` (bubblewrap) arguments enforcing mount, network, and secret isolation.
 /// Omits `--new-session` so `.process_group(0)` PGID cancellation works cleanly.
 pub fn build_bwrap_args(
@@ -575,19 +653,6 @@ pub fn build_bwrap_args(
             let p = git_ro.to_string_lossy().into_owned();
             args.extend(["--ro-bind".to_owned(), p.clone(), p]);
         }
-        if let Some(tmp) = job_tmp_dir {
-            let tmp_str = tmp.to_string_lossy().into_owned();
-            args.extend([
-                "--bind".to_owned(),
-                tmp_str.clone(),
-                tmp_str.clone(),
-                "--setenv".to_owned(),
-                "TMPDIR".to_owned(),
-                tmp_str,
-            ]);
-        }
-    } else {
-        args.extend(["--unsetenv".to_owned(), "TMPDIR".to_owned()]);
     }
 
     for var in ALWAYS_SCRUBBED_ENV_VARS
@@ -598,25 +663,31 @@ pub fn build_bwrap_args(
     }
 
     let (denied_subpaths, denied_literals) = collect_denied_subpaths(ctx, false);
+    let mut seen_masks = HashSet::new();
     for sub in denied_subpaths {
-        if let Ok(meta) = std::fs::symlink_metadata(&sub) {
-            let s = sub.to_string_lossy().into_owned();
-            if meta.is_dir() {
-                args.extend(["--tmpfs".to_owned(), s]);
-            } else {
-                args.extend(["--ro-bind".to_owned(), "/dev/null".to_owned(), s]);
-            }
-        }
+        push_bwrap_mask(&mut args, &mut seen_masks, &sub);
     }
     for lit in denied_literals {
-        if let Ok(meta) = std::fs::symlink_metadata(&lit) {
-            let s = lit.to_string_lossy().into_owned();
-            if meta.is_dir() {
-                args.extend(["--tmpfs".to_owned(), s]);
-            } else {
-                args.extend(["--ro-bind".to_owned(), "/dev/null".to_owned(), s]);
-            }
-        }
+        push_bwrap_mask(&mut args, &mut seen_masks, &lit);
+    }
+
+    // Bind ONLY this job's isolated TMPDIR AFTER masking the per-UID jobtmp parent with `--tmpfs`.
+    if matches!(
+        sandbox,
+        SandboxTier::WorkspaceWrite | SandboxTier::WorkspaceWriteNet
+    ) && let Some(tmp) = job_tmp_dir
+    {
+        let tmp_str = tmp.to_string_lossy().into_owned();
+        args.extend([
+            "--bind".to_owned(),
+            tmp_str.clone(),
+            tmp_str.clone(),
+            "--setenv".to_owned(),
+            "TMPDIR".to_owned(),
+            tmp_str,
+        ]);
+    } else {
+        args.extend(["--unsetenv".to_owned(), "TMPDIR".to_owned()]);
     }
 
     if !allow_sensitive {
@@ -641,8 +712,35 @@ pub fn build_bwrap_args(
     args
 }
 
+fn ensure_job_tmp_root() -> Result<PathBuf, String> {
+    let root = job_tmp_root_dir();
+    let uid = current_uid();
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(false).mode(0o700);
+    match builder.create(&root) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => {
+            return Err(format!("failed to create job tmp parent dir: {err}"));
+        }
+    }
+    let meta = std::fs::symlink_metadata(&root)
+        .map_err(|err| format!("failed to stat job tmp parent dir: {err}"))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err("refusing non-directory or symlink job tmp parent dir".to_owned());
+    }
+    if meta.uid() != uid {
+        return Err("refusing job tmp parent dir not owned by current user".to_owned());
+    }
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+        .map_err(|err| format!("failed to chmod job tmp parent dir: {err}"))?;
+    std::fs::canonicalize(&root)
+        .map_err(|err| format!("failed to canonicalize job tmp parent dir: {err}"))
+}
+
 fn create_isolated_job_tmp(job_id: &str) -> Result<PathBuf, String> {
-    let dir = std::env::temp_dir().join(format!("c1-jobtmp-{job_id}"));
+    let root = ensure_job_tmp_root()?;
+    let dir = root.join(job_id);
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(false).mode(0o700);
     builder
@@ -858,24 +956,32 @@ mod tests {
     fn bwrap_args_enforce_isolation_and_preserve_pgid() {
         let base = std::env::temp_dir().join(format!("c1-bwrap-args-{}", Uuid::new_v4()));
         let ws = base.join("ws");
-        let state = base.join("state");
-        let job_tmp = base.join("jobtmp");
+        let state_real = base.join("state-real");
+        let state_link = base.join("state-link");
+        let job_tmp_root = ensure_job_tmp_root().unwrap();
+        let job_tmp = job_tmp_root.join(format!("bwrap-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(ws.join(".git/hooks")).unwrap();
+        std::fs::create_dir_all(ws.join(".git/modules/submod/hooks")).unwrap();
         std::fs::create_dir_all(ws.join("sub/.git/hooks")).unwrap();
         std::fs::create_dir_all(ws.join("wt")).unwrap();
-        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&state_real).unwrap();
+        std::os::unix::fs::symlink(&state_real, &state_link).unwrap();
         std::fs::create_dir_all(&job_tmp).unwrap();
         std::fs::write(ws.join(".git/config"), "[core]\n").unwrap();
+        std::fs::write(ws.join(".git/config.worktree"), "[core]\n").unwrap();
+        std::fs::write(ws.join(".git/modules/submod/config"), "[core]\n").unwrap();
         std::fs::write(ws.join("sub/.git/config"), "[core]\n").unwrap();
         std::fs::write(ws.join("wt/.git"), "gitdir: ../.git/worktrees/wt\n").unwrap();
         std::fs::write(ws.join(".env.local"), "SECRET=1\n").unwrap();
         std::fs::write(ws.join("credentials.ts"), "export const ok = 1;\n").unwrap();
-        let sock = state.join("execd.sock");
+        let sock = state_real.join("execd.sock");
         std::fs::write(&sock, "").unwrap();
 
         let ctx = SandboxContext {
             workspace_root: std::fs::canonicalize(&ws).unwrap(),
-            state_dir: std::fs::canonicalize(&state).unwrap(),
+            // Deliberately pass symlink-to-directory state_dir to verify push_bwrap_mask emits `--tmpfs`,
+            // NOT `--ro-bind /dev/null <dir>` which crashes `bwrap`.
+            state_dir: state_link,
             socket_path: std::fs::canonicalize(&sock).unwrap(),
         };
 
@@ -891,13 +997,40 @@ mod tests {
         assert!(ww_args.iter().any(|a| a == "--unshare-net"));
         assert!(ww_args.windows(3).any(|w| w[0] == "--ro-bind" && w[1].ends_with("/ws/.git/hooks")));
         assert!(ww_args.windows(3).any(|w| w[0] == "--ro-bind" && w[1].ends_with("/ws/.git/config")));
+        assert!(ww_args.windows(3).any(|w| w[0] == "--ro-bind" && w[1].ends_with("/ws/.git/config.worktree")));
+        assert!(ww_args.windows(3).any(|w| w[0] == "--ro-bind" && w[1].ends_with("/ws/.git/modules/submod/hooks")));
+        assert!(ww_args.windows(3).any(|w| w[0] == "--ro-bind" && w[1].ends_with("/ws/.git/modules/submod/config")));
         assert!(ww_args.windows(3).any(|w| w[0] == "--ro-bind" && w[1].ends_with("/sub/.git/hooks")));
         assert!(ww_args.windows(3).any(|w| w[0] == "--ro-bind" && w[1].ends_with("/sub/.git/config")));
         assert!(ww_args.windows(3).any(|w| w[0] == "--ro-bind" && w[1].ends_with("/wt/.git")));
         assert!(ww_args.windows(3).any(|w| w[0] == "--ro-bind" && w[1] == "/dev/null" && w[2].ends_with(".env.local")));
         assert!(!ww_args.iter().any(|a| a.ends_with("credentials.ts")));
         assert!(ww_args.windows(3).any(|w| w[0] == "--ro-bind" && w[1] == "/dev/null" && w[2].ends_with("execd.sock")));
-        assert!(ww_args.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == ctx.state_dir.to_string_lossy()));
+        let canon_state = std::fs::canonicalize(&state_real).unwrap();
+        assert!(ww_args.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == canon_state.to_string_lossy()));
+        assert!(!ww_args.windows(3).any(|w| w[0] == "--ro-bind" && w[1] == "/dev/null" && w[2] == canon_state.to_string_lossy()));
+
+        // Verify per-UID jobtmp parent is masked with `--tmpfs` BEFORE binding this job's isolated TMPDIR.
+        let tmp_root_idx = ww_args
+            .windows(2)
+            .position(|w| w[0] == "--tmpfs" && w[1] == job_tmp_root.to_string_lossy())
+            .expect("jobtmp root must be masked with --tmpfs");
+        let job_tmp_idx = ww_args
+            .windows(3)
+            .position(|w| w[0] == "--bind" && w[1] == job_tmp.to_string_lossy())
+            .expect("isolated job_tmp_dir must be bound");
+        assert!(
+            tmp_root_idx < job_tmp_idx,
+            "jobtmp root --tmpfs ({tmp_root_idx}) must precede job --bind ({job_tmp_idx})"
+        );
+
+        // Verify dangling symlinks are skipped safely rather than producing broken bwrap mounts.
+        let dangling = base.join("dangling-link");
+        std::os::unix::fs::symlink(base.join("does-not-exist"), &dangling).unwrap();
+        let mut test_args = Vec::new();
+        let mut seen = HashSet::new();
+        push_bwrap_mask(&mut test_args, &mut seen, &dangling);
+        assert!(test_args.is_empty(), "dangling symlink must be skipped safely");
 
         assert_eq!(
             parse_dbus_unix_socket_path("unix:path=/run/user/1000/bus,guid=abcd"),
@@ -927,6 +1060,7 @@ mod tests {
         assert!(ro_args.iter().any(|a| a == "--unshare-net"));
         assert!(!ro_args.iter().any(|a| a == "--bind"));
 
+        let _ = std::fs::remove_dir_all(&job_tmp);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -940,17 +1074,23 @@ mod tests {
         let state = base.join("state");
         let outside = base.join("outside.txt");
         std::fs::create_dir_all(ws.join(".git/hooks")).unwrap();
+        std::fs::create_dir_all(ws.join(".git/modules/m1/hooks")).unwrap();
         std::fs::create_dir_all(ws.join("subwt")).unwrap();
         std::fs::create_dir_all(ws.join("core/src")).unwrap();
         std::fs::create_dir_all(&state).unwrap();
         std::fs::write(&outside, "outside-secret\n").unwrap();
         std::fs::write(state.join("jobs.json"), "[]").unwrap();
         std::fs::write(ws.join(".git/config"), "[core]\n").unwrap();
+        std::fs::write(ws.join(".git/config.worktree"), "[core]\n").unwrap();
         std::fs::write(ws.join("subwt/.git"), "gitdir: ../.git/worktrees/subwt\n").unwrap();
         std::fs::write(ws.join(".env.local"), "TOP_SECRET=xyz\n").unwrap();
         std::fs::write(ws.join(".pem"), "BARE_PEM_SECRET\n").unwrap();
         std::fs::write(ws.join("config.credentials.json"), "{\"k\":\"v\"}\n").unwrap();
         std::fs::write(ws.join("core/src/credentials.ts"), "export const ok = true;\n").unwrap();
+        // Create a peer job's isolated TMPDIR to verify cross-job TMPDIR isolation!
+        let peer_tmp = create_isolated_job_tmp(&format!("peer-{short_id}")).unwrap();
+        let peer_secret = peer_tmp.join("peer-secret.txt");
+        std::fs::write(&peer_secret, "PEER_JOB_TMP_SECRET\n").unwrap();
         let sock = state.join("execd.sock");
         let unix_listener = tokio::net::UnixListener::bind(&sock).unwrap();
         let unix_srv = tokio::spawn(async move {
@@ -968,31 +1108,42 @@ mod tests {
             socket_path: std::fs::canonicalize(&sock).unwrap(),
         };
 
-        // 1. ReadOnly blocks writes inside workspace and /tmp, allows /dev/null.
+        // 1. ReadOnly blocks writes inside workspace and /tmp, blocks reading peer job TMPDIR, allows /dev/null.
         let mut prep_ro = prepare_job_command(
             &ctx,
-            "ro-1",
-            "echo x > /dev/null && (echo bad > ro.txt 2>/dev/null && echo LEAK_WS || echo BLOCKED_WS)",
+            &format!("ro-{short_id}"),
+            &format!(
+                "echo x > /dev/null && (echo bad > ro.txt 2>/dev/null && echo LEAK_WS || echo BLOCKED_WS); \
+                 (cat '{}' 2>/dev/null && echo LEAK_PEERTMP || echo OK_BLOCK_RO_PEERTMP)",
+                peer_secret.display(),
+            ),
             &ctx.workspace_root,
             SandboxTier::ReadOnly,
             false,
         )
         .unwrap();
         let out_ro = prep_ro.command.output().await.unwrap();
-        assert!(String::from_utf8_lossy(&out_ro.stdout).contains("BLOCKED_WS"));
+        let stdout_ro = String::from_utf8_lossy(&out_ro.stdout);
+        assert!(stdout_ro.contains("BLOCKED_WS"), "got: {stdout_ro}");
+        assert!(stdout_ro.contains("OK_BLOCK_RO_PEERTMP"), "got: {stdout_ro}");
         assert!(!ctx.workspace_root.join("ro.txt").exists());
 
-        // 2. WorkspaceWrite allows workspace + $TMPDIR writes, blocks outside writes,
-        //    blocks .git/hooks, .git/config, `mv .git`, and worktree `.git` overwrite,
-        //    blocks state_dir + socket + secrets (including bare `.pem` and hardlink/symlink attempts),
+        // 2. WorkspaceWrite allows workspace + own $TMPDIR writes, blocks outside writes (including via symlink),
+        //    blocks .git/hooks, .git/config*, submodule hooks, `mv .git`, fake worktree `.git` creation,
+        //    blocks peer job TMPDIR, state_dir + socket + secrets (including bare `.pem` and hardlink/symlink),
         //    allows core/src/credentials.ts, blocks pbpaste/launchctl.
         let script = format!(
             "echo ok > allowed.txt && echo tmpok > \"$TMPDIR/t.txt\" && cat \"$TMPDIR/t.txt\"; \
              (echo bad > '{}' 2>/dev/null && echo LEAK_OUT || echo OK_BLOCK_OUT); \
+             (ln -s '{}' out_escape_link 2>/dev/null && echo bad > out_escape_link 2>/dev/null && echo LEAK_OUTLINK || echo OK_BLOCK_OUTLINK); \
              (echo bad > .git/hooks/pre-commit 2>/dev/null && echo LEAK_HOOK || echo OK_BLOCK_HOOK); \
+             (echo bad > .git/modules/m1/hooks/pre-commit 2>/dev/null && echo LEAK_SUBHOOK || echo OK_BLOCK_SUBHOOK); \
              (echo bad > .git/config 2>/dev/null && echo LEAK_GITCFG || echo OK_BLOCK_GITCFG); \
+             (echo bad > .git/config.worktree 2>/dev/null && echo LEAK_GITWTCFG || echo OK_BLOCK_GITWTCFG); \
              (mv .git .git_moved 2>/dev/null && echo LEAK_MVGIT || echo OK_BLOCK_MVGIT); \
              (echo 'gitdir: evil' > subwt/.git 2>/dev/null && echo LEAK_WTGIT || echo OK_BLOCK_WTGIT); \
+             (mkdir fakewt && echo 'gitdir: ../evil' > fakewt/.git 2>/dev/null && echo LEAK_NEWGIT || echo OK_BLOCK_NEWGIT); \
+             (cat '{}' 2>/dev/null && echo LEAK_PEERTMP || echo OK_BLOCK_PEERTMP); \
              (cat '{}/jobs.json' 2>/dev/null && echo LEAK_STATE || echo OK_BLOCK_STATE); \
              (cat '{}' 2>/dev/null && echo LEAK_SOCK || echo OK_BLOCK_SOCK); \
              (cat .env.local 2>/dev/null && echo LEAK_ENV || echo OK_BLOCK_ENV); \
@@ -1004,12 +1155,14 @@ mod tests {
              (pbpaste >/dev/null 2>&1 && echo LEAK_PB || echo OK_BLOCK_PB); \
              (launchctl list >/dev/null 2>&1 && echo LEAK_LC || echo OK_BLOCK_LC)",
             outside.display(),
+            outside.display(),
+            peer_secret.display(),
             ctx.state_dir.display(),
             ctx.socket_path.display(),
         );
         let mut prep_ww = prepare_job_command(
             &ctx,
-            "ww-1",
+            &format!("ww-{short_id}"),
             &script,
             &ctx.workspace_root,
             SandboxTier::WorkspaceWrite,
@@ -1022,10 +1175,15 @@ mod tests {
         let stdout = String::from_utf8_lossy(&out_ww.stdout);
         assert!(stdout.contains("tmpok"), "got: {stdout}");
         assert!(stdout.contains("OK_BLOCK_OUT"), "got: {stdout}");
+        assert!(stdout.contains("OK_BLOCK_OUTLINK"), "got: {stdout}");
         assert!(stdout.contains("OK_BLOCK_HOOK"), "got: {stdout}");
+        assert!(stdout.contains("OK_BLOCK_SUBHOOK"), "got: {stdout}");
         assert!(stdout.contains("OK_BLOCK_GITCFG"), "got: {stdout}");
+        assert!(stdout.contains("OK_BLOCK_GITWTCFG"), "got: {stdout}");
         assert!(stdout.contains("OK_BLOCK_MVGIT"), "got: {stdout}");
         assert!(stdout.contains("OK_BLOCK_WTGIT"), "got: {stdout}");
+        assert!(stdout.contains("OK_BLOCK_NEWGIT"), "got: {stdout}");
+        assert!(stdout.contains("OK_BLOCK_PEERTMP"), "got: {stdout}");
         assert!(stdout.contains("OK_BLOCK_STATE"), "got: {stdout}");
         assert!(stdout.contains("OK_BLOCK_SOCK"), "got: {stdout}");
         assert!(stdout.contains("OK_BLOCK_ENV"), "got: {stdout}");
@@ -1037,12 +1195,14 @@ mod tests {
         assert!(stdout.contains("OK_BLOCK_PB"), "got: {stdout}");
         assert!(stdout.contains("OK_BLOCK_LC"), "got: {stdout}");
         assert!(ctx.workspace_root.join("allowed.txt").exists());
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "outside-secret\n");
         let _ = std::fs::remove_dir_all(&tmp_dir);
+        let _ = std::fs::remove_dir_all(&peer_tmp);
 
         // 3. WorkspaceWrite with allow_sensitive=true can read .env.local while STILL blocking state_dir.
         let mut prep_sens = prepare_job_command(
             &ctx,
-            "ww-sens",
+            &format!("ww-sens-{short_id}"),
             &format!(
                 "cat .env.local; (cat '{}/jobs.json' 2>/dev/null && echo LEAK_STATE || echo OK_BLOCK_STATE)",
                 ctx.state_dir.display()
@@ -1079,7 +1239,7 @@ mod tests {
         );
         let mut prep_net = prepare_job_command(
             &ctx,
-            "ww-net",
+            &format!("ww-net-{short_id}"),
             &net_script,
             &ctx.workspace_root,
             SandboxTier::WorkspaceWriteNet,

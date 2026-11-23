@@ -736,6 +736,17 @@ pub fn edit_contained_file(
     params: &FsEditParams<'_>,
     allow_sensitive: bool,
 ) -> Result<FsEditOutcome, FsError> {
+    let canonical_root = std::fs::canonicalize(workspace_root)
+        .map_err(|err| FsError::PathForbidden(format!("failed to canonicalize workspace root: {err}")))?;
+    let segments = normalize_workspace_relative(&canonical_root, requested)?;
+    if segments
+        .iter()
+        .any(|seg| seg.to_string_lossy().eq_ignore_ascii_case(".git"))
+    {
+        return Err(FsError::PathForbidden(
+            "direct writes into .git are forbidden".to_owned(),
+        ));
+    }
     let original = read_contained_file(workspace_root, requested, allow_sensitive)?;
     let line_ending = if original.contains("\r\n") {
         "\r\n"

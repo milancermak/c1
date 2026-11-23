@@ -461,7 +461,7 @@ impl RegistryActor {
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
                 loop {
                     if !matches!(progress_rx.borrow().state, JobState::Running { .. }) {
-                        return;
+                        break;
                     }
                     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                     if remaining.is_zero() {
@@ -469,12 +469,18 @@ impl RegistryActor {
                     }
                     match tokio::time::timeout(remaining, progress_rx.changed()).await {
                         Ok(Ok(())) => continue,
-                        Ok(Err(_)) => return,
-                        Err(_) => break,
+                        Ok(Err(_)) | Err(_) => break,
                     }
                 }
-                if matches!(progress_rx.borrow().state, JobState::Running { .. }) {
-                    let _ = kill_process_group(pgid, Signal::KILL);
+                // Even if the direct child exited promptly on SIGTERM, ensure no grandchild
+                // trapping SIGTERM remains alive in the process group.
+                while test_kill_process_group(pgid).is_ok() {
+                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if remaining.is_zero() {
+                        let _ = kill_process_group(pgid, Signal::KILL);
+                        break;
+                    }
+                    tokio::time::sleep(remaining.min(Duration::from_millis(50))).await;
                 }
             });
         }
@@ -873,6 +879,79 @@ mod tests {
         let still_alive = rustix::process::test_kill_process(Pid::from_raw(gpid).unwrap()).is_ok();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(!still_alive, "grandchild pid {gpid} leaked after job.cancel");
+    }
+
+    #[tokio::test]
+    async fn cancel_sigkills_sigterm_ignoring_grandchild_after_direct_child_exits() {
+        let dir = std::env::temp_dir().join(format!("c1-execd-cancel-gc-{}", Uuid::now_v7()));
+        let state_dir = dir.join("state");
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let canonical_ws = std::fs::canonicalize(&ws).unwrap();
+        let gpid_file = canonical_ws.join("cancel_gc.pid");
+        let (actor, tx) = RegistryActor::open(
+            state_dir.clone(),
+            canonical_ws.clone(),
+            state_dir.join("execd.sock"),
+            "gen-cancel-gc".to_owned(),
+        )
+        .unwrap();
+        tokio::spawn(actor.run());
+
+        // Direct child closes stdout/stderr and dies on SIGTERM, while grandchild ignores SIGTERM.
+        let cmd = format!(
+            "exec >/dev/null 2>&1; (/bin/sh -c \"trap '' TERM; sleep 30\") & echo $! > '{}'; sleep 30",
+            gpid_file.display()
+        );
+        let (rtx, rrx) = oneshot::channel();
+        tx.send(RegistryCmd::StartJob {
+            project_id: "p1".to_owned(),
+            epoch: 1,
+            idempotency_key: "cancel-gc-k1".to_owned(),
+            command: cmd,
+            cwd: canonical_ws,
+            sandbox: SandboxTier::WorkspaceWrite,
+            timeout_ms: None,
+            allow_sensitive: false,
+            reply: rtx,
+        })
+        .await
+        .unwrap();
+        let (job, _) = rrx.await.unwrap().unwrap();
+
+        let mut gpid: Option<i32> = None;
+        for _ in 0..40 {
+            if let Ok(raw) = std::fs::read_to_string(&gpid_file)
+                && let Ok(parsed) = raw.trim().parse::<i32>()
+            {
+                gpid = Some(parsed);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let gpid = gpid.expect("grandchild pid should be recorded");
+
+        let (ctx, crx) = oneshot::channel();
+        tx.send(RegistryCmd::CancelJob {
+            job_id: job.job_id.clone(),
+            epoch: 1,
+            reply: ctx,
+        })
+        .await
+        .unwrap();
+        crx.await.unwrap().unwrap();
+
+        // Wait past the 2s SIGTERM -> SIGKILL grace period and assert grandchild is dead.
+        let mut dead = false;
+        for _ in 0..40 {
+            if rustix::process::test_kill_process(Pid::from_raw(gpid).unwrap()).is_err() {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(dead, "SIGTERM-ignoring grandchild pid {gpid} leaked after job.cancel");
     }
 
     #[tokio::test]
