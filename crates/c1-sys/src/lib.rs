@@ -40,7 +40,8 @@ unsafe extern "C" {
 }
 
 fn clamp_rlim_value(desired: u64, current: libc::rlim_t) -> libc::rlim_t {
-    let desired_rlim = libc::rlim_t::try_from(desired).unwrap_or(libc::RLIM_INFINITY);
+    let desired_rlim = libc::rlim_t::try_from(desired)
+        .map_or(libc::RLIM_INFINITY, |v| v.min(libc::RLIM_INFINITY));
     if current == libc::RLIM_INFINITY {
         desired_rlim
     } else if desired_rlim == libc::RLIM_INFINITY {
@@ -215,6 +216,10 @@ mod tests {
         let c_zero = clamp_rlimit(0, inf);
         assert_eq!(c_zero.rlim_cur, 0);
         assert_eq!(c_zero.rlim_max, 0);
+
+        let c_max = clamp_rlimit(u64::MAX, inf);
+        assert_eq!(c_max.rlim_cur, libc::RLIM_INFINITY);
+        assert_eq!(c_max.rlim_max, libc::RLIM_INFINITY);
     }
 
     #[test]

@@ -368,10 +368,15 @@ fn join_display_segments(segments: &[&std::ffi::OsStr]) -> String {
 }
 
 /// Resolves `requested` inside `workspace_root` without allowing `..` traversal
-/// or symlinks pointing outside the workspace root.
-pub fn resolve_contained_dir(workspace_root: &Path, requested: Option<&str>) -> Result<PathBuf, String> {
+/// or symlinks pointing outside the workspace root, and rejects sensitive workspace
+/// directories unless `allow_sensitive == true`.
+pub fn resolve_contained_dir(
+    workspace_root: &Path,
+    requested: Option<&str>,
+    allow_sensitive: bool,
+) -> Result<PathBuf, FsError> {
     let canonical_root = std::fs::canonicalize(workspace_root)
-        .map_err(|err| format!("failed to canonicalize workspace root: {err}"))?;
+        .map_err(|err| FsError::PathForbidden(format!("failed to canonicalize workspace root: {err}")))?;
     let Some(rel) = requested else {
         return Ok(canonical_root);
     };
@@ -382,9 +387,33 @@ pub fn resolve_contained_dir(workspace_root: &Path, requested: Option<&str>) -> 
         canonical_root.join(req_path)
     };
     let canonical = std::fs::canonicalize(&candidate)
-        .map_err(|err| format!("path resolution failed: {err}"))?;
+        .map_err(|err| FsError::PathForbidden(format!("path resolution failed: {err}")))?;
     if !canonical.starts_with(&canonical_root) {
-        return Err("path escapes workspace root".to_owned());
+        return Err(FsError::PathForbidden(
+            "path escapes workspace root".to_owned(),
+        ));
+    }
+    if !canonical.is_dir() {
+        return Err(FsError::PathForbidden(
+            "working directory is not a directory".to_owned(),
+        ));
+    }
+    if !allow_sensitive
+        && let Ok(rel_canon) = canonical.strip_prefix(&canonical_root)
+    {
+        let segs: Vec<&std::ffi::OsStr> = rel_canon
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(s) => Some(s),
+                _ => None,
+            })
+            .collect();
+        if has_sensitive_segment(&segs) {
+            return Err(FsError::SecretPathDenied(format!(
+                "working directory '{}' targets sensitive workspace path",
+                join_display_segments(&segs)
+            )));
+        }
     }
     Ok(canonical)
 }
@@ -1341,7 +1370,7 @@ mod tests {
         assert_eq!(read_contained_file(&ws, "ok.txt", false).unwrap(), "hello");
         assert!(read_contained_file(&ws, "../secret.txt", false).is_err());
         assert!(read_contained_file(&ws, "escape-link", false).is_err());
-        assert!(resolve_contained_dir(&ws, Some("..")).is_err());
+        assert!(resolve_contained_dir(&ws, Some(".."), false).is_err());
 
         assert_eq!(
             write_contained_file(&ws, "docs/GLOSSARY.md", "# Glossary\n", false).unwrap(),
@@ -1635,7 +1664,15 @@ mod tests {
             assert_eq!(e.code(), "secret_path_denied", "edit {path}");
         }
 
-        // fs_list / fs_search targeting sensitive dir or pattern fail with SecretPathDenied.
+        // fs_list / fs_search / cwd targeting sensitive dir or pattern fail with SecretPathDenied.
+        assert_eq!(
+            resolve_contained_dir(&ws, Some(".secrets"), false)
+                .unwrap_err()
+                .code(),
+            "secret_path_denied"
+        );
+        assert!(resolve_contained_dir(&ws, None, false).is_ok());
+        assert!(resolve_contained_dir(&ws, Some(".secrets"), true).is_ok());
         assert_eq!(
             list_contained_dir(&ws, Some(".secrets"), 2, true, 50, false)
                 .unwrap_err()

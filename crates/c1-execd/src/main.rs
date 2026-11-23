@@ -221,14 +221,18 @@ async fn handle_client(
                     .await;
                     continue;
                 }
-                let resolved_cwd = match resolve_contained_dir(&workspace_root, cwd.as_deref()) {
+                let resolved_cwd = match resolve_contained_dir(
+                    &workspace_root,
+                    cwd.as_deref(),
+                    allow_sensitive,
+                ) {
                     Ok(dir) => dir,
-                    Err(message) => {
+                    Err(err) => {
                         let _ = send_response(
                             &mut write_half,
                             &ExecResponse::Error {
-                                code: "path_forbidden".to_owned(),
-                                message,
+                                code: err.code().to_owned(),
+                                message: err.message(),
                             },
                         )
                         .await;

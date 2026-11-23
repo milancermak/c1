@@ -116,7 +116,29 @@ fn is_same_or_ancestor(candidate: &Path, target: &Path) -> bool {
 }
 
 fn canonical_or_raw(path: &Path) -> PathBuf {
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && !parent.as_os_str().is_empty()
+        && let Ok(canon_parent) = std::fs::canonicalize(parent)
+    {
+        return canon_parent.join(name);
+    }
+    path.to_path_buf()
+}
+
+fn parse_dbus_unix_socket_path(addr: &str) -> Option<PathBuf> {
+    let rest = addr.trim().strip_prefix("unix:")?;
+    for part in rest.split(',') {
+        if let Some(raw_path) = part.strip_prefix("path=") {
+            let trimmed = raw_path.trim();
+            if trimmed.starts_with('/') {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
+    }
+    None
 }
 
 fn collect_home_roots() -> Vec<PathBuf> {
@@ -186,12 +208,18 @@ fn collect_denied_subpaths(ctx: &SandboxContext, macos_layout: bool) -> (Vec<Pat
     }
 
     // Protect c1-execd state directory without breaking tests that nest workspace inside state_dir.
-    if !is_same_or_ancestor(&ctx.state_dir, &ctx.workspace_root) {
-        push_sub(ctx.state_dir.clone());
+    let canon_state = canonical_or_raw(&ctx.state_dir);
+    if !is_same_or_ancestor(&canon_state, &ctx.workspace_root)
+        && !is_same_or_ancestor(&ctx.state_dir, &ctx.workspace_root)
+    {
+        push_sub(canon_state.clone());
+        if canon_state != ctx.state_dir {
+            push_sub(ctx.state_dir.clone());
+        }
     } else {
-        push_sub(ctx.state_dir.join("logs"));
-        push_lit(ctx.state_dir.join("jobs.json"));
-        push_lit(ctx.state_dir.join("jobs.json.tmp"));
+        push_sub(canon_state.join("logs"));
+        push_lit(canon_state.join("jobs.json"));
+        push_lit(canon_state.join("jobs.json.tmp"));
     }
 
     let uid = current_uid();
@@ -201,15 +229,48 @@ fn collect_denied_subpaths(ctx: &SandboxContext, macos_layout: bool) -> (Vec<Pat
     } else {
         push_sub(PathBuf::from(format!("/tmp/c1-ssh-{uid}")));
         push_lit(PathBuf::from(format!("/run/user/{uid}/bus")));
+        push_sub(PathBuf::from(format!("/run/user/{uid}/keyring")));
     }
     if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
         let trimmed = xdg.trim();
         if !trimmed.is_empty() {
-            push_sub(PathBuf::from(trimmed).join("c1-ssh"));
+            let xdg_path = canonical_or_raw(Path::new(trimmed));
+            push_sub(xdg_path.join("c1-ssh"));
+            if !macos_layout {
+                push_lit(xdg_path.join("bus"));
+                push_sub(xdg_path.join("keyring"));
+            }
+        }
+    }
+    if let Ok(ssh_sock) = std::env::var("SSH_AUTH_SOCK") {
+        let trimmed = ssh_sock.trim();
+        if trimmed.starts_with('/') {
+            let p = PathBuf::from(trimmed);
+            let canon = canonical_or_raw(&p);
+            if !is_same_or_ancestor(&canon, &ctx.workspace_root) {
+                push_lit(canon.clone());
+                if canon != p {
+                    push_lit(p);
+                }
+            }
+        }
+    }
+    if !macos_layout
+        && let Ok(dbus_addr) = std::env::var("DBUS_SESSION_BUS_ADDRESS")
+        && let Some(dbus_sock) = parse_dbus_unix_socket_path(&dbus_addr)
+    {
+        let canon = canonical_or_raw(&dbus_sock);
+        push_lit(canon.clone());
+        if canon != dbus_sock {
+            push_lit(dbus_sock);
         }
     }
 
-    push_lit(ctx.socket_path.clone());
+    let canon_sock = canonical_or_raw(&ctx.socket_path);
+    push_lit(canon_sock.clone());
+    if canon_sock != ctx.socket_path {
+        push_lit(ctx.socket_path.clone());
+    }
     (subpaths, literals)
 }
 
@@ -302,7 +363,8 @@ pub fn build_seatbelt_profile(
             let tmp_str = escape_sbpl_string(validate_sbpl_path(tmp)?.trim_end_matches('/'));
             lines.push(format!("(allow file-write* (subpath \"{tmp_str}\"))"));
         }
-        // Protect `.git/hooks/*` and `.git/config` against writes (case-insensitive for APFS).
+        // Protect `.git/hooks/*` and `.git/config` against writes (case-insensitive for APFS),
+        // and prevent renaming/removing `.git` or overwriting worktree `.git` files (`mv .git .git_tmp` bypass).
         lines.push(format!(
             "(deny file-write* (subpath \"{ws_lit}/.git/hooks\") (literal \"{ws_lit}/.git/config\"))"
         ));
@@ -311,6 +373,12 @@ pub fn build_seatbelt_profile(
         ));
         lines.push(format!(
             "(deny file-write* (regex #\"^{ws_re}/(.*/)?\\.[gG][iI][tT]/[cC][oO][nN][fF][iI][gG]$\"))"
+        ));
+        lines.push(format!(
+            "(deny file-write-unlink file-write-data (literal \"{ws_lit}/.git\"))"
+        ));
+        lines.push(format!(
+            "(deny file-write-unlink file-write-data (regex #\"^{ws_re}/(.*/)?\\.[gG][iI][tT]$\"))"
         ));
     }
 
@@ -332,9 +400,9 @@ pub fn build_seatbelt_profile(
             format!(
                 "^{ws_re}/(.*/)?([^/]*\\.[eE][nN][vV]|\\.[eE][nN][vV]\\.[^/]*|\\.[eE][nN][vV][rR][cC])(/.*)?$"
             ),
-            // *.pem, *.key, *.p12, *.pfx
+            // *.pem, *.key, *.p12, *.pfx (including bare `.pem` / `.key`)
             format!(
-                "^{ws_re}/(.*/)?[^/]+\\.([pP][eE][mM]|[kK][eE][yY]|[pP]12|[pP][fF][xX])(/.*)?$"
+                "^{ws_re}/(.*/)?[^/]*\\.([pP][eE][mM]|[kK][eE][yY]|[pP]12|[pP][fF][xX])(/.*)?$"
             ),
             // .npmrc, .netrc, .pypirc
             format!(
@@ -363,8 +431,68 @@ pub fn build_seatbelt_profile(
     Ok(lines.join("\n"))
 }
 
+fn collect_workspace_git_readonly_paths(workspace_root: &Path, max_depth: usize) -> Vec<PathBuf> {
+    fn walk(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<PathBuf>) {
+        if depth > max_depth || out.len() >= 128 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut children: Vec<(String, PathBuf)> = Vec::new();
+        for item in entries.flatten() {
+            let name = item.file_name().to_string_lossy().into_owned();
+            children.push((name, item.path()));
+        }
+        children.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name, path) in children {
+            if out.len() >= 128 {
+                break;
+            }
+            if matches!(name.as_str(), "node_modules" | "target") {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if name.eq_ignore_ascii_case(".git") {
+                if meta.is_dir() {
+                    let hooks = path.join("hooks");
+                    if hooks.exists() {
+                        out.push(hooks);
+                    }
+                    let cfg = path.join("config");
+                    if cfg.exists() {
+                        out.push(cfg);
+                    }
+                } else if meta.is_file() {
+                    // Git worktree `.git` pointer file.
+                    out.push(path);
+                }
+                continue;
+            }
+            if meta.is_dir() {
+                walk(&path, depth + 1, max_depth, out);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    walk(workspace_root, 0, max_depth, &mut out);
+    out
+}
+
 fn collect_workspace_secret_entries(workspace_root: &Path, max_depth: usize) -> Vec<(PathBuf, bool)> {
-    fn walk(dir: &Path, depth: usize, max_depth: usize, out: &mut Vec<(PathBuf, bool)>) {
+    fn walk(
+        workspace_root: &Path,
+        dir: &Path,
+        depth: usize,
+        max_depth: usize,
+        out: &mut Vec<(PathBuf, bool)>,
+    ) {
         if depth > max_depth || out.len() >= 512 {
             return;
         }
@@ -388,6 +516,12 @@ fn collect_workspace_secret_entries(workspace_root: &Path, max_depth: usize) -> 
                 continue;
             };
             if meta.file_type().is_symlink() {
+                if is_sensitive_segment(&name)
+                    && let Ok(canon) = std::fs::canonicalize(&path)
+                    && canon.starts_with(workspace_root)
+                {
+                    out.push((path, canon.is_dir()));
+                }
                 continue;
             }
             let is_dir = meta.is_dir();
@@ -396,13 +530,13 @@ fn collect_workspace_secret_entries(workspace_root: &Path, max_depth: usize) -> 
                 continue;
             }
             if is_dir {
-                walk(&path, depth + 1, max_depth, out);
+                walk(workspace_root, &path, depth + 1, max_depth, out);
             }
         }
     }
 
     let mut out = Vec::new();
-    walk(workspace_root, 0, max_depth, &mut out);
+    walk(workspace_root, workspace_root, 0, max_depth, &mut out);
     out
 }
 
@@ -437,14 +571,8 @@ pub fn build_bwrap_args(
         SandboxTier::WorkspaceWrite | SandboxTier::WorkspaceWriteNet
     ) {
         args.extend(["--bind".to_owned(), ws_str.clone(), ws_str]);
-        let git_hooks = ctx.workspace_root.join(".git/hooks");
-        if git_hooks.exists() {
-            let p = git_hooks.to_string_lossy().into_owned();
-            args.extend(["--ro-bind".to_owned(), p.clone(), p]);
-        }
-        let git_config = ctx.workspace_root.join(".git/config");
-        if git_config.exists() {
-            let p = git_config.to_string_lossy().into_owned();
+        for git_ro in collect_workspace_git_readonly_paths(&ctx.workspace_root, 4) {
+            let p = git_ro.to_string_lossy().into_owned();
             args.extend(["--ro-bind".to_owned(), p.clone(), p]);
         }
         if let Some(tmp) = job_tmp_dir {
@@ -733,9 +861,13 @@ mod tests {
         let state = base.join("state");
         let job_tmp = base.join("jobtmp");
         std::fs::create_dir_all(ws.join(".git/hooks")).unwrap();
+        std::fs::create_dir_all(ws.join("sub/.git/hooks")).unwrap();
+        std::fs::create_dir_all(ws.join("wt")).unwrap();
         std::fs::create_dir_all(&state).unwrap();
         std::fs::create_dir_all(&job_tmp).unwrap();
         std::fs::write(ws.join(".git/config"), "[core]\n").unwrap();
+        std::fs::write(ws.join("sub/.git/config"), "[core]\n").unwrap();
+        std::fs::write(ws.join("wt/.git"), "gitdir: ../.git/worktrees/wt\n").unwrap();
         std::fs::write(ws.join(".env.local"), "SECRET=1\n").unwrap();
         std::fs::write(ws.join("credentials.ts"), "export const ok = 1;\n").unwrap();
         let sock = state.join("execd.sock");
@@ -757,12 +889,21 @@ mod tests {
         );
         assert!(!ww_args.iter().any(|a| a == "--new-session"));
         assert!(ww_args.iter().any(|a| a == "--unshare-net"));
-        assert!(ww_args.windows(3).any(|w| w[0] == "--ro-bind" && w[1].ends_with(".git/hooks")));
-        assert!(ww_args.windows(3).any(|w| w[0] == "--ro-bind" && w[1].ends_with(".git/config")));
+        assert!(ww_args.windows(3).any(|w| w[0] == "--ro-bind" && w[1].ends_with("/ws/.git/hooks")));
+        assert!(ww_args.windows(3).any(|w| w[0] == "--ro-bind" && w[1].ends_with("/ws/.git/config")));
+        assert!(ww_args.windows(3).any(|w| w[0] == "--ro-bind" && w[1].ends_with("/sub/.git/hooks")));
+        assert!(ww_args.windows(3).any(|w| w[0] == "--ro-bind" && w[1].ends_with("/sub/.git/config")));
+        assert!(ww_args.windows(3).any(|w| w[0] == "--ro-bind" && w[1].ends_with("/wt/.git")));
         assert!(ww_args.windows(3).any(|w| w[0] == "--ro-bind" && w[1] == "/dev/null" && w[2].ends_with(".env.local")));
         assert!(!ww_args.iter().any(|a| a.ends_with("credentials.ts")));
         assert!(ww_args.windows(3).any(|w| w[0] == "--ro-bind" && w[1] == "/dev/null" && w[2].ends_with("execd.sock")));
         assert!(ww_args.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == ctx.state_dir.to_string_lossy()));
+
+        assert_eq!(
+            parse_dbus_unix_socket_path("unix:path=/run/user/1000/bus,guid=abcd"),
+            Some(PathBuf::from("/run/user/1000/bus"))
+        );
+        assert_eq!(parse_dbus_unix_socket_path("unix:abstract=/tmp/dbus-123"), None);
 
         let net_args = build_bwrap_args(
             &ctx,
@@ -792,21 +933,34 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn macos_seatbelt_enforces_tiers_secrets_git_ipc_and_env_scrubbing() {
-        let base = std::env::temp_dir().join(format!("c1-seatbelt-e2e-{}", Uuid::new_v4()));
-        let ws = base.join("ws");
+        let short_id = &Uuid::new_v4().simple().to_string()[..8];
+        let base = std::env::temp_dir().join(format!("c1-sb-{short_id}"));
+        // Include regex metacharacters in workspace directory name to prove escaping works end-to-end.
+        let ws = base.join("ws+1[2].dir");
         let state = base.join("state");
         let outside = base.join("outside.txt");
         std::fs::create_dir_all(ws.join(".git/hooks")).unwrap();
+        std::fs::create_dir_all(ws.join("subwt")).unwrap();
         std::fs::create_dir_all(ws.join("core/src")).unwrap();
         std::fs::create_dir_all(&state).unwrap();
         std::fs::write(&outside, "outside-secret\n").unwrap();
         std::fs::write(state.join("jobs.json"), "[]").unwrap();
         std::fs::write(ws.join(".git/config"), "[core]\n").unwrap();
+        std::fs::write(ws.join("subwt/.git"), "gitdir: ../.git/worktrees/subwt\n").unwrap();
         std::fs::write(ws.join(".env.local"), "TOP_SECRET=xyz\n").unwrap();
+        std::fs::write(ws.join(".pem"), "BARE_PEM_SECRET\n").unwrap();
         std::fs::write(ws.join("config.credentials.json"), "{\"k\":\"v\"}\n").unwrap();
         std::fs::write(ws.join("core/src/credentials.ts"), "export const ok = true;\n").unwrap();
         let sock = state.join("execd.sock");
-        std::fs::write(&sock, "sock-sentinel").unwrap();
+        let unix_listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let unix_srv = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            if let Ok((mut stream, _)) = unix_listener.accept().await {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nLEAK")
+                    .await;
+            }
+        });
 
         let ctx = SandboxContext {
             workspace_root: std::fs::canonicalize(&ws).unwrap(),
@@ -829,16 +983,22 @@ mod tests {
         assert!(!ctx.workspace_root.join("ro.txt").exists());
 
         // 2. WorkspaceWrite allows workspace + $TMPDIR writes, blocks outside writes,
-        //    blocks .git/hooks and .git/config writes, blocks state_dir + socket + secrets,
-        //    allows core/src/credentials.ts, blocks pbpaste/launchctl, scrubs env vars.
+        //    blocks .git/hooks, .git/config, `mv .git`, and worktree `.git` overwrite,
+        //    blocks state_dir + socket + secrets (including bare `.pem` and hardlink/symlink attempts),
+        //    allows core/src/credentials.ts, blocks pbpaste/launchctl.
         let script = format!(
             "echo ok > allowed.txt && echo tmpok > \"$TMPDIR/t.txt\" && cat \"$TMPDIR/t.txt\"; \
              (echo bad > '{}' 2>/dev/null && echo LEAK_OUT || echo OK_BLOCK_OUT); \
              (echo bad > .git/hooks/pre-commit 2>/dev/null && echo LEAK_HOOK || echo OK_BLOCK_HOOK); \
              (echo bad > .git/config 2>/dev/null && echo LEAK_GITCFG || echo OK_BLOCK_GITCFG); \
+             (mv .git .git_moved 2>/dev/null && echo LEAK_MVGIT || echo OK_BLOCK_MVGIT); \
+             (echo 'gitdir: evil' > subwt/.git 2>/dev/null && echo LEAK_WTGIT || echo OK_BLOCK_WTGIT); \
              (cat '{}/jobs.json' 2>/dev/null && echo LEAK_STATE || echo OK_BLOCK_STATE); \
              (cat '{}' 2>/dev/null && echo LEAK_SOCK || echo OK_BLOCK_SOCK); \
              (cat .env.local 2>/dev/null && echo LEAK_ENV || echo OK_BLOCK_ENV); \
+             (cat .pem 2>/dev/null && echo LEAK_DOTPEM || echo OK_BLOCK_DOTPEM); \
+             (ln .env.local env_hardlink 2>/dev/null && echo LEAK_HLINK || echo OK_BLOCK_HLINK); \
+             (ln -s .env.local env_symlink 2>/dev/null && cat env_symlink 2>/dev/null && echo LEAK_SLINK || echo OK_BLOCK_SLINK); \
              (cat config.credentials.json 2>/dev/null && echo LEAK_CREDJSON || echo OK_BLOCK_CREDJSON); \
              cat core/src/credentials.ts; \
              (pbpaste >/dev/null 2>&1 && echo LEAK_PB || echo OK_BLOCK_PB); \
@@ -864,9 +1024,14 @@ mod tests {
         assert!(stdout.contains("OK_BLOCK_OUT"), "got: {stdout}");
         assert!(stdout.contains("OK_BLOCK_HOOK"), "got: {stdout}");
         assert!(stdout.contains("OK_BLOCK_GITCFG"), "got: {stdout}");
+        assert!(stdout.contains("OK_BLOCK_MVGIT"), "got: {stdout}");
+        assert!(stdout.contains("OK_BLOCK_WTGIT"), "got: {stdout}");
         assert!(stdout.contains("OK_BLOCK_STATE"), "got: {stdout}");
         assert!(stdout.contains("OK_BLOCK_SOCK"), "got: {stdout}");
         assert!(stdout.contains("OK_BLOCK_ENV"), "got: {stdout}");
+        assert!(stdout.contains("OK_BLOCK_DOTPEM"), "got: {stdout}");
+        assert!(stdout.contains("OK_BLOCK_HLINK"), "got: {stdout}");
+        assert!(stdout.contains("OK_BLOCK_SLINK"), "got: {stdout}");
         assert!(stdout.contains("OK_BLOCK_CREDJSON"), "got: {stdout}");
         assert!(stdout.contains("export const ok = true;"), "got: {stdout}");
         assert!(stdout.contains("OK_BLOCK_PB"), "got: {stdout}");
@@ -930,6 +1095,7 @@ mod tests {
         if let Some(d) = tmp_net {
             let _ = std::fs::remove_dir_all(d);
         }
+        unix_srv.abort();
 
         let _ = std::fs::remove_dir_all(&base);
     }
