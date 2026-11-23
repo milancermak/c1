@@ -188,6 +188,32 @@ pub struct PendingApprovalView {
     pub scope_digest: String,
     pub epoch: u64,
     pub status: String,
+    #[serde(default)]
+    pub tier: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<String>,
+    #[serde(default)]
+    pub allow_sensitive: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_reason: Option<String>,
+    #[serde(default)]
+    pub can_grant_epoch: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_scope_kind: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PolicyRuleView {
+    pub rule_id: String,
+    pub scope_kind: String,
+    pub epoch: u64,
+    pub executor_id: String,
+    pub executor_generation: String,
+    pub workspace_root: String,
+    pub created_at_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -737,6 +763,14 @@ pub enum C1Request {
         call_id: String,
         decision: String,
         scope_digest: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant_scope: Option<String>,
+    },
+    #[serde(rename = "policy.revoke", rename_all = "camelCase")]
+    PolicyRevoke {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rule_id: Option<String>,
     },
     #[serde(rename = "agent.set_extensions", rename_all = "camelCase")]
     AgentSetExtensions {
@@ -997,6 +1031,8 @@ pub struct ProjectStatusPayload {
     pub model: Option<ModelSelection>,
     pub draft: String,
     pub approvals: Vec<PendingApprovalView>,
+    #[serde(default)]
+    pub policy_rules: Vec<PolicyRuleView>,
     #[serde(default)]
     pub questions: Vec<PendingQuestionView>,
     pub jobs: Vec<TrackedJobView>,
@@ -1281,5 +1317,85 @@ mod tests {
             comp.last_decision.expect("lastDecision").compaction_cache_read_tokens,
             Some(65000)
         );
+    }
+
+    #[test]
+    fn approval_decide_grant_scope_policy_revoke_and_enriched_status_roundtrip() {
+        let req_epoch = C1Request::ApprovalDecide {
+            project_id: "p1".to_owned(),
+            conversation_id: Some("0".to_owned()),
+            call_id: "c1".to_owned(),
+            decision: "approve".to_owned(),
+            scope_digest: "deadbeef".to_owned(),
+            grant_scope: Some("epoch".to_owned()),
+        };
+        let s = serde_json::to_string(&req_epoch).unwrap();
+        assert!(s.contains(r#""grantScope":"epoch""#), "got {s}");
+        let back: C1Request = serde_json::from_str(&s).unwrap();
+        assert!(matches!(
+            back,
+            C1Request::ApprovalDecide { grant_scope: Some(ref g), .. } if g == "epoch"
+        ));
+
+        let rev = C1Request::PolicyRevoke {
+            project_id: "p1".to_owned(),
+            rule_id: Some("pol-1234".to_owned()),
+        };
+        let rs = serde_json::to_string(&rev).unwrap();
+        assert!(rs.contains(r#""type":"policy.revoke""#), "got {rs}");
+        assert!(rs.contains(r#""ruleId":"pol-1234""#), "got {rs}");
+        let rback: C1Request = serde_json::from_str(&rs).unwrap();
+        assert!(matches!(
+            rback,
+            C1Request::PolicyRevoke { rule_id: Some(ref id), .. } if id == "pol-1234"
+        ));
+
+        let status_json = r#"{
+            "type": "project.status.ok",
+            "authority": null,
+            "readOnly": false,
+            "conversationId": "0",
+            "draft": "",
+            "approvals": [{
+                "callId": "c2",
+                "taskId": "9",
+                "toolName": "exec_job",
+                "args": {"command":"ls"},
+                "scopeDigest": "abcd",
+                "epoch": 1,
+                "status": "pending",
+                "tier": 2,
+                "sandbox": "workspace_write",
+                "allowSensitive": false,
+                "riskReason": "Sandboxed workspace-write command",
+                "canGrantEpoch": true,
+                "policyScopeKind": "exec_workspace_write"
+            }],
+            "policyRules": [{
+                "ruleId": "pol-abcd",
+                "scopeKind": "workspace_write_files",
+                "epoch": 1,
+                "executorId": "exec-local",
+                "executorGeneration": "gen-1",
+                "workspaceRoot": "/tmp/ws",
+                "createdAtMs": 1000
+            }],
+            "jobs": [],
+            "messages": [],
+            "isIdle": false,
+            "submissions": []
+        }"#;
+        let resp: C1Response = serde_json::from_str(status_json).unwrap();
+        let payload = match resp {
+            C1Response::ProjectStatusOk(p) => Some(p),
+            _ => None,
+        }
+        .expect("ProjectStatusOk");
+        assert_eq!(payload.approvals.len(), 1);
+        assert_eq!(payload.approvals[0].tier, 2);
+        assert_eq!(payload.approvals[0].sandbox.as_deref(), Some("workspace_write"));
+        assert!(payload.approvals[0].can_grant_epoch);
+        assert_eq!(payload.policy_rules.len(), 1);
+        assert_eq!(payload.policy_rules[0].scope_kind, "workspace_write_files");
     }
 }

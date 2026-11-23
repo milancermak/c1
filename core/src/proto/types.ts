@@ -117,6 +117,9 @@ export interface PreferenceEntry {
 	readonly deleted?: boolean;
 }
 
+export type ApprovalSandboxTier = "read_only" | "workspace_write" | "workspace_write_net" | "unsandboxed";
+export type PolicyScopeKindView = "workspace_write_files" | "exec_workspace_write";
+
 export interface PendingApprovalView {
 	readonly callId: string;
 	readonly taskId: string;
@@ -125,6 +128,23 @@ export interface PendingApprovalView {
 	readonly scopeDigest: string;
 	readonly epoch: number;
 	readonly status: "pending" | "approved" | "denied";
+	readonly tier?: 1 | 2 | 3;
+	readonly sandbox?: ApprovalSandboxTier;
+	readonly allowSensitive?: boolean;
+	readonly riskReason?: string;
+	readonly canGrantEpoch?: boolean;
+	readonly grantSource?: "explicit" | "policy_rule";
+	readonly policyScopeKind?: PolicyScopeKindView;
+}
+
+export interface PolicyRuleView {
+	readonly ruleId: string;
+	readonly scopeKind: PolicyScopeKindView;
+	readonly epoch: number;
+	readonly executorId: string;
+	readonly executorGeneration: string;
+	readonly workspaceRoot: string;
+	readonly createdAtMs: number;
 }
 
 export interface TrackedJobView {
@@ -506,6 +526,12 @@ export type C1Request =
 			readonly callId: string;
 			readonly decision: "approve" | "deny";
 			readonly scopeDigest: string;
+			readonly grantScope?: "once" | "epoch";
+	  }
+	| {
+			readonly type: "policy.revoke";
+			readonly projectId: string;
+			readonly ruleId?: string;
 	  }
 	| {
 			readonly type: "agent.set_extensions";
@@ -858,6 +884,7 @@ export type C1Response =
 			readonly model?: ModelSelection;
 			readonly draft: string;
 			readonly approvals: readonly PendingApprovalView[];
+			readonly policyRules?: readonly PolicyRuleView[];
 			readonly questions: readonly PendingQuestionView[];
 			readonly jobs: readonly TrackedJobView[];
 			readonly messages: readonly { readonly entryId?: string; readonly role: string; readonly text: string }[];

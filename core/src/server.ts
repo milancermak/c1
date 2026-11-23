@@ -95,6 +95,7 @@ import type {
 	ModelSelection,
 	OperatorPreferenceView,
 	PendingApprovalView,
+	PolicyRuleView,
 	ProjectExecutorView,
 	ProjectSummary,
 	RecoveryItemView,
@@ -108,7 +109,10 @@ import {
 	asTaskId,
 	C1DraftDoc,
 	C1JobsDoc,
+	C1PolicyRulesDoc,
 	createC1SecurityGate,
+	policyRuleMatchesContext,
+	policyRuleToView,
 } from "./security.js";
 
 const SAFE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
@@ -1414,6 +1418,7 @@ export class C1CoreDaemon {
 						model: this.defaultModel,
 						draft: "",
 						approvals: [],
+						policyRules: [],
 						questions: [],
 						jobs: [],
 						messages: [],
@@ -1435,6 +1440,7 @@ export class C1CoreDaemon {
 						model: this.defaultModel,
 						draft: "",
 						approvals: [],
+						policyRules: [],
 						questions: [],
 						jobs: [],
 						messages: [],
@@ -1447,6 +1453,7 @@ export class C1CoreDaemon {
 				}
 				const draftDoc = await slot.harness.snapshot(C1DraftDoc, conv.id, BACKGROUND_CONTEXT);
 				const approvalsDoc = await slot.harness.snapshot(ApprovalsDoc, conv.id, BACKGROUND_CONTEXT);
+				const policyRulesDoc = await slot.harness.snapshot(C1PolicyRulesDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
 				const questionsDoc = await slot.harness.snapshot(C1QuestionsDoc, conv.id, BACKGROUND_CONTEXT);
 				const jobsDoc = await slot.harness.snapshot(C1JobsDoc, conv.id, BACKGROUND_CONTEXT);
 				const liveDoc = await slot.harness.snapshot(LiveDoc, conv.id, BACKGROUND_CONTEXT);
@@ -1475,6 +1482,19 @@ export class C1CoreDaemon {
 				});
 				const compaction = compactionDocToView(compactionDoc);
 
+				const currentEpoch = slot.authority?.epoch ?? 1;
+				const activeExecutorId = slot.executorView?.executorId;
+				const policyRules: PolicyRuleView[] = Object.values(policyRulesDoc?.items ?? {})
+					.filter(
+						(rule) =>
+							rule.revokedAtMs === null &&
+							rule.projectId === slot.projectId &&
+							rule.epoch === currentEpoch &&
+							(activeExecutorId === undefined || rule.executorId === activeExecutorId),
+					)
+					.sort((a, b) => a.createdAtMs - b.createdAtMs)
+					.map(policyRuleToView);
+
 				const approvals: PendingApprovalView[] = Object.values(approvalsDoc?.items ?? {}).map((item) => ({
 					callId: item.callId,
 					taskId: item.taskId,
@@ -1483,6 +1503,15 @@ export class C1CoreDaemon {
 					scopeDigest: item.scopeDigest,
 					epoch: item.epoch,
 					status: item.status,
+					...(item.tier === undefined ? {} : { tier: item.tier }),
+					...(item.sandbox === undefined || item.sandbox === null ? {} : { sandbox: item.sandbox }),
+					...(item.allowSensitive === undefined ? {} : { allowSensitive: item.allowSensitive }),
+					...(item.riskReason === undefined ? {} : { riskReason: item.riskReason }),
+					...(item.canGrantEpoch === undefined ? {} : { canGrantEpoch: item.canGrantEpoch }),
+					...(item.grantSource === undefined ? {} : { grantSource: item.grantSource }),
+					...(item.policyScopeKind === undefined || item.policyScopeKind === null
+						? {}
+						: { policyScopeKind: item.policyScopeKind }),
 				}));
 				const jobs: TrackedJobView[] = Object.values(jobsDoc?.items ?? {}).map((item) => ({
 					callId: item.callId,
@@ -1583,6 +1612,7 @@ export class C1CoreDaemon {
 					...(agent.model === undefined ? {} : { model: agent.model }),
 					draft: draftDoc?.text ?? "",
 					approvals,
+					policyRules,
 					questions,
 					jobs,
 					messages,
@@ -1853,6 +1883,37 @@ export class C1CoreDaemon {
 				if (harness === null) return { type: "error", code: "internal", message: "Harness not open" };
 				const conv = await this.resolveConversation(slot, req.conversationId);
 				if (conv === undefined) return { type: "error", code: "not_found", message: "Conversation not found" };
+
+				const grantScope = req.grantScope ?? "once";
+				if (grantScope !== "once" && grantScope !== "epoch") {
+					return {
+						type: "error",
+						code: "invalid_grant_scope",
+						message: `Unsupported grantScope "${String(req.grantScope)}"; expected "once" or "epoch"`,
+					};
+				}
+				if (grantScope === "epoch" && req.decision !== "approve") {
+					return {
+						type: "error",
+						code: "invalid_grant_scope",
+						message: 'grantScope "epoch" is only allowed when decision is "approve"',
+					};
+				}
+
+				let liveHello: Awaited<ReturnType<ExecClient["hello"]>> | null = null;
+				if (grantScope === "epoch") {
+					try {
+						liveHello = await this.getSlotExecClient(slot).hello();
+					} catch (err) {
+						return {
+							type: "error",
+							code: "executor_unreachable",
+							message: `Cannot grant epoch policy rule: executor handshake failed (${err instanceof Error ? err.message : String(err)})`,
+						};
+					}
+				}
+
+				const now = Date.now();
 				const outcome = await conv.commit(async (tx) => {
 					const doc = await tx.doc(ApprovalsDoc, conv.id);
 					const entry = doc.items[req.callId];
@@ -1873,18 +1934,148 @@ export class C1CoreDaemon {
 							message: `Approval entry epoch ${entry.epoch} does not match current epoch ${slot.authority?.epoch}`,
 						};
 					}
+
+					let createdPolicyRuleId: string | undefined;
+					if (grantScope === "epoch") {
+						if (entry.canGrantEpoch !== true || entry.policyScopeKind === null || entry.allowSensitive === true) {
+							return {
+								ok: false as const,
+								code: "epoch_grant_forbidden",
+								message: `Tool call ${entry.toolName} (${req.callId}) is Tier 3 and cannot grant a session/epoch policy rule`,
+							};
+						}
+						if (
+							liveHello === null ||
+							liveHello.executor_id !== entry.executorId ||
+							liveHello.generation !== entry.executorGeneration ||
+							liveHello.workspace_root !== entry.workspaceRoot
+						) {
+							return {
+								ok: false as const,
+								code: "executor_mismatch",
+								message:
+									"Refusing epoch policy grant: active executor identity or generation changed since approval was created",
+							};
+						}
+						const policyDoc = await tx.doc(C1PolicyRulesDoc, ROOT_CONVERSATION_ID);
+						const existingRule = Object.values(policyDoc.items).find((rule) =>
+							policyRuleMatchesContext(rule, {
+								projectId: slot.projectId,
+								epoch: entry.epoch,
+								executorId: liveHello.executor_id,
+								executorGeneration: liveHello.generation,
+								workspaceRoot: liveHello.workspace_root,
+								scopeKind: entry.policyScopeKind as NonNullable<typeof entry.policyScopeKind>,
+							}),
+						);
+						if (existingRule !== undefined) {
+							createdPolicyRuleId = existingRule.ruleId;
+						} else {
+							const ruleId = `pol-${randomUUID().slice(0, 8)}`;
+							policyDoc.items[ruleId] = {
+								ruleId,
+								projectId: slot.projectId,
+								epoch: entry.epoch,
+								executorId: liveHello.executor_id,
+								executorGeneration: liveHello.generation,
+								workspaceRoot: liveHello.workspace_root,
+								scopeKind: entry.policyScopeKind,
+								createdAtMs: now,
+								revokedAtMs: null,
+							};
+							createdPolicyRuleId = ruleId;
+							const timeline = await tx.doc(C1TimelineDoc, ROOT_CONVERSATION_ID);
+							pushTimelineEvent(timeline, {
+								eventId: `evt-${randomUUID().slice(0, 8)}`,
+								kind: "security",
+								source: "policy",
+								title: `Granted session policy: ${entry.policyScopeKind}`,
+								detail: `epoch=${entry.epoch} · executor=${liveHello.executor_id}`,
+								chatId: String(conv.id),
+								entryId: null,
+								createdAtMs: now,
+							});
+						}
+					}
+
 					entry.status = req.decision === "approve" ? "approved" : "denied";
+					entry.grantSource = "explicit";
+					// Signal ONLY this call's task — never retroactively auto-approve already-parked calls.
 					const signalResult = await tx.signal(asTaskId(entry.rawTaskId), ApprovalDecisionSignal, req.scopeDigest, {
 						decision: req.decision,
 						scopeDigest: req.scopeDigest,
 					});
-					return { ok: true as const, status: entry.status, signalResult };
+					return { ok: true as const, status: entry.status, signalResult, createdPolicyRuleId };
 				}, BACKGROUND_CONTEXT);
 				if (!outcome.ok) {
 					return { type: "error", code: outcome.code, message: outcome.message };
 				}
+				if (outcome.createdPolicyRuleId !== undefined) {
+					this.scheduleStandbySync(slot);
+				}
 				harness.resume();
-				return { type: "ok", data: { callId: req.callId, status: outcome.status, signal: outcome.signalResult } };
+				return {
+					type: "ok",
+					data: {
+						callId: req.callId,
+						status: outcome.status,
+						signal: outcome.signalResult,
+						...(outcome.createdPolicyRuleId === undefined ? {} : { policyRuleId: outcome.createdPolicyRuleId }),
+					},
+				};
+			}
+
+			case "policy.revoke": {
+				const resolved = await this.resolveWritableSlot(req.projectId);
+				if ("error" in resolved) return resolved.error;
+				const { slot } = resolved;
+				const root = await slot.harness?.root(BACKGROUND_CONTEXT);
+				if (root === undefined) return { type: "error", code: "internal", message: "Missing root conversation" };
+				const targetRuleId = req.ruleId?.trim() || undefined;
+				const now = Date.now();
+				const outcome = await root.commit(async (tx) => {
+					const policyDoc = await tx.doc(C1PolicyRulesDoc, ROOT_CONVERSATION_ID);
+					let revokedCount = 0;
+					if (targetRuleId !== undefined) {
+						const rule = policyDoc.items[targetRuleId];
+						if (rule === undefined) {
+							return { ok: false as const, code: "not_found", message: `Unknown policy rule ${targetRuleId}` };
+						}
+						if (rule.revokedAtMs === null) {
+							rule.revokedAtMs = now;
+							revokedCount = 1;
+						}
+					} else {
+						for (const rule of Object.values(policyDoc.items)) {
+							if (rule.revokedAtMs === null) {
+								rule.revokedAtMs = now;
+								revokedCount += 1;
+							}
+						}
+					}
+					if (revokedCount > 0) {
+						const timeline = await tx.doc(C1TimelineDoc, ROOT_CONVERSATION_ID);
+						pushTimelineEvent(timeline, {
+							eventId: `evt-${randomUUID().slice(0, 8)}`,
+							kind: "security",
+							source: "policy",
+							title:
+								targetRuleId !== undefined
+									? `Revoked session policy ${targetRuleId}`
+									: `Revoked ${revokedCount} active session policy rule(s)`,
+							detail: null,
+							chatId: null,
+							entryId: null,
+							createdAtMs: now,
+						});
+					}
+					return { ok: true as const, revokedCount };
+				}, BACKGROUND_CONTEXT);
+				if (!outcome.ok) {
+					return { type: "error", code: outcome.code, message: outcome.message };
+				}
+				this.scheduleStandbySync(slot);
+				return { type: "ok", data: { revokedCount: outcome.revokedCount } };
 			}
 
 			case "agent.set_extensions": {
@@ -2809,6 +3000,13 @@ export class C1CoreDaemon {
 						doc.executorId = null;
 						doc.workspaceRoot = null;
 						doc.updatedAtMs = now;
+						// Explicitly revoke active epoch policy rules on executor change (prevents A->B->A reactivation).
+						const policyDoc = await tx.doc(C1PolicyRulesDoc, ROOT_CONVERSATION_ID);
+						for (const rule of Object.values(policyDoc.items)) {
+							if (rule.revokedAtMs === null) {
+								rule.revokedAtMs = now;
+							}
+						}
 						const timeline = await tx.doc(C1TimelineDoc, ROOT_CONVERSATION_ID);
 						pushTimelineEvent(timeline, {
 							eventId: `evt-${randomUUID().slice(0, 8)}`,
@@ -2846,6 +3044,13 @@ export class C1CoreDaemon {
 					doc.executorId = hello.executor_id;
 					doc.workspaceRoot = hello.workspace_root;
 					doc.updatedAtMs = now;
+					// Explicitly revoke active epoch policy rules on executor change (prevents A->B->A reactivation).
+					const policyDoc = await tx.doc(C1PolicyRulesDoc, ROOT_CONVERSATION_ID);
+					for (const rule of Object.values(policyDoc.items)) {
+						if (rule.revokedAtMs === null) {
+							rule.revokedAtMs = now;
+						}
+					}
 					const timeline = await tx.doc(C1TimelineDoc, ROOT_CONVERSATION_ID);
 					pushTimelineEvent(timeline, {
 						eventId: `evt-${randomUUID().slice(0, 8)}`,

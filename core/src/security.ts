@@ -16,6 +16,8 @@ import {
 	type ToolRegistration,
 } from "@earendil-works/pi-durable";
 import { lit, obj, str, union } from "@earendil-works/pi-schema";
+import { parseSandboxTier, type SandboxTier } from "./exec-client.js";
+import type { PolicyRuleView } from "./proto/types.js";
 
 export const ApprovalDecisionSignal = defineSignal({
 	name: "c1.approval.decision",
@@ -26,6 +28,8 @@ export const ApprovalDecisionSignal = defineSignal({
 	}),
 });
 
+export type ApprovalTier = 1 | 2 | 3;
+export type PolicyScopeKind = "workspace_write_files" | "exec_workspace_write";
 export type ApprovalGrantSource = "explicit" | "policy_rule";
 
 export interface StoredApprovalEntry extends JsonObject {
@@ -37,12 +41,37 @@ export interface StoredApprovalEntry extends JsonObject {
 	scopeDigest: string;
 	epoch: number;
 	status: "pending" | "approved" | "denied";
-	grantSource: ApprovalGrantSource;
+	tier: ApprovalTier;
+	sandbox: SandboxTier | null;
 	allowSensitive: boolean;
+	riskReason: string;
+	canGrantEpoch: boolean;
+	policyScopeKind: PolicyScopeKind | null;
+	grantSource: ApprovalGrantSource;
+	policyRuleId: string | null;
+	executorId: string;
+	executorGeneration: string;
+	workspaceRoot: string;
 }
 
 export interface ApprovalsState extends JsonObject {
 	items: Record<string, StoredApprovalEntry>;
+}
+
+export interface StoredPolicyRule extends JsonObject {
+	ruleId: string;
+	projectId: string;
+	epoch: number;
+	executorId: string;
+	executorGeneration: string;
+	workspaceRoot: string;
+	scopeKind: PolicyScopeKind;
+	createdAtMs: number;
+	revokedAtMs: number | null;
+}
+
+export interface PolicyRulesState extends JsonObject {
+	items: Record<string, StoredPolicyRule>;
 }
 
 export interface DraftState extends JsonObject {
@@ -78,6 +107,54 @@ export const ApprovalsDoc = defineDoc<ApprovalsState>({
 	initial: () => ({ items: {} }),
 	checkpointWhen: () => false,
 });
+
+/**
+ * Durable project-scoped Tier-2 epoch policy rules stored strictly on `ROOT_CONVERSATION_ID`.
+ * NEVER injected into `PromptSection`s so provider KV prefix caching stays byte-identical.
+ */
+export const C1PolicyRulesDoc = defineDoc<PolicyRulesState>({
+	kind: "c1.policy_rules",
+	version: 1,
+	scope: "conversation",
+	history: "latest",
+	fork: "initial",
+	initial: () => ({ items: {} }),
+	checkpointWhen: () => false,
+});
+
+export function policyRuleToView(rule: StoredPolicyRule): PolicyRuleView {
+	return {
+		ruleId: rule.ruleId,
+		scopeKind: rule.scopeKind,
+		epoch: rule.epoch,
+		executorId: rule.executorId,
+		executorGeneration: rule.executorGeneration,
+		workspaceRoot: rule.workspaceRoot,
+		createdAtMs: rule.createdAtMs,
+	};
+}
+
+export function policyRuleMatchesContext(
+	rule: StoredPolicyRule,
+	ctx: {
+		readonly projectId: string;
+		readonly epoch: number;
+		readonly executorId: string;
+		readonly executorGeneration: string;
+		readonly workspaceRoot: string;
+		readonly scopeKind: PolicyScopeKind;
+	},
+): boolean {
+	return (
+		rule.revokedAtMs === null &&
+		rule.projectId === ctx.projectId &&
+		rule.epoch === ctx.epoch &&
+		rule.executorId === ctx.executorId &&
+		rule.executorGeneration === ctx.executorGeneration &&
+		rule.workspaceRoot === ctx.workspaceRoot &&
+		rule.scopeKind === ctx.scopeKind
+	);
+}
 
 export const C1DraftDoc = defineDoc<DraftState>({
 	kind: "c1.draft",
@@ -124,6 +201,7 @@ export function computeScopeDigest(params: {
 	readonly callId: string;
 	readonly toolName: string;
 	readonly args: unknown;
+	readonly allowSensitive: boolean;
 }): string {
 	const canonical = JSON.stringify(
 		canonicalizeJson({
@@ -137,6 +215,7 @@ export function computeScopeDigest(params: {
 			callId: params.callId,
 			toolName: params.toolName,
 			args: params.args,
+			allowSensitive: params.allowSensitive,
 		}),
 	);
 	return createHash("sha256").update(canonical, "utf8").digest("hex");
@@ -272,17 +351,234 @@ export function isSensitiveFilePattern(pattern: string): boolean {
 	return false;
 }
 
-function requiresSensitivePathApproval(toolName: string, args: unknown, workspaceRoot?: string): boolean {
-	if (!TIER1_READONLY_WORKSPACE_TOOLS.has(toolName)) return true;
-	if (args === null || typeof args !== "object") return false;
-	const rec = args as Record<string, unknown>;
-	if (typeof rec.path === "string" && isSensitiveWorkspacePath(rec.path, workspaceRoot)) {
-		return true;
+const TIER2_WORKSPACE_WRITE_TOOLS = new Set(["fs_edit", "fs_write"]);
+
+const COMMAND_SECRET_REF_PATTERNS: readonly RegExp[] = [
+	/(?:^|[\s"'`=:/\\])(\.env(?:\.[^\s"'`]+|rc)?|[^\s"'`/\\]+\.env)(?:$|[\s"'`:/\\;|&)>])/i,
+	/(?:^|[\s"'`=:/\\])(\.npmrc|\.netrc|\.pypirc|\.ssh|\.secrets|id_rsa[^\s"'`/\\]*|id_ed25519[^\s"'`/\\]*)(?:$|[\s"'`:/\\;|&)>])/i,
+	/\.(?:pem|key|p12|pfx)(?:$|[\s"'`;&|)>])/i,
+	/(?:~|\$HOME)\/\.(?:ssh|aws|gnupg|kube)/i,
+	/Library\/Keychains|Application Support\/c1|c1-keychain|C1_EXECD_SECRET|C1_WEB_PAIR_TOKEN/i,
+	/(?:credentials|secret)[^\s"'`/\\]*\.(?:json|yaml|yml|toml|ini|conf|txt|xml|properties)(?:$|[\s"'`;&|)>])/i,
+];
+
+const COMMAND_DESTRUCTIVE_PATTERNS: readonly RegExp[] = [
+	/\brm\s+[^\n;|&]*-(?:[a-zA-Z]*r[a-zA-Z]*f|[a-zA-Z]*f[a-zA-Z]*r|r\b|--recursive)/i,
+	/\bgit\s+push\s+[^\n;|&]*(?:--force|-f\b|--force-with-lease)/i,
+	/\bgit\s+reset\s+--hard\b/i,
+	/\bgit\s+clean\s+[^\n;|&]*-[a-zA-Z]*f/i,
+	/\bgit\s+checkout\s+--\s+\./i,
+	/\bgit\s+branch\s+-D\b/,
+	/\b(?:sudo|su)\b/,
+	/\b(?:chmod\s+-[a-zA-Z]*R|chown|mkfs(?:\.[a-z0-9]+)?|dd\s+if=|shutdown|reboot|killall|pkill)\b/i,
+	/\b(?:curl|wget)\b[^\n|]*\|\s*(?:sh|bash|zsh)\b/i,
+	/\.git\/(?:hooks|config)\b/i,
+	/:\(\)\s*\{/,
+];
+
+export function commandReferencesSecrets(command: string): boolean {
+	return COMMAND_SECRET_REF_PATTERNS.some((re) => re.test(command));
+}
+
+export function commandHasDestructivePattern(command: string): boolean {
+	return COMMAND_DESTRUCTIVE_PATTERNS.some((re) => re.test(command));
+}
+
+function isGitInternalSegments(segments: readonly string[]): boolean {
+	return segments.some((seg) => seg.toLowerCase() === ".git");
+}
+
+export interface ToolCallClassification {
+	readonly tier: ApprovalTier;
+	readonly sandbox?: SandboxTier;
+	readonly allowSensitive: boolean;
+	readonly riskReason: string;
+	readonly canGrantEpoch: boolean;
+	readonly policyScopeKind?: PolicyScopeKind;
+}
+
+export function classifyToolCall(toolName: string, args: unknown, workspaceRoot?: string): ToolCallClassification {
+	const rec = args !== null && typeof args === "object" ? (args as Record<string, unknown>) : {};
+	const rawPath = typeof rec.path === "string" ? rec.path : undefined;
+
+	if (TIER1_READONLY_WORKSPACE_TOOLS.has(toolName)) {
+		if (rawPath !== undefined) {
+			const segments = normalizeWorkspaceRelativeSegments(rawPath, workspaceRoot);
+			if (segments === null) {
+				return {
+					tier: 3,
+					allowSensitive: false,
+					riskReason: "Path escapes workspace containment",
+					canGrantEpoch: false,
+				};
+			}
+			if (segments.some(isSensitiveSegment)) {
+				return {
+					tier: 3,
+					allowSensitive: true,
+					riskReason: "Accesses sensitive secret/credential path",
+					canGrantEpoch: false,
+				};
+			}
+		}
+		if (typeof rec.filePattern === "string" && isSensitiveFilePattern(rec.filePattern)) {
+			return {
+				tier: 3,
+				allowSensitive: true,
+				riskReason: "Searches sensitive secret/credential file pattern",
+				canGrantEpoch: false,
+			};
+		}
+		return {
+			tier: 1,
+			allowSensitive: false,
+			riskReason: "Read-only workspace inspection",
+			canGrantEpoch: false,
+		};
 	}
-	if (typeof rec.filePattern === "string" && isSensitiveFilePattern(rec.filePattern)) {
-		return true;
+
+	if (TIER2_WORKSPACE_WRITE_TOOLS.has(toolName)) {
+		if (rawPath !== undefined) {
+			const segments = normalizeWorkspaceRelativeSegments(rawPath, workspaceRoot);
+			if (segments === null) {
+				return {
+					tier: 3,
+					allowSensitive: false,
+					riskReason: "Path escapes workspace containment",
+					canGrantEpoch: false,
+				};
+			}
+			if (isGitInternalSegments(segments)) {
+				return {
+					tier: 3,
+					allowSensitive: false,
+					riskReason: "Targets protected .git metadata",
+					canGrantEpoch: false,
+				};
+			}
+			if (segments.some(isSensitiveSegment)) {
+				return {
+					tier: 3,
+					allowSensitive: true,
+					riskReason: "Modifies sensitive secret/credential path",
+					canGrantEpoch: false,
+				};
+			}
+		}
+		return {
+			tier: 2,
+			allowSensitive: false,
+			riskReason: "Modifies workspace files (outside secrets & .git)",
+			canGrantEpoch: true,
+			policyScopeKind: "workspace_write_files",
+		};
 	}
-	return false;
+
+	if (toolName === "exec_job") {
+		const sandbox = parseSandboxTier(rec.sandbox);
+		const allowSecrets = rec.allowSecrets === true;
+		const command = typeof rec.command === "string" ? rec.command : "";
+		const rawCwd = typeof rec.cwd === "string" ? rec.cwd : undefined;
+
+		if (sandbox === null) {
+			return {
+				tier: 3,
+				allowSensitive: false,
+				riskReason: `Unknown sandbox tier "${String(rec.sandbox)}"`,
+				canGrantEpoch: false,
+			};
+		}
+
+		if (allowSecrets) {
+			return {
+				tier: 3,
+				sandbox,
+				allowSensitive: true,
+				riskReason:
+					sandbox === "unsandboxed"
+						? "Unsandboxed command explicitly requesting workspace secret access (allowSecrets=true)"
+						: "Explicitly requests workspace secret file access (allowSecrets=true)",
+				canGrantEpoch: false,
+			};
+		}
+
+		if (sandbox === "unsandboxed") {
+			return {
+				tier: 3,
+				sandbox,
+				allowSensitive: false,
+				riskReason: "Runs without OS sandbox isolation (unsandboxed)",
+				canGrantEpoch: false,
+			};
+		}
+
+		if (sandbox === "workspace_write_net") {
+			return {
+				tier: 3,
+				sandbox,
+				allowSensitive: false,
+				riskReason: "Sandboxed command with outbound network access",
+				canGrantEpoch: false,
+			};
+		}
+
+		if (rawCwd !== undefined) {
+			const cwdSegments = normalizeWorkspaceRelativeSegments(rawCwd, workspaceRoot);
+			if (cwdSegments === null || isGitInternalSegments(cwdSegments) || cwdSegments.some(isSensitiveSegment)) {
+				return {
+					tier: 3,
+					sandbox,
+					allowSensitive: false,
+					riskReason: "Working directory targets protected or sensitive path",
+					canGrantEpoch: false,
+				};
+			}
+		}
+
+		if (commandReferencesSecrets(command)) {
+			return {
+				tier: 3,
+				sandbox,
+				allowSensitive: false,
+				riskReason: "Command references sensitive secret/credential paths",
+				canGrantEpoch: false,
+			};
+		}
+
+		if (commandHasDestructivePattern(command)) {
+			return {
+				tier: 3,
+				sandbox,
+				allowSensitive: false,
+				riskReason: "Contains potentially destructive or high-risk command pattern",
+				canGrantEpoch: false,
+			};
+		}
+
+		return {
+			tier: 2,
+			sandbox,
+			allowSensitive: false,
+			riskReason:
+				sandbox === "read_only"
+					? "Sandboxed read-only command (no writes, no network, no secrets)"
+					: "Sandboxed workspace-write command (no network, no secrets)",
+			canGrantEpoch: true,
+			policyScopeKind: "exec_workspace_write",
+		};
+	}
+
+	return {
+		tier: 3,
+		allowSensitive: false,
+		riskReason:
+			toolName === "c1_module_upsert"
+				? "Administrative project module modification"
+				: toolName === "c1_inspect_project"
+					? "Cross-project read-only inspection"
+					: "Requires explicit per-call operator approval",
+		canGrantEpoch: false,
+	};
 }
 
 /** Administrative C1 tools permitted strictly on the root conversation (Architecture §7 Layer 1). */
@@ -298,9 +594,6 @@ function wrapToolWithGateway<Tool extends ToolRegistration>(tool: Tool, policy: 
 		api: ToolExecutionApi,
 		context: Context,
 	): Promise<ToolExecutionResult | ToolPark> => {
-		if (TIER1_READONLY_WORKSPACE_TOOLS.has(tool.name) && !requiresSensitivePathApproval(tool.name, args)) {
-			return originalExecute(args, api, context);
-		}
 		if (ROOT_ONLY_TOOLS.has(tool.name) && api.conversationId !== ROOT_CONVERSATION_ID) {
 			return {
 				isError: true,
@@ -323,6 +616,12 @@ function wrapToolWithGateway<Tool extends ToolRegistration>(tool: Tool, policy: 
 
 		const epoch = policy.getEpoch();
 		const execId = await policy.getExecutorIdentity();
+		const classification = classifyToolCall(tool.name, args, execId.workspaceRoot);
+
+		if (classification.tier === 1) {
+			return originalExecute(args, api, context);
+		}
+
 		const scopeDigest = computeScopeDigest({
 			projectId: policy.projectId,
 			epoch,
@@ -333,6 +632,7 @@ function wrapToolWithGateway<Tool extends ToolRegistration>(tool: Tool, policy: 
 			callId: api.callId,
 			toolName: tool.name,
 			args,
+			allowSensitive: classification.allowSensitive,
 		});
 
 		// Check if a durable signal was already delivered for this exact scopeDigest.
@@ -365,6 +665,57 @@ function wrapToolWithGateway<Tool extends ToolRegistration>(tool: Tool, policy: 
 			return originalExecute(args, api, context);
 		}
 
+		// Tier-2 session/epoch policy check: strictly bound to the live 5-tuple
+		// (projectId, epoch, executorId, executorGeneration, workspaceRoot) + scopeKind,
+		// and NEVER grants sensitive access (`allowSensitive` is always `false`).
+		if (
+			classification.tier === 2 &&
+			classification.canGrantEpoch &&
+			classification.policyScopeKind !== undefined &&
+			!classification.allowSensitive
+		) {
+			const policyDoc = await api.snapshot(C1PolicyRulesDoc, ROOT_CONVERSATION_ID, context);
+			const matchedRule = Object.values(policyDoc?.items ?? {}).find((rule) =>
+				policyRuleMatchesContext(rule, {
+					projectId: policy.projectId,
+					epoch,
+					executorId: execId.executorId,
+					executorGeneration: execId.executorGeneration,
+					workspaceRoot: execId.workspaceRoot,
+					scopeKind: classification.policyScopeKind as PolicyScopeKind,
+				}),
+			);
+			if (matchedRule !== undefined) {
+				// Record an audit entry in ApprovalsDoc (`grantSource: "policy_rule"`, `allowSensitive: false`)
+				// so `C1JobsDoc.approvedScopeDigest` is populated and mid-job live moves stay seamless.
+				await api.commit(async (tx) => {
+					const doc = await tx.doc(ApprovalsDoc, api.conversationId);
+					doc.items[api.callId] = {
+						callId: api.callId,
+						taskId: String(api.taskId),
+						rawTaskId: Number(api.taskId),
+						toolName: tool.name,
+						args: (args ?? {}) as Record<string, JsonValue>,
+						scopeDigest,
+						epoch,
+						status: "approved",
+						tier: classification.tier,
+						sandbox: classification.sandbox ?? null,
+						allowSensitive: false,
+						riskReason: classification.riskReason,
+						canGrantEpoch: true,
+						policyScopeKind: classification.policyScopeKind ?? null,
+						grantSource: "policy_rule",
+						policyRuleId: matchedRule.ruleId,
+						executorId: execId.executorId,
+						executorGeneration: execId.executorGeneration,
+						workspaceRoot: execId.workspaceRoot,
+					};
+				}, context);
+				return originalExecute(args, api, context);
+			}
+		}
+
 		// Record pending approval and durably park the tool task on `ApprovalDecisionSignal`
 		// using pi-durable 1.6.0 ToolPark (zero held JS promises while waiting for the operator).
 		const status = await api.commit(async (tx) => {
@@ -382,8 +733,17 @@ function wrapToolWithGateway<Tool extends ToolRegistration>(tool: Tool, policy: 
 				scopeDigest,
 				epoch,
 				status: "pending",
+				tier: classification.tier,
+				sandbox: classification.sandbox ?? null,
+				allowSensitive: classification.allowSensitive,
+				riskReason: classification.riskReason,
+				canGrantEpoch: classification.canGrantEpoch,
+				policyScopeKind: classification.policyScopeKind ?? null,
 				grantSource: "explicit",
-				allowSensitive: requiresSensitivePathApproval(tool.name, args),
+				policyRuleId: null,
+				executorId: execId.executorId,
+				executorGeneration: execId.executorGeneration,
+				workspaceRoot: execId.workspaceRoot,
 			};
 			return "pending" as const;
 		}, context);
