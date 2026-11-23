@@ -43,13 +43,22 @@ import { execJobOutputSchema, runDetachedExecJob } from "./remote-job.js";
 const MAX_TIMELINE_EVENTS = 200;
 const SAFE_MODULE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,47}$/;
 const SAFE_TOOL_NAME_RE = /^[a-z][a-z0-9_]{1,47}$/;
+const RESERVED_MODULE_TOOL_NAMES = new Set([
+	"codemode",
+	"exec_job",
+	"fs_read",
+	"fs_write",
+	"fs_edit",
+	"fs_list",
+	"fs_search",
+]);
 
 export function isSafeModuleId(id: string): boolean {
 	return SAFE_MODULE_ID_RE.test(id) && !id.includes("..");
 }
 
 export function isSafeToolName(name: string): boolean {
-	return SAFE_TOOL_NAME_RE.test(name);
+	return SAFE_TOOL_NAME_RE.test(name) && !RESERVED_MODULE_TOOL_NAMES.has(name) && !name.startsWith("c1_");
 }
 
 export function parseConversationId(raw: string | null | undefined): ConversationId {

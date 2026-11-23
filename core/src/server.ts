@@ -1484,15 +1484,17 @@ export class C1CoreDaemon {
 
 				const currentEpoch = slot.authority?.epoch ?? 1;
 				const activeExecutorId = slot.executorView?.executorId;
-				const candidateRules = Object.values(policyRulesDoc?.items ?? {}).filter(
-					(rule) =>
-						rule.revokedAtMs === null &&
-						rule.projectId === slot.projectId &&
-						rule.epoch === currentEpoch &&
-						(activeExecutorId === undefined || rule.executorId === activeExecutorId),
-				);
+				const candidateRules = slot.readOnly
+					? []
+					: Object.values(policyRulesDoc?.items ?? {}).filter(
+							(rule) =>
+								rule.revokedAtMs === null &&
+								rule.projectId === slot.projectId &&
+								rule.epoch === currentEpoch &&
+								(activeExecutorId === undefined || rule.executorId === activeExecutorId),
+						);
 				let livePolicyHello: Awaited<ReturnType<ExecClient["hello"]>> | null = null;
-				if (candidateRules.length > 0 && !slot.readOnly) {
+				if (candidateRules.length > 0) {
 					try {
 						livePolicyHello = await this.getSlotExecClient(slot).hello();
 					} catch {

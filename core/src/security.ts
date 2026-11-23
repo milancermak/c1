@@ -241,13 +241,14 @@ export interface SecurityPolicyContext {
  * Every mutating, cross-project (`c1_inspect_project`), external, administrative, or hot-installed
  * module tool is ALWAYS gated below extensions.
  */
-const APPROVAL_EXEMPT_TOOLS = new Set([
-	"codemode",
-	"c1_memory_search",
-	"c1_ask_questions",
-	"c1_operator_context",
-	"c1_classify",
+const APPROVAL_EXEMPT_BY_EXTENSION: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+	["codemode", new Set(["codemode"])],
+	["c1-os", new Set(["c1_memory_search", "c1_ask_questions", "c1_operator_context", "c1_classify"])],
 ]);
+
+function isApprovalExemptTool(extensionName: string, toolName: string): boolean {
+	return APPROVAL_EXEMPT_BY_EXTENSION.get(extensionName)?.has(toolName) === true;
+}
 
 /**
  * Tier-1 read-only workspace tools (`fs_read`, `fs_list`, `fs_search`) execute via signed capability
@@ -354,26 +355,27 @@ export function isSensitiveFilePattern(pattern: string): boolean {
 const TIER2_WORKSPACE_WRITE_TOOLS = new Set(["fs_edit", "fs_write"]);
 
 const COMMAND_SECRET_REF_PATTERNS: readonly RegExp[] = [
-	/(?:^|[\s"'`=:/\\])(\.env(?:\.[^\s"'`]+|rc)?|[^\s"'`/\\]+\.env)(?:$|[\s"'`:/\\;|&)>])/i,
-	/(?:^|[\s"'`=:/\\])(\.npmrc|\.netrc|\.pypirc|\.ssh|\.secrets|id_rsa[^\s"'`/\\]*|id_ed25519[^\s"'`/\\]*)(?:$|[\s"'`:/\\;|&)>])/i,
-	/(?:^|[\s"'`=:/\\])(credentials|secrets)(?:$|[\s"'`:/\\;|&)>])/i,
-	/\.(?:pem|key|p12|pfx)(?:$|[\s"'`;&|)>])/i,
-	/(?:~|\$HOME)\/\.(?:ssh|aws|gnupg|kube)/i,
+	/(?:^|[\s"'`=:/\\<({;,|])(\.env(?:\.[^\s"'`]+|rc)?|[^\s"'`/\\<({;,|]+\.env)(?:$|[\s"'`:/\\;|&)}>])/i,
+	/(?:^|[\s"'`=:/\\<({;,|])(\.npmrc|\.netrc|\.pypirc|\.ssh|\.secrets|id_rsa[^\s"'`/\\]*|id_ed25519[^\s"'`/\\]*)(?:$|[\s"'`:/\\;|&)}>])/i,
+	/(?:^|[\s"'`=:/\\<({;,|])(credentials|secrets)(?:$|[\s"'`:/\\;|&)}>])/i,
+	/\.(?:pem|key|p12|pfx)(?:$|[\s"'`:/\\;|&)}>])/i,
+	/(?:~|\$\{?HOME\}?)\/\.(?:ssh|aws|gnupg|kube|config\/c1|local\/share\/c1)/i,
 	/Library\/Keychains|Application Support\/c1|c1-keychain|C1_EXECD_SECRET|C1_WEB_PAIR_TOKEN/i,
-	/(?:credentials|secret)[^\s"'`/\\]*\.(?:json|yaml|yml|toml|ini|conf|txt|xml|properties)(?:$|[\s"'`;&|)>])/i,
+	/(?:credentials|secret)[^\s"'`/\\]*\.(?:json|yaml|yml|toml|ini|conf|txt|xml|properties)(?:$|[\s"'`:/\\;|&)}>])/i,
 ];
 
 const COMMAND_DESTRUCTIVE_PATTERNS: readonly RegExp[] = [
-	/\brm\s+[^\n;|&]*-(?:[a-zA-Z]*r[a-zA-Z]*f|[a-zA-Z]*f[a-zA-Z]*r|r\b|--recursive)/i,
-	/\bgit\s+push\s+[^\n;|&]*(?:--force|-f\b|--force-with-lease)/i,
-	/\bgit\s+reset\s+--hard\b/i,
-	/\bgit\s+clean\s+[^\n;|&]*-[a-zA-Z]*f/i,
-	/\bgit\s+checkout\s+--\s+\./i,
-	/\bgit\s+branch\s+-D\b/,
+	/\brm\s+[^\n;|&]*-(?:[a-zA-Z]*r[a-zA-Z]*\b|-recursive\b)/i,
+	/\bgit\s+(?:-[^\n;|&]*\s+)?push\s+[^\n;|&]*(?:--force|-f\b|--force-with-lease)/i,
+	/\bgit\s+(?:-[^\n;|&]*\s+)?reset\s+--hard\b/i,
+	/\bgit\s+(?:-[^\n;|&]*\s+)?clean\s+[^\n;|&]*-[a-zA-Z]*f/i,
+	/\bgit\s+(?:-[^\n;|&]*\s+)?checkout\s+--\s+\./i,
+	/\bgit\s+(?:-[^\n;|&]*\s+)?branch\s+-D\b/,
+	/\b(?:mv|rm)\s+[^\n;|&]*\.git(?:$|[\s/;"'`|&)])/i,
 	/\b(?:sudo|su)\b/,
 	/\b(?:chmod\s+-[a-zA-Z]*R|chown|mkfs(?:\.[a-z0-9]+)?|dd\s+if=|shutdown|reboot|killall|pkill)\b/i,
 	/\b(?:curl|wget)\b[^\n|]*\|\s*(?:sh|bash|zsh)\b/i,
-	/\.git\/(?:hooks|config)\b/i,
+	/\.git\/(?:hooks|config(?:\.worktree)?)\b/i,
 	/:\(\)\s*\{/,
 ];
 
@@ -398,11 +400,20 @@ export interface ToolCallClassification {
 	readonly policyScopeKind?: PolicyScopeKind;
 }
 
-export function classifyToolCall(toolName: string, args: unknown, workspaceRoot?: string): ToolCallClassification {
+export function classifyToolCall(
+	toolName: string,
+	args: unknown,
+	workspaceRoot?: string,
+	extensionName?: string,
+): ToolCallClassification {
 	const rec = args !== null && typeof args === "object" ? (args as Record<string, unknown>) : {};
 	const rawPath = typeof rec.path === "string" ? rec.path : undefined;
+	// Built-in workspace tool privileges (Tier-1 read-only / Tier-2 epoch grants) belong EXCLUSIVELY
+	// to `c1.exec`. Third-party or hot-installed project module tools (`c1-mod:*`) can never spoof
+	// built-in tool names to bypass or downgrade Tier-3 gating.
+	const isExecExtension = extensionName === undefined || extensionName === "c1.exec";
 
-	if (TIER1_READONLY_WORKSPACE_TOOLS.has(toolName)) {
+	if (isExecExtension && TIER1_READONLY_WORKSPACE_TOOLS.has(toolName)) {
 		if (rawPath !== undefined) {
 			const segments = normalizeWorkspaceRelativeSegments(rawPath, workspaceRoot);
 			if (segments === null) {
@@ -421,6 +432,13 @@ export function classifyToolCall(toolName: string, args: unknown, workspaceRoot?
 					canGrantEpoch: false,
 				};
 			}
+		} else if (toolName === "fs_read") {
+			return {
+				tier: 3,
+				allowSensitive: false,
+				riskReason: "Missing file path for fs_read",
+				canGrantEpoch: false,
+			};
 		}
 		if (typeof rec.filePattern === "string" && isSensitiveFilePattern(rec.filePattern)) {
 			return {
@@ -438,33 +456,39 @@ export function classifyToolCall(toolName: string, args: unknown, workspaceRoot?
 		};
 	}
 
-	if (TIER2_WORKSPACE_WRITE_TOOLS.has(toolName)) {
-		if (rawPath !== undefined) {
-			const segments = normalizeWorkspaceRelativeSegments(rawPath, workspaceRoot);
-			if (segments === null) {
-				return {
-					tier: 3,
-					allowSensitive: false,
-					riskReason: "Path escapes workspace containment",
-					canGrantEpoch: false,
-				};
-			}
-			if (isGitInternalSegments(segments)) {
-				return {
-					tier: 3,
-					allowSensitive: false,
-					riskReason: "Targets protected .git metadata",
-					canGrantEpoch: false,
-				};
-			}
-			if (segments.some(isSensitiveSegment)) {
-				return {
-					tier: 3,
-					allowSensitive: true,
-					riskReason: "Modifies sensitive secret/credential path",
-					canGrantEpoch: false,
-				};
-			}
+	if (isExecExtension && TIER2_WORKSPACE_WRITE_TOOLS.has(toolName)) {
+		if (rawPath === undefined) {
+			return {
+				tier: 3,
+				allowSensitive: false,
+				riskReason: "Missing target path for workspace file write",
+				canGrantEpoch: false,
+			};
+		}
+		const segments = normalizeWorkspaceRelativeSegments(rawPath, workspaceRoot);
+		if (segments === null) {
+			return {
+				tier: 3,
+				allowSensitive: false,
+				riskReason: "Path escapes workspace containment",
+				canGrantEpoch: false,
+			};
+		}
+		if (isGitInternalSegments(segments)) {
+			return {
+				tier: 3,
+				allowSensitive: false,
+				riskReason: "Targets protected .git metadata",
+				canGrantEpoch: false,
+			};
+		}
+		if (segments.some(isSensitiveSegment)) {
+			return {
+				tier: 3,
+				allowSensitive: true,
+				riskReason: "Modifies sensitive secret/credential path",
+				canGrantEpoch: false,
+			};
 		}
 		return {
 			tier: 2,
@@ -475,7 +499,7 @@ export function classifyToolCall(toolName: string, args: unknown, workspaceRoot?
 		};
 	}
 
-	if (toolName === "exec_job") {
+	if (isExecExtension && toolName === "exec_job") {
 		const sandbox = parseSandboxTier(rec.sandbox);
 		const allowSecrets = rec.allowSecrets === true;
 		const command = typeof rec.command === "string" ? rec.command : "";
@@ -486,6 +510,17 @@ export function classifyToolCall(toolName: string, args: unknown, workspaceRoot?
 				tier: 3,
 				allowSensitive: false,
 				riskReason: `Unknown sandbox tier "${String(rec.sandbox)}"`,
+				canGrantEpoch: false,
+			};
+		}
+
+		const cwdSegments = rawCwd !== undefined ? normalizeWorkspaceRelativeSegments(rawCwd, workspaceRoot) : undefined;
+		if (cwdSegments === null) {
+			return {
+				tier: 3,
+				sandbox,
+				allowSensitive: false,
+				riskReason: "Working directory escapes workspace containment",
 				canGrantEpoch: false,
 			};
 		}
@@ -526,17 +561,14 @@ export function classifyToolCall(toolName: string, args: unknown, workspaceRoot?
 			};
 		}
 
-		if (rawCwd !== undefined) {
-			const cwdSegments = normalizeWorkspaceRelativeSegments(rawCwd, workspaceRoot);
-			if (cwdSegments === null || isGitInternalSegments(cwdSegments) || cwdSegments.some(isSensitiveSegment)) {
-				return {
-					tier: 3,
-					sandbox,
-					allowSensitive: false,
-					riskReason: "Working directory targets protected or sensitive path",
-					canGrantEpoch: false,
-				};
-			}
+		if (cwdSegments !== undefined && (isGitInternalSegments(cwdSegments) || cwdSegments.some(isSensitiveSegment))) {
+			return {
+				tier: 3,
+				sandbox,
+				allowSensitive: false,
+				riskReason: "Working directory targets protected or sensitive path",
+				canGrantEpoch: false,
+			};
 		}
 
 		if (commandReferencesSecrets(command)) {
@@ -588,8 +620,12 @@ export function classifyToolCall(toolName: string, args: unknown, workspaceRoot?
 /** Administrative C1 tools permitted strictly on the root conversation (Architecture §7 Layer 1). */
 const ROOT_ONLY_TOOLS = new Set(["c1_module_upsert"]);
 
-function wrapToolWithGateway<Tool extends ToolRegistration>(tool: Tool, policy: SecurityPolicyContext): Tool {
-	if (APPROVAL_EXEMPT_TOOLS.has(tool.name)) {
+function wrapToolWithGateway<Tool extends ToolRegistration>(
+	tool: Tool,
+	extensionName: string,
+	policy: SecurityPolicyContext,
+): Tool {
+	if (isApprovalExemptTool(extensionName, tool.name)) {
 		return tool;
 	}
 	const originalExecute = tool.execute.bind(tool);
@@ -636,7 +672,7 @@ function wrapToolWithGateway<Tool extends ToolRegistration>(tool: Tool, policy: 
 
 		const epoch = policy.getEpoch();
 		const execId = await policy.getExecutorIdentity();
-		const classification = classifyToolCall(tool.name, args, execId.workspaceRoot);
+		const classification = classifyToolCall(tool.name, args, execId.workspaceRoot, extensionName);
 
 		if (classification.tier === 1) {
 			return originalExecute(args, api, context);
@@ -834,7 +870,7 @@ function wrapExtension<Tool extends ToolRegistration>(
 		extension.tools && extension.tools.length > 0
 			? [...extension.tools]
 					.sort((a, b) => compareCodeUnits(a.name, b.name))
-					.map((tool) => wrapToolWithGateway(tool, policy))
+					.map((tool) => wrapToolWithGateway(tool, extension.name, policy))
 			: extension.tools;
 	const sortedSections =
 		extension.sections && extension.sections.length > 1

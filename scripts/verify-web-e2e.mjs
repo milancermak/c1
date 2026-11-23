@@ -270,6 +270,27 @@ async function main() {
 		const stAfterRevoke = await sendJsonLine(coreSock, { type: "project.status", projectId: betaProjectId });
 		assert.equal(stAfterRevoke.policyRules?.length ?? 0, 0, "Expected 0 active policyRules after Chrome Revoke click");
 
+		// 7b. Trigger a live Tier-3 secret-access card -> verify Tier-3 badge, explicit warning,
+		//     NO "Approve for session" button, and clean Deny flow!
+		await page
+			.locator('[data-testid="composer"]')
+			.fill('CALL_TOOL: exec_job {"command":"cat .env.local","allowSecrets":true}');
+		await page.locator('[data-testid="send"]').click();
+		const tier3Badge = page.locator('[data-testid^="approval-badge-"]').first();
+		await tier3Badge.waitFor({ timeout: 10_000 });
+		const tier3BadgeText = (await tier3Badge.textContent())?.trim() ?? "";
+		assert.match(
+			tier3BadgeText,
+			/^Tier 3 .*secrets/,
+			`Expected Tier 3 secrets badge, got "${tier3BadgeText}"`,
+		);
+		const epochBtnCount = await page.locator('[data-testid^="grant-epoch-"]').count();
+		assert.equal(epochBtnCount, 0, 'Tier-3 card must NEVER render "Approve for session"');
+		await page.screenshot({ path: join(SCREENSHOT_DIR, "web-tier3-dracula.png") });
+		const denyBtn = page.locator('[data-testid^="deny-"]').first();
+		await denyBtn.click();
+		await page.locator('[data-testid="approval-queue"]').waitFor({ state: "detached", timeout: 10_000 });
+
 		// 8. Sign Out from Web Settings -> returns to Pair Gate cleanly.
 		await page.locator('[data-testid="settings-btn"]').click();
 		await page.locator('[data-testid="web-logout-btn"]').waitFor({ timeout: 10_000 });

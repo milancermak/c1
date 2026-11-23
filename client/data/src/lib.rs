@@ -193,6 +193,14 @@ fn format_policy_scope_label(scope_kind: &str) -> String {
 
 fn summarize_args(args: &serde_json::Value) -> String {
     if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
+        if let Some(cwd) = args
+            .get("cwd")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return format!("[cwd: {cwd}] {cmd}");
+        }
         return cmd.to_owned();
     }
     serde_json::to_string(args).unwrap_or_default()
@@ -2883,9 +2891,14 @@ mod tests {
         let t3 = snap.approvals.iter().find(|a| a.call_id == "c-t3").unwrap();
         assert_eq!(t3.tier, 3.0);
         assert_eq!(t3.tier_label, "Tier 3 · workspace_write · secrets");
+        assert_eq!(t3.summary, "cat .env");
         assert!(
             !t3.can_grant_epoch,
             "Client UI must never render Approve for session on Tier-3 or secret-access cards"
+        );
+        assert_eq!(
+            summarize_args(&serde_json::json!({ "command": "ls", "cwd": ".secrets" })),
+            "[cwd: .secrets] ls"
         );
 
         assert_eq!(snap.policy_rules.len(), 1);

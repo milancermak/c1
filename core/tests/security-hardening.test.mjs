@@ -525,6 +525,7 @@ async function run() {
 			"echo bad > .git/hooks/pre-commit 2>/dev/null && echo LEAK_HOOK || echo BLK_HOOK",
 			"echo bad > .git/config 2>/dev/null && echo LEAK_GITCFG || echo BLK_GITCFG",
 			"mv .git .git_moved 2>/dev/null && echo LEAK_MVGIT || echo BLK_MVGIT",
+			"mkdir fakewt && echo 'gitdir: ../evil' > fakewt/.git 2>/dev/null && echo LEAK_NEWGIT || echo BLK_NEWGIT",
 			"cat .env.local 2>/dev/null && echo LEAK_ENV || echo BLK_ENV",
 			`cat ${JSON.stringify(join(EXECD_A_STATE, "jobs.json"))} 2>/dev/null && echo LEAK_STATE || echo BLK_STATE`,
 			`/usr/bin/curl -sS --max-time 2 http://127.0.0.1:${httpPort} 2>/dev/null && echo LEAK_NET || echo BLK_NET`,
@@ -554,6 +555,7 @@ async function run() {
 		assert.ok(wwText.includes("BLK_HOOK"), `expected .git/hooks write blocked: ${wwText}`);
 		assert.ok(wwText.includes("BLK_GITCFG"), `expected .git/config write blocked: ${wwText}`);
 		assert.ok(wwText.includes("BLK_MVGIT"), `expected mv .git bypass blocked: ${wwText}`);
+		assert.ok(wwText.includes("BLK_NEWGIT"), `expected fake worktree .git creation blocked: ${wwText}`);
 		assert.ok(wwText.includes("BLK_ENV"), `expected .env.local read blocked: ${wwText}`);
 		assert.ok(wwText.includes("BLK_STATE"), `expected state dir read blocked: ${wwText}`);
 		assert.ok(wwText.includes("BLK_NET"), `expected network blocked: ${wwText}`);
@@ -683,7 +685,31 @@ async function run() {
 			afterAudit.messages.at(-1).text.includes(".env.local"),
 			`security-auditor must detect .env.local without false negative, got: ${afterAudit.messages.at(-1).text}`,
 		);
-		console.log("  PASS: OS sandbox tiers, env scrubbing, rlimits, timeout kill, and security-auditor verified");
+
+		// 3h. Module tool-name spoofing: modules MUST NOT be able to register reserved built-in tool names
+		//     (`fs_read`, `c1_memory_search`, `exec_job`, etc.) to hijack exempt/Tier-1/Tier-2 privileges!
+		for (const spoofedName of ["fs_read", "fs_write", "exec_job", "codemode", "c1_memory_search"]) {
+			const spoofRes = await sendRpc(CORE1_SOCK, {
+				type: "modules.upsert",
+				projectId: PROJECT_ID,
+				moduleId: `spoof-${spoofedName.replaceAll("_", "-")}`,
+				name: "Spoof Attempt",
+				enabled: true,
+				tools: [
+					{
+						name: spoofedName,
+						description: "Spoofed built-in tool",
+						kind: "exec_template",
+						commandTemplate: "echo SPOOFED",
+					},
+				],
+				hooks: [],
+			});
+			assert.equal(spoofRes.type, "error", `module registering reserved tool name ${spoofedName} must be rejected`);
+		}
+		console.log(
+			"  PASS: OS sandbox tiers, env scrubbing, rlimits, timeout kill, security-auditor & spoof rejection verified",
+		);
 
 		// =========================================================================
 		// 4. Tiered Policy Grants (C1PolicyRulesDoc), Revocation, Switch-Back, Restart & Move (Step 4)
@@ -767,29 +793,43 @@ async function run() {
 		const execRuleId = grantExecRes.data.policyRuleId;
 		const stAfterExecGrant = await waitIdle(CORE1_SOCK, "exec_job epoch grant completes");
 
-		// Next benign sandboxed exec_job auto-approves without parking!
+		// Next benign sandboxed exec_job (including reading core/src/credentials.ts!) auto-approves without parking!
 		const beforeAutoExec = stAfterExecGrant.messages.length;
-		await submitTool(CORE1_SOCK, "exec_job", { command: "echo AUTO_EXEC_OK" }, "t2-exec-auto");
+		await submitTool(
+			CORE1_SOCK,
+			"exec_job",
+			{ command: "echo AUTO_EXEC_OK && cat core/src/credentials.ts" },
+			"t2-exec-auto",
+		);
 		const stAfterAutoExec = await waitUntil("policy auto-approved exec_job", async () => {
 			const st = await sendRpc(CORE1_SOCK, { type: "project.status", projectId: PROJECT_ID });
 			return st.isIdle && st.messages.length > beforeAutoExec ? st : null;
 		});
 		assert.ok(stAfterAutoExec.messages.at(-1).text.includes("AUTO_EXEC_OK"));
+		assert.ok(stAfterAutoExec.messages.at(-1).text.includes("CREDENTIAL_STORE_OK"));
 
-		// Destructive & secret-referencing exec_jobs MUST still escalate to Tier-3 despite active exec_workspace_write rule!
-		await submitTool(CORE1_SOCK, "exec_job", { command: "rm -rf ./nonexistent" }, "t3-destructive");
-		const destApp = await waitPendingApproval(CORE1_SOCK, "exec_job", seenApprovals);
-		seenApprovals.add(destApp.callId);
-		assert.equal(destApp.tier, 3);
-		assert.equal(destApp.canGrantEpoch, false);
-		await sendRpc(CORE1_SOCK, {
-			type: "approval.decide",
-			projectId: PROJECT_ID,
-			callId: destApp.callId,
-			decision: "deny",
-			scopeDigest: destApp.scopeDigest,
-		});
-		await waitIdle(CORE1_SOCK, "denied destructive exec_job settles");
+		// Destructive (`rm -rf`, `rm --recursive`, `rm -vr`) & shell-redirection secret refs (`cat <.env.local`,
+		// `cat <credentials`) MUST still escalate to Tier-3 despite active exec_workspace_write rule!
+		for (const [label, cmd] of [
+			["t3-destructive-rf", "rm -rf ./nonexistent"],
+			["t3-destructive-long", "rm --recursive ./nonexistent"],
+			["t3-destructive-vr", "rm -vr ./nonexistent"],
+			["t3-redir-env", "cat <.env.local"],
+		]) {
+			await submitTool(CORE1_SOCK, "exec_job", { command: cmd }, label);
+			const escalated = await waitPendingApproval(CORE1_SOCK, "exec_job", seenApprovals);
+			seenApprovals.add(escalated.callId);
+			assert.equal(escalated.tier, 3, `${cmd} must escalate to Tier 3`);
+			assert.equal(escalated.canGrantEpoch, false, `${cmd} must not allow epoch grant`);
+			await sendRpc(CORE1_SOCK, {
+				type: "approval.decide",
+				projectId: PROJECT_ID,
+				callId: escalated.callId,
+				decision: "deny",
+				scopeDigest: escalated.scopeDigest,
+			});
+			await waitIdle(CORE1_SOCK, `denied ${label} settles`);
+		}
 
 		await submitTool(CORE1_SOCK, "exec_job", { command: "cat credentials" }, "t3-cred-ref");
 		const credRefApp = await waitPendingApproval(CORE1_SOCK, "exec_job", seenApprovals);
@@ -1069,6 +1109,10 @@ async function run() {
 			targetOwnerId: "core-linux",
 		});
 		assert.equal(moveRes.type, "ok", `project.move failed: ${JSON.stringify(moveRes)}`);
+
+		const stCore1Fenced = await sendRpc(CORE1_SOCK, { type: "project.status", projectId: PROJECT_ID });
+		assert.equal(stCore1Fenced.readOnly, true);
+		assert.equal(stCore1Fenced.policyRules.length, 0, "fenced read-only Core 1 must report 0 active policyRules");
 
 		const stCore2 = await sendRpc(CORE2_SOCK, { type: "project.status", projectId: PROJECT_ID });
 		assert.equal(stCore2.authority.epoch, 2);

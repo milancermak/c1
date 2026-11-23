@@ -466,12 +466,15 @@ export async function runDetachedExecJob(
 	}, context);
 
 	const normalizedOut = params.trimOutput ? accumulated.trim() : accumulated;
-	const displayOut =
+	let displayOut =
 		normalizedOut.length > 0
 			? normalizedOut
 			: timedOut
 				? "(Command timed out with no output)"
 				: `(Command completed with no output; exit_code=${String(exitCode)})`;
+	if (timedOut && !displayOut.includes("timed out")) {
+		displayOut = `${displayOut}\n[c1-execd] job timed out`;
+	}
 
 	return {
 		isError: exitCode !== 0 || timedOut,
