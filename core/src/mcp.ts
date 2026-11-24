@@ -797,23 +797,28 @@ function resolveSelectQuery(params: {
 					continue;
 				}
 			}
-			if (
-				!enabledSet.has(targetServer) ||
-				(params.filterServer !== undefined && targetServer !== params.filterServer)
-			) {
+			if (enabledSet.has(targetServer) && (params.filterServer === undefined || targetServer === params.filterServer)) {
+				const record =
+					params.catalog.getTool(targetServer, targetTool) ??
+					(params.filterServer !== undefined && targetTool !== item
+						? params.catalog.getTool(params.filterServer, item)
+						: undefined);
+				if (record !== undefined) {
+					if (!seenToolKeys.has(record.toolKey)) {
+						seenToolKeys.add(record.toolKey);
+						mcpHits.push(record);
+					}
+					continue;
+				}
 				notFound.push(item);
 				continue;
 			}
-			const record = params.catalog.getTool(targetServer, targetTool);
-			if (record === undefined) {
+			if (params.filterServer !== undefined) {
 				notFound.push(item);
 				continue;
 			}
-			if (!seenToolKeys.has(record.toolKey)) {
-				seenToolKeys.add(record.toolKey);
-				mcpHits.push(record);
-			}
-			continue;
+			// Prefix is not an enabled server; fall through to exact unqualified lookup
+			// so tool names containing ":" or "/" (e.g. "git:status", "git/status") resolve cleanly.
 		}
 
 		// Unqualified tool name (e.g. Claude Code's "select:toolA,toolB" when server is omitted).

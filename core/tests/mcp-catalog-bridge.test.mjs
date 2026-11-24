@@ -778,6 +778,49 @@ async function runUnitChecks() {
 		assert.equal(unitCatalog.search("kadeřnictví")[0]?.toolName, "rezervace");
 		assert.equal(unitCatalog.search("予約")[0]?.toolName, "rezervace");
 
+		// tool_search select: exact lookup with colon/slash tool names (unqualified + server-prefixed).
+		unitCatalog.replaceServerTools("devbox", "Devbox", [
+			{ name: "git:status", description: "Git status", inputSchema: { type: "object", properties: {} } },
+			{ name: "git/diff", description: "Git diff", inputSchema: { type: "object", properties: {} } },
+		]);
+		unitCatalog.replaceServerTools("ns", "Namespace", [
+			{ name: "ns:run", description: "Run namespace command", inputSchema: { type: "object", properties: {} } },
+		]);
+		const selectExt = createC1McpExtension({
+			projectId: "unit",
+			catalog: unitCatalog,
+			clients: new McpClientManager(),
+			secrets: new InMemoryMcpSecretStore(),
+			getServers: async () => ({
+				devbox: { ...makeServer(1), serverId: "devbox", name: "Devbox", toolCount: 2 },
+				ns: { ...makeServer(2), serverId: "ns", name: "Namespace", toolCount: 1 },
+			}),
+			getModules: async () => ({}),
+		});
+		const selectTool = selectExt.tools?.find((t) => t.name === "tool_search");
+		assert.ok(selectTool, "tool_search must exist on c1.mcp extension");
+		const unqualColon = await selectTool.execute(
+			{ query: "select:git:status,git/diff,missing:tool" },
+			{},
+			{ abortSignal: new AbortController().signal },
+		);
+		assert.deepEqual(
+			unqualColon.structuredOutput.matches.map((m) => `${m.server}/${m.tool}`).sort(),
+			["devbox/git/diff", "devbox/git:status"],
+			"unqualified select: must resolve tool names containing ':' or '/' when prefix is not an enabled server",
+		);
+		assert.deepEqual(unqualColon.structuredOutput.notFound, ["missing:tool"]);
+		const samePrefixSelect = await selectTool.execute(
+			{ query: "select:ns:run", server: "ns" },
+			{},
+			{ abortSignal: new AbortController().signal },
+		);
+		assert.deepEqual(
+			samePrefixSelect.structuredOutput.matches.map((m) => `${m.server}/${m.tool}`),
+			["ns/ns:run"],
+			"server-filtered select: must resolve tools whose own name starts with '<server>:'",
+		);
+
 		// Real KeychainMcpSecretStore concurrency + read/write cache consistency (macOS/Linux c1-keychain binary)!
 		if (existsSync(KEYCHAIN_BIN)) {
 			const unitSvc = `dev.c1.mcpunit.${randomUUID().slice(0, 8)}`;
