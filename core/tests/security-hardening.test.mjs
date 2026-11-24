@@ -706,13 +706,13 @@ async function run() {
 		);
 
 		// 3h. Module tool-name spoofing: modules MUST NOT be able to register reserved built-in tool names
-		//     (`fs_read`, `c1_memory_search`, `exec_job`, `catalog_search`, `mcp_invoke`, etc.) to hijack privileges!
+		//     (`fs_read`, `c1_memory_search`, `exec_job`, `tool_search`, `mcp_invoke`, etc.) to hijack privileges!
 		for (const spoofedName of [
 			"fs_read",
 			"fs_write",
 			"exec_job",
 			"codemode",
-			"catalog_search",
+			"tool_search",
 			"mcp_invoke",
 			"c1_memory_search",
 		]) {

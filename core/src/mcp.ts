@@ -333,11 +333,11 @@ export function buildTurnTailInjection(params: {
 				s.name && s.name !== s.serverId ? `${s.serverId} (${s.name})` : s.serverId,
 			);
 			blocks.push(
-				`<c1-integrations-hint>Connected integrations (${enabledIds.length}): ${labels.join(", ")} — call catalog_search before assuming a capability is unavailable.</c1-integrations-hint>`,
+				`<c1-integrations-hint>Connected integrations (${enabledIds.length}): ${labels.join(", ")} — call tool_search before assuming a capability is unavailable.</c1-integrations-hint>`,
 			);
 		} else {
 			blocks.push(
-				`<c1-integrations-hint>Connected integrations: ${enabledIds.length} enabled — call catalog_search to find tools for any service or action.</c1-integrations-hint>`,
+				`<c1-integrations-hint>Connected integrations: ${enabledIds.length} enabled — call tool_search to find tools for any service or action.</c1-integrations-hint>`,
 			);
 		}
 		params.state.integrationsHintDelivered = true;
@@ -417,7 +417,7 @@ export function validateAndPrepareMcpInvokeCall(params: {
 			ok: false,
 			code: "invalid_argument",
 			message:
-				"mcp_invoke requires non-empty 'server' and 'tool' strings. Call catalog_search to find exact server/tool names.",
+				"mcp_invoke requires non-empty 'server' and 'tool' strings. Call tool_search to find exact server/tool names.",
 		};
 	}
 
@@ -439,7 +439,7 @@ export function validateAndPrepareMcpInvokeCall(params: {
 				...suggestions.map((s) => `- server="${s.serverId}", tool="${s.toolName}": ${s.description || s.tsSignature}`),
 			);
 		}
-		hintLines.push("Call catalog_search to inspect available integrations and exact tool signatures.");
+		hintLines.push("Call tool_search to inspect available integrations and exact tool signatures.");
 		return {
 			ok: false,
 			code: "unknown_mcp_server",
@@ -611,15 +611,17 @@ function searchModuleTools(
 		.slice(0, limit);
 }
 
-const catalogSearchOutputSchema = obj({
+const toolSearchOutputSchema = obj({
 	query: str(),
+	mode: str(),
+	includeSchema: bool(),
 	matches: arr(
 		obj({
 			server: str(),
 			serverName: str(),
 			tool: str(),
 			description: str(),
-			tsSignature: str(),
+			tsSignature: opt(str()),
 			readOnlyHint: bool(),
 			destructiveHint: bool(),
 			idempotentHint: bool(),
@@ -634,6 +636,19 @@ const catalogSearchOutputSchema = obj({
 			kind: str(),
 		}),
 	),
+	servers: opt(
+		arr(
+			obj({
+				server: str(),
+				name: str(),
+				transport: str(),
+				toolCount: int(),
+				authRequired: bool(),
+				schemaChangePending: bool(),
+			}),
+		),
+	),
+	notFound: opt(arr(str())),
 	enabledServerCount: int(),
 });
 
@@ -645,26 +660,235 @@ const mcpInvokeOutputSchema = obj({
 	structuredContent: opt(unknown()),
 });
 
+function formatCompactStubLine(hit: CatalogToolRecord, srv: StoredMcpServerConfig | undefined): string {
+	const flags: string[] = [formatSafetyBadge(hit)];
+	if (srv !== undefined && hasUnacknowledgedSchemaChange(srv)) {
+		flags.push("schema_changed: approval required");
+	}
+	if (srv?.authRequired) {
+		flags.push("auth_required");
+	}
+	const rawDesc = (hit.description || hit.title || "(no description)").replace(/\s+/g, " ").trim();
+	const summary = rawDesc.length > 120 ? `${rawDesc.slice(0, 117)}...` : rawDesc;
+	return `- ${hit.serverId}:${hit.toolName} (${flags.join("; ")}) — ${summary}`;
+}
+
+function formatFullSignatureBlock(hit: CatalogToolRecord, srv: StoredMcpServerConfig | undefined): string {
+	const flags: string[] = [formatSafetyBadge(hit)];
+	if (srv !== undefined && hasUnacknowledgedSchemaChange(srv)) {
+		flags.push("schema_changed: approval required");
+	}
+	if (srv?.authRequired) {
+		flags.push("auth_required");
+	}
+	return `[${hit.serverId} / ${hit.toolName}] (${flags.join("; ")})\n${hit.tsSignature}`;
+}
+
+function resolveSelectQuery(params: {
+	readonly rawSpec: string;
+	readonly filterServer: string | undefined;
+	readonly enabledServerIds: readonly string[];
+	readonly modules: Readonly<Record<string, StoredModuleSpec>>;
+	readonly catalog: McpCatalogStore;
+	readonly limit: number;
+}): {
+	readonly mcpHits: CatalogToolRecord[];
+	readonly moduleHits: {
+		readonly moduleId: string;
+		readonly moduleName: string;
+		readonly toolName: string;
+		readonly description: string;
+		readonly kind: string;
+	}[];
+	readonly notFound: string[];
+} {
+	const enabledSet = new Set(params.enabledServerIds);
+	const items = params.rawSpec
+		.split(",")
+		.map((part) => part.trim())
+		.filter((part) => part.length > 0);
+
+	const mcpHits: CatalogToolRecord[] = [];
+	const seenToolKeys = new Set<string>();
+	const moduleHits: {
+		readonly moduleId: string;
+		readonly moduleName: string;
+		readonly toolName: string;
+		readonly description: string;
+		readonly kind: string;
+	}[] = [];
+	const seenModuleKeys = new Set<string>();
+	const notFound: string[] = [];
+
+	const enabledModules = Object.values(params.modules)
+		.filter((m) => m.enabled)
+		.sort((a, b) => (a.moduleId < b.moduleId ? -1 : a.moduleId > b.moduleId ? 1 : 0));
+
+	for (const item of items) {
+		if (mcpHits.length + moduleHits.length >= params.limit) break;
+
+		// Support explicit module:<moduleId>:<toolName>
+		if (/^module:/i.test(item)) {
+			if (params.filterServer !== undefined) {
+				notFound.push(item);
+				continue;
+			}
+			const rest = item.slice("module:".length);
+			const sep = rest.indexOf(":");
+			if (sep > 0) {
+				const modId = rest.slice(0, sep).trim();
+				const toolName = rest.slice(sep + 1).trim();
+				const mod = enabledModules.find((m) => m.moduleId === modId);
+				const modTool = mod?.tools.find((t) => t.name === toolName);
+				if (mod !== undefined && modTool !== undefined) {
+					const mk = `${mod.moduleId}::${modTool.name}`;
+					if (!seenModuleKeys.has(mk)) {
+						seenModuleKeys.add(mk);
+						moduleHits.push({
+							moduleId: mod.moduleId,
+							moduleName: mod.name,
+							toolName: modTool.name,
+							description: modTool.description,
+							kind: modTool.kind,
+						});
+					}
+					continue;
+				}
+			}
+			notFound.push(item);
+			continue;
+		}
+
+		let targetServer: string | undefined;
+		let targetTool: string | undefined;
+		const doubleColon = item.indexOf("::");
+		if (doubleColon > 0) {
+			targetServer = item.slice(0, doubleColon).trim().toLowerCase();
+			targetTool = item.slice(doubleColon + 2).trim();
+		} else {
+			const colon = item.indexOf(":");
+			if (colon > 0) {
+				targetServer = item.slice(0, colon).trim().toLowerCase();
+				targetTool = item.slice(colon + 1).trim();
+			} else if (params.filterServer !== undefined) {
+				targetServer = params.filterServer;
+				targetTool = item;
+			} else {
+				const slash = item.indexOf("/");
+				if (slash > 0) {
+					targetServer = item.slice(0, slash).trim().toLowerCase();
+					targetTool = item.slice(slash + 1).trim();
+				}
+			}
+		}
+
+		if (targetServer !== undefined && targetTool !== undefined && targetTool.length > 0) {
+			if (
+				params.filterServer !== undefined &&
+				targetServer !== params.filterServer &&
+				enabledSet.has(params.filterServer)
+			) {
+				const direct = params.catalog.getTool(params.filterServer, item);
+				if (direct !== undefined) {
+					if (!seenToolKeys.has(direct.toolKey)) {
+						seenToolKeys.add(direct.toolKey);
+						mcpHits.push(direct);
+					}
+					continue;
+				}
+			}
+			if (
+				!enabledSet.has(targetServer) ||
+				(params.filterServer !== undefined && targetServer !== params.filterServer)
+			) {
+				notFound.push(item);
+				continue;
+			}
+			const record = params.catalog.getTool(targetServer, targetTool);
+			if (record === undefined) {
+				notFound.push(item);
+				continue;
+			}
+			if (!seenToolKeys.has(record.toolKey)) {
+				seenToolKeys.add(record.toolKey);
+				mcpHits.push(record);
+			}
+			continue;
+		}
+
+		// Unqualified tool name (e.g. Claude Code's "select:toolA,toolB" when server is omitted).
+		let matched = false;
+		if (params.filterServer === undefined) {
+			for (const mod of enabledModules) {
+				const modTool = mod.tools.find((t) => t.name === item);
+				if (modTool !== undefined) {
+					const mk = `${mod.moduleId}::${modTool.name}`;
+					if (!seenModuleKeys.has(mk)) {
+						seenModuleKeys.add(mk);
+						moduleHits.push({
+							moduleId: mod.moduleId,
+							moduleName: mod.name,
+							toolName: modTool.name,
+							description: modTool.description,
+							kind: modTool.kind,
+						});
+					}
+					matched = true;
+				}
+			}
+		}
+		const exactMcpMatches = params.catalog.findToolsByName(
+			item,
+			params.filterServer !== undefined
+				? enabledSet.has(params.filterServer)
+					? [params.filterServer]
+					: []
+				: params.enabledServerIds,
+			Math.max(1, params.limit - (mcpHits.length + moduleHits.length)),
+		);
+		for (const hit of exactMcpMatches) {
+			if (mcpHits.length + moduleHits.length >= params.limit) break;
+			if (!seenToolKeys.has(hit.toolKey)) {
+				seenToolKeys.add(hit.toolKey);
+				mcpHits.push(hit);
+			}
+			matched = true;
+		}
+		if (!matched) {
+			notFound.push(item);
+		}
+	}
+
+	return { mcpHits, moduleHits, notFound };
+}
+
 /**
- * Static `c1.mcp` built-in extension exposing exactly 2 tools (`catalog_search` and `mcp_invoke`)
+ * Static `c1.mcp` built-in extension exposing exactly 2 tools (`tool_search` and `mcp_invoke`)
  * so the static tool schema baseline stays fixed at 15 tools regardless of how many MCP servers
  * or tools are connected (preserving provider KV prefix cache stability).
  */
 export function createC1McpExtension(deps: C1McpExtensionDeps): Extension {
-	const catalogSearchTool = defineTool({
-		name: "catalog_search",
+	const toolSearchTool = defineTool({
+		name: "tool_search",
 		description:
-			"Search the project's connected external integrations (MCP servers) and active project module tools by keyword, capability, or service name. Always call this before concluding you lack a capability or falling back to shell/manual workarounds.",
+			"Discover tools from connected external services, integrations, and project extensions. ALWAYS call tool_search first before concluding you lack a capability, asking the user to perform an external action manually, or falling back to curl/shell workarounds.",
 		parameters: obj({
 			query: str({
-				description: "Keywords, service name, or capability to search for (use '*' to browse connected tools)",
+				description:
+					'Keyword or natural-language search, "" to list enabled servers, "*" to browse tools, or "select:server:tool1,server:tool2" for exact batch lookup.',
 			}),
-			server: opt(str({ description: "Optional MCP serverId to filter results" })),
+			server: opt(str({ description: "Optional MCP serverId to filter results to one integration" })),
+			includeSchema: opt(
+				bool({
+					description:
+						"Whether to include full TypeScript parameter signatures (default true). Set false to browse compact 1-line stubs on large integrations before pulling full schemas.",
+				}),
+			),
 			limit: opt(
-				int({ description: "Maximum number of results to return (default 8, max 25)", minimum: 1, maximum: 25 }),
+				int({ description: "Maximum number of matches to return (default 8, max 25)", minimum: 1, maximum: 25 }),
 			),
 		}),
-		structuredOutputSchema: catalogSearchOutputSchema,
+		structuredOutputSchema: toolSearchOutputSchema,
 		callers: ["model", "tools"],
 		replay: "safe",
 		execute: async (args) => {
@@ -674,18 +898,114 @@ export function createC1McpExtension(deps: C1McpExtensionDeps): Extension {
 				.filter((s) => s.enabled)
 				.sort((a, b) => (a.serverId < b.serverId ? -1 : a.serverId > b.serverId ? 1 : 0));
 			const enabledServerIds = enabledServers.map((s) => s.serverId);
-			const limit = Math.max(1, Math.min(args.limit ?? 8, 25));
+			const trimmedQuery = args.query.trim();
 			const filterServer = args.server?.trim().toLowerCase() || undefined;
+			const includeSchema = args.includeSchema !== false;
+			const isSelect = /^select:/i.test(trimmedQuery);
+			const limit = args.limit !== undefined ? Math.max(1, Math.min(args.limit, 25)) : isSelect ? 25 : 8;
 
-			const mcpHits = deps.catalog.search(args.query, {
-				...(filterServer === undefined ? {} : { serverId: filterServer }),
-				enabledServerIds,
-				limit,
-			});
-			const moduleHits = filterServer !== undefined ? [] : searchModuleTools(modules, args.query, Math.min(limit, 6));
+			// Mode 1: query === "" with no server filter -> list enabled servers cleanly.
+			if (trimmedQuery.length === 0 && filterServer === undefined) {
+				const moduleHits = searchModuleTools(modules, "", Math.min(limit, 12));
+				const serverEntries = enabledServers.map((s) => ({
+					server: s.serverId,
+					name: s.name,
+					transport: s.transport,
+					toolCount: s.toolCount,
+					authRequired: s.authRequired,
+					schemaChangePending: hasUnacknowledgedSchemaChange(s),
+				}));
+				const lines: string[] = [];
+				if (enabledServers.length === 0) {
+					lines.push("No external MCP integrations are currently enabled in this project.");
+				} else {
+					lines.push(
+						`Enabled MCP servers (${enabledServers.length}):`,
+						...enabledServers.map((s) => {
+							const meta: string[] = [s.transport, `${s.toolCount} tool(s)`];
+							if (s.authRequired) meta.push("auth_required");
+							if (hasUnacknowledgedSchemaChange(s)) meta.push("schema_changed");
+							const label = s.name && s.name !== s.serverId ? `${s.serverId} (${s.name})` : s.serverId;
+							return `- ${label} [${meta.join(", ")}]`;
+						}),
+						'Tip: call tool_search({ query: "", server: "<serverId>", includeSchema: false }) to browse a server, search by keyword, or load exact schemas with query="select:server:tool1,server:tool2".',
+					);
+				}
+				if (moduleHits.length > 0) {
+					lines.push(
+						"",
+						`Active project module tool(s) (${moduleHits.length}):`,
+						...moduleHits.map((m) => `- module:${m.moduleId}:${m.toolName} (${m.kind}) — ${m.description}`),
+					);
+				}
+				const structuredOutput: JsonObject = {
+					query: args.query,
+					mode: "servers",
+					includeSchema,
+					matches: [],
+					moduleMatches: [...moduleHits],
+					servers: serverEntries,
+					enabledServerCount: enabledServers.length,
+				};
+				return {
+					output: [{ type: "text", text: lines.join("\n") }],
+					structuredOutput,
+				};
+			}
+
+			let mode: "select" | "browse" | "search";
+			let mcpHits: CatalogToolRecord[];
+			let moduleHits: readonly {
+				readonly moduleId: string;
+				readonly moduleName: string;
+				readonly toolName: string;
+				readonly description: string;
+				readonly kind: string;
+			}[];
+			let notFound: string[] | undefined;
+
+			if (isSelect) {
+				mode = "select";
+				const resolved = resolveSelectQuery({
+					rawSpec: trimmedQuery.slice("select:".length),
+					filterServer,
+					enabledServerIds,
+					modules,
+					catalog: deps.catalog,
+					limit,
+				});
+				mcpHits = resolved.mcpHits;
+				moduleHits = resolved.moduleHits;
+				notFound = resolved.notFound;
+			} else if (trimmedQuery.length === 0 || trimmedQuery === "*") {
+				mode = "browse";
+				mcpHits = deps.catalog.search("*", {
+					...(filterServer === undefined ? {} : { serverId: filterServer }),
+					enabledServerIds,
+					limit,
+				});
+				moduleHits = filterServer !== undefined ? [] : searchModuleTools(modules, "*", Math.min(limit, 6));
+			} else {
+				mode = "search";
+				mcpHits = deps.catalog.search(trimmedQuery, {
+					...(filterServer === undefined ? {} : { serverId: filterServer }),
+					enabledServerIds,
+					limit,
+				});
+				moduleHits = filterServer !== undefined ? [] : searchModuleTools(modules, trimmedQuery, Math.min(limit, 6));
+			}
 
 			if (mcpHits.length === 0 && moduleHits.length === 0) {
-				const lines = [`No catalog tools matched "${args.query}".`];
+				const lines =
+					mode === "select"
+						? [`No enabled tools matched "${args.query}".`]
+						: [`No catalog tools matched "${args.query}".`];
+				if (filterServer !== undefined && !enabledServerIds.includes(filterServer)) {
+					lines.push(`Server "${filterServer}" is not enabled (or does not exist).`);
+				}
+				if (notFound !== undefined && notFound.length > 0) {
+					lines.push(`Not found or disabled: ${notFound.join(", ")}.`);
+				}
 				if (enabledServers.length === 0) {
 					lines.push("No external MCP integrations are currently enabled in this project.");
 				} else if (enabledServers.length <= MCP_INTEGRATIONS_HINT_CAP) {
@@ -694,38 +1014,41 @@ export function createC1McpExtension(deps: C1McpExtensionDeps): Extension {
 							.map((s) => `${s.serverId} (${s.toolCount} tools${s.authRequired ? ", auth_required" : ""})`)
 							.join(", ")}.`,
 					);
-					lines.push('Try broader keywords or query="*" to inspect available tools.');
+					lines.push('Try broader keywords, query="" to list servers, or query="*" to browse tools.');
 				} else {
 					lines.push(
-						`${enabledServers.length} MCP servers are enabled. Try broader keywords or filter by a specific serverId.`,
+						`${enabledServers.length} MCP servers are enabled. Try broader keywords or filter by a specific server.`,
 					);
+				}
+				const structuredOutput: JsonObject = {
+					query: args.query,
+					mode,
+					includeSchema,
+					matches: [],
+					moduleMatches: [],
+					enabledServerCount: enabledServers.length,
+				};
+				if (notFound !== undefined && notFound.length > 0) {
+					structuredOutput.notFound = notFound;
 				}
 				return {
 					output: [{ type: "text", text: lines.join("\n") }],
-					structuredOutput: {
-						query: args.query,
-						matches: [],
-						moduleMatches: [],
-						enabledServerCount: enabledServers.length,
-					},
+					structuredOutput,
 				};
 			}
 
 			const sections: string[] = [];
 			if (mcpHits.length > 0) {
+				const header = includeSchema
+					? `Found ${mcpHits.length} MCP tool(s) (call via mcp_invoke({ server, tool, arguments })):`
+					: `Found ${mcpHits.length} MCP tool(s) (compact stubs; call tool_search({ query: "select:server:tool1,server:tool2" }) for full schemas):`;
 				sections.push(
-					`Found ${mcpHits.length} MCP tool(s) (call via mcp_invoke({ server, tool, arguments })):`,
-					...mcpHits.map((hit) => {
-						const srv = servers[hit.serverId];
-						const flags: string[] = [formatSafetyBadge(hit)];
-						if (srv !== undefined && hasUnacknowledgedSchemaChange(srv)) {
-							flags.push("schema_changed: approval required");
-						}
-						if (srv?.authRequired) {
-							flags.push("auth_required");
-						}
-						return `[${hit.serverId} / ${hit.toolName}] (${flags.join("; ")})\n${hit.tsSignature}`;
-					}),
+					header,
+					...mcpHits.map((hit) =>
+						includeSchema
+							? formatFullSignatureBlock(hit, servers[hit.serverId])
+							: formatCompactStubLine(hit, servers[hit.serverId]),
+					),
 				);
 			}
 			if (moduleHits.length > 0) {
@@ -734,24 +1057,39 @@ export function createC1McpExtension(deps: C1McpExtensionDeps): Extension {
 					...moduleHits.map((m) => `[module:${m.moduleId} / ${m.toolName}] (${m.kind}): ${m.description}`),
 				);
 			}
+			if (notFound !== undefined && notFound.length > 0) {
+				sections.push(`Not found (or server disabled): ${notFound.join(", ")}.`);
+			}
 
-			return {
-				output: [{ type: "text", text: sections.join("\n\n") }],
-				structuredOutput: {
-					query: args.query,
-					matches: mcpHits.map((hit) => ({
+			const structuredOutput: JsonObject = {
+				query: args.query,
+				mode,
+				includeSchema,
+				matches: mcpHits.map((hit): JsonObject => {
+					const entry: JsonObject = {
 						server: hit.serverId,
 						serverName: hit.serverName,
 						tool: hit.toolName,
 						description: hit.description,
-						tsSignature: hit.tsSignature,
 						readOnlyHint: hit.readOnlyHint,
 						destructiveHint: hit.destructiveHint,
 						idempotentHint: hit.idempotentHint,
-					})),
-					moduleMatches: [...moduleHits],
-					enabledServerCount: enabledServers.length,
-				},
+					};
+					if (includeSchema) {
+						entry.tsSignature = hit.tsSignature;
+					}
+					return entry;
+				}),
+				moduleMatches: [...moduleHits],
+				enabledServerCount: enabledServers.length,
+			};
+			if (notFound !== undefined && notFound.length > 0) {
+				structuredOutput.notFound = notFound;
+			}
+
+			return {
+				output: [{ type: "text", text: sections.join("\n\n") }],
+				structuredOutput,
 			};
 		},
 	});
@@ -759,10 +1097,10 @@ export function createC1McpExtension(deps: C1McpExtensionDeps): Extension {
 	const mcpInvokeTool = defineTool({
 		name: "mcp_invoke",
 		description:
-			"Invoke a tool exposed by a connected MCP server discovered via catalog_search. Arguments are validated against the tool's JSON Schema before execution, and write/destructive operations are gated by C1's operator approval boundary.",
+			"Invoke a tool exposed by a connected MCP server discovered via tool_search. Arguments are validated against the tool's JSON Schema before execution, and write/destructive operations are gated by C1's operator approval boundary.",
 		parameters: obj({
-			server: str({ description: "Connected MCP serverId from catalog_search" }),
-			tool: str({ description: "Exact MCP tool name from catalog_search" }),
+			server: str({ description: "Connected MCP serverId from tool_search" }),
+			tool: str({ description: "Exact MCP tool name from tool_search" }),
 			arguments: opt(map(unknown(), { description: "Tool input arguments matching the tool's JSON Schema" })),
 		}),
 		structuredOutputSchema: mcpInvokeOutputSchema,
@@ -894,6 +1232,6 @@ export function createC1McpExtension(deps: C1McpExtensionDeps): Extension {
 
 	return defineExtension({
 		name: "c1.mcp",
-		tools: [catalogSearchTool, mcpInvokeTool],
+		tools: [toolSearchTool, mcpInvokeTool],
 	});
 }

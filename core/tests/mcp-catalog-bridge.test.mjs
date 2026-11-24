@@ -481,10 +481,17 @@ async function runUnitChecks() {
 			`expected exactly 15 static tools, got ${toolNames.length}: ${toolNames.join(", ")}`,
 		);
 		assert.ok(!toolNames.includes("c1_operator_context"), "c1_operator_context must be removed");
-		assert.ok(toolNames.includes("catalog_search"), "catalog_search must be registered");
+		assert.ok(!toolNames.includes("catalog_search"), "catalog_search must be renamed to tool_search");
+		assert.ok(toolNames.includes("tool_search"), "tool_search must be registered");
 		assert.ok(toolNames.includes("mcp_invoke"), "mcp_invoke must be registered");
 
 		const byName = new Map(snap.tools().map((t) => [t.tool.name, t.tool]));
+		const toolSearchParams = Object.keys(byName.get("tool_search")?.parameters?.properties ?? {}).sort();
+		assert.deepEqual(
+			toolSearchParams,
+			["includeSchema", "limit", "query", "server"],
+			"tool_search must have exactly the tightened 4-field schema",
+		);
 		for (const modelOnlyName of ["c1_ask_questions", "c1_module_upsert", "c1_inspect_project"]) {
 			assert.deepEqual(
 				byName.get(modelOnlyName)?.callers,
@@ -492,7 +499,7 @@ async function runUnitChecks() {
 				`${modelOnlyName} must have callers: ["model"] to keep <codemode> lean`,
 			);
 		}
-		assert.deepEqual(byName.get("catalog_search")?.callers, ["model", "tools"]);
+		assert.deepEqual(byName.get("tool_search")?.callers, ["model", "tools"]);
 		assert.deepEqual(byName.get("mcp_invoke")?.callers, ["model", "tools"]);
 		assert.equal(byName.get("mcp_invoke")?.replay, "unsafe");
 
@@ -1209,17 +1216,17 @@ async function runIntegrationSuite() {
 		assert.ok(rpcSearch.tools[0]?.tsSignature.includes("city"));
 		console.log("  PASS: SSRF guard, 2025-11-25 + 2026-07-28 sync, secret isolation & FTS5 search verified");
 
-		// ---------- 3. Turn-1 Integrations Hint, catalog_search, Pre-Gate Validation & Self-Correcting Errors ----------
+		// ---------- 3. Turn-1 Integrations Hint, tool_search Modes, Pre-Gate Validation & Self-Correcting Errors ----------
 		console.log(
-			"\n[MCP-3] catalog_search, Turn-1 integrations hint, pre-gate JSON Schema validation & self-correcting errors...",
+			"\n[MCP-3] tool_search (4-field schema, list/stubs/select/search), Turn-1 hint, pre-gate JSON Schema validation & self-correcting errors...",
 		);
 		await sendJsonLine(core1Sock, {
 			type: "work.submit",
 			projectId: PROJECT_ID,
 			requestId: "req-cat-1",
-			content: 'CALL_TOOL: catalog_search {"query":"customer record"}',
+			content: 'CALL_TOOL: tool_search {"query":"customer record"}',
 		});
-		const stCat = await waitFor("catalog_search completes without approval", async () => {
+		const stCat = await waitFor("tool_search completes without approval", async () => {
 			const st = await sendJsonLine(core1Sock, { type: "project.status", projectId: PROJECT_ID });
 			return st.isIdle && st.messages.some((m) => m.role === "assistant" && m.text.includes("lookupCustomerRecord"))
 				? st
@@ -1229,10 +1236,73 @@ async function runIntegrationSuite() {
 		assert.ok(
 			catUserMsg?.text.includes("<c1-integrations-hint>Connected integrations (2):") &&
 				catUserMsg.text.includes("crm-v2") &&
-				catUserMsg.text.includes("weather-api"),
-			`expected Turn-1 integrations tail hint, got: ${catUserMsg?.text}`,
+				catUserMsg.text.includes("weather-api") &&
+				catUserMsg.text.includes("tool_search"),
+			`expected Turn-1 integrations tail hint referencing tool_search, got: ${catUserMsg?.text}`,
 		);
-		assert.equal(stCat.approvals.length, 0, "catalog_search must be approval-exempt");
+		assert.equal(stCat.approvals.length, 0, "tool_search must be approval-exempt");
+
+		// Mode 1: query="" lists enabled servers cleanly.
+		const beforeListSrv = stCat.messages.length;
+		await sendJsonLine(core1Sock, {
+			type: "work.submit",
+			projectId: PROJECT_ID,
+			requestId: "req-ts-list-servers",
+			content: 'CALL_TOOL: tool_search {"query":""}',
+		});
+		const stListSrv = await waitFor("tool_search query='' lists enabled servers", async () => {
+			const st = await sendJsonLine(core1Sock, { type: "project.status", projectId: PROJECT_ID });
+			return st.isIdle && st.messages.length > beforeListSrv + 1 ? st : null;
+		});
+		const listSrvText = stListSrv.messages.at(-1).text;
+		assert.ok(
+			listSrvText.includes("Enabled MCP servers (2)") &&
+				listSrvText.includes("crm-v2") &&
+				listSrvText.includes("weather-api"),
+			`expected enabled server listing, got: ${listSrvText}`,
+		);
+
+		// Mode 2: includeSchema=false returns compact 1-line stubs on a specific server (without full TypeScript signature).
+		const beforeStubs = stListSrv.messages.length;
+		await sendJsonLine(core1Sock, {
+			type: "work.submit",
+			projectId: PROJECT_ID,
+			requestId: "req-ts-stubs",
+			content: 'CALL_TOOL: tool_search {"query":"","server":"weather-api","includeSchema":false}',
+		});
+		const stStubs = await waitFor("tool_search includeSchema=false returns compact stubs", async () => {
+			const st = await sendJsonLine(core1Sock, { type: "project.status", projectId: PROJECT_ID });
+			return st.isIdle && st.messages.length > beforeStubs + 1 ? st : null;
+		});
+		const stubsText = stStubs.messages.at(-1).text;
+		assert.ok(
+			stubsText.includes("compact stubs") &&
+				stubsText.includes("- weather-api:getWeatherForecast") &&
+				!stubsText.includes("async function getWeatherForecast"),
+			`expected compact stubs without full TS signature, got: ${stubsText}`,
+		);
+
+		// Mode 3: select:server:tool1,server:tool2 exact batch lookup with partial notFound.
+		const beforeSelect = stStubs.messages.length;
+		await sendJsonLine(core1Sock, {
+			type: "work.submit",
+			projectId: PROJECT_ID,
+			requestId: "req-ts-select",
+			content:
+				'CALL_TOOL: tool_search {"query":"select:weather-api:getWeatherForecast,crm-v2:lookupCustomerRecord,crm-v2:doesNotExist"}',
+		});
+		const stSelect = await waitFor("tool_search select: resolves exact batch", async () => {
+			const st = await sendJsonLine(core1Sock, { type: "project.status", projectId: PROJECT_ID });
+			return st.isIdle && st.messages.length > beforeSelect + 1 ? st : null;
+		});
+		const selectText = stSelect.messages.at(-1).text;
+		assert.ok(
+			selectText.includes("[weather-api / getWeatherForecast]") &&
+				selectText.includes("[crm-v2 / lookupCustomerRecord]") &&
+				selectText.includes("Not found") &&
+				selectText.includes("crm-v2:doesNotExist"),
+			`expected exact batch select + notFound, got: ${selectText}`,
+		);
 
 		// Unknown tool -> immediate self-correcting error with top-3 matches, ZERO approvals parked!
 		await sendJsonLine(core1Sock, {
@@ -1266,7 +1336,7 @@ async function runIntegrationSuite() {
 		});
 		assert.ok(stBadArgs.messages.at(-1).text.includes("threshold"));
 		assert.equal(stBadArgs.approvals.length, 0, "malformed MCP arguments must NEVER park for approval");
-		console.log("  PASS: Turn-1 hint, catalog_search, pre-gate schema validation & self-correcting errors verified");
+		console.log("  PASS: Turn-1 hint, tool_search modes, pre-gate schema validation & self-correcting errors verified");
 
 		// ---------- 4. MCP Trust Policy: Read-Only Auto-Allow + Codemode + First Write Trust Server + Destructive Tier 3 ----------
 		console.log(
@@ -1289,10 +1359,13 @@ async function runIntegrationSuite() {
 		});
 		assert.equal(stRo.approvals.length, 0, "read-only MCP tool must execute by default with 0 approval prompts");
 
-		// Multi-step QuickJS codemode script combining catalog_search + mcp_invoke (2026-07-28 SSE) + fs_read in 1 turn!
+		// Multi-step QuickJS codemode script combining tool_search (stubs + select) + mcp_invoke (2026-07-28 SSE) + fs_read in 1 turn!
 		const cmScript = [
-			'const found = await tools.catalog_search({ query: "customer" });',
+			'const stubs = await tools.tool_search({ query: "customer", includeSchema: false });',
+			'if (stubs.matches[0]?.tsSignature !== undefined) throw new Error("expected compact stub without tsSignature");',
+			'const found = await tools.tool_search({ query: "select:" + stubs.matches[0].server + ":" + stubs.matches[0].tool });',
 			"const hit = found.matches[0];",
+			'if (!hit.tsSignature) throw new Error("expected full tsSignature on select");',
 			'const crm = await tools.mcp_invoke({ server: hit.server, tool: hit.tool, arguments: { customerId: "cust-42" } });',
 			'const note = await tools.fs_read({ path: "notes.txt" });',
 			'text("CM_BRIDGE=" + crm.structuredContent.tier + "|" + note.totalLines);',

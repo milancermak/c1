@@ -498,6 +498,26 @@ export class McpCatalogStore {
 		}
 	}
 
+	findToolsByName(toolName: string, enabledServerIds: readonly string[], limit = 5): CatalogToolRecord[] {
+		if (!existsSync(this.dbPath) || enabledServerIds.length === 0) return [];
+		const trimmed = toolName.trim();
+		if (trimmed.length === 0) return [];
+		const clampedLimit = Math.max(1, Math.min(limit, 25));
+		const db = new DatabaseSync(this.dbPath, { readOnly: true, timeout: 5000 });
+		try {
+			if (!hasCatalogTables(db)) return [];
+			const placeholders = enabledServerIds.map(() => "?").join(", ");
+			const rows = db
+				.prepare(
+					`SELECT * FROM c1_mcp_tools WHERE tool_name = ? AND server_id IN (${placeholders}) ORDER BY server_id ASC LIMIT ?`,
+				)
+				.all(trimmed, ...enabledServerIds, clampedLimit) as unknown as RawCatalogToolRow[];
+			return rows.map(rowToCatalogTool);
+		} finally {
+			db.close();
+		}
+	}
+
 	listServerTools(serverId: string, limit = 50): CatalogToolRecord[] {
 		if (!existsSync(this.dbPath)) return [];
 		const clampedLimit = Math.max(1, Math.min(limit, 200));

@@ -290,7 +290,7 @@ export interface SecurityPolicyContext {
 /**
  * Tools exempt from approval prompts:
  * - `codemode` is a pure QuickJS sandbox whose nested calls still pass through this gateway.
- * - `catalog_search` is a strictly read-only FTS5 lookup over this project's synced MCP + module catalog.
+ * - `tool_search` is a strictly read-only FTS5 lookup over this project's synced MCP + module catalog.
  * - `c1_memory_search` is a strictly read-only FTS5 query scoped to this project's SQLite DB.
  * - `c1_ask_questions` parks directly on explicit operator input (no external side effects).
  * - `c1_classify` is a stateless, toolless, read-only schema-validated classifier helper (grants zero authority).
@@ -299,7 +299,7 @@ export interface SecurityPolicyContext {
  */
 const APPROVAL_EXEMPT_BY_EXTENSION: ReadonlyMap<string, ReadonlySet<string>> = new Map([
 	["codemode", new Set(["codemode"])],
-	["c1.mcp", new Set(["catalog_search"])],
+	["c1.mcp", new Set(["tool_search"])],
 	["c1-os", new Set(["c1_memory_search", "c1_ask_questions", "c1_classify"])],
 ]);
 
