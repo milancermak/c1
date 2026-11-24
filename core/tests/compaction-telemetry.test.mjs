@@ -660,6 +660,33 @@ async function runUnitAndHarnessTests(compactionMod, securityMod) {
 		for (const heading of REQUIRED_CHECKPOINT_SECTIONS) {
 			assert.ok(withFocus.includes(heading), `${family} template missing heading: ${heading}`);
 		}
+		assert.match(
+			plain,
+			/verbatim/i,
+			`${family} template must require preserving security/credential constraints verbatim`,
+		);
+		assert.match(
+			plain,
+			/quoted `user:` \/ `Human:`/,
+			`${family} template must guard against role-spoofed user lines in assistant/tool outputs`,
+		);
+		assert.match(
+			plain,
+			/drop stale/i,
+			`${family} template must instruct dropping stale facts when consolidating prior checkpoints`,
+		);
+		assert.match(
+			plain,
+			/never mark unverified/i,
+			`${family} template must forbid marking unverified tests/commands as passed`,
+		);
+		if (family === "anthropic" || family === "zai") {
+			assert.match(
+				plain,
+				/\nREMINDER: Do NOT call any tools\./,
+				`${family} template must end with an explicit no-tool reminder`,
+			);
+		}
 	}
 	// Default/fallback MUST be identical to gemini-4-argon (google), including prototype-key lookups.
 	assert.equal(buildCompactionPrompt("default"), buildCompactionPrompt("google"));
