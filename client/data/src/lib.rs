@@ -16,13 +16,15 @@ mod rpc;
 mod supervisor;
 mod web;
 
+use std::collections::BTreeMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::mpsc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use c1_proto::core::{
-    AuthorityState, C1Request, C1Response, CouncilParticipantInput, MovedTarget, OAuthFlowView,
+    AuthorityState, C1Request, C1Response, CouncilParticipantInput, McpCatalogToolView,
+    McpMoveSecretServiceView, McpServerView, McpSyncResultView, MovedTarget, OAuthFlowView,
     ProjectModuleHookSpec, ProjectModuleToolSpec,
 };
 #[cfg(target_arch = "wasm32")]
@@ -38,10 +40,11 @@ pub(crate) mod shapes {
 use shapes::FeedbackAttachmentRow;
 use shapes::{
     Ack, ApprovalItem, BackupRow, ChatRow, ContractValue, CouncilRow, ExplainReply,
-    GlossaryCandidateRow, HostRow, JobItem, LiveToolItem, MemoryRow, MessageItem, ModelRow,
-    ModuleRow, OAuthFlowReply, PolicyRuleRow, PreferenceRow, PresetRow, ProjectRow, ProviderRow,
-    QuestionItem, QuestionOption, RecoveryItem, ScheduleRow, TimelineRow, VerificationRow,
-    VerifyReply, WorkspaceSnapshot,
+    GlossaryCandidateRow, HostRow, JobItem, LiveToolItem, McpCatalogToolRow, McpServerRow,
+    McpSyncReply, MemoryRow, MessageItem, ModelRow, ModuleRow, MoveProjectReply,
+    MoveSecretService, OAuthFlowReply, PolicyRuleRow, PreferenceRow, PresetRow, ProjectRow,
+    ProviderRow, QuestionItem, QuestionOption, RecoveryItem, ScheduleRow, TimelineRow,
+    VerificationRow, VerifyReply, WorkspaceSnapshot,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -66,6 +69,8 @@ pub struct C1Client {
     pub(crate) selected_conversation_id: Option<String>,
     pub(crate) memory_query: String,
     pub(crate) glossary_candidates: Vec<GlossaryCandidateRow>,
+    pub(crate) mcp_catalog_tools: Vec<McpCatalogToolRow>,
+    pub(crate) move_secret_services: Vec<MoveSecretService>,
     #[cfg(not(target_arch = "wasm32"))]
     feedback_attachments: Vec<feedback::CapturedAttachment>,
     request_seq: u64,
@@ -132,6 +137,9 @@ pub(crate) fn empty_snapshot() -> WorkspaceSnapshot {
         providers: Vec::new(),
         models: Vec::new(),
         modules: Vec::new(),
+        mcp_servers: Vec::new(),
+        mcp_catalog_tools: Vec::new(),
+        move_secret_services: Vec::new(),
         presets: Vec::new(),
         memory_nodes: Vec::new(),
         glossary_candidates: Vec::new(),
@@ -169,6 +177,7 @@ fn format_approval_tier_label(
     tier: u8,
     sandbox: Option<&str>,
     allow_sensitive: bool,
+    mcp_server_id: Option<&str>,
 ) -> String {
     let effective_tier = if tier == 0 { 3 } else { tier };
     let mut parts = vec![format!("Tier {effective_tier}")];
@@ -177,16 +186,30 @@ fn format_approval_tier_label(
             parts.push(sb.to_owned());
         }
     }
+    if let Some(srv) = mcp_server_id.map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("MCP · {srv}"));
+    }
     if allow_sensitive {
         parts.push("secrets".to_owned());
     }
     parts.join(" · ")
 }
 
-fn format_policy_scope_label(scope_kind: &str) -> String {
+fn format_approval_grant_label(policy_scope_kind: Option<&str>) -> String {
+    match policy_scope_kind {
+        Some("mcp_server_write") => "Trust server & allow writes".to_owned(),
+        _ => "Approve for session".to_owned(),
+    }
+}
+
+fn format_policy_scope_label(scope_kind: &str, mcp_server_id: Option<&str>) -> String {
     match scope_kind {
         "workspace_write_files" => "Workspace file writes (no secrets/.git)".to_owned(),
         "exec_workspace_write" => "Sandboxed workspace commands (no net/secrets)".to_owned(),
+        "mcp_server_write" => match mcp_server_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(server_id) => format!("MCP {server_id} · Trust server & allow writes"),
+            None => "MCP · Trust server & allow writes".to_owned(),
+        },
         other => other.to_owned(),
     }
 }
@@ -203,7 +226,382 @@ fn summarize_args(args: &serde_json::Value) -> String {
         }
         return cmd.to_owned();
     }
+    if args.get("server").and_then(|v| v.as_str()).is_some()
+        && args.get("tool").and_then(|v| v.as_str()).is_some()
+    {
+        if let Some(inner) = args.get("arguments") {
+            return serde_json::to_string(inner).unwrap_or_default();
+        }
+        return "{}".to_owned();
+    }
     serde_json::to_string(args).unwrap_or_default()
+}
+
+pub(crate) fn format_mcp_args(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| {
+            if arg.is_empty()
+                || arg
+                    .chars()
+                    .any(|c| c.is_whitespace() || c == '"' || c == '\\')
+            {
+                let escaped = arg.replace('\\', "\\\\").replace('"', "\\\"");
+                format!("\"{escaped}\"")
+            } else {
+                arg.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub(crate) fn parse_mcp_args(raw: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                if ch == '\\' && q == '"' {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                    } else {
+                        return Err("Unterminated escape sequence in MCP args".to_owned());
+                    }
+                } else if ch == q {
+                    quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => {
+                if ch == '"' || ch == '\'' {
+                    quote = Some(ch);
+                    in_token = true;
+                } else if ch == '\\' {
+                    if let Some(next) = chars.next() {
+                        current.push(next);
+                        in_token = true;
+                    } else {
+                        return Err("Trailing backslash in MCP args".to_owned());
+                    }
+                } else if ch.is_whitespace() {
+                    if in_token {
+                        out.push(std::mem::take(&mut current));
+                        in_token = false;
+                    }
+                } else {
+                    current.push(ch);
+                    in_token = true;
+                }
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err("Unterminated quote in MCP args".to_owned());
+    }
+    if in_token {
+        out.push(current);
+    }
+    Ok(out)
+}
+
+pub(crate) fn format_header_lines(headers: &BTreeMap<String, String>) -> String {
+    headers
+        .iter()
+        .map(|(k, v)| format!("{k}: {v}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub(crate) fn parse_header_lines(raw: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut map = BTreeMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once(':') else {
+            return Err(format!(
+                "Invalid header line \"{trimmed}\" — expected \"Header-Name: value\""
+            ));
+        };
+        let key = k.trim();
+        let val = v.trim();
+        if key.is_empty() || val.is_empty() {
+            return Err(format!(
+                "Invalid header line \"{trimmed}\" — both header name and value are required"
+            ));
+        }
+        map.insert(key.to_owned(), val.to_owned());
+    }
+    Ok(map)
+}
+
+pub(crate) fn format_env_lines(env: &BTreeMap<String, String>) -> String {
+    env.iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub(crate) fn parse_env_lines(raw: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut map = BTreeMap::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((k, v)) = trimmed.split_once('=') else {
+            return Err(format!(
+                "Invalid env line \"{trimmed}\" — expected \"KEY=value\""
+            ));
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            return Err(format!(
+                "Invalid env line \"{trimmed}\" — variable name cannot be empty"
+            ));
+        }
+        map.insert(key.to_owned(), v.to_owned());
+    }
+    Ok(map)
+}
+
+fn format_secret_summary(s: &McpServerView) -> String {
+    if !s.has_secret {
+        return String::new();
+    }
+    let mut parts = Vec::new();
+    if s.has_bearer_token {
+        parts.push("Bearer token".to_owned());
+    }
+    if !s.secret_header_names.is_empty() {
+        parts.push(format!("Headers ({})", s.secret_header_names.join(", ")));
+    }
+    if !s.secret_env_keys.is_empty() {
+        parts.push(format!("Env ({})", s.secret_env_keys.join(", ")));
+    }
+    if parts.is_empty() {
+        "Configured".to_owned()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+fn mcp_server_view_to_row(s: McpServerView) -> McpServerRow {
+    let secret_summary = format_secret_summary(&s);
+    let (status_label, status_tone) = if !s.enabled {
+        ("Disabled".to_owned(), "muted".to_owned())
+    } else if s.auth_required {
+        ("Auth required".to_owned(), "danger".to_owned())
+    } else if s.schema_change_pending {
+        ("Schema changed".to_owned(), "warning".to_owned())
+    } else if s.last_error.as_deref().is_some_and(|e| !e.is_empty()) {
+        ("Sync error".to_owned(), "danger".to_owned())
+    } else if s.last_synced_at_ms.is_some() {
+        (
+            format!("Synced · {} tool(s)", s.tool_count),
+            "success".to_owned(),
+        )
+    } else {
+        ("Not synced".to_owned(), "muted".to_owned())
+    };
+
+    let args_text = format_mcp_args(&s.args);
+    let detail_label = if s.transport == "streamable_http" {
+        let url = s.url.as_deref().unwrap_or("");
+        if s.allow_private_network {
+            format!("HTTP · {url} · private net")
+        } else {
+            format!("HTTP · {url}")
+        }
+    } else {
+        let cmd = s.command.as_deref().unwrap_or("");
+        if args_text.is_empty() {
+            format!("stdio · {} · {cmd}", s.sandbox)
+        } else {
+            format!("stdio · {} · {cmd} {args_text}", s.sandbox)
+        }
+    };
+
+    McpServerRow {
+        server_id: s.server_id,
+        name: s.name,
+        enabled: s.enabled,
+        transport: s.transport,
+        url: s.url.unwrap_or_default(),
+        headers_text: format_header_lines(&s.headers),
+        allow_private_network: s.allow_private_network,
+        command: s.command.unwrap_or_default(),
+        args_text,
+        cwd: s.cwd.unwrap_or_default(),
+        env_text: format_env_lines(&s.env),
+        sandbox: s.sandbox,
+        has_secret: s.has_secret,
+        secret_summary,
+        auth_required: s.auth_required,
+        schema_change_pending: s.schema_change_pending,
+        schema_changed_summary: s.schema_changed_summary.unwrap_or_default(),
+        tool_count: s.tool_count as f64,
+        status_label,
+        status_tone,
+        detail_label,
+        last_error: s.last_error.unwrap_or_default(),
+    }
+}
+
+fn compact_ts_signature(raw: &str) -> String {
+    let body = if let Some((_, after)) = raw.split_once("```ts") {
+        after
+            .split_once("```")
+            .map(|(inner, _)| inner)
+            .unwrap_or(after)
+    } else if let Some((_, after)) = raw.split_once("```") {
+        after
+            .split_once("```")
+            .map(|(inner, _)| inner)
+            .unwrap_or(after)
+    } else {
+        raw
+    };
+    body.trim().to_owned()
+}
+
+pub(crate) fn mcp_catalog_tool_to_row(t: McpCatalogToolView) -> McpCatalogToolRow {
+    let (safety_label, safety_tone) = if t.destructive_hint {
+        ("destructive".to_owned(), "danger".to_owned())
+    } else if t.read_only_hint {
+        ("read-only".to_owned(), "success".to_owned())
+    } else {
+        ("write".to_owned(), "warning".to_owned())
+    };
+    McpCatalogToolRow {
+        key: format!("{}::{}", t.server_id, t.tool_name),
+        server_id: t.server_id,
+        tool_name: t.tool_name,
+        description: t.description,
+        ts_signature: compact_ts_signature(&t.ts_signature),
+        safety_label,
+        safety_tone,
+    }
+}
+
+pub(crate) fn format_mcp_sync_summary(server_id: &str, sync: &McpSyncResultView) -> String {
+    if sync.schema_change_pending {
+        format!(
+            "Schema changed on {server_id} (+{} / ~{} / -{}) — review and acknowledge",
+            sync.added_tools.len(),
+            sync.modified_tools.len(),
+            sync.removed_tools.len()
+        )
+    } else {
+        format!("Synced {server_id}: {} tool(s)", sync.tool_count)
+    }
+}
+
+pub(crate) fn ok_mcp_sync(summary: impl Into<String>, schema_change_pending: bool) -> Value {
+    McpSyncReply {
+        ok: true,
+        error: String::new(),
+        summary: summary.into(),
+        schema_change_pending,
+    }
+    .to_value()
+}
+
+pub(crate) fn err_mcp_sync(message: impl Into<String>) -> Value {
+    McpSyncReply {
+        ok: false,
+        error: message.into(),
+        summary: String::new(),
+        schema_change_pending: false,
+    }
+    .to_value()
+}
+
+fn format_move_secret_kind(kind: &str) -> &str {
+    match kind {
+        "bearer_token" => "Bearer token",
+        "headers" => "Secret headers",
+        "env" => "Secret env",
+        other => other,
+    }
+}
+
+fn format_transport_label(transport: &str) -> &str {
+    match transport {
+        "streamable_http" => "HTTP",
+        "stdio" => "stdio",
+        other => other,
+    }
+}
+
+pub(crate) fn map_move_secret_services(
+    services: &[McpMoveSecretServiceView],
+) -> (Vec<MoveSecretService>, String) {
+    let rows: Vec<MoveSecretService> = services
+        .iter()
+        .map(|s| MoveSecretService {
+            server_id: s.server_id.clone(),
+            name: s.name.clone(),
+            transport: format_transport_label(&s.transport).to_owned(),
+            secret_kinds: s
+                .secret_kinds
+                .iter()
+                .map(|k| format_move_secret_kind(k))
+                .collect::<Vec<_>>()
+                .join(", "),
+        })
+        .collect();
+    let summary = rows
+        .iter()
+        .map(|r| format!("• {} ({}) — {} · {}", r.name, r.server_id, r.transport, r.secret_kinds))
+        .collect::<Vec<_>>()
+        .join("\n");
+    (rows, summary)
+}
+
+pub(crate) fn ok_move_project() -> Value {
+    MoveProjectReply {
+        ok: true,
+        error: String::new(),
+        secrets_required: false,
+        target_owner_id: String::new(),
+        target_socket: String::new(),
+        services_summary: String::new(),
+    }
+    .to_value()
+}
+
+pub(crate) fn err_move_project(message: impl Into<String>) -> Value {
+    MoveProjectReply {
+        ok: false,
+        error: message.into(),
+        secrets_required: false,
+        target_owner_id: String::new(),
+        target_socket: String::new(),
+        services_summary: String::new(),
+    }
+    .to_value()
+}
+
+pub(crate) fn secrets_required_move_project(
+    target_owner_id: String,
+    target_socket: String,
+    services_summary: String,
+) -> Value {
+    MoveProjectReply {
+        ok: false,
+        error: String::new(),
+        secrets_required: true,
+        target_owner_id,
+        target_socket,
+        services_summary,
+    }
+    .to_value()
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -525,10 +923,23 @@ pub(crate) fn assemble_workspace_from_responses(
                     effective_tier,
                     a.sandbox.as_deref(),
                     a.allow_sensitive,
+                    a.mcp_server_id.as_deref(),
                 );
+                let display_tool_name = if a.tool_name == "mcp_invoke" {
+                    match (
+                        a.mcp_server_id.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                        a.mcp_tool_name.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+                    ) {
+                        (Some(srv), Some(tool)) => format!("MCP · {srv} / {tool}"),
+                        _ => a.tool_name,
+                    }
+                } else {
+                    a.tool_name
+                };
+                let grant_label = format_approval_grant_label(a.policy_scope_kind.as_deref());
                 ApprovalItem {
                     call_id: a.call_id,
-                    tool_name: a.tool_name,
+                    tool_name: display_tool_name,
                     summary: summarize_args(&a.args),
                     scope_digest: a.scope_digest,
                     epoch: a.epoch as f64,
@@ -538,6 +949,7 @@ pub(crate) fn assemble_workspace_from_responses(
                     allow_sensitive: a.allow_sensitive,
                     risk_reason: a.risk_reason.unwrap_or_default(),
                     can_grant_epoch: a.can_grant_epoch && effective_tier == 2 && !a.allow_sensitive,
+                    grant_label,
                 }
             })
             .collect();
@@ -546,7 +958,7 @@ pub(crate) fn assemble_workspace_from_responses(
             .into_iter()
             .map(|r| PolicyRuleRow {
                 rule_id: r.rule_id,
-                scope_label: format_policy_scope_label(&r.scope_kind),
+                scope_label: format_policy_scope_label(&r.scope_kind, r.mcp_server_id.as_deref()),
                 scope_kind: r.scope_kind,
                 epoch: r.epoch as f64,
                 executor_id: r.executor_id,
@@ -622,6 +1034,11 @@ pub(crate) fn assemble_workspace_from_responses(
                     summary: parts.join(" · "),
                 }
             })
+            .collect();
+        snap.mcp_servers = st
+            .mcp_servers
+            .into_iter()
+            .map(mcp_server_view_to_row)
             .collect();
         snap.memory_nodes = st
             .memory_nodes
@@ -1181,6 +1598,16 @@ impl C1Client {
                     model: None,
                 }
             }
+            "deleteMcpServer" => C1Request::McpDelete {
+                project_id: arg_str(args, 0, source)?.to_owned(),
+                server_id: arg_str(args, 1, source)?.to_owned(),
+                confirmed: true,
+            },
+            "deleteMcpSecret" => C1Request::McpDeleteSecret {
+                project_id: arg_str(args, 0, source)?.to_owned(),
+                server_id: arg_str(args, 1, source)?.to_owned(),
+                confirmed: true,
+            },
             "runCouncil" => C1Request::CouncilRun {
                 project_id: arg_str(args, 0, source)?.to_owned(),
                 topic: arg_str(args, 1, source)?.to_owned(),
@@ -1203,6 +1630,177 @@ impl C1Client {
         Ok(req)
     }
 
+    pub(crate) fn build_move_project_request(args: &[Value]) -> Result<C1Request, DataError> {
+        let project_id = arg_str(args, 0, "moveProject")?.to_owned();
+        let target_owner_id = arg_str(args, 1, "moveProject")?.to_owned();
+        let target_socket = arg_str(args, 2, "moveProject")?.to_owned();
+        let migrate = args
+            .get(3)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        Ok(C1Request::ProjectMove {
+            project_id,
+            target_socket,
+            target_owner_id,
+            migrate_mcp_secrets: migrate,
+        })
+    }
+
+    pub(crate) fn build_mcp_upsert_request(
+        args: &[Value],
+    ) -> Result<Result<C1Request, String>, DataError> {
+        let source = "upsertMcpServer";
+        let project_id = arg_str(args, 0, source)?.to_owned();
+        let server_id = arg_str(args, 1, source)?.trim().to_lowercase();
+        let name = arg_str(args, 2, source)?.trim().to_owned();
+        let enabled = arg_bool(args, 3, source)?;
+        let transport = arg_str(args, 4, source)?.trim().to_owned();
+        let url_raw = arg_str(args, 5, source)?.trim().to_owned();
+        let headers_raw = arg_str(args, 6, source)?;
+        let allow_private_network = arg_bool(args, 7, source)?;
+        let cmd_raw = arg_str(args, 8, source)?.trim().to_owned();
+        let args_raw = arg_str(args, 9, source)?;
+        let cwd_raw = arg_str(args, 10, source)?.trim().to_owned();
+        let env_raw = arg_str(args, 11, source)?;
+        let sandbox_raw = arg_str(args, 12, source)?.trim().to_owned();
+
+        let headers = if transport == "streamable_http" {
+            match parse_header_lines(headers_raw) {
+                Ok(h) => h,
+                Err(msg) => return Ok(Err(msg)),
+            }
+        } else {
+            BTreeMap::new()
+        };
+        let (parsed_args, env) = if transport == "stdio" {
+            let parsed_args = match parse_mcp_args(args_raw) {
+                Ok(a) => a,
+                Err(msg) => return Ok(Err(msg)),
+            };
+            let env = match parse_env_lines(env_raw) {
+                Ok(e) => e,
+                Err(msg) => return Ok(Err(msg)),
+            };
+            (parsed_args, env)
+        } else {
+            (Vec::new(), BTreeMap::new())
+        };
+
+        Ok(Ok(C1Request::McpUpsert {
+            project_id,
+            server_id,
+            name,
+            enabled,
+            transport: transport.clone(),
+            url: if transport == "streamable_http" && !url_raw.is_empty() {
+                Some(url_raw)
+            } else {
+                None
+            },
+            headers,
+            allow_private_network: if transport == "streamable_http" {
+                Some(allow_private_network)
+            } else {
+                None
+            },
+            command: if transport == "stdio" && !cmd_raw.is_empty() {
+                Some(cmd_raw)
+            } else {
+                None
+            },
+            args: parsed_args,
+            cwd: if transport == "stdio" && !cwd_raw.is_empty() {
+                Some(cwd_raw)
+            } else {
+                None
+            },
+            env,
+            sandbox: if transport == "stdio" {
+                Some(if sandbox_raw.is_empty() {
+                    "read_only".to_owned()
+                } else {
+                    sandbox_raw
+                })
+            } else {
+                None
+            },
+        }))
+    }
+
+    pub(crate) fn build_mcp_set_secret_request(
+        args: &[Value],
+    ) -> Result<Result<C1Request, String>, DataError> {
+        let source = "setMcpSecret";
+        let project_id = arg_str(args, 0, source)?.to_owned();
+        let server_id = arg_str(args, 1, source)?.trim().to_lowercase();
+        let bearer_raw = arg_str(args, 2, source)?.trim().to_owned();
+        let headers_raw = arg_str(args, 3, source)?;
+        let env_raw = arg_str(args, 4, source)?;
+
+        let headers = match parse_header_lines(headers_raw) {
+            Ok(h) => h,
+            Err(msg) => return Ok(Err(msg)),
+        };
+        let env = match parse_env_lines(env_raw) {
+            Ok(e) => e,
+            Err(msg) => return Ok(Err(msg)),
+        };
+        if bearer_raw.is_empty() && headers.is_empty() && env.is_empty() {
+            return Ok(Err(
+                "Enter at least one bearer token, secret header, or secret env var".to_owned(),
+            ));
+        }
+        Ok(Ok(C1Request::McpSetSecret {
+            project_id,
+            server_id,
+            bearer_token: if bearer_raw.is_empty() {
+                None
+            } else {
+                Some(bearer_raw)
+            },
+            headers,
+            env,
+        }))
+    }
+
+    pub(crate) fn apply_move_project_response(
+        &mut self,
+        response: &Result<C1Response, String>,
+    ) -> (Value, bool) {
+        match response {
+            Ok(C1Response::Ok { .. }) => {
+                self.move_secret_services.clear();
+                (ok_move_project(), true)
+            }
+            Ok(C1Response::ProjectMoveSecretsRequired {
+                target_owner_id,
+                target_socket,
+                services,
+                ..
+            }) => {
+                let (rows, summary) = map_move_secret_services(services);
+                self.move_secret_services = rows;
+                (
+                    secrets_required_move_project(
+                        target_owner_id.clone(),
+                        target_socket.clone(),
+                        summary,
+                    ),
+                    false,
+                )
+            }
+            Ok(C1Response::ProjectMoved { message, .. })
+            | Ok(C1Response::Error { message, .. }) => (err_move_project(message), false),
+            Ok(_) => {
+                self.move_secret_services.clear();
+                (ok_move_project(), true)
+            }
+            Err(err) => (err_move_project(err), false),
+        }
+    }
+
     pub(crate) fn apply_standard_rpc_response(
         &mut self,
         source: &str,
@@ -1220,6 +1818,8 @@ impl C1Client {
                         self.selected_project_id = Some(new_id.to_owned());
                         self.selected_conversation_id = None;
                         self.memory_query.clear();
+                        self.mcp_catalog_tools.clear();
+                        self.move_secret_services.clear();
                         #[cfg(not(target_arch = "wasm32"))]
                         self.push_poll_target();
                     }
@@ -1398,6 +1998,8 @@ impl C1Client {
                     new_epoch,
                 }) => {
                     self.glossary_candidates.clear();
+                    self.mcp_catalog_tools.clear();
+                    self.move_secret_services.clear();
                     ok_verify(format!(
                         "Restored {backup_id} at e{new_epoch} (safety backup: {safety_backup_id})"
                     ))
@@ -1406,6 +2008,30 @@ impl C1Client {
                 | Ok(C1Response::ProjectMoved { message, .. }) => err_verify(message),
                 Ok(_) => err_verify("Unexpected response from Core"),
                 Err(err) => err_verify(err),
+            }),
+            "syncMcpServer" => Some(match response {
+                Ok(C1Response::McpSyncOk { server, sync }) => ok_mcp_sync(
+                    format_mcp_sync_summary(&server.server_id, sync),
+                    sync.schema_change_pending,
+                ),
+                Ok(C1Response::Error { message, .. })
+                | Ok(C1Response::ProjectMoved { message, .. }) => err_mcp_sync(message),
+                Ok(_) => err_mcp_sync("Unexpected response from Core"),
+                Err(err) => err_mcp_sync(err),
+            }),
+            "searchMcpCatalog" => Some(match response {
+                Ok(C1Response::McpCatalogSearchOk { tools }) => {
+                    self.mcp_catalog_tools = tools
+                        .iter()
+                        .cloned()
+                        .map(mcp_catalog_tool_to_row)
+                        .collect();
+                    ok_ack()
+                }
+                Ok(C1Response::Error { message, .. })
+                | Ok(C1Response::ProjectMoved { message, .. }) => err_ack(message),
+                Ok(_) => err_ack("Unexpected response from Core"),
+                Err(err) => err_ack(err),
             }),
             "exportModule" => Some(match response {
                 Ok(C1Response::ModulesExportOk { deep_link, .. }) => ok_verify(deep_link.clone()),
@@ -1555,6 +2181,8 @@ impl C1Client {
 
     fn attach_client_local_state(&self, mut snap: WorkspaceSnapshot) -> WorkspaceSnapshot {
         snap.glossary_candidates = self.glossary_candidates.clone();
+        snap.mcp_catalog_tools = self.mcp_catalog_tools.clone();
+        snap.move_secret_services = self.move_secret_services.clone();
         snap.feedback_attachments = self
             .feedback_attachments
             .iter()
@@ -1600,6 +2228,8 @@ impl C1Client {
                 self.selected_project_id = Some(project_id.clone());
                 self.selected_conversation_id = None;
                 self.glossary_candidates.clear();
+                self.mcp_catalog_tools.clear();
+                self.move_secret_services.clear();
                 self.push_poll_target();
                 match fetch_workspace_once(&new_endpoint, Some(&project_id), None, mem_q) {
                     FetchResult::Snapshot(snap) => *snap,
@@ -1711,6 +2341,8 @@ impl C1Client {
                         self.selected_project_id = Some(project_id);
                         self.selected_conversation_id = None;
                         self.memory_query.clear();
+                        self.mcp_catalog_tools.clear();
+                        self.move_secret_services.clear();
                         self.push_poll_target();
                         self.native.changed(TOPIC_WORKSPACE);
                         return Ok(ok_ack());
@@ -1729,12 +2361,16 @@ impl C1Client {
                             self.selected_project_id = Some(project_id);
                             self.selected_conversation_id = None;
                             self.memory_query.clear();
+                            self.mcp_catalog_tools.clear();
+                            self.move_secret_services.clear();
                             self.push_poll_target();
                             self.native.changed(TOPIC_WORKSPACE);
                             return Ok(ok_ack());
                         }
                         self.selected_project_id = Some(project_id);
                         self.selected_conversation_id = None;
+                        self.mcp_catalog_tools.clear();
+                        self.move_secret_services.clear();
                         self.push_poll_target();
                         self.native.changed(TOPIC_WORKSPACE);
                         return Ok(err_ack(message));
@@ -1743,6 +2379,8 @@ impl C1Client {
                     Ok(_) => {
                         self.selected_project_id = Some(project_id);
                         self.selected_conversation_id = None;
+                        self.mcp_catalog_tools.clear();
+                        self.move_secret_services.clear();
                         self.push_poll_target();
                         self.native.changed(TOPIC_WORKSPACE);
                         return Ok(ok_ack());
@@ -1767,36 +2405,125 @@ impl C1Client {
                 self.active_endpoint = Some(target_endpoint.to_owned());
                 self.selected_project_id = Some(project_id);
                 self.selected_conversation_id = None;
+                self.mcp_catalog_tools.clear();
+                self.move_secret_services.clear();
                 self.push_poll_target();
                 self.native.changed(TOPIC_WORKSPACE);
                 return Ok(ok_ack());
             }
             "moveProject" => {
                 let project_id = arg_str(args, 0, source)?.to_owned();
-                let target_owner_id = arg_str(args, 1, source)?.to_owned();
                 let target_socket = arg_str(args, 2, source)?.to_owned();
-                let req = C1Request::ProjectMove {
-                    project_id: project_id.clone(),
-                    target_socket: target_socket.clone(),
-                    target_owner_id,
-                    migrate_mcp_secrets: None,
-                };
-                return match rpc::send_request(endpoint, &req) {
-                    Ok(C1Response::Ok { .. }) => {
-                        if is_core_reachable(&target_socket) {
-                            self.active_endpoint = Some(target_socket);
-                        }
-                        self.selected_project_id = Some(project_id);
-                        self.push_poll_target();
-                        self.native.changed(TOPIC_WORKSPACE);
-                        Ok(ok_ack())
+                let req = Self::build_move_project_request(args)?;
+                let resp = rpc::send_request(endpoint, &req);
+                let (val, moved_ok) = self.apply_move_project_response(&resp);
+                if moved_ok {
+                    if is_core_reachable(&target_socket) {
+                        self.active_endpoint = Some(target_socket);
                     }
-                    Ok(C1Response::ProjectMoveSecretsRequired { message, .. })
-                    | Ok(C1Response::ProjectMoved { message, .. })
-                    | Ok(C1Response::Error { message, .. }) => Ok(err_ack(message)),
-                    Ok(_) => Ok(ok_ack()),
-                    Err(err) => Ok(err_ack(err)),
+                    self.selected_project_id = Some(project_id);
+                    self.mcp_catalog_tools.clear();
+                    self.push_poll_target();
+                }
+                self.native.changed(TOPIC_WORKSPACE);
+                return Ok(val);
+            }
+            "upsertMcpServer" => {
+                let req = match Self::build_mcp_upsert_request(args)? {
+                    Ok(r) => r,
+                    Err(msg) => return Ok(err_ack(msg)),
                 };
+                let resp = rpc::send_request(endpoint, &req);
+                return Ok(self.apply_standard_rpc_response(source, resp));
+            }
+            "toggleMcpServer" => {
+                let project_id = arg_str(args, 0, source)?.to_owned();
+                let server_id = arg_str(args, 1, source)?.trim().to_lowercase();
+                let enabled = arg_bool(args, 2, source)?;
+                let list_resp = rpc::send_request(
+                    endpoint,
+                    &C1Request::McpList {
+                        project_id: project_id.clone(),
+                    },
+                );
+                let existing = match list_resp {
+                    Ok(C1Response::McpListOk { servers }) => servers
+                        .into_iter()
+                        .find(|s| s.server_id == server_id),
+                    Ok(C1Response::Error { message, .. })
+                    | Ok(C1Response::ProjectMoved { message, .. }) => {
+                        return Ok(err_ack(message));
+                    }
+                    Err(err) => return Ok(err_ack(err)),
+                    _ => None,
+                };
+                let Some(s) = existing else {
+                    return Ok(err_ack(format!("MCP server {server_id} not found")));
+                };
+                let req = C1Request::McpUpsert {
+                    project_id,
+                    server_id: s.server_id,
+                    name: s.name,
+                    enabled,
+                    transport: s.transport,
+                    url: s.url,
+                    headers: s.headers,
+                    allow_private_network: Some(s.allow_private_network),
+                    command: s.command,
+                    args: s.args,
+                    cwd: s.cwd,
+                    env: s.env,
+                    sandbox: Some(s.sandbox),
+                };
+                let resp = rpc::send_request(endpoint, &req);
+                return Ok(self.apply_standard_rpc_response(source, resp));
+            }
+            "syncMcpServer" => {
+                let project_id = arg_str(args, 0, source)?.to_owned();
+                let server_id = arg_str(args, 1, source)?.trim().to_lowercase();
+                let acknowledge = arg_bool(args, 2, source)?;
+                let req = C1Request::McpSync {
+                    project_id,
+                    server_id,
+                    acknowledge_schema_change: Some(acknowledge),
+                };
+                let resp = rpc::send_request(endpoint, &req);
+                self.native.changed(TOPIC_WORKSPACE);
+                return Ok(self
+                    .map_special_rpc_response(source, &resp)
+                    .unwrap_or_else(|| err_mcp_sync("Unexpected response from Core")));
+            }
+            "setMcpSecret" => {
+                let req = match Self::build_mcp_set_secret_request(args)? {
+                    Ok(r) => r,
+                    Err(msg) => return Ok(err_ack(msg)),
+                };
+                let resp = rpc::send_request(endpoint, &req);
+                return Ok(self.apply_standard_rpc_response(source, resp));
+            }
+            "searchMcpCatalog" => {
+                let project_id = arg_str(args, 0, source)?.to_owned();
+                let query_raw = arg_str(args, 1, source)?.trim();
+                let server_raw = arg_str(args, 2, source)?.trim();
+                let req = C1Request::McpCatalogSearch {
+                    project_id,
+                    query: if query_raw.is_empty() {
+                        "*".to_owned()
+                    } else {
+                        query_raw.to_owned()
+                    },
+                    server_id: if server_raw.is_empty() {
+                        None
+                    } else {
+                        Some(server_raw.to_lowercase())
+                    },
+                    limit: Some(25),
+                };
+                let resp = rpc::send_request(endpoint, &req);
+                self.native.changed(TOPIC_WORKSPACE);
+                return Ok(self
+                    .map_special_rpc_response(source, &resp)
+                    .unwrap_or_else(|| err_ack("Unexpected response from Core")));
             }
             "toggleModule" => {
                 let project_id = arg_str(args, 0, source)?.to_owned();
@@ -2958,5 +3685,639 @@ mod tests {
             revoke_all,
             C1Request::PolicyRevoke { rule_id: None, .. }
         ));
+    }
+
+    #[test]
+    fn mcp_approvals_policy_rules_parsers_and_server_statuses() {
+        assert_eq!(
+            parse_mcp_args(r#"-y "@scope/my server" --flag="a b""#).unwrap(),
+            vec!["-y", "@scope/my server", "--flag=a b"]
+        );
+        assert!(parse_mcp_args("\"unterminated").is_err());
+        let roundtrip_args = vec![
+            "-y".to_owned(),
+            "hello world".to_owned(),
+            "--x=\"1\"".to_owned(),
+        ];
+        assert_eq!(
+            parse_mcp_args(&format_mcp_args(&roundtrip_args)).unwrap(),
+            roundtrip_args
+        );
+
+        let headers = parse_header_lines("X-Client: c1\n\nAccept: application/json").unwrap();
+        assert_eq!(headers.get("X-Client").map(String::as_str), Some("c1"));
+        assert!(parse_header_lines("InvalidHeaderLine").is_err());
+
+        let env = parse_env_lines("LOG_LEVEL=info\nTOKEN_EXPR=a=b=c").unwrap();
+        assert_eq!(env.get("TOKEN_EXPR").map(String::as_str), Some("a=b=c"));
+        assert!(parse_env_lines("NO_EQUALS").is_err());
+
+        let status_json = r#"{
+            "type":"project.status.ok",
+            "authority":{"projectId":"proj-1","state":"active","epoch":4,"ownerId":"core-mac","updatedAtMs":1000},
+            "readOnly":false,
+            "conversationId":"0",
+            "draft":"",
+            "approvals":[
+                {
+                    "callId":"c-mcp-w",
+                    "taskId":"10",
+                    "toolName":"mcp_invoke",
+                    "args":{"server":"weather-api","tool":"createAlertRule","arguments":{"city":"Prague","threshold":30}},
+                    "scopeDigest":"d-mcp-w",
+                    "epoch":4,
+                    "status":"pending",
+                    "tier":2,
+                    "allowSensitive":false,
+                    "riskReason":"Non-destructive MCP write tool on weather-api",
+                    "canGrantEpoch":true,
+                    "policyScopeKind":"mcp_server_write",
+                    "mcpServerId":"weather-api",
+                    "mcpToolName":"createAlertRule"
+                },
+                {
+                    "callId":"c-mcp-d",
+                    "taskId":"11",
+                    "toolName":"mcp_invoke",
+                    "args":{"server":"weather-api","tool":"deleteAllAlerts","arguments":{}},
+                    "scopeDigest":"d-mcp-d",
+                    "epoch":4,
+                    "status":"pending",
+                    "tier":3,
+                    "allowSensitive":false,
+                    "riskReason":"Destructive MCP tool requires per-call approval",
+                    "canGrantEpoch":false,
+                    "mcpServerId":"weather-api",
+                    "mcpToolName":"deleteAllAlerts"
+                }
+            ],
+            "policyRules":[
+                {
+                    "ruleId":"pol-mcp-1",
+                    "scopeKind":"mcp_server_write",
+                    "epoch":4,
+                    "executorId":"mcp-http",
+                    "executorGeneration":"mcp-http",
+                    "workspaceRoot":"/tmp/ws",
+                    "mcpServerId":"weather-api",
+                    "mcpCatalogDigest":"abc123",
+                    "createdAtMs":1000
+                }
+            ],
+            "mcpServers":[
+                {
+                    "serverId":"weather-api",
+                    "name":"Weather API",
+                    "enabled":true,
+                    "transport":"streamable_http",
+                    "url":"https://weather.example/mcp",
+                    "headers":{"X-Client":"c1"},
+                    "allowPrivateNetwork":false,
+                    "args":[],
+                    "env":{},
+                    "sandbox":"read_only",
+                    "hasSecret":true,
+                    "hasBearerToken":true,
+                    "secretHeaderNames":["X-Api-Key"],
+                    "secretEnvKeys":[],
+                    "authRequired":false,
+                    "configDigest":"cfg1",
+                    "catalogDigest":"cat2",
+                    "acknowledgedCatalogDigest":"cat1",
+                    "schemaChangePending":true,
+                    "schemaChangedSummary":"Modified: getWeatherForecast",
+                    "toolCount":3,
+                    "lastSyncedAtMs":1000,
+                    "createdAtMs":900,
+                    "updatedAtMs":1000
+                },
+                {
+                    "serverId":"crm-stdio",
+                    "name":"CRM Local",
+                    "enabled":true,
+                    "transport":"stdio",
+                    "headers":{},
+                    "allowPrivateNetwork":false,
+                    "command":"node",
+                    "args":["server.mjs","--mode","ro"],
+                    "env":{"LOG":"info"},
+                    "sandbox":"read_only",
+                    "hasSecret":true,
+                    "hasBearerToken":false,
+                    "secretHeaderNames":[],
+                    "secretEnvKeys":["CRM_TOKEN"],
+                    "authRequired":true,
+                    "configDigest":"cfg2",
+                    "schemaChangePending":false,
+                    "toolCount":0,
+                    "createdAtMs":900,
+                    "updatedAtMs":1000
+                }
+            ],
+            "questions":[],
+            "jobs":[],
+            "messages":[],
+            "liveAssistantText":"",
+            "liveTools":[],
+            "isIdle":false,
+            "sleepingTasks":[],
+            "submissions":[]
+        }"#;
+        let hello_resp = C1Response::HelloOk {
+            owner_id: "core-mac".to_owned(),
+            project_id: "proj-1".to_owned(),
+            authority: None,
+            pid: 42,
+            model_mode: "live".to_owned(),
+        };
+        let status_resp: C1Response = serde_json::from_str(status_json).unwrap();
+        let snap = assemble_workspace_from_responses(
+            WorkspaceBundleResponses {
+                hello: Some(hello_resp),
+                projects: None,
+                hosts: None,
+                credentials: None,
+                preferences: None,
+                recovery: None,
+                status: Some(status_resp),
+                models: None,
+                presets: None,
+            },
+            Some("proj-1"),
+        );
+
+        let mcp_w = snap.approvals.iter().find(|a| a.call_id == "c-mcp-w").unwrap();
+        assert_eq!(mcp_w.tool_name, "MCP · weather-api / createAlertRule");
+        assert_eq!(mcp_w.grant_label, "Trust server & allow writes");
+        assert!(mcp_w.can_grant_epoch);
+        assert_eq!(mcp_w.tier_label, "Tier 2 · MCP · weather-api");
+        assert!(mcp_w.summary.contains("Prague"));
+
+        let mcp_d = snap.approvals.iter().find(|a| a.call_id == "c-mcp-d").unwrap();
+        assert!(!mcp_d.can_grant_epoch);
+        assert_eq!(mcp_d.tier_label, "Tier 3 · MCP · weather-api");
+
+        assert_eq!(snap.policy_rules.len(), 1);
+        assert_eq!(
+            snap.policy_rules[0].scope_label,
+            "MCP weather-api · Trust server & allow writes"
+        );
+
+        assert_eq!(snap.mcp_servers.len(), 2);
+        let w = &snap.mcp_servers[0];
+        assert_eq!(w.status_label, "Schema changed");
+        assert_eq!(w.status_tone, "warning");
+        assert!(w.schema_change_pending);
+        assert_eq!(w.secret_summary, "Bearer token · Headers (X-Api-Key)");
+        let c = &snap.mcp_servers[1];
+        assert_eq!(c.status_label, "Auth required");
+        assert_eq!(c.status_tone, "danger");
+        assert!(c.auth_required);
+        assert_eq!(c.secret_summary, "Env (CRM_TOKEN)");
+    }
+
+    #[test]
+    fn web_mcp_toggle_catalog_and_two_step_move_secrets_state_machine() {
+        use exact_runner::{Outcome, Response};
+
+        let mut client = C1Client::default();
+        client.web.origin = Some("http://127.0.0.1:4310".to_owned());
+        client.web.csrf_token = Some("csrf-xyz".to_owned());
+
+        // 1. Two-step project.move -> secrets_required -> populates move_secret_services without silent copy!
+        let move_args = [
+            Value::from("proj-1"),
+            Value::from("core-linux"),
+            Value::from("/tmp/linux.sock"),
+            Value::from(""),
+        ];
+        let Answer::Later(move_req) =
+            web::answer_web(&mut client, "moveProject", &move_args).unwrap()
+        else {
+            panic!("expected move RPC");
+        };
+        let sent_move: serde_json::Value = serde_json::from_slice(&move_req.body).unwrap();
+        assert!(sent_move.get("migrateMcpSecrets").is_none());
+
+        let secrets_reply = br#"{"type":"project.move.secrets_required","projectId":"proj-1","targetOwnerId":"core-linux","targetSocket":"/tmp/linux.sock","services":[{"serverId":"weather-api","name":"Weather API","transport":"streamable_http","secretKinds":["bearer_token","headers"]}],"message":"confirm secrets"}"#;
+        let Answer::Now(move_val) = web::parse_web(
+            &mut client,
+            "moveProject",
+            &move_args,
+            Outcome::Response(Response {
+                status: 200,
+                headers: Vec::new(),
+                body: secrets_reply.to_vec(),
+            }),
+        )
+        .unwrap()
+        else {
+            panic!("expected MoveProjectReply");
+        };
+        let parsed_move = MoveProjectReply::from_value(&move_val).unwrap();
+        assert!(parsed_move.secrets_required);
+        assert_eq!(parsed_move.target_owner_id, "core-linux");
+        assert!(parsed_move.error.is_empty());
+        assert_eq!(client.move_secret_services.len(), 1);
+        assert_eq!(
+            client.move_secret_services[0].secret_kinds,
+            "Bearer token, Secret headers"
+        );
+
+        // Follow-up explicit "include" sends migrateMcpSecrets="include" and clears services on ok.
+        let include_args = [
+            Value::from("proj-1"),
+            Value::from("core-linux"),
+            Value::from("/tmp/linux.sock"),
+            Value::from("include"),
+        ];
+        let Answer::Later(inc_req) =
+            web::answer_web(&mut client, "moveProject", &include_args).unwrap()
+        else {
+            panic!("expected include move RPC");
+        };
+        let sent_inc: serde_json::Value = serde_json::from_slice(&inc_req.body).unwrap();
+        assert_eq!(sent_inc["migrateMcpSecrets"].as_str(), Some("include"));
+        let Answer::Now(inc_val) = web::parse_web(
+            &mut client,
+            "moveProject",
+            &include_args,
+            Outcome::Response(Response {
+                status: 200,
+                headers: Vec::new(),
+                body: br#"{"type":"ok"}"#.to_vec(),
+            }),
+        )
+        .unwrap()
+        else {
+            panic!("expected MoveProjectReply ok");
+        };
+        assert!(MoveProjectReply::from_value(&inc_val).unwrap().ok);
+        assert!(client.move_secret_services.is_empty());
+
+        // 2. Web toggleMcpServer 2-step (mcp.list -> mcp.upsert)
+        let toggle_args = [
+            Value::from("proj-1"),
+            Value::from("weather-api"),
+            Value::Bool(false),
+        ];
+        let Answer::Later(list_req) =
+            web::answer_web(&mut client, "toggleMcpServer", &toggle_args).unwrap()
+        else {
+            panic!("expected mcp.list");
+        };
+        let list_body: serde_json::Value = serde_json::from_slice(&list_req.body).unwrap();
+        assert_eq!(list_body["type"].as_str(), Some("mcp.list"));
+
+        let list_reply = br#"{"type":"mcp.list.ok","servers":[{"serverId":"weather-api","name":"Weather API","enabled":true,"transport":"streamable_http","url":"https://weather.example/mcp","headers":{},"allowPrivateNetwork":false,"args":[],"env":{},"sandbox":"read_only","hasSecret":false,"hasBearerToken":false,"secretHeaderNames":[],"secretEnvKeys":[],"authRequired":false,"configDigest":"c","schemaChangePending":false,"toolCount":1,"createdAtMs":1,"updatedAtMs":1}]}"#;
+        let Answer::Later(upsert_req) = web::parse_web(
+            &mut client,
+            "toggleMcpServer",
+            &toggle_args,
+            Outcome::Response(Response {
+                status: 200,
+                headers: Vec::new(),
+                body: list_reply.to_vec(),
+            }),
+        )
+        .unwrap()
+        else {
+            panic!("expected mcp.upsert");
+        };
+        let upsert_body: serde_json::Value = serde_json::from_slice(&upsert_req.body).unwrap();
+        assert_eq!(upsert_body["type"].as_str(), Some("mcp.upsert"));
+        assert_eq!(upsert_body["enabled"].as_bool(), Some(false));
+
+        let Answer::Now(toggle_done) = web::parse_web(
+            &mut client,
+            "toggleMcpServer",
+            &toggle_args,
+            Outcome::Response(Response {
+                status: 200,
+                headers: Vec::new(),
+                body: br#"{"type":"ok"}"#.to_vec(),
+            }),
+        )
+        .unwrap()
+        else {
+            panic!("expected Ack");
+        };
+        assert!(Ack::from_value(&toggle_done).unwrap().ok);
+
+        // 3. searchMcpCatalog updates client.mcp_catalog_tools
+        let search_args = [Value::from("proj-1"), Value::from(""), Value::from("")];
+        let Answer::Later(_) =
+            web::answer_web(&mut client, "searchMcpCatalog", &search_args).unwrap()
+        else {
+            panic!("expected mcp.catalog_search");
+        };
+        let cat_reply = br#"{"type":"mcp.catalog_search.ok","tools":[{"serverId":"weather-api","serverName":"Weather API","toolName":"getWeather","description":"Fetch weather","tsSignature":"getWeather(args: { city: string }): Promise<unknown>","schemaHash":"h1","readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"updatedAtMs":10}]}"#;
+        let Answer::Now(cat_ack) = web::parse_web(
+            &mut client,
+            "searchMcpCatalog",
+            &search_args,
+            Outcome::Response(Response {
+                status: 200,
+                headers: Vec::new(),
+                body: cat_reply.to_vec(),
+            }),
+        )
+        .unwrap()
+        else {
+            panic!("expected Ack");
+        };
+        assert!(Ack::from_value(&cat_ack).unwrap().ok);
+        assert_eq!(client.mcp_catalog_tools.len(), 1);
+        assert_eq!(client.mcp_catalog_tools[0].safety_label, "read-only");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_mcp_and_two_step_move_roundtrip_over_unix_socket() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let sock_str = format!("/tmp/c1-client-mcp-test-{now}.sock");
+        let _ = std::fs::remove_file(&sock_str);
+        let listener = UnixListener::bind(&sock_str).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for stream in listener.incoming().take(11) {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let req: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                let req_type = req["type"].as_str().unwrap().to_owned();
+                seen.push(req_type.clone());
+                let reply = match req_type.as_str() {
+                    "mcp.upsert" => r#"{"type":"ok","data":{"server":{"serverId":"weather-api"}}}"#,
+                    "mcp.set_secret" => {
+                        assert_eq!(req["bearerToken"].as_str(), Some("tok-123"));
+                        r#"{"type":"ok"}"#
+                    }
+                    "mcp.sync" => {
+                        let ack = req["acknowledgeSchemaChange"].as_bool().unwrap_or(false);
+                        if ack {
+                            r#"{"type":"mcp.sync.ok","server":{"serverId":"weather-api","name":"Weather","enabled":true,"transport":"streamable_http","url":"https://w.example/mcp","headers":{},"allowPrivateNetwork":false,"args":[],"env":{},"sandbox":"read_only","hasSecret":true,"hasBearerToken":true,"secretHeaderNames":[],"secretEnvKeys":[],"authRequired":false,"configDigest":"c","schemaChangePending":false,"toolCount":2,"createdAtMs":1,"updatedAtMs":2},"sync":{"toolCount":2,"catalogDigest":"d2","addedTools":[],"removedTools":[],"modifiedTools":[],"changed":false,"schemaChangePending":false}}"#
+                        } else {
+                            r#"{"type":"mcp.sync.ok","server":{"serverId":"weather-api","name":"Weather","enabled":true,"transport":"streamable_http","url":"https://w.example/mcp","headers":{},"allowPrivateNetwork":false,"args":[],"env":{},"sandbox":"read_only","hasSecret":true,"hasBearerToken":true,"secretHeaderNames":[],"secretEnvKeys":[],"authRequired":false,"configDigest":"c","schemaChangePending":true,"toolCount":2,"createdAtMs":1,"updatedAtMs":2},"sync":{"toolCount":2,"catalogDigest":"d2","addedTools":["newTool"],"removedTools":[],"modifiedTools":[],"changed":true,"schemaChangePending":true}}"#
+                        }
+                    }
+                    "mcp.catalog_search" => {
+                        r#"{"type":"mcp.catalog_search.ok","tools":[{"serverId":"weather-api","serverName":"Weather","toolName":"createAlert","description":"Create alert","tsSignature":"createAlert(): Promise<unknown>","schemaHash":"h2","readOnlyHint":false,"destructiveHint":false,"idempotentHint":false,"openWorldHint":false,"updatedAtMs":2}]}"#
+                    }
+                    "mcp.list" => {
+                        r#"{"type":"mcp.list.ok","servers":[{"serverId":"weather-api","name":"Weather","enabled":true,"transport":"streamable_http","url":"https://w.example/mcp","headers":{},"allowPrivateNetwork":false,"args":[],"env":{},"sandbox":"read_only","hasSecret":true,"hasBearerToken":true,"secretHeaderNames":[],"secretEnvKeys":[],"authRequired":false,"configDigest":"c","schemaChangePending":false,"toolCount":2,"createdAtMs":1,"updatedAtMs":2}]}"#
+                    }
+                    "mcp.delete_secret" => {
+                        assert_eq!(req["confirmed"].as_bool(), Some(true));
+                        r#"{"type":"ok"}"#
+                    }
+                    "mcp.delete" => {
+                        assert_eq!(req["confirmed"].as_bool(), Some(true));
+                        r#"{"type":"ok"}"#
+                    }
+                    "project.move" => {
+                        if req.get("migrateMcpSecrets").is_none() {
+                            r#"{"type":"project.move.secrets_required","projectId":"proj-1","targetOwnerId":"core-2","targetSocket":"/tmp/nonexistent-core2.sock","services":[{"serverId":"weather-api","name":"Weather","transport":"streamable_http","secretKinds":["bearer_token"]}],"message":"secrets required"}"#
+                        } else {
+                            assert_eq!(req["migrateMcpSecrets"].as_str(), Some("skip"));
+                            r#"{"type":"ok"}"#
+                        }
+                    }
+                    _ => r#"{"type":"error","code":"unexpected","message":"unexpected"}"#,
+                };
+                stream.write_all(reply.as_bytes()).unwrap();
+                stream.write_all(b"\n").unwrap();
+            }
+            seen
+        });
+
+        let mut client = C1Client::default();
+
+        // Malformed header rejected client-side without hitting socket!
+        let bad = Ack::from_value(
+            &client
+                .dispatch_mutation_to(
+                    &sock_str,
+                    "upsertMcpServer",
+                    &[
+                        Value::from("proj-1"),
+                        Value::from("weather-api"),
+                        Value::from("Weather"),
+                        Value::Bool(true),
+                        Value::from("streamable_http"),
+                        Value::from("https://w.example/mcp"),
+                        Value::from("BadHeaderNoColon"),
+                        Value::Bool(false),
+                        Value::from(""),
+                        Value::from(""),
+                        Value::from(""),
+                        Value::from(""),
+                        Value::from("read_only"),
+                    ],
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(!bad.ok);
+
+        // 1. upsertMcpServer
+        assert!(
+            Ack::from_value(
+                &client
+                    .dispatch_mutation_to(
+                        &sock_str,
+                        "upsertMcpServer",
+                        &[
+                            Value::from("proj-1"),
+                            Value::from("weather-api"),
+                            Value::from("Weather"),
+                            Value::Bool(true),
+                            Value::from("streamable_http"),
+                            Value::from("https://w.example/mcp"),
+                            Value::from("X-Client: c1"),
+                            Value::Bool(false),
+                            Value::from(""),
+                            Value::from(""),
+                            Value::from(""),
+                            Value::from(""),
+                            Value::from("read_only"),
+                        ],
+                    )
+                    .unwrap(),
+            )
+            .unwrap()
+            .ok
+        );
+
+        // 2. setMcpSecret
+        assert!(
+            Ack::from_value(
+                &client
+                    .dispatch_mutation_to(
+                        &sock_str,
+                        "setMcpSecret",
+                        &[
+                            Value::from("proj-1"),
+                            Value::from("weather-api"),
+                            Value::from("tok-123"),
+                            Value::from(""),
+                            Value::from(""),
+                        ],
+                    )
+                    .unwrap(),
+            )
+            .unwrap()
+            .ok
+        );
+
+        // 3 & 4. syncMcpServer (unacked rug-pull, then acked)
+        let sync1 = McpSyncReply::from_value(
+            &client
+                .dispatch_mutation_to(
+                    &sock_str,
+                    "syncMcpServer",
+                    &[
+                        Value::from("proj-1"),
+                        Value::from("weather-api"),
+                        Value::Bool(false),
+                    ],
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(sync1.ok);
+        assert!(sync1.schema_change_pending);
+        assert!(sync1.summary.contains("Schema changed"));
+
+        let sync2 = McpSyncReply::from_value(
+            &client
+                .dispatch_mutation_to(
+                    &sock_str,
+                    "syncMcpServer",
+                    &[
+                        Value::from("proj-1"),
+                        Value::from("weather-api"),
+                        Value::Bool(true),
+                    ],
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(sync2.ok);
+        assert!(!sync2.schema_change_pending);
+        assert!(sync2.summary.contains("Synced weather-api: 2 tool(s)"));
+
+        // 5. searchMcpCatalog
+        assert!(
+            Ack::from_value(
+                &client
+                    .dispatch_mutation_to(
+                        &sock_str,
+                        "searchMcpCatalog",
+                        &[Value::from("proj-1"), Value::from(""), Value::from("")],
+                    )
+                    .unwrap(),
+            )
+            .unwrap()
+            .ok
+        );
+        assert_eq!(client.mcp_catalog_tools.len(), 1);
+        assert_eq!(client.mcp_catalog_tools[0].safety_label, "write");
+
+        // 6 & 7. toggleMcpServer (mcp.list + mcp.upsert)
+        assert!(
+            Ack::from_value(
+                &client
+                    .dispatch_mutation_to(
+                        &sock_str,
+                        "toggleMcpServer",
+                        &[
+                            Value::from("proj-1"),
+                            Value::from("weather-api"),
+                            Value::Bool(false),
+                        ],
+                    )
+                    .unwrap(),
+            )
+            .unwrap()
+            .ok
+        );
+
+        // 8. deleteMcpSecret
+        assert!(
+            Ack::from_value(
+                &client
+                    .dispatch_mutation_to(
+                        &sock_str,
+                        "deleteMcpSecret",
+                        &[Value::from("proj-1"), Value::from("weather-api")],
+                    )
+                    .unwrap(),
+            )
+            .unwrap()
+            .ok
+        );
+
+        // 9. deleteMcpServer
+        assert!(
+            Ack::from_value(
+                &client
+                    .dispatch_mutation_to(
+                        &sock_str,
+                        "deleteMcpServer",
+                        &[Value::from("proj-1"), Value::from("weather-api")],
+                    )
+                    .unwrap(),
+            )
+            .unwrap()
+            .ok
+        );
+
+        // 10 & 11. Two-step project.move: prompt -> secrets_required -> explicit "skip"
+        let m1 = MoveProjectReply::from_value(
+            &client
+                .dispatch_mutation_to(
+                    &sock_str,
+                    "moveProject",
+                    &[
+                        Value::from("proj-1"),
+                        Value::from("core-2"),
+                        Value::from("/tmp/nonexistent-core2.sock"),
+                        Value::from(""),
+                    ],
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(m1.secrets_required);
+        assert_eq!(client.move_secret_services.len(), 1);
+
+        let m2 = MoveProjectReply::from_value(
+            &client
+                .dispatch_mutation_to(
+                    &sock_str,
+                    "moveProject",
+                    &[
+                        Value::from("proj-1"),
+                        Value::from("core-2"),
+                        Value::from("/tmp/nonexistent-core2.sock"),
+                        Value::from("skip"),
+                    ],
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(m2.ok);
+        assert!(!m2.secrets_required);
+        assert!(client.move_secret_services.is_empty());
+
+        let seen = server.join().unwrap();
+        assert_eq!(seen.len(), 11);
+        let _ = std::fs::remove_file(&sock_str);
     }
 }

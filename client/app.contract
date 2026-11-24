@@ -44,6 +44,7 @@ shape ApprovalItem
   allowSensitive: bool
   riskReason: string
   canGrantEpoch: bool
+  grantLabel: string
 
 shape PolicyRuleRow
   ruleId: string
@@ -180,6 +181,45 @@ shape FeedbackAttachmentRow
   path: string
   sizeLabel: string
 
+shape McpServerRow
+  serverId: string
+  name: string
+  enabled: bool
+  transport: string
+  url: string
+  headersText: string
+  allowPrivateNetwork: bool
+  command: string
+  argsText: string
+  cwd: string
+  envText: string
+  sandbox: string
+  hasSecret: bool
+  secretSummary: string
+  authRequired: bool
+  schemaChangePending: bool
+  schemaChangedSummary: string
+  toolCount: number
+  statusLabel: string
+  statusTone: string
+  detailLabel: string
+  lastError: string
+
+shape McpCatalogToolRow
+  key: string
+  serverId: string
+  toolName: string
+  description: string
+  tsSignature: string
+  safetyLabel: string
+  safetyTone: string
+
+shape MoveSecretService
+  serverId: string
+  name: string
+  transport: string
+  secretKinds: string
+
 shape LiveEvent
   seq: number
 
@@ -220,6 +260,9 @@ shape WorkspaceSnapshot
   providers: ProviderRow[]
   models: ModelRow[]
   modules: ModuleRow[]
+  mcpServers: McpServerRow[]
+  mcpCatalogTools: McpCatalogToolRow[]
+  moveSecretServices: MoveSecretService[]
   presets: PresetRow[]
   memoryNodes: MemoryRow[]
   glossaryCandidates: GlossaryCandidateRow[]
@@ -247,6 +290,20 @@ shape ExplainReply
   explanation: string
   modelLabel: string
   learnedLabel: string
+
+shape McpSyncReply
+  ok: bool
+  error: string
+  summary: string
+  schemaChangePending: bool
+
+shape MoveProjectReply
+  ok: bool
+  error: string
+  secretsRequired: bool
+  targetOwnerId: string
+  targetSocket: string
+  servicesSummary: string
 
 shape OAuthFlowReply
   ok: bool
@@ -290,8 +347,39 @@ component C1App
   state pendingMoveHostId = ""
   state pendingMoveHostName = ""
   state pendingMoveEndpoint = ""
+  state moveSecretsTargetId = ""
+  state moveSecretsTargetSocket = ""
+  state moveSecretsHostName = ""
+  state moveSecretsSummary = ""
   state pendingRemoveHostId = ""
   state osTab = "modules"
+  state mcpStatus = ""
+  state mcpStatusWarning = false
+  state mcpEditing = false
+  state mcpServerIdInput = ""
+  state mcpNameInput = ""
+  state mcpEnabledInput = true
+  state mcpTransportInput = "streamable_http"
+  state mcpUrlInput = ""
+  state mcpHeadersInput = ""
+  state mcpAllowPrivateNet = false
+  state mcpCmdInput = ""
+  state mcpArgsInput = ""
+  state mcpCwdInput = ""
+  state mcpSandboxInput = "read_only"
+  state mcpEnvInput = ""
+  state pendingRemoveMcpId = ""
+  state pendingAckMcpId = ""
+  state mcpSecretServerId = ""
+  state mcpSecretServerName = ""
+  state mcpSecretTransport = "streamable_http"
+  state mcpSecretCurrentSummary = ""
+  state mcpSecretBearerInput = ""
+  state mcpSecretHeadersInput = ""
+  state mcpSecretEnvInput = ""
+  state pendingDeleteMcpSecretId = ""
+  state mcpCatalogQuery = ""
+  state mcpCatalogServer = ""
   state modIdInput = ""
   state modNameInput = ""
   state modPromptInput = ""
@@ -353,7 +441,7 @@ component C1App
   mutation coreSwitched as shape Ack refreshes workspace then afterCoreSwitch
   mutation hostSaved as shape Ack refreshes workspace then afterHostSave
   mutation hostRemoved as shape Ack refreshes workspace then afterHostRemove
-  mutation projectMoved as shape Ack refreshes workspace then afterProjectMove
+  mutation projectMoved as shape MoveProjectReply refreshes workspace then afterProjectMove
   mutation standbySynced as shape Ack refreshes workspace then afterStandbySync
   mutation chatSelected as shape Ack refreshes workspace then afterChatSelect
   mutation chatForked as shape Ack refreshes workspace then afterChatFork
@@ -375,6 +463,13 @@ component C1App
   mutation prefRemoved as shape Ack refreshes workspace then afterPrefRemove
   mutation oauthState as shape OAuthFlowReply refreshes workspace then afterOAuthUpdate
   mutation oauthUrlOpened as shape Ack
+  mutation mcpSaved as shape Ack refreshes workspace then afterMcpSave
+  mutation mcpToggled as shape Ack refreshes workspace then afterMcpToggle
+  mutation mcpRemoved as shape Ack refreshes workspace then afterMcpRemove
+  mutation mcpSynced as shape McpSyncReply refreshes workspace then afterMcpSync
+  mutation mcpSecretSaved as shape Ack refreshes workspace then afterMcpSecretSave
+  mutation mcpSecretRemoved as shape Ack refreshes workspace then afterMcpSecretRemove
+  mutation mcpCatalogSearched as shape Ack refreshes workspace then afterMcpCatalogSearch
   mutation presetInstalled as shape Ack refreshes workspace then afterPresetInstall
   mutation glossaryScanned as shape VerifyReply refreshes workspace then afterGlossaryScan
   mutation glossarySynced as shape VerifyReply refreshes workspace then afterGlossarySync
@@ -398,11 +493,14 @@ component C1App
   derive selectedRemoveLabel = pendingRemoveProvider == "" ? "Remove stored credential?" : `Remove ${pendingRemoveProvider} credential?`
   derive confirmRemovePrefLabel = pendingRemovePrefKey == "" ? "Remove communication preference?" : `Remove preference "${pendingRemovePrefKey}"?`
   derive confirmMoveLabel = pendingMoveHostName == "" ? "Move project?" : `Move ${workspace.projectName} to ${pendingMoveHostName}?`
-  derive confirmMoveDetail = pendingMoveEndpoint == "" ? "" : `Destination: ${pendingMoveHostId} (${pendingMoveEndpoint}). Credentials stay host-local.`
+  derive confirmMoveDetail = pendingMoveEndpoint == "" ? "" : `Destination: ${pendingMoveHostId} (${pendingMoveEndpoint}).`
   derive confirmExecLabel = pendingExecHostName == "" ? "Reset project Executor?" : `Use ${pendingExecHostName} as Executor?`
   derive confirmExecDetail = pendingExecEndpoint == "" ? "Reset execution back to Core's default Executor." : `Tools and workspace operations for ${workspace.projectName} will run on ${pendingExecEndpoint} without moving Core.`
   derive confirmRemoveHostLabel = pendingRemoveHostId == "" ? "Remove peer Core?" : `Remove ${pendingRemoveHostId}?`
   derive confirmRemoveModLabel = pendingRemoveModId == "" ? "Remove module?" : `Remove module ${pendingRemoveModId}?`
+  derive confirmRemoveMcpLabel = pendingRemoveMcpId == "" ? "Remove MCP server?" : `Remove MCP server ${pendingRemoveMcpId}?`
+  derive confirmAckMcpLabel = pendingAckMcpId == "" ? "Acknowledge schema change?" : `Acknowledge updated schemas for ${pendingAckMcpId}?`
+  derive confirmDeleteMcpSecretLabel = pendingDeleteMcpSecretId == "" ? "Remove MCP credentials?" : `Remove stored credentials for ${pendingDeleteMcpSecretId}?`
   derive confirmRemoveMemLabel = pendingRemoveMemId == "" ? "Delete memory entry?" : `Delete memory entry ${pendingRemoveMemId}?`
   derive confirmCancelSchedLabel = pendingCancelSchedId == "" ? "Cancel schedule?" : `Cancel schedule ${pendingCancelSchedId}?`
   derive confirmRestoreLabel = pendingRestoreBackupId == "" ? "Restore backup?" : `Restore backup ${pendingRestoreBackupId}?`
@@ -411,6 +509,8 @@ component C1App
   derive visibleJobs = workspace.jobs.filter(j => j.state == "running" or j.uncertain)
   derive canAddHost = newHostId.trim() != "" and newHostName.trim() != "" and newHostEndpoint.trim() != "" and not pending(hostSaved)
   derive canAddModule = modIdInput.trim() != "" and modNameInput.trim() != "" and not pending(moduleSaved)
+  derive canSaveMcp = mcpServerIdInput.trim() != "" and mcpNameInput.trim() != "" and ((mcpTransportInput == "streamable_http" and mcpUrlInput.trim() != "") or (mcpTransportInput == "stdio" and mcpCmdInput.trim() != "")) and not pending(mcpSaved)
+  derive canSaveMcpSecret = mcpSecretServerId != "" and (mcpSecretBearerInput.trim() != "" or mcpSecretHeadersInput.trim() != "" or mcpSecretEnvInput.trim() != "") and not pending(mcpSecretSaved)
   derive canAddMemory = memTitleInput.trim() != "" and memBodyInput.trim() != "" and not pending(memSaved)
   derive canAddSchedule = schedTitleInput.trim() != "" and schedPayloadInput.trim() != "" and not pending(schedCreated)
   derive canAddPref = prefKeyInput.trim() != "" and prefValueInput.trim() != "" and not pending(prefSaved)
@@ -479,6 +579,18 @@ component C1App
     draftSeeded = false
     draft = ""
     memSearchInput = ""
+    mcpStatus = ""
+    mcpCatalogQuery = ""
+    mcpCatalogServer = ""
+    mcpEditing = false
+    mcpSecretServerId = ""
+    mcpSecretBearerInput = ""
+    mcpSecretHeadersInput = ""
+    mcpSecretEnvInput = ""
+    moveSecretsTargetId = ""
+    moveSecretsTargetSocket = ""
+    moveSecretsHostName = ""
+    moveSecretsSummary = ""
     send projectSelected = selectProject(projectId, ownerSocket)
 
   action afterProjectSelect
@@ -543,11 +655,18 @@ component C1App
 
   action openMoveProject
     actionError = ""
+    moveSecretsTargetId = ""
+    moveSecretsTargetSocket = ""
+    moveSecretsHostName = ""
+    moveSecretsSummary = ""
     nav = push(nav, "/move-project")
 
   action openProjectOs
     actionError = ""
+    mcpStatus = ""
     nav = push(nav, "/project-os")
+    if osTab == "mcp" and workspace.projectId != ""
+      send mcpCatalogSearched = searchMcpCatalog(workspace.projectId, mcpCatalogQuery, mcpCatalogServer)
 
   action openForkChat
     actionError = ""
@@ -559,11 +678,25 @@ component C1App
 
   action closeSheet
     actionError = ""
+    moveSecretsTargetId = ""
+    moveSecretsTargetSocket = ""
+    moveSecretsHostName = ""
+    moveSecretsSummary = ""
+    mcpSecretServerId = ""
+    mcpSecretBearerInput = ""
+    mcpSecretHeadersInput = ""
+    mcpSecretEnvInput = ""
     nav = back(nav)
 
   action pickOsTab(tab: string)
     actionError = ""
+    mcpStatus = ""
+    mcpStatusWarning = false
+    if tab != "mcp"
+      closeMcpSecretEditor()
     osTab = tab
+    if tab == "mcp" and workspace.projectId != ""
+      send mcpCatalogSearched = searchMcpCatalog(workspace.projectId, mcpCatalogQuery, mcpCatalogServer)
 
   action pickProvider(v: string)
     apiKeyProvider = v
@@ -661,26 +794,61 @@ component C1App
       actionError = err
 
   action askMoveTo(hostId: string, hostName: string, endpoint: string)
+    moveSecretsTargetId = ""
+    moveSecretsTargetSocket = ""
+    moveSecretsHostName = ""
+    moveSecretsSummary = ""
     pendingMoveHostId = hostId
     pendingMoveHostName = hostName
     pendingMoveEndpoint = endpoint
     showModal("confirm-move")
 
   action confirmMoveProject
-    if pendingMoveHostId != "" and pendingMoveEndpoint != ""
+    if pendingMoveHostId != "" and pendingMoveEndpoint != "" and not pending(projectMoved)
       actionError = ""
       draftSeeded = false
       draft = ""
-      send projectMoved = moveProject(workspace.projectId, pendingMoveHostId, pendingMoveEndpoint)
+      moveSecretsHostName = pendingMoveHostName
+      send projectMoved = moveProject(workspace.projectId, pendingMoveHostId, pendingMoveEndpoint, "")
       pendingMoveHostId = ""
       pendingMoveHostName = ""
       pendingMoveEndpoint = ""
 
+  action confirmMoveIncludeSecrets
+    if moveSecretsTargetId != "" and moveSecretsTargetSocket != "" and not pending(projectMoved)
+      actionError = ""
+      draftSeeded = false
+      draft = ""
+      send projectMoved = moveProject(workspace.projectId, moveSecretsTargetId, moveSecretsTargetSocket, "include")
+
+  action confirmMoveSkipSecrets
+    if moveSecretsTargetId != "" and moveSecretsTargetSocket != "" and not pending(projectMoved)
+      actionError = ""
+      draftSeeded = false
+      draft = ""
+      send projectMoved = moveProject(workspace.projectId, moveSecretsTargetId, moveSecretsTargetSocket, "skip")
+
+  action cancelMoveSecrets
+    actionError = ""
+    moveSecretsTargetId = ""
+    moveSecretsTargetSocket = ""
+    moveSecretsHostName = ""
+    moveSecretsSummary = ""
+
   action afterProjectMove
+    let needsSecrets = match projectMoved { case some(r) => r.secretsRequired, case none => false }
     let err = match projectMoved { case some(r) => r.error, case none => "" }
-    if err != ""
+    if needsSecrets
+      moveSecretsTargetId = match projectMoved { case some(r) => r.targetOwnerId, case none => "" }
+      moveSecretsTargetSocket = match projectMoved { case some(r) => r.targetSocket, case none => "" }
+      moveSecretsSummary = match projectMoved { case some(r) => r.servicesSummary, case none => "" }
+    else if err != ""
       actionError = err
     else
+      moveSecretsTargetId = ""
+      moveSecretsTargetSocket = ""
+      moveSecretsHostName = ""
+      moveSecretsSummary = ""
       nav = back(nav)
 
   action triggerStandbySync(hostId: string, endpoint: string)
@@ -786,6 +954,240 @@ component C1App
 
   action afterModuleRemove
     let err = match moduleRemoved { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+
+  action editMcpServerId(v: string)
+    mcpServerIdInput = v
+
+  action editMcpName(v: string)
+    mcpNameInput = v
+
+  action pickMcpTransport(v: string)
+    mcpTransportInput = v
+
+  action editMcpUrl(v: string)
+    mcpUrlInput = v
+
+  action editMcpHeaders(v: string)
+    mcpHeadersInput = v
+
+  action toggleMcpPrivateNet
+    mcpAllowPrivateNet = not mcpAllowPrivateNet
+
+  action editMcpCmd(v: string)
+    mcpCmdInput = v
+
+  action editMcpArgs(v: string)
+    mcpArgsInput = v
+
+  action editMcpCwd(v: string)
+    mcpCwdInput = v
+
+  action pickMcpSandbox(v: string)
+    mcpSandboxInput = v
+
+  action editMcpEnv(v: string)
+    mcpEnvInput = v
+
+  action startEditMcp(serverId: string, name: string, enabled: bool, transport: string, url: string, headersText: string, allowPrivateNet: bool, command: string, argsText: string, cwd: string, envText: string, sandbox: string)
+    actionError = ""
+    mcpStatus = ""
+    mcpEditing = true
+    mcpServerIdInput = serverId
+    mcpNameInput = name
+    mcpEnabledInput = enabled
+    mcpTransportInput = transport
+    mcpUrlInput = url
+    mcpHeadersInput = headersText
+    mcpAllowPrivateNet = allowPrivateNet
+    mcpCmdInput = command
+    mcpArgsInput = argsText
+    mcpCwdInput = cwd
+    mcpEnvInput = envText
+    mcpSandboxInput = sandbox == "" ? "read_only" : sandbox
+
+  action cancelEditMcp
+    mcpEditing = false
+    mcpServerIdInput = ""
+    mcpNameInput = ""
+    mcpEnabledInput = true
+    mcpTransportInput = "streamable_http"
+    mcpUrlInput = ""
+    mcpHeadersInput = ""
+    mcpAllowPrivateNet = false
+    mcpCmdInput = ""
+    mcpArgsInput = ""
+    mcpCwdInput = ""
+    mcpSandboxInput = "read_only"
+    mcpEnvInput = ""
+
+  action saveMcpAction
+    if canSaveMcp
+      actionError = ""
+      mcpStatus = ""
+      send mcpSaved = upsertMcpServer(workspace.projectId, mcpServerIdInput.trim(), mcpNameInput.trim(), mcpEnabledInput, mcpTransportInput, mcpUrlInput.trim(), mcpHeadersInput, mcpAllowPrivateNet, mcpCmdInput.trim(), mcpArgsInput, mcpCwdInput.trim(), mcpEnvInput, mcpSandboxInput)
+
+  action afterMcpSave
+    let err = match mcpSaved { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+    else
+      if mcpSecretServerId == mcpServerIdInput.trim()
+        closeMcpSecretEditor()
+      mcpStatusWarning = false
+      mcpStatus = mcpEditing ? `Updated ${mcpServerIdInput.trim()}` : `Saved ${mcpServerIdInput.trim()}`
+      cancelEditMcp()
+
+  action flipMcpEnabled(serverId: string, currentlyEnabled: bool)
+    actionError = ""
+    mcpStatus = ""
+    if mcpEditing and mcpServerIdInput == serverId
+      mcpEnabledInput = not currentlyEnabled
+    send mcpToggled = toggleMcpServer(workspace.projectId, serverId, not currentlyEnabled)
+
+  action afterMcpToggle
+    let err = match mcpToggled { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+    else
+      send mcpCatalogSearched = searchMcpCatalog(workspace.projectId, mcpCatalogQuery, mcpCatalogServer)
+
+  action syncMcpAction(serverId: string)
+    actionError = ""
+    mcpStatus = ""
+    send mcpSynced = syncMcpServer(workspace.projectId, serverId, false)
+
+  action askAckMcp(serverId: string)
+    pendingAckMcpId = serverId
+    showModal("confirm-ack-mcp")
+
+  action confirmAckMcp
+    if pendingAckMcpId != ""
+      actionError = ""
+      mcpStatus = ""
+      send mcpSynced = syncMcpServer(workspace.projectId, pendingAckMcpId, true)
+      pendingAckMcpId = ""
+
+  action afterMcpSync
+    let err = match mcpSynced { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+    else
+      mcpStatusWarning = match mcpSynced { case some(r) => r.schemaChangePending, case none => false }
+      mcpStatus = match mcpSynced { case some(r) => r.summary, case none => "" }
+      send mcpCatalogSearched = searchMcpCatalog(workspace.projectId, mcpCatalogQuery, mcpCatalogServer)
+
+  action askRemoveMcp(serverId: string)
+    pendingRemoveMcpId = serverId
+    showModal("confirm-remove-mcp")
+
+  action confirmRemoveMcp
+    if pendingRemoveMcpId != ""
+      actionError = ""
+      mcpStatus = ""
+      if mcpSecretServerId == pendingRemoveMcpId
+        closeMcpSecretEditor()
+      if mcpEditing and mcpServerIdInput == pendingRemoveMcpId
+        cancelEditMcp()
+      if mcpCatalogServer == pendingRemoveMcpId
+        mcpCatalogServer = ""
+      send mcpRemoved = deleteMcpServer(workspace.projectId, pendingRemoveMcpId)
+      pendingRemoveMcpId = ""
+
+  action afterMcpRemove
+    let err = match mcpRemoved { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+    else
+      send mcpCatalogSearched = searchMcpCatalog(workspace.projectId, mcpCatalogQuery, mcpCatalogServer)
+
+  action openMcpSecretEditor(serverId: string, name: string, transport: string, secretSummary: string)
+    actionError = ""
+    mcpStatus = ""
+    mcpSecretServerId = serverId
+    mcpSecretServerName = name
+    mcpSecretTransport = transport
+    mcpSecretCurrentSummary = secretSummary
+    mcpSecretBearerInput = ""
+    mcpSecretHeadersInput = ""
+    mcpSecretEnvInput = ""
+
+  action closeMcpSecretEditor
+    mcpSecretServerId = ""
+    mcpSecretServerName = ""
+    mcpSecretCurrentSummary = ""
+    mcpSecretBearerInput = ""
+    mcpSecretHeadersInput = ""
+    mcpSecretEnvInput = ""
+
+  action editMcpSecretBearer(v: string)
+    mcpSecretBearerInput = v
+
+  action editMcpSecretHeaders(v: string)
+    mcpSecretHeadersInput = v
+
+  action editMcpSecretEnv(v: string)
+    mcpSecretEnvInput = v
+
+  action saveMcpSecretAction
+    if canSaveMcpSecret
+      actionError = ""
+      mcpStatus = ""
+      send mcpSecretSaved = setMcpSecret(workspace.projectId, mcpSecretServerId, mcpSecretBearerInput, mcpSecretHeadersInput, mcpSecretEnvInput)
+
+  action afterMcpSecretSave
+    let err = match mcpSecretSaved { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+    else
+      mcpStatusWarning = false
+      mcpStatus = `Saved credentials for ${mcpSecretServerId}`
+      closeMcpSecretEditor()
+
+  action askDeleteMcpSecret(serverId: string)
+    pendingDeleteMcpSecretId = serverId
+    showModal("confirm-delete-mcp-secret")
+
+  action confirmDeleteMcpSecret
+    if pendingDeleteMcpSecretId != ""
+      actionError = ""
+      mcpStatus = ""
+      send mcpSecretRemoved = deleteMcpSecret(workspace.projectId, pendingDeleteMcpSecretId)
+      pendingDeleteMcpSecretId = ""
+
+  action afterMcpSecretRemove
+    let err = match mcpSecretRemoved { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+    else
+      mcpStatusWarning = false
+      mcpStatus = "Removed MCP credentials"
+      closeMcpSecretEditor()
+
+  action editMcpCatalogQuery(v: string)
+    mcpCatalogQuery = v
+    if workspace.projectId != ""
+      send mcpCatalogSearched = searchMcpCatalog(workspace.projectId, v, mcpCatalogServer)
+
+  action inspectMcpServerTools(serverId: string)
+    actionError = ""
+    mcpCatalogServer = serverId
+    if workspace.projectId != ""
+      send mcpCatalogSearched = searchMcpCatalog(workspace.projectId, mcpCatalogQuery, serverId)
+
+  action clearMcpCatalogServer
+    mcpCatalogServer = ""
+    if workspace.projectId != ""
+      send mcpCatalogSearched = searchMcpCatalog(workspace.projectId, mcpCatalogQuery, "")
+
+  action refreshMcpCatalog
+    if workspace.projectId != ""
+      actionError = ""
+      send mcpCatalogSearched = searchMcpCatalog(workspace.projectId, mcpCatalogQuery, mcpCatalogServer)
+
+  action afterMcpCatalogSearch
+    let err = match mcpCatalogSearched { case some(r) => r.error, case none => "" }
     if err != ""
       actionError = err
 
@@ -1456,9 +1858,9 @@ component C1App
                               text "Deny"
                             if a.canGrantEpoch and not workspace.readOnly
                               button press=approveCallForSession(a.callId, a.scopeDigest) disabled=pending(decided) buttonStyle="bordered" testId=`grant-epoch-${a.callId}`
-                                text "Approve for session"
+                                text (a.grantLabel == "" ? "Approve for session" : a.grantLabel)
                             button press=approveCall(a.callId, a.scopeDigest) disabled=(workspace.readOnly or pending(decided)) appearance="none" padding="6px 14px" border-radius=8 background-color="accent.fill" color="text.on-accent" opacity=(workspace.readOnly or pending(decided) ? 0.35 : 1) testId=`approve-${a.callId}`
-                              text "Approve" font="-exact-subheadline" color="text.on-accent"
+                              text (a.canGrantEpoch ? "Approve once" : "Approve") font="-exact-subheadline" color="text.on-accent"
 
                   if workspace.questions.length > 0
                     column align-items="center" padding="8px 24px" gap=8 testId="question-queue"
@@ -1699,6 +2101,27 @@ component C1App
 
             column flex=1 min-height=0 align-items="center"
               list id="move-project-list" appearance="auto" listStyle="inset-grouped" background-color="surface.canvas" width="100%" max-width="44rem" flex=1 min-height=0 testId="move-project-list"
+                if moveSecretsTargetId != ""
+                  section
+                    header
+                      text `MCP Secrets · ${moveSecretsHostName == "" ? moveSecretsTargetId : moveSecretsHostName}`
+                    column gap=8 padding="10px 12px" border-radius=10 background-color="surface.warn" border="1px solid text.warning" testId="move-secrets-prompt"
+                      text `Transfer host-local MCP secrets to ${moveSecretsHostName == "" ? moveSecretsTargetId : moveSecretsHostName}?` font="-exact-subheadline" color="text.warning"
+                      if workspace.moveSecretServices.length > 0
+                        for svc in workspace.moveSecretServices key=svc.serverId
+                          row gap=8 align-items="center" testId=`move-secret-svc-${svc.serverId}`
+                            text `${svc.name} (${svc.serverId})` font="-exact-body" color="text.primary" flex=1 min-width=0
+                            text `${svc.transport} · ${svc.secretKinds}` font="-exact-caption1" color="text.secondary"
+                      else if moveSecretsSummary != ""
+                        text moveSecretsSummary font="-exact-footnote" color="text.primary" white-space="pre-wrap"
+                      row gap=8 justify-content="flex-end" flex-wrap="wrap"
+                        button press=cancelMoveSecrets disabled=pending(projectMoved) buttonStyle="bordered" testId="move-secrets-cancel-btn"
+                          text "Cancel"
+                        button press=confirmMoveSkipSecrets disabled=pending(projectMoved) buttonStyle="bordered" testId="move-secrets-skip-btn"
+                          text "Skip secrets"
+                        button press=confirmMoveIncludeSecrets disabled=pending(projectMoved) appearance="none" padding="6px 14px" border-radius=8 background-color="accent.fill" opacity=(pending(projectMoved) ? 0.35 : 1) testId="move-secrets-include-btn"
+                          text "Include secrets" font="-exact-subheadline" color="text.on-accent"
+
                 section
                   header
                     text "Destination Core"
@@ -1719,7 +2142,7 @@ component C1App
                         text "Standby"
                       button press=askRemoveHost(h.hostId) buttonStyle="bordered" testId=`remove-host-${h.hostId}`
                         text "Remove"
-                      button press=askMoveTo(h.hostId, h.name, h.endpoint) appearance="none" padding="6px 12px" border-radius=8 background-color="accent.fill" testId=`move-to-${h.hostId}`
+                      button press=askMoveTo(h.hostId, h.name, h.endpoint) disabled=pending(projectMoved) appearance="none" padding="6px 12px" border-radius=8 background-color="accent.fill" opacity=(pending(projectMoved) ? 0.35 : 1) testId=`move-to-${h.hostId}`
                         text "Move Here" font="-exact-subheadline" color="text.on-accent"
 
                 section
@@ -1847,17 +2270,19 @@ component C1App
               text workspace.projectName role="heading" aria-level=2 font="-exact-headline" color="text.primary" flex=1 text-align="center"
               view width=56
 
-            row justify-content="center" gap=6 padding="10px 16px" border-bottom="1px solid border.subtle" background-color="surface.sidebar" testId="project-os-tabs"
-              button press=pickOsTab("modules") appearance="none" padding="6px 12px" border-radius=8 background-color=(osTab == "modules" ? "accent.fill" : "transparent") testId="tab-modules"
-                text "Modules" font="-exact-subheadline" color=(osTab == "modules" ? "text.on-accent" : "text.primary")
-              button press=pickOsTab("memory") appearance="none" padding="6px 12px" border-radius=8 background-color=(osTab == "memory" ? "accent.fill" : "transparent") testId="tab-memory"
-                text "Memory" font="-exact-subheadline" color=(osTab == "memory" ? "text.on-accent" : "text.primary")
-              button press=pickOsTab("timeline") appearance="none" padding="6px 12px" border-radius=8 background-color=(osTab == "timeline" ? "accent.fill" : "transparent") testId="tab-timeline"
-                text "Timeline" font="-exact-subheadline" color=(osTab == "timeline" ? "text.on-accent" : "text.primary")
-              button press=pickOsTab("schedules") appearance="none" padding="6px 12px" border-radius=8 background-color=(osTab == "schedules" ? "accent.fill" : "transparent") testId="tab-schedules"
-                text "Schedules" font="-exact-subheadline" color=(osTab == "schedules" ? "text.on-accent" : "text.primary")
-              button press=pickOsTab("verify") appearance="none" padding="6px 12px" border-radius=8 background-color=(osTab == "verify" ? "accent.fill" : "transparent") testId="tab-verify"
-                text "Verify & Council" font="-exact-subheadline" color=(osTab == "verify" ? "text.on-accent" : "text.primary")
+            row justify-content="center" gap=4 padding="8px 12px" flex-wrap="wrap" border-bottom="1px solid border.subtle" background-color="surface.sidebar" testId="project-os-tabs"
+              button press=pickOsTab("modules") appearance="none" padding="5px 9px" border-radius=8 background-color=(osTab == "modules" ? "accent.fill" : "transparent") testId="tab-modules"
+                text "Modules" font="-exact-footnote" color=(osTab == "modules" ? "text.on-accent" : "text.primary")
+              button press=pickOsTab("mcp") appearance="none" padding="5px 9px" border-radius=8 background-color=(osTab == "mcp" ? "accent.fill" : "transparent") testId="tab-mcp"
+                text "MCP" font="-exact-footnote" color=(osTab == "mcp" ? "text.on-accent" : "text.primary")
+              button press=pickOsTab("memory") appearance="none" padding="5px 9px" border-radius=8 background-color=(osTab == "memory" ? "accent.fill" : "transparent") testId="tab-memory"
+                text "Memory" font="-exact-footnote" color=(osTab == "memory" ? "text.on-accent" : "text.primary")
+              button press=pickOsTab("timeline") appearance="none" padding="5px 9px" border-radius=8 background-color=(osTab == "timeline" ? "accent.fill" : "transparent") testId="tab-timeline"
+                text "Timeline" font="-exact-footnote" color=(osTab == "timeline" ? "text.on-accent" : "text.primary")
+              button press=pickOsTab("schedules") appearance="none" padding="5px 9px" border-radius=8 background-color=(osTab == "schedules" ? "accent.fill" : "transparent") testId="tab-schedules"
+                text "Schedules" font="-exact-footnote" color=(osTab == "schedules" ? "text.on-accent" : "text.primary")
+              button press=pickOsTab("verify") appearance="none" padding="5px 9px" border-radius=8 background-color=(osTab == "verify" ? "accent.fill" : "transparent") testId="tab-verify"
+                text "Verify & Council" font="-exact-footnote" color=(osTab == "verify" ? "text.on-accent" : "text.primary")
 
             if actionError != ""
               row padding="8px 16px" border-bottom="1px solid border.subtle" testId="project-os-error"
@@ -1943,6 +2368,162 @@ component C1App
                       row justify-content="flex-end"
                         button press=installModuleAction disabled=(not canAddModule) appearance="none" padding="6px 14px" border-radius=8 background-color="accent.fill" opacity=(canAddModule ? 1 : 0.35) testId="install-mod-btn"
                           text "Install" font="-exact-subheadline" color="text.on-accent"
+
+                if osTab == "mcp"
+                  if mcpStatus != ""
+                    section
+                      row testId="mcp-status-banner"
+                        text mcpStatus font="-exact-footnote" color=(mcpStatusWarning ? "text.warning" : "text.success") flex=1 min-width=0
+
+                  section
+                    header
+                      text "Connected Servers"
+                    if workspace.mcpServers.length == 0
+                      row testId="mcp-empty-row"
+                        text "No MCP servers configured" font="-exact-footnote" color="text.secondary"
+                    for s in workspace.mcpServers key=s.serverId
+                      row testId=`mcp-srv-${s.serverId}`
+                        column flex=1 min-width=0 gap=8 padding="4px 0"
+                          row gap=8 align-items="center"
+                            text s.name font="-exact-body" color="text.primary" flex=1 min-width=0 line-clamp=1
+                            text s.statusLabel font="-exact-caption1" color=(s.statusTone == "danger" ? "text.danger" : (s.statusTone == "warning" ? "text.warning" : (s.statusTone == "success" ? "text.success" : "text.secondary"))) testId=`mcp-status-${s.serverId}`
+                          text `${s.serverId} · ${s.detailLabel}` font="-exact-footnote" color="text.secondary" line-clamp=2
+                          if s.hasSecret
+                            text `Keychain: ${s.secretSummary}` font="-exact-caption1" color="text.success" testId=`mcp-secret-meta-${s.serverId}`
+                          if s.authRequired
+                            row padding="6px 10px" border-radius=8 background-color="surface.danger" border="1px solid text.danger" testId=`mcp-auth-req-${s.serverId}`
+                              text "Credentials required on this Core host" font="-exact-caption1" color="text.danger" flex=1 min-width=0
+                          if s.schemaChangePending
+                            row padding="6px 10px" border-radius=8 background-color="surface.warn" border="1px solid text.warning" testId=`mcp-rugpull-${s.serverId}`
+                              text (s.schemaChangedSummary == "" ? "Tool schemas changed — review and acknowledge before read-only auto-run resumes" : s.schemaChangedSummary) font="-exact-caption1" color="text.warning" flex=1 min-width=0
+                          if s.lastError != "" and not s.authRequired
+                            text s.lastError font="-exact-caption1" color="text.danger" line-clamp=2 testId=`mcp-err-${s.serverId}`
+                          row gap=6 align-items="center" flex-wrap="wrap"
+                            if not workspace.readOnly
+                              if s.schemaChangePending
+                                button press=askAckMcp(s.serverId) disabled=pending(mcpSynced) appearance="none" padding="7px 12px" border-radius=8 background-color="accent.fill" opacity=(pending(mcpSynced) ? 0.35 : 1) testId=`ack-mcp-${s.serverId}`
+                                  text "Acknowledge & Sync" font="-exact-subheadline" color="text.on-accent"
+                              else
+                                button press=syncMcpAction(s.serverId) disabled=pending(mcpSynced) buttonStyle="bordered" testId=`sync-mcp-${s.serverId}`
+                                  text "Sync"
+                            button press=inspectMcpServerTools(s.serverId) buttonStyle="bordered" testId=`tools-mcp-${s.serverId}`
+                              text "Tools"
+                            if not workspace.readOnly
+                              button press=openMcpSecretEditor(s.serverId, s.name, s.transport, s.secretSummary) buttonStyle="bordered" testId=`secrets-mcp-${s.serverId}`
+                                text (s.authRequired ? "Set Secret" : "Secrets")
+                              button press=startEditMcp(s.serverId, s.name, s.enabled, s.transport, s.url, s.headersText, s.allowPrivateNetwork, s.command, s.argsText, s.cwd, s.envText, s.sandbox) buttonStyle="bordered" testId=`edit-mcp-${s.serverId}`
+                                text "Edit"
+                              button press=flipMcpEnabled(s.serverId, s.enabled) disabled=pending(mcpToggled) buttonStyle="bordered" testId=`toggle-mcp-${s.serverId}`
+                                text (s.enabled ? "Disable" : "Enable")
+                              button press=askRemoveMcp(s.serverId) buttonStyle="bordered" destructive=true testId=`remove-mcp-${s.serverId}`
+                                text "Remove"
+
+                  if mcpSecretServerId != "" and not workspace.readOnly
+                    section
+                      header
+                        text `Credentials · ${mcpSecretServerName}`
+                      if mcpSecretCurrentSummary != ""
+                        row gap=8 align-items="center" testId="mcp-secret-current"
+                          text `Keychain: ${mcpSecretCurrentSummary}` font="-exact-footnote" color="text.success" flex=1 min-width=0
+                          button press=askDeleteMcpSecret(mcpSecretServerId) disabled=pending(mcpSecretRemoved) buttonStyle="bordered" destructive=true testId="mcp-secret-delete-btn"
+                            text "Clear Secret"
+                      if mcpSecretTransport == "streamable_http"
+                        row gap=8 align-items="center"
+                          text "Bearer" width="6rem"
+                          input type="password" value=mcpSecretBearerInput input=editMcpSecretBearer submit=saveMcpSecretAction placeholder="Bearer token" aria-label="Bearer token" testId="mcp-secret-bearer-input" flex=1 min-width=0
+                        row gap=8 align-items="flex-start"
+                          text "Headers" width="6rem" padding="6px 0"
+                          textarea value=mcpSecretHeadersInput input=editMcpSecretHeaders rows=2 placeholder="X-Api-Key: secret" aria-label="Secret headers" testId="mcp-secret-headers-input" flex=1 min-width=0 appearance="none" outline="none" border="none" background-color="transparent"
+                      else
+                        row gap=8 align-items="flex-start"
+                          text "Secret Env" width="6rem" padding="6px 0"
+                          textarea value=mcpSecretEnvInput input=editMcpSecretEnv rows=3 placeholder="API_TOKEN=secret" aria-label="Secret environment variables" testId="mcp-secret-env-input" flex=1 min-width=0 appearance="none" outline="none" border="none" background-color="transparent"
+                      row justify-content="flex-end" gap=8 testId="mcp-secret-section"
+                        button press=closeMcpSecretEditor buttonStyle="bordered" testId="mcp-secret-cancel-btn"
+                          text "Cancel"
+                        button press=saveMcpSecretAction disabled=(not canSaveMcpSecret) appearance="none" padding="6px 14px" border-radius=8 background-color="accent.fill" opacity=(canSaveMcpSecret ? 1 : 0.35) testId="mcp-secret-save-btn"
+                          text "Save Secret" font="-exact-subheadline" color="text.on-accent"
+
+                  section
+                    header
+                      text (mcpCatalogServer == "" ? "Catalog Tools" : `Catalog Tools · ${mcpCatalogServer}`)
+                    row gap=8 align-items="center" testId="mcp-catalog-controls"
+                      input value=mcpCatalogQuery input=editMcpCatalogQuery submit=refreshMcpCatalog placeholder="Search tools" aria-label="Search MCP catalog" testId="mcp-catalog-search-input" flex=1 min-width=0
+                      if mcpCatalogServer != ""
+                        button press=clearMcpCatalogServer buttonStyle="bordered" testId="mcp-catalog-all-btn"
+                          text "All"
+                      button press=refreshMcpCatalog disabled=pending(mcpCatalogSearched) buttonStyle="bordered" testId="mcp-catalog-refresh-btn"
+                        text "Refresh"
+                    if workspace.mcpCatalogTools.length == 0
+                      row testId="mcp-catalog-empty"
+                        text "No synced tools" font="-exact-footnote" color="text.secondary"
+                    for t in workspace.mcpCatalogTools key=t.key
+                      row testId=`mcp-tool-${t.serverId}-${t.toolName}`
+                        column flex=1 min-width=0 gap=6 padding="4px 0"
+                          row gap=8 align-items="center"
+                            text t.toolName font="-exact-body" color="text.primary" flex=1 min-width=0 line-clamp=1
+                            text t.serverId font="-exact-caption1" color="text.secondary"
+                            text t.safetyLabel font="-exact-caption1" color=(t.safetyTone == "danger" ? "text.danger" : (t.safetyTone == "warning" ? "text.warning" : "text.success"))
+                          if t.description != ""
+                            text t.description font="-exact-footnote" color="text.secondary" line-clamp=2
+                          if t.tsSignature != ""
+                            row padding="6px 8px" border-radius=6 background-color="code.bg"
+                              text t.tsSignature font="-exact-caption1" color="code.fg" white-space="pre-wrap" user-select="text" flex=1 min-width=0
+
+                  if not workspace.readOnly
+                    section
+                      header
+                        text (mcpEditing ? `Edit Server · ${mcpServerIdInput}` : "Add Server")
+                      row gap=8 align-items="center"
+                        text "Transport" width="6rem"
+                        select value=mcpTransportInput change=pickMcpTransport aria-label="MCP transport" testId="mcp-transport-select"
+                          option "Streamable HTTP" value="streamable_http"
+                          option "Sandboxed stdio" value="stdio"
+                      row gap=8 align-items="center"
+                        text "Server ID" width="6rem"
+                        if mcpEditing
+                          text mcpServerIdInput font="-exact-body" color="text.secondary" flex=1 min-width=0 testId="mcp-editing-id"
+                        else
+                          input value=mcpServerIdInput input=editMcpServerId placeholder="github" aria-label="MCP server ID" testId="mcp-id-input" flex=1 min-width=0
+                      row gap=8 align-items="center"
+                        text "Name" width="6rem"
+                        input value=mcpNameInput input=editMcpName placeholder="GitHub" aria-label="MCP server name" testId="mcp-name-input" flex=1 min-width=0
+                      if mcpTransportInput == "streamable_http"
+                        row gap=8 align-items="center"
+                          text "URL" width="6rem"
+                          input value=mcpUrlInput input=editMcpUrl submit=saveMcpAction placeholder="https://mcp.example.com/mcp" aria-label="MCP server URL" testId="mcp-url-input" flex=1 min-width=0
+                        row gap=8 align-items="flex-start"
+                          text "Headers" width="6rem" padding="6px 0"
+                          textarea value=mcpHeadersInput input=editMcpHeaders rows=2 placeholder="X-Client: c1" aria-label="Non-secret HTTP headers" testId="mcp-headers-input" flex=1 min-width=0 appearance="none" outline="none" border="none" background-color="transparent"
+                        row gap=8 align-items="center"
+                          text "Private Net" width="6rem"
+                          button press=toggleMcpPrivateNet buttonStyle=(mcpAllowPrivateNet ? "bordered-prominent" : "bordered") testId="mcp-private-net-btn"
+                            text (mcpAllowPrivateNet ? "Allowed" : "Blocked")
+                      else
+                        row gap=8 align-items="center"
+                          text "Command" width="6rem"
+                          input value=mcpCmdInput input=editMcpCmd placeholder="npx" aria-label="MCP stdio command" testId="mcp-cmd-input" flex=1 min-width=0
+                        row gap=8 align-items="center"
+                          text "Args" width="6rem"
+                          input value=mcpArgsInput input=editMcpArgs placeholder="-y @modelcontextprotocol/server-filesystem ." aria-label="MCP stdio args" testId="mcp-args-input" flex=1 min-width=0
+                        row gap=8 align-items="center"
+                          text "Working Dir" width="6rem"
+                          input value=mcpCwdInput input=editMcpCwd placeholder="Optional workspace path" aria-label="MCP stdio working directory" testId="mcp-cwd-input" flex=1 min-width=0
+                        row gap=8 align-items="center"
+                          text "Sandbox" width="6rem"
+                          select value=mcpSandboxInput change=pickMcpSandbox aria-label="MCP stdio sandbox tier" testId="mcp-sandbox-select"
+                            option "Read-only" value="read_only"
+                            option "Workspace write" value="workspace_write"
+                            option "Workspace write + net" value="workspace_write_net"
+                        row gap=8 align-items="flex-start"
+                          text "Env" width="6rem" padding="6px 0"
+                          textarea value=mcpEnvInput input=editMcpEnv rows=2 placeholder="LOG_LEVEL=info" aria-label="Non-secret environment variables" testId="mcp-env-input" flex=1 min-width=0 appearance="none" outline="none" border="none" background-color="transparent"
+                      row justify-content="flex-end" gap=8 testId="mcp-form-actions"
+                        if mcpEditing
+                          button press=cancelEditMcp buttonStyle="bordered" testId="mcp-cancel-edit-btn"
+                            text "Cancel"
+                        button press=saveMcpAction disabled=(not canSaveMcp) appearance="none" padding="6px 14px" border-radius=8 background-color="accent.fill" opacity=(canSaveMcp ? 1 : 0.35) testId="mcp-save-btn"
+                          text (mcpEditing ? "Update Server" : "Add Server") font="-exact-subheadline" color="text.on-accent"
 
                 if osTab == "memory"
                   section
@@ -2143,6 +2724,27 @@ component C1App
               button press=confirmImportModule commandfor="confirm-import-module" command="close" testId="confirm-import-ok"
                 text "Install"
               button commandfor="confirm-import-module" command="close" testId="confirm-import-cancel"
+                text "Cancel"
+
+            dialog id="confirm-remove-mcp" role="alertdialog" aria-label=confirmRemoveMcpLabel
+              text "Remove this MCP server, its cached catalog, and any host-local credentials?"
+              button press=confirmRemoveMcp destructive=true commandfor="confirm-remove-mcp" command="close" testId="confirm-remove-mcp-ok"
+                text "Remove"
+              button commandfor="confirm-remove-mcp" command="close" testId="confirm-remove-mcp-cancel"
+                text "Cancel"
+
+            dialog id="confirm-ack-mcp" role="alertdialog" aria-label=confirmAckMcpLabel
+              text "Acknowledge updated tool schemas and re-sync this MCP server?"
+              button press=confirmAckMcp commandfor="confirm-ack-mcp" command="close" testId="confirm-ack-mcp-ok"
+                text "Acknowledge & Sync"
+              button commandfor="confirm-ack-mcp" command="close" testId="confirm-ack-mcp-cancel"
+                text "Cancel"
+
+            dialog id="confirm-delete-mcp-secret" role="alertdialog" aria-label=confirmDeleteMcpSecretLabel
+              text "Delete stored credentials for this MCP server from the host-local Keychain?"
+              button press=confirmDeleteMcpSecret destructive=true commandfor="confirm-delete-mcp-secret" command="close" testId="confirm-delete-mcp-secret-ok"
+                text "Delete"
+              button commandfor="confirm-delete-mcp-secret" command="close" testId="confirm-delete-mcp-secret-cancel"
                 text "Cancel"
 
         if e.name == "attention"

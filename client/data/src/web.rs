@@ -5,8 +5,8 @@ use exact_runner::{Answer, DataError, Outcome, Request, Value};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    arg_bool, arg_str, assemble_workspace_from_responses, err_ack, err_explain, err_oauth,
-    err_verify, ok_ack,
+    arg_bool, arg_str, assemble_workspace_from_responses, err_ack, err_explain, err_mcp_sync,
+    err_move_project, err_oauth, err_verify, ok_ack,
     shapes::{self, ContractValue},
     C1Client, WorkspaceBundleResponses,
 };
@@ -40,6 +40,18 @@ pub(crate) enum ToggleStep {
     SubmitUpsert,
 }
 
+#[derive(Debug, Default, Clone)]
+pub(crate) enum McpToggleStep {
+    #[default]
+    Idle,
+    FetchList {
+        project_id: String,
+        server_id: String,
+        enabled: bool,
+    },
+    SubmitUpsert,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct WebState {
     pub(crate) origin: Option<String>,
@@ -47,6 +59,7 @@ pub(crate) struct WebState {
     pub(crate) workspace_step: WorkspaceStep,
     pub(crate) events_step: EventsStep,
     pub(crate) toggle_step: ToggleStep,
+    pub(crate) mcp_toggle_step: McpToggleStep,
     pub(crate) last_event_seq: u64,
 }
 
@@ -103,6 +116,8 @@ pub(crate) fn needs_auth_snapshot(client: &C1Client) -> shapes::WorkspaceSnapsho
     snap.needs_auth = true;
     snap.authority_state = "unauthenticated".to_owned();
     snap.glossary_candidates = client.glossary_candidates.clone();
+    snap.mcp_catalog_tools = client.mcp_catalog_tools.clone();
+    snap.move_secret_services = client.move_secret_services.clone();
     snap
 }
 
@@ -112,6 +127,8 @@ pub(crate) fn offline_web_snapshot(client: &C1Client) -> shapes::WorkspaceSnapsh
     snap.can_capture_screen = false;
     snap.needs_auth = false;
     snap.glossary_candidates = client.glossary_candidates.clone();
+    snap.mcp_catalog_tools = client.mcp_catalog_tools.clone();
+    snap.move_secret_services = client.move_secret_services.clone();
     snap
 }
 
@@ -308,6 +325,53 @@ pub(crate) fn answer_web(
         )));
     }
 
+    if source == "toggleMcpServer" {
+        let project_id = arg_str(args, 0, source)?.to_owned();
+        let server_id = arg_str(args, 1, source)?.trim().to_lowercase();
+        let enabled = arg_bool(args, 2, source)?;
+        client.web.mcp_toggle_step = McpToggleStep::FetchList {
+            project_id: project_id.clone(),
+            server_id,
+            enabled,
+        };
+        let req = C1Request::McpList { project_id };
+        let json = serde_json::to_string(&req)
+            .map_err(|e| DataError::Unavailable(format!("Serialize RPC failed: {e}")))?;
+        return Ok(Answer::Later(post_json_with_csrf(
+            &format!("{origin}/api/rpc"),
+            &csrf,
+            &json,
+        )));
+    }
+
+    if source == "upsertMcpServer" {
+        let req = match C1Client::build_mcp_upsert_request(args)? {
+            Ok(r) => r,
+            Err(msg) => return Ok(Answer::Now(err_ack(msg))),
+        };
+        let json = serde_json::to_string(&req)
+            .map_err(|e| DataError::Unavailable(format!("Serialize RPC failed: {e}")))?;
+        return Ok(Answer::Later(post_json_with_csrf(
+            &format!("{origin}/api/rpc"),
+            &csrf,
+            &json,
+        )));
+    }
+
+    if source == "setMcpSecret" {
+        let req = match C1Client::build_mcp_set_secret_request(args)? {
+            Ok(r) => r,
+            Err(msg) => return Ok(Answer::Now(err_ack(msg))),
+        };
+        let json = serde_json::to_string(&req)
+            .map_err(|e| DataError::Unavailable(format!("Serialize RPC failed: {e}")))?;
+        return Ok(Answer::Later(post_json_with_csrf(
+            &format!("{origin}/api/rpc"),
+            &csrf,
+            &json,
+        )));
+    }
+
     let rpc_req = match source {
         "selectProject" => {
             let project_id = arg_str(args, 0, source)?.to_owned();
@@ -317,12 +381,30 @@ pub(crate) fn answer_web(
             let project_id = arg_str(args, 1, source)?.to_owned();
             C1Request::ProjectSelect { project_id }
         }
-        "moveProject" => C1Request::ProjectMove {
+        "moveProject" => C1Client::build_move_project_request(args)?,
+        "syncMcpServer" => C1Request::McpSync {
             project_id: arg_str(args, 0, source)?.to_owned(),
-            target_owner_id: arg_str(args, 1, source)?.to_owned(),
-            target_socket: arg_str(args, 2, source)?.to_owned(),
-            migrate_mcp_secrets: None,
+            server_id: arg_str(args, 1, source)?.trim().to_lowercase(),
+            acknowledge_schema_change: Some(arg_bool(args, 2, source)?),
         },
+        "searchMcpCatalog" => {
+            let query_raw = arg_str(args, 1, source)?.trim();
+            let server_raw = arg_str(args, 2, source)?.trim();
+            C1Request::McpCatalogSearch {
+                project_id: arg_str(args, 0, source)?.to_owned(),
+                query: if query_raw.is_empty() {
+                    "*".to_owned()
+                } else {
+                    query_raw.to_owned()
+                },
+                server_id: if server_raw.is_empty() {
+                    None
+                } else {
+                    Some(server_raw.to_lowercase())
+                },
+                limit: Some(25),
+            }
+        }
         "openRecoveryItem" => C1Request::ProjectSelect {
             project_id: arg_str(args, 0, source)?.to_owned(),
         },
@@ -503,6 +585,8 @@ pub(crate) fn parse_web(
                 snap.can_capture_screen = false;
                 snap.needs_auth = false;
                 snap.glossary_candidates = client.glossary_candidates.clone();
+                snap.mcp_catalog_tools = client.mcp_catalog_tools.clone();
+                snap.move_secret_services = client.move_secret_services.clone();
                 return Ok(Answer::Now(snap.to_value()));
             }
         }
@@ -532,7 +616,76 @@ pub(crate) fn parse_web(
         client.web.csrf_token = None;
         client.selected_project_id = None;
         client.selected_conversation_id = None;
+        client.mcp_catalog_tools.clear();
+        client.move_secret_services.clear();
         return Ok(Answer::Now(ok_ack()));
+    }
+
+    if source == "toggleMcpServer" {
+        let step = std::mem::take(&mut client.web.mcp_toggle_step);
+        match step {
+            McpToggleStep::FetchList {
+                project_id,
+                server_id,
+                enabled,
+            } => {
+                let rpc_resp = decode_rpc_outcome(outcome);
+                let existing = match rpc_resp {
+                    Ok(C1Response::McpListOk { servers }) => servers
+                        .into_iter()
+                        .find(|s| s.server_id == server_id),
+                    Ok(C1Response::Error { message, .. })
+                    | Ok(C1Response::ProjectMoved { message, .. }) => {
+                        return Ok(Answer::Now(err_ack(message)));
+                    }
+                    Err(e) => return Ok(Answer::Now(err_ack(e))),
+                    _ => None,
+                };
+                let Some(s) = existing else {
+                    return Ok(Answer::Now(err_ack(format!(
+                        "MCP server {server_id} not found"
+                    ))));
+                };
+                let Some(origin) = client.web.origin.as_deref().filter(|o| !o.is_empty()) else {
+                    return Ok(Answer::Now(err_ack("No Core origin")));
+                };
+                let Some(csrf) = client.web.csrf_token.as_deref() else {
+                    return Ok(Answer::Now(err_ack("Session expired")));
+                };
+                let req = C1Request::McpUpsert {
+                    project_id,
+                    server_id: s.server_id,
+                    name: s.name,
+                    enabled,
+                    transport: s.transport,
+                    url: s.url,
+                    headers: s.headers,
+                    allow_private_network: Some(s.allow_private_network),
+                    command: s.command,
+                    args: s.args,
+                    cwd: s.cwd,
+                    env: s.env,
+                    sandbox: Some(s.sandbox),
+                };
+                let json = serde_json::to_string(&req)
+                    .map_err(|e| DataError::Unavailable(format!("Serialize RPC failed: {e}")))?;
+                client.web.mcp_toggle_step = McpToggleStep::SubmitUpsert;
+                return Ok(Answer::Later(post_json_with_csrf(
+                    &format!("{origin}/api/rpc"),
+                    csrf,
+                    &json,
+                )));
+            }
+            McpToggleStep::SubmitUpsert | McpToggleStep::Idle => {
+                let rpc_resp = decode_rpc_outcome(outcome);
+                return Ok(Answer::Now(match rpc_resp {
+                    Ok(C1Response::Error { message, .. })
+                    | Ok(C1Response::ProjectMoved { message, .. }) => err_ack(message),
+                    Ok(_) => ok_ack(),
+                    Err(err) => err_ack(err),
+                }));
+            }
+        }
     }
 
     if source == "toggleModule" {
@@ -604,6 +757,8 @@ pub(crate) fn parse_web(
                     client.selected_project_id = Some(project_id);
                     client.selected_conversation_id = None;
                     client.memory_query.clear();
+                    client.mcp_catalog_tools.clear();
+                    client.move_secret_services.clear();
                     ok_ack()
                 }
                 Ok(C1Response::Error { message, .. })
@@ -619,18 +774,19 @@ pub(crate) fn parse_web(
                 Ok(_) => {
                     client.selected_project_id = Some(project_id);
                     client.selected_conversation_id = None;
+                    client.mcp_catalog_tools.clear();
+                    client.move_secret_services.clear();
                     ok_ack()
                 }
                 Err(err) => err_ack(err),
             }));
         }
         "moveProject" => {
-            return Ok(Answer::Now(match rpc_resp {
-                Ok(C1Response::Error { message, .. })
-                | Ok(C1Response::ProjectMoved { message, .. }) => err_ack(message),
-                Ok(_) => ok_ack(),
-                Err(err) => err_ack(err),
-            }));
+            let (val, moved_ok) = client.apply_move_project_response(&rpc_resp);
+            if moved_ok {
+                client.mcp_catalog_tools.clear();
+            }
+            return Ok(Answer::Now(val));
         }
         "openRecoveryItem" => {
             let project_id = arg_str(args, 0, source)?.to_owned();
@@ -642,6 +798,8 @@ pub(crate) fn parse_web(
                     client.selected_project_id = Some(project_id);
                     client.selected_conversation_id = if conv.is_empty() { None } else { Some(conv) };
                     client.memory_query.clear();
+                    client.mcp_catalog_tools.clear();
+                    client.move_secret_services.clear();
                     ok_ack()
                 }
                 Err(err) => err_ack(err),
@@ -682,6 +840,8 @@ fn decode_rpc_outcome(outcome: Outcome) -> Result<C1Response, String> {
 fn error_for_source(source: &str, message: &str) -> Value {
     match source {
         "explainPassage" => err_explain(message),
+        "moveProject" => err_move_project(message),
+        "syncMcpServer" => err_mcp_sync(message),
         "startOAuth" | "pollOAuth" | "submitOAuthCode" | "cancelOAuth" => err_oauth(message),
         "scanGlossary"
         | "syncGlossaryFile"
