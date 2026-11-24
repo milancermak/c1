@@ -330,6 +330,33 @@ async function main() {
 			return s.messages.some((m) => m.text.includes("Use SQLite FTS5 for Project Memory")) && s.isIdle;
 		});
 
+		// Verify c1_memory_write runs automatically without parking for approval and persists to FTS5.
+		await sendJsonLine(core1Sock, {
+			type: "work.submit",
+			projectId: "proj-os",
+			requestId: "m3-mem-write-tool",
+			content:
+				'CALL_TOOL: c1_memory_write {"kind":"decision","title":"Auto Memory Write","body":"Memories save automatically and are manageable by the operator."}',
+			expectedDraft: "DO_NOT_CLEAR_PARENT_DRAFT",
+		});
+		await waitFor("c1_memory_write completes without approval", async () => {
+			const s = await sendJsonLine(core1Sock, { type: "project.status", projectId: "proj-os" });
+			assert.equal(
+				s.approvals.filter((a) => a.status === "pending").length,
+				0,
+				"c1_memory_write must not park for approval",
+			);
+			return s.messages.some((m) => m.text.includes("Saved project memory")) && s.isIdle;
+		});
+		const autoMemSearch = await sendJsonLine(core1Sock, {
+			type: "memory.search",
+			projectId: "proj-os",
+			query: "Auto Memory Write",
+		});
+		assert.equal(autoMemSearch.type, "memory.search.ok");
+		assert.equal(autoMemSearch.nodes.length, 1);
+		assert.equal(autoMemSearch.nodes[0].title, "Auto Memory Write");
+
 		const delNoConfirm = await sendJsonLine(core1Sock, {
 			type: "memory.delete",
 			projectId: "proj-os",

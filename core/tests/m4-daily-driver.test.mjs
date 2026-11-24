@@ -766,8 +766,18 @@ async function main() {
 		for (const oauthProv of ["anthropic", "openai-codex", "openrouter", "github-copilot"]) {
 			assert.equal(byProvider.get(oauthProv)?.supportsOAuth, true, `${oauthProv} must advertise supportsOAuth=true`);
 		}
-		assert.equal(byProvider.get("google")?.supportsOAuth, false);
-		assert.equal(byProvider.get("google")?.supportsApiKey, true);
+		for (const apiKeyOnlyProv of ["google", "deepseek", "zai"]) {
+			assert.equal(
+				byProvider.get(apiKeyOnlyProv)?.supportsOAuth,
+				false,
+				`${apiKeyOnlyProv} must advertise supportsOAuth=false`,
+			);
+			assert.equal(
+				byProvider.get(apiKeyOnlyProv)?.supportsApiKey,
+				true,
+				`${apiKeyOnlyProv} must advertise supportsApiKey=true`,
+			);
+		}
 
 		const badOAuth = await sendJsonLine(liveCoreSock, { type: "auth.oauth_start", providerId: "google" });
 		assert.equal(badOAuth.type, "error");

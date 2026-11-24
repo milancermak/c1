@@ -1971,6 +1971,8 @@ component C1App
                       option "anthropic" value="anthropic"
                       option "openai" value="openai"
                       option "google" value="google"
+                      option "deepseek" value="deepseek"
+                      option "zai" value="zai"
                       option "openrouter" value="openrouter"
                     input type="password" value=apiKeyInput input=editApiKey submit=saveKey placeholder="API key" aria-label="API key" testId="api-key-input" flex=1 min-width=0
                     button press=saveKey disabled=(apiKeyInput.trim() == "" or pending(keySaved)) appearance="none" padding="6px 12px" border-radius=8 background-color="accent.fill" opacity=(apiKeyInput.trim() == "" ? 0.35 : 1) testId="save-key-btn"

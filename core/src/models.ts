@@ -10,11 +10,13 @@ import {
 	type Models,
 } from "@earendil-works/pi-ai";
 import { anthropicProvider } from "@earendil-works/pi-ai/providers/anthropic";
+import { deepseekProvider } from "@earendil-works/pi-ai/providers/deepseek";
 import { githubCopilotProvider } from "@earendil-works/pi-ai/providers/github-copilot";
 import { googleProvider } from "@earendil-works/pi-ai/providers/google";
 import { openaiProvider } from "@earendil-works/pi-ai/providers/openai";
 import { openaiCodexProvider } from "@earendil-works/pi-ai/providers/openai-codex";
 import { openrouterProvider } from "@earendil-works/pi-ai/providers/openrouter";
+import { zaiProvider } from "@earendil-works/pi-ai/providers/zai";
 import type { JsonObject } from "@earendil-works/pi-durable";
 import { isCompactionPromptText } from "./compaction-prompts.js";
 import type { ModelSelection } from "./proto/types.js";
@@ -180,6 +182,8 @@ export function buildC1Models(options: {
 	models.setProvider(openaiCodexProvider());
 	models.setProvider(openaiProvider());
 	models.setProvider(googleProvider());
+	models.setProvider(deepseekProvider());
+	models.setProvider(zaiProvider());
 	models.setProvider(openrouterProvider());
 	models.setProvider(githubCopilotProvider());
 

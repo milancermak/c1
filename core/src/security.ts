@@ -292,15 +292,17 @@ export interface SecurityPolicyContext {
  * - `codemode` is a pure QuickJS sandbox whose nested calls still pass through this gateway.
  * - `tool_search` is a strictly read-only FTS5 lookup over this project's synced MCP + module catalog.
  * - `c1_memory_search` is a strictly read-only FTS5 query scoped to this project's SQLite DB.
+ * - `c1_memory_write` persists durable facts/decisions/glossary notes into this project's own SQLite FTS5
+ *   memory automatically (no host, workspace, or network side effects; operator-inspectable and deletable).
  * - `c1_ask_questions` parks directly on explicit operator input (no external side effects).
  * - `c1_classify` is a stateless, toolless, read-only schema-validated classifier helper (grants zero authority).
- * Every mutating, cross-project (`c1_inspect_project`), external (`mcp_invoke`), administrative, or hot-installed
- * module tool is ALWAYS gated below extensions.
+ * Every workspace-mutating, cross-project (`c1_inspect_project`), external (`mcp_invoke`), administrative,
+ * or hot-installed module tool is ALWAYS gated below extensions.
  */
 const APPROVAL_EXEMPT_BY_EXTENSION: ReadonlyMap<string, ReadonlySet<string>> = new Map([
 	["codemode", new Set(["codemode"])],
 	["c1.mcp", new Set(["tool_search"])],
-	["c1-os", new Set(["c1_memory_search", "c1_ask_questions", "c1_classify"])],
+	["c1-os", new Set(["c1_memory_search", "c1_memory_write", "c1_ask_questions", "c1_classify"])],
 ]);
 
 function isApprovalExemptTool(extensionName: string, toolName: string): boolean {
