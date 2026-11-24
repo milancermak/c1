@@ -101,13 +101,15 @@ import { McpCatalogStore, type ServerCatalogDiff } from "./mcp-catalog.js";
 import { C1ExecdStdioTransport, isMcpAuthError, McpClientManager } from "./mcp-client.js";
 import {
 	InMemoryMcpSecretStore,
+	isDisallowedMcpEnvKey,
+	isForbiddenMcpHeaderName,
 	KeychainMcpSecretStore,
 	type McpSecretStore,
 	type normalizeSecretBundle,
 } from "./mcp-secrets.js";
 import { validateMcpHttpUrl } from "./mcp-ssrf.js";
 import { ProjectMemoryStore } from "./memory.js";
-import { buildC1Models, extractMessageText } from "./models.js";
+import { buildC1Models, extractMessageText, stripC1TurnTailTags } from "./models.js";
 import { exportModuleBundle, parseModuleBundleOrLink } from "./module-share.js";
 import { OAuthFlowManager } from "./oauth.js";
 import { ProfileStore } from "./profile.js";
@@ -737,14 +739,22 @@ export class C1CoreDaemon {
 		const now = Date.now();
 		const root = await slot.harness.root(BACKGROUND_CONTEXT);
 		let saved: StoredMcpServerConfig | null = null;
+		let effectiveChanged = diff.changed;
+		let effectivePrevDigest = diff.previousCatalogDigest;
 		await root.commit(async (tx) => {
 			const doc = await tx.doc(C1McpServersDoc, ROOT_CONVERSATION_ID);
 			const srv = doc.items[serverId];
 			if (srv === undefined) return;
 
+			const prevCatalog = srv.catalogDigest;
 			const prevAck = srv.acknowledgedCatalogDigest;
-			const isFirstSync = prevAck === null && srv.catalogDigest === null;
+			const isFirstSync = prevAck === null && prevCatalog === null;
 			const mutatedFromAck = prevAck !== null && prevAck !== diff.catalogDigest;
+			const catalogDigestChanged = prevCatalog !== null && prevCatalog !== diff.catalogDigest;
+			effectiveChanged = diff.changed || catalogDigestChanged;
+			if (effectivePrevDigest === null && prevCatalog !== null) {
+				effectivePrevDigest = prevCatalog;
+			}
 
 			srv.catalogDigest = diff.catalogDigest;
 			srv.toolCount = diff.toolCount;
@@ -761,13 +771,29 @@ export class C1CoreDaemon {
 				srv.schemaChangedAtMs = null;
 				srv.schemaChangedSummary = null;
 			} else if (mutatedFromAck) {
-				const summaryParts: string[] = [];
-				if (diff.addedTools.length > 0) summaryParts.push(`added: ${diff.addedTools.join(", ")}`);
-				if (diff.modifiedTools.length > 0) summaryParts.push(`modified: ${diff.modifiedTools.join(", ")}`);
-				if (diff.removedTools.length > 0) summaryParts.push(`removed: ${diff.removedTools.join(", ")}`);
-				const summary = summaryParts.join("; ") || "tool schema digest changed";
-				srv.schemaChangedAtMs = now;
-				srv.schemaChangedSummary = summary;
+				// Only overwrite summary and emit a new timeline event when the digest actually changes
+				// (or no pending rug-pull was recorded yet); repeat syncs of the same unacknowledged digest stay idempotent.
+				if (catalogDigestChanged || srv.schemaChangedAtMs === null) {
+					const summaryParts: string[] = [];
+					if (diff.addedTools.length > 0) summaryParts.push(`added: ${diff.addedTools.join(", ")}`);
+					if (diff.modifiedTools.length > 0) summaryParts.push(`modified: ${diff.modifiedTools.join(", ")}`);
+					if (diff.removedTools.length > 0) summaryParts.push(`removed: ${diff.removedTools.join(", ")}`);
+					const summary = summaryParts.join("; ") || "tool schema digest changed";
+					srv.schemaChangedAtMs = now;
+					srv.schemaChangedSummary = summary;
+
+					const timeline = await tx.doc(C1TimelineDoc, ROOT_CONVERSATION_ID);
+					pushTimelineEvent(timeline, {
+						eventId: `evt-${randomUUID().slice(0, 8)}`,
+						kind: "mcp_schema_changed",
+						source: `mcp:${serverId}`,
+						title: `MCP schema changed on "${srv.name}" — re-approval required`,
+						detail: summary.slice(0, 240),
+						chatId: null,
+						entryId: null,
+						createdAtMs: now,
+					});
+				}
 
 				// Immediately revoke any server-scoped write trust rules on schema mutation (rug-pull protection).
 				const policyDoc = await tx.doc(C1PolicyRulesDoc, ROOT_CONVERSATION_ID);
@@ -776,18 +802,9 @@ export class C1CoreDaemon {
 						rule.revokedAtMs = now;
 					}
 				}
-
-				const timeline = await tx.doc(C1TimelineDoc, ROOT_CONVERSATION_ID);
-				pushTimelineEvent(timeline, {
-					eventId: `evt-${randomUUID().slice(0, 8)}`,
-					kind: "mcp_schema_changed",
-					source: `mcp:${serverId}`,
-					title: `MCP schema changed on "${srv.name}" — re-approval required`,
-					detail: summary.slice(0, 240),
-					chatId: null,
-					entryId: null,
-					createdAtMs: now,
-				});
+			} else if (prevAck !== null && prevAck === diff.catalogDigest) {
+				srv.schemaChangedAtMs = null;
+				srv.schemaChangedSummary = null;
 			}
 
 			saved = cloneStoredMcpServer(srv);
@@ -795,7 +812,14 @@ export class C1CoreDaemon {
 
 		if (saved === null) return null;
 		this.scheduleStandbySync(slot);
-		return { server: saved, diff };
+		return {
+			server: saved,
+			diff: {
+				...diff,
+				previousCatalogDigest: effectivePrevDigest,
+				changed: effectiveChanged,
+			},
+		};
 	}
 
 	private async reconcileMcpAuthOnDestination(slot: ProjectSlot): Promise<void> {
@@ -860,15 +884,27 @@ export class C1CoreDaemon {
 			if (stale.length === 0) continue;
 			const conv = await slot.harness.conversation(convId, BACKGROUND_CONTEXT);
 			if (conv === undefined) continue;
+			const signaledIds: string[] = [];
 			await conv.commit(async (tx) => {
+				const liveApprovals = await tx.doc(ApprovalsDoc, convId);
 				for (const entry of stale) {
+					const task = await tx.task(asTaskId(entry.rawTaskId));
+					if (task === undefined || task.state.status === "terminal" || task.state.status === "completing") {
+						if (liveApprovals.items[entry.callId]?.status === "pending") {
+							delete liveApprovals.items[entry.callId];
+						}
+						continue;
+					}
 					await tx.signal(asTaskId(entry.rawTaskId), ApprovalDecisionSignal, entry.scopeDigest, {
 						decision: "rebind",
 						scopeDigest: entry.scopeDigest,
 					});
+					signaledIds.push(entry.callId);
 				}
 			}, BACKGROUND_CONTEXT);
-			reboundTargets.push({ convId, callIds: stale.map((s) => s.callId) });
+			if (signaledIds.length > 0) {
+				reboundTargets.push({ convId, callIds: signaledIds });
+			}
 		}
 
 		if (reboundTargets.length === 0) return;
@@ -2072,23 +2108,32 @@ export class C1CoreDaemon {
 				const mcpDoc = await harness.snapshot(C1McpServersDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
 
 				const submissionId = await conv.commit(async (tx) => {
-					const draft = await tx.doc(C1DraftDoc, conv.id);
-					const tailState = await tx.doc(C1TurnTailStateDoc, conv.id);
-					const tailXml = buildTurnTailInjection({
-						state: tailState,
-						modules: modulesDoc?.items ?? {},
-						mcpServers: mcpDoc?.items ?? {},
-					});
-					const content = tailXml.length > 0 ? `${req.content}\n\n${tailXml}` : req.content;
+					const existingSub =
+						req.requestId !== undefined ? await tx.submissionByRequest(conv.id, req.requestId) : undefined;
+					let content = req.content;
+					if (existingSub === undefined) {
+						const tailState = await tx.doc(C1TurnTailStateDoc, conv.id);
+						const tailXml = buildTurnTailInjection({
+							state: tailState,
+							modules: modulesDoc?.items ?? {},
+							mcpServers: mcpDoc?.items ?? {},
+						});
+						if (tailXml.length > 0) {
+							content = `${req.content}\n\n${tailXml}`;
+						}
+					}
 					const subId = await conv.submit(tx, {
 						type: "input",
 						requestId: req.requestId,
 						content,
 						whenBusy: "followUp",
 					});
-					if (req.expectedDraft === undefined || draft.text === req.expectedDraft) {
-						draft.text = "";
-						draft.updatedAtMs = Date.now();
+					if (existingSub === undefined) {
+						const draft = await tx.doc(C1DraftDoc, conv.id);
+						if (req.expectedDraft === undefined || draft.text === req.expectedDraft) {
+							draft.text = "";
+							draft.updatedAtMs = Date.now();
+						}
 					}
 					return subId;
 				}, BACKGROUND_CONTEXT);
@@ -2361,6 +2406,23 @@ export class C1CoreDaemon {
 							code: "stale_epoch",
 							message: `Approval entry epoch ${entry.epoch} does not match current epoch ${slot.authority?.epoch}`,
 						};
+					}
+					if (req.decision === "approve" && entry.mcpServerId !== null && entry.mcpServerId !== undefined) {
+						const mcpDoc = await tx.doc(C1McpServersDoc, ROOT_CONVERSATION_ID);
+						const srv = mcpDoc.items[entry.mcpServerId];
+						if (
+							srv === undefined ||
+							!srv.enabled ||
+							srv.configDigest !== entry.mcpConfigDigest ||
+							srv.catalogDigest === null ||
+							srv.catalogDigest !== entry.mcpCatalogDigest
+						) {
+							return {
+								ok: false as const,
+								code: "mcp_config_changed",
+								message: "Refusing MCP approval: server config or tool catalog changed since approval was created",
+							};
+						}
 					}
 
 					let createdPolicyRuleId: string | undefined;
@@ -3326,7 +3388,7 @@ export class C1CoreDaemon {
 					const ctx = await root.context(BACKGROUND_CONTEXT);
 					for (const m of ctx.messages) {
 						if (m.role === "user" || m.role === "assistant") {
-							messages.push({ role: m.role, text: extractMessageText(m) });
+							messages.push({ role: m.role, text: stripC1TurnTailTags(extractMessageText(m)) });
 						}
 					}
 				}
@@ -4234,11 +4296,11 @@ export class C1CoreDaemon {
 								message: `Refusing secret header "${k}" in plaintext MCP config; use mcp.set_secret instead`,
 							};
 						}
-						if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,128}$/.test(k) || /[\r\n\0]/.test(v)) {
+						if (isForbiddenMcpHeaderName(k) || !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,128}$/.test(k) || /[\r\n\0]/.test(v)) {
 							return {
 								type: "error",
 								code: "invalid_argument",
-								message: `Invalid MCP header "${k}"`,
+								message: `Invalid or forbidden MCP header "${k}"`,
 							};
 						}
 						normalizedHeaders[k] = v;
@@ -4288,14 +4350,7 @@ export class C1CoreDaemon {
 								message: `Invalid MCP env var "${k}"`,
 							};
 						}
-						const upper = k.toUpperCase();
-						if (
-							upper === "C1_EXECD_SECRET" ||
-							upper === "C1_WEB_PAIR_TOKEN" ||
-							upper === "LD_PRELOAD" ||
-							upper === "LD_LIBRARY_PATH" ||
-							upper.startsWith("DYLD_")
-						) {
+						if (isDisallowedMcpEnvKey(k)) {
 							return {
 								type: "error",
 								code: "invalid_argument",
@@ -4323,6 +4378,7 @@ export class C1CoreDaemon {
 				const now = Date.now();
 				let savedServer: StoredMcpServerConfig | null = null;
 				let configChanged = false;
+				let endpointOrBinaryChanged = false;
 				await root.commit(async (tx) => {
 					const doc = await tx.doc(C1McpServersDoc, ROOT_CONVERSATION_ID);
 					const prev = doc.items[serverId];
@@ -4330,6 +4386,7 @@ export class C1CoreDaemon {
 					const hasBearerToken = prev?.hasBearerToken ?? false;
 					const secretHeaderNames = [...(prev?.secretHeaderNames ?? [])];
 					const secretEnvKeys = [...(prev?.secretEnvKeys ?? [])];
+					const secretRevision = prev?.secretRevision ?? 0;
 					const configDigest = computeMcpServerConfigDigest({
 						serverId,
 						transport: req.transport,
@@ -4344,8 +4401,20 @@ export class C1CoreDaemon {
 						hasBearerToken,
 						secretHeaderNames,
 						secretEnvKeys,
+						secretRevision,
 					});
 					configChanged = prev !== undefined && (prev.configDigest !== configDigest || prev.enabled !== req.enabled);
+					endpointOrBinaryChanged =
+						prev !== undefined &&
+						(prev.transport !== req.transport ||
+							prev.url !== normalizedUrl ||
+							prev.command !== normalizedCommand ||
+							prev.args.length !== normalizedArgs.length ||
+							prev.args.some((a, i) => normalizedArgs[i] !== a));
+					const sandboxOrCwdChanged =
+						prev !== undefined &&
+						!endpointOrBinaryChanged &&
+						(prev.sandbox !== (normalizedSandbox ?? "read_only") || prev.cwd !== normalizedCwd);
 					const next: StoredMcpServerConfig = {
 						serverId,
 						name,
@@ -4363,15 +4432,25 @@ export class C1CoreDaemon {
 						hasBearerToken,
 						secretHeaderNames,
 						secretEnvKeys,
+						secretRevision,
 						configDigest,
-						catalogDigest: prev?.catalogDigest ?? null,
-						acknowledgedCatalogDigest: prev?.acknowledgedCatalogDigest ?? null,
-						schemaChangedAtMs: prev?.schemaChangedAtMs ?? null,
-						schemaChangedSummary: prev?.schemaChangedSummary ?? null,
-						toolCount: prev?.toolCount ?? 0,
-						protocolVersion: prev?.protocolVersion ?? null,
-						lastSyncedAtMs: prev?.lastSyncedAtMs ?? null,
-						lastError: prev?.lastError ?? null,
+						catalogDigest: endpointOrBinaryChanged ? null : (prev?.catalogDigest ?? null),
+						acknowledgedCatalogDigest:
+							endpointOrBinaryChanged || sandboxOrCwdChanged ? null : (prev?.acknowledgedCatalogDigest ?? null),
+						schemaChangedAtMs: endpointOrBinaryChanged
+							? null
+							: sandboxOrCwdChanged
+								? now
+								: (prev?.schemaChangedAtMs ?? null),
+						schemaChangedSummary: endpointOrBinaryChanged
+							? null
+							: sandboxOrCwdChanged
+								? "Server sandbox/cwd configuration changed; re-sync required"
+								: (prev?.schemaChangedSummary ?? null),
+						toolCount: endpointOrBinaryChanged ? 0 : (prev?.toolCount ?? 0),
+						protocolVersion: endpointOrBinaryChanged ? null : (prev?.protocolVersion ?? null),
+						lastSyncedAtMs: endpointOrBinaryChanged ? null : (prev?.lastSyncedAtMs ?? null),
+						lastError: endpointOrBinaryChanged ? null : (prev?.lastError ?? null),
 						authRequired: prev?.authRequired ?? false,
 						createdAtMs: prev?.createdAtMs ?? now,
 						updatedAtMs: now,
@@ -4401,6 +4480,9 @@ export class C1CoreDaemon {
 					});
 				}, BACKGROUND_CONTEXT);
 
+				if (endpointOrBinaryChanged) {
+					slot.mcpCatalog.deleteServerTools(serverId);
+				}
 				if (configChanged || !req.enabled) {
 					await slot.mcpClients.closeServer(serverId);
 				}
@@ -4502,6 +4584,7 @@ export class C1CoreDaemon {
 					srv.hasBearerToken = metadata.hasBearerToken;
 					srv.secretHeaderNames = [...metadata.secretHeaderNames];
 					srv.secretEnvKeys = [...metadata.secretEnvKeys];
+					srv.secretRevision = (srv.secretRevision ?? 0) + 1;
 					srv.authRequired = false;
 					srv.lastError = null;
 					srv.configDigest = computeMcpServerConfigDigest({
@@ -4518,9 +4601,18 @@ export class C1CoreDaemon {
 						hasBearerToken: srv.hasBearerToken,
 						secretHeaderNames: srv.secretHeaderNames,
 						secretEnvKeys: srv.secretEnvKeys,
+						secretRevision: srv.secretRevision,
 					});
 					srv.updatedAtMs = now;
 					updatedServer = cloneStoredMcpServer(srv);
+
+					// Rotating or changing MCP credentials invalidates prior server-scoped write trust rules.
+					const policyDoc = await tx.doc(C1PolicyRulesDoc, ROOT_CONVERSATION_ID);
+					for (const rule of Object.values(policyDoc.items)) {
+						if (rule.revokedAtMs === null && rule.scopeKind === "mcp_server_write" && rule.mcpServerId === serverId) {
+							rule.revokedAtMs = now;
+						}
+					}
 				}, BACKGROUND_CONTEXT);
 				this.scheduleStandbySync(slot);
 				return {
@@ -4559,6 +4651,7 @@ export class C1CoreDaemon {
 					srv.hasBearerToken = false;
 					srv.secretHeaderNames = [];
 					srv.secretEnvKeys = [];
+					srv.secretRevision = (srv.secretRevision ?? 0) + 1;
 					srv.configDigest = computeMcpServerConfigDigest({
 						serverId: srv.serverId,
 						transport: srv.transport,
@@ -4573,9 +4666,17 @@ export class C1CoreDaemon {
 						hasBearerToken: false,
 						secretHeaderNames: [],
 						secretEnvKeys: [],
+						secretRevision: srv.secretRevision,
 					});
 					srv.updatedAtMs = now;
 					updatedServer = cloneStoredMcpServer(srv);
+
+					const policyDoc = await tx.doc(C1PolicyRulesDoc, ROOT_CONVERSATION_ID);
+					for (const rule of Object.values(policyDoc.items)) {
+						if (rule.revokedAtMs === null && rule.scopeKind === "mcp_server_write" && rule.mcpServerId === serverId) {
+							rule.revokedAtMs = now;
+						}
+					}
 				}, BACKGROUND_CONTEXT);
 				this.scheduleStandbySync(slot);
 				return {

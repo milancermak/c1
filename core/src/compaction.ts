@@ -872,8 +872,10 @@ export function parsePriorCheckpointDeterministicState(text: string): Determinis
 		const modRe =
 			/<c1-module-active\s+id="([^"]+)"\s+name="([^"]+)"\s+version="(\d+)">([\s\S]*?)<\/c1-module-active>/gi;
 		for (const match of modsBlock.matchAll(modRe)) {
-			const moduleId = match[1]?.trim() ?? "";
-			const name = match[2]?.trim() ?? "";
+			const unescapeAttr = (s: string): string =>
+				s.replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&quot;", '"').replaceAll("&amp;", "&");
+			const moduleId = unescapeAttr(match[1]?.trim() ?? "");
+			const name = unescapeAttr(match[2]?.trim() ?? "");
 			const version = Number(match[3] ?? "1");
 			const promptSection = match[4]?.trim() ?? "";
 			if (moduleId.length > 0 && promptSection.length > 0) {
@@ -1381,6 +1383,13 @@ export function renderSssmCheckpoint(params: {
 					})
 					.join("\n");
 
+	const escapeCheckpointXmlAttr = (value: string): string =>
+		sanitizeReservedTags(value)
+			.replaceAll("&", "&amp;")
+			.replaceAll('"', "&quot;")
+			.replaceAll("<", "&lt;")
+			.replaceAll(">", "&gt;");
+
 	const promptId = resolveCompactionPromptSpec(params.family).id;
 	const activeModules = params.deterministic.activeModules ?? [];
 	const activeModulesLines =
@@ -1391,7 +1400,7 @@ export function renderSssmCheckpoint(params: {
 					"<c1-active-modules>",
 					...activeModules.map(
 						(m) =>
-							`<c1-module-active id="${sanitizeReservedTags(m.moduleId).replaceAll('"', "")}" name="${sanitizeReservedTags(m.name).replaceAll('"', "")}" version="${m.version}">\n${sanitizeReservedTags(m.promptSection)}\n</c1-module-active>`,
+							`<c1-module-active id="${escapeCheckpointXmlAttr(m.moduleId)}" name="${escapeCheckpointXmlAttr(m.name)}" version="${m.version}">\n${sanitizeReservedTags(m.promptSection)}\n</c1-module-active>`,
 					),
 					"</c1-active-modules>",
 				];

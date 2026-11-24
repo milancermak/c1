@@ -162,11 +162,21 @@ export class McpClientManager {
 	private readonly onToolsListChanged: ((serverId: string, tools: readonly McpSdkTool[]) => void) | undefined;
 	private readonly sessions = new Map<string, PooledSession>();
 	private readonly connecting = new Map<string, Promise<PooledSession>>();
+	private readonly serverGenerations = new Map<string, number>();
+	private closeAllGeneration = 0;
 
 	constructor(options: McpClientManagerOptions = {}) {
 		this.idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
 		this.createStdioTransport = options.createStdioTransport;
 		this.onToolsListChanged = options.onToolsListChanged;
+	}
+
+	private bumpServerGeneration(serverId: string): void {
+		this.serverGenerations.set(serverId, (this.serverGenerations.get(serverId) ?? 0) + 1);
+	}
+
+	private currentServerGeneration(serverId: string): number {
+		return this.serverGenerations.get(serverId) ?? 0;
 	}
 
 	private buildSessionKey(config: McpConnectConfig, secretBundle: McpServerSecretBundle | undefined): string {
@@ -204,6 +214,7 @@ export class McpClientManager {
 	}
 
 	async closeServer(serverId: string): Promise<void> {
+		this.bumpServerGeneration(serverId);
 		const existing = this.sessions.get(serverId);
 		if (existing !== undefined) {
 			await this.closeSession(existing);
@@ -211,6 +222,7 @@ export class McpClientManager {
 	}
 
 	async closeAll(): Promise<void> {
+		this.closeAllGeneration += 1;
 		const active = [...this.sessions.values()];
 		await Promise.allSettled(active.map((s) => this.closeSession(s)));
 		this.sessions.clear();
@@ -356,6 +368,8 @@ export class McpClientManager {
 			}
 		}
 
+		const startAllGen = this.closeAllGeneration;
+		const startSrvGen = this.currentServerGeneration(config.serverId);
 		const promise = this.connectFresh(config, secretBundle, sessionKey).finally(() => {
 			if (this.connecting.get(config.serverId) === promise) {
 				this.connecting.delete(config.serverId);
@@ -363,6 +377,14 @@ export class McpClientManager {
 		});
 		this.connecting.set(config.serverId, promise);
 		const session = await promise;
+		if (this.closeAllGeneration !== startAllGen || this.currentServerGeneration(config.serverId) !== startSrvGen) {
+			await this.closeSession(session);
+			throw new Error(`MCP server "${config.serverId}" was closed or reconfigured during connect`);
+		}
+		const superseded = this.sessions.get(config.serverId);
+		if (superseded !== undefined && superseded !== session) {
+			await this.closeSession(superseded);
+		}
 		this.sessions.set(config.serverId, session);
 		return session;
 	}

@@ -92,8 +92,16 @@ function classifyIpv4(octets: readonly [number, number, number, number]): IpClas
 	) {
 		return "metadata";
 	}
-	// 0.0.0.0/8 (unspecified), 169.254.0.0/16 (link-local), 224.0.0.0/4+ (multicast/reserved/broadcast).
-	if (a === 0 || (a === 169 && b === 254) || a >= 224) {
+	// 0.0.0.0/8 (unspecified), 169.254.0.0/16 (link-local), 192.0.0.0/24 (IETF),
+	// 192.0.2.0/24 / 198.51.100.0/24 / 203.0.113.0/24 (TEST-NET docs), 224.0.0.0/4+ (multicast/reserved/broadcast).
+	if (
+		a === 0 ||
+		(a === 169 && b === 254) ||
+		(a === 192 && b === 0 && (c === 0 || c === 2)) ||
+		(a === 198 && b === 51 && c === 100) ||
+		(a === 203 && b === 0 && c === 113) ||
+		a >= 224
+	) {
 		return "disallowed";
 	}
 	// Loopback 127.0.0.0/8, RFC1918 10/8, 172.16/12, 192.168/16, CGNAT 100.64/10, benchmark 198.18/15.
@@ -110,6 +118,11 @@ function classifyIpv4(octets: readonly [number, number, number, number]): IpClas
 	return "public";
 }
 
+function classifyEmbeddedIpv4Strict(hi: number, lo: number): IpClassification {
+	const embedded = classifyIpv4([(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff]);
+	return embedded === "metadata" ? "metadata" : "disallowed";
+}
+
 export function classifyIpAddress(address: string): IpClassification {
 	const family = isIP(address);
 	if (family === 4) {
@@ -124,13 +137,6 @@ export function classifyIpAddress(address: string): IpClassification {
 		if (g0 === 0xfd00 && g1 === 0x0ec2 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && g7 === 0x0254) {
 			return "metadata";
 		}
-		// IPv4-mapped (::ffff:0:0/96) and IPv4-translated / NAT64 (64:ff9b::/96) inherit IPv4 classification.
-		if (
-			(g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) ||
-			(g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0)
-		) {
-			return classifyIpv4([(g6 >> 8) & 0xff, g6 & 0xff, (g7 >> 8) & 0xff, g7 & 0xff]);
-		}
 		// Unspecified ::
 		if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && g7 === 0) {
 			return "disallowed";
@@ -139,8 +145,36 @@ export function classifyIpAddress(address: string): IpClassification {
 		if (g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && g7 === 1) {
 			return "private";
 		}
-		// Link-local fe80::/10 or multicast ff00::/8
-		if ((g0 & 0xffc0) === 0xfe80 || (g0 & 0xff00) === 0xff00) {
+		// IPv4-mapped (::ffff:0:0/96) and well-known NAT64 (64:ff9b::/96) inherit IPv4 classification.
+		if (
+			(g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0xffff) ||
+			(g0 === 0x0064 && g1 === 0xff9b && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0)
+		) {
+			return classifyIpv4([(g6 >> 8) & 0xff, g6 & 0xff, (g7 >> 8) & 0xff, g7 & 0xff]);
+		}
+		// Deprecated IPv4-compatible (::/96), SIIT IPv4-translated (::ffff:0:0:0/96), and RFC 8215 local-use NAT64 (64:ff9b:1::/48).
+		if (
+			(g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0) ||
+			(g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0xffff && g5 === 0) ||
+			(g0 === 0x0064 && g1 === 0xff9b && g2 === 0x0001)
+		) {
+			return classifyEmbeddedIpv4Strict(g6, g7);
+		}
+		// 6to4 (2002::/16) embeds an IPv4 address in g1..g2; block unconditionally (preserving metadata classification).
+		if (g0 === 0x2002) {
+			return classifyEmbeddedIpv4Strict(g1, g2);
+		}
+		// Teredo (2001::/32), benchmarking (2001:2::/48), documentation (2001:db8::/32), discard-only (100::/64).
+		if (
+			(g0 === 0x2001 && g1 === 0) ||
+			(g0 === 0x2001 && g1 === 0x0002 && g2 === 0) ||
+			(g0 === 0x2001 && g1 === 0x0db8) ||
+			(g0 === 0x0100 && g1 === 0 && g2 === 0 && g3 === 0)
+		) {
+			return "disallowed";
+		}
+		// Link-local fe80::/10, deprecated site-local fec0::/10, or multicast ff00::/8
+		if ((g0 & 0xffc0) === 0xfe80 || (g0 & 0xffc0) === 0xfec0 || (g0 & 0xff00) === 0xff00) {
 			return "disallowed";
 		}
 		// Unique local fc00::/7
@@ -284,13 +318,18 @@ export function createSsrfSafeMcpFetch(options: SsrfFetchOptions = {}): FetchLik
 
 		const method = (init?.method ?? "GET").toUpperCase();
 		const headers = toNodeHeaders(init?.headers);
+		for (const key of Object.keys(headers)) {
+			const lower = key.toLowerCase();
+			if (lower === "host" || lower === "content-length" || lower === "transfer-encoding" || lower === "connection") {
+				delete headers[key];
+			}
+		}
 		const bodyBuf = await normalizeBody(init?.body);
-		if (bodyBuf !== null && !Object.keys(headers).some((k) => k.toLowerCase() === "content-length")) {
+		if (bodyBuf !== null) {
 			headers["content-length"] = String(bodyBuf.byteLength);
 		}
-		if (!Object.keys(headers).some((k) => k.toLowerCase() === "host")) {
-			headers.host = url.host;
-		}
+		headers.host = url.host;
+		headers.connection = "close";
 
 		const cleanHostname =
 			url.hostname.startsWith("[") && url.hostname.endsWith("]") ? url.hostname.slice(1, -1) : url.hostname;
@@ -330,6 +369,7 @@ export function createSsrfSafeMcpFetch(options: SsrfFetchOptions = {}): FetchLik
 
 			const req = isHttps
 				? httpsRequest({
+						agent: false,
 						hostname: cleanHostname,
 						port,
 						path,
@@ -340,6 +380,7 @@ export function createSsrfSafeMcpFetch(options: SsrfFetchOptions = {}): FetchLik
 						...(options.rejectUnauthorized === undefined ? {} : { rejectUnauthorized: options.rejectUnauthorized }),
 					})
 				: httpRequest({
+						agent: false,
 						hostname: cleanHostname,
 						port,
 						path,
@@ -404,10 +445,18 @@ export function createSsrfSafeMcpFetch(options: SsrfFetchOptions = {}): FetchLik
 				}
 
 				let totalBytes = 0;
+				let onStreamAbort: (() => void) | undefined;
+				const detachStreamAbort = (): void => {
+					if (onStreamAbort !== undefined) {
+						signal?.removeEventListener("abort", onStreamAbort);
+						onStreamAbort = undefined;
+					}
+				};
 				const bodyStream = new ReadableStream<Uint8Array>({
 					start(controller) {
-						const onStreamAbort = (): void => {
+						onStreamAbort = (): void => {
 							const reason = signal?.reason instanceof Error ? signal.reason : new Error("MCP HTTP stream aborted");
+							detachStreamAbort();
 							res.destroy(reason);
 							try {
 								controller.error(reason);
@@ -429,7 +478,7 @@ export function createSsrfSafeMcpFetch(options: SsrfFetchOptions = {}): FetchLik
 								const err = new Error(`MCP HTTP response exceeded ${maxResponseBytes}-byte cap`);
 								res.destroy(err);
 								req.destroy(err);
-								signal?.removeEventListener("abort", onStreamAbort);
+								detachStreamAbort();
 								try {
 									controller.error(err);
 								} catch {
@@ -440,11 +489,12 @@ export function createSsrfSafeMcpFetch(options: SsrfFetchOptions = {}): FetchLik
 							try {
 								controller.enqueue(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength));
 							} catch {
+								detachStreamAbort();
 								res.destroy();
 							}
 						});
 						res.on("end", () => {
-							signal?.removeEventListener("abort", onStreamAbort);
+							detachStreamAbort();
 							try {
 								controller.close();
 							} catch {
@@ -452,7 +502,7 @@ export function createSsrfSafeMcpFetch(options: SsrfFetchOptions = {}): FetchLik
 							}
 						});
 						res.on("error", (err) => {
-							signal?.removeEventListener("abort", onStreamAbort);
+							detachStreamAbort();
 							try {
 								controller.error(err);
 							} catch {
@@ -461,6 +511,7 @@ export function createSsrfSafeMcpFetch(options: SsrfFetchOptions = {}): FetchLik
 						});
 					},
 					cancel() {
+						detachStreamAbort();
 						res.destroy();
 						req.destroy();
 					},

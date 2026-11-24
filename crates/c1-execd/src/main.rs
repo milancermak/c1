@@ -148,20 +148,34 @@ enum BoundedLine {
 }
 
 /// Reads one newline-delimited UTF-8 line without buffering more than `max_bytes` in RAM.
+/// Cancel-safe across `tokio::select!`; when an oversized line lacks `\n`, sets `*discarding = true`
+/// so subsequent calls drain the remainder of that line until `\n` without duplicate `TooLarge` frames.
 async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     buf: &mut Vec<u8>,
     max_bytes: usize,
+    discarding: &mut bool,
 ) -> std::io::Result<BoundedLine> {
     loop {
         let available = reader.fill_buf().await?;
         if available.is_empty() {
+            *discarding = false;
             if buf.is_empty() {
                 return Ok(BoundedLine::Eof);
             }
             let text = String::from_utf8_lossy(buf).into_owned();
             buf.clear();
             return Ok(BoundedLine::Line(text));
+        }
+        if *discarding {
+            if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+                reader.consume(nl_pos + 1);
+                *discarding = false;
+            } else {
+                let len = available.len();
+                reader.consume(len);
+            }
+            continue;
         }
         if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
             if buf.len().saturating_add(nl_pos) > max_bytes {
@@ -182,6 +196,7 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
         if buf.len().saturating_add(avail_len) > max_bytes {
             reader.consume(avail_len);
             buf.clear();
+            *discarding = true;
             return Ok(BoundedLine::TooLarge);
         }
         buf.extend_from_slice(available);
@@ -368,11 +383,27 @@ async fn handle_mcp_stdio_session(
         return;
     }
 
+    let (stdin_tx, mut stdin_rx) = mpsc::channel::<String>(32);
+    let stdin_writer = tokio::spawn(async move {
+        while let Some(data) = stdin_rx.recv().await {
+            if child_stdin.write_all(data.as_bytes()).await.is_err()
+                || (!data.ends_with('\n') && child_stdin.write_all(b"\n").await.is_err())
+                || child_stdin.flush().await.is_err()
+            {
+                break;
+            }
+        }
+    });
+
     let mut stdout_reader = BufReader::new(child_stdout);
     let mut stderr_reader = BufReader::new(child_stderr);
     let mut client_buf: Vec<u8> = Vec::new();
     let mut stdout_buf: Vec<u8> = Vec::new();
     let mut stderr_buf: Vec<u8> = Vec::new();
+    let mut client_discarding = false;
+    let mut stdout_discarding = false;
+    let mut stderr_discarding = false;
+    let mut pending_stdin: Option<String> = None;
     let mut stderr_open = true;
     let idle_deadline = tokio::time::sleep(MCP_STDIO_IDLE_TIMEOUT);
     tokio::pin!(idle_deadline);
@@ -390,7 +421,20 @@ async fn handle_mcp_stdio_session(
                 ).await;
                 break;
             }
-            client_res = read_bounded_line(reader, &mut client_buf, MAX_MCP_FRAME_BYTES + 65_536) => {
+            permit_res = stdin_tx.reserve(), if pending_stdin.is_some() => {
+                match permit_res {
+                    Ok(permit) => {
+                        if let Some(data) = pending_stdin.take() {
+                            permit.send(data);
+                        }
+                    }
+                    Err(_) => {
+                        send_exit_frame = true;
+                        break;
+                    }
+                }
+            }
+            client_res = read_bounded_line(reader, &mut client_buf, MAX_MCP_FRAME_BYTES + 65_536, &mut client_discarding), if pending_stdin.is_none() => {
                 match client_res {
                     Ok(BoundedLine::Line(raw_line)) => {
                         let trimmed = raw_line.trim();
@@ -413,12 +457,15 @@ async fn handle_mcp_stdio_session(
                                     break;
                                 }
                                 idle_deadline.as_mut().reset(tokio::time::Instant::now() + MCP_STDIO_IDLE_TIMEOUT);
-                                if child_stdin.write_all(data.as_bytes()).await.is_err()
-                                    || (!data.ends_with('\n') && child_stdin.write_all(b"\n").await.is_err())
-                                    || child_stdin.flush().await.is_err()
-                                {
-                                    send_exit_frame = true;
-                                    break;
+                                match stdin_tx.try_send(data) {
+                                    Ok(()) => {}
+                                    Err(mpsc::error::TrySendError::Full(queued)) => {
+                                        pending_stdin = Some(queued);
+                                    }
+                                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                                        send_exit_frame = true;
+                                        break;
+                                    }
                                 }
                             }
                             Ok(ExecRequest::McpStdioClose) => {
@@ -464,7 +511,7 @@ async fn handle_mcp_stdio_session(
                     }
                 }
             }
-            stdout_res = read_bounded_line(&mut stdout_reader, &mut stdout_buf, MAX_MCP_FRAME_BYTES) => {
+            stdout_res = read_bounded_line(&mut stdout_reader, &mut stdout_buf, MAX_MCP_FRAME_BYTES, &mut stdout_discarding) => {
                 match stdout_res {
                     Ok(BoundedLine::Line(data)) => {
                         idle_deadline.as_mut().reset(tokio::time::Instant::now() + MCP_STDIO_IDLE_TIMEOUT);
@@ -494,7 +541,7 @@ async fn handle_mcp_stdio_session(
                     }
                 }
             }
-            stderr_res = read_bounded_line(&mut stderr_reader, &mut stderr_buf, MAX_MCP_STDERR_LINE_BYTES), if stderr_open => {
+            stderr_res = read_bounded_line(&mut stderr_reader, &mut stderr_buf, MAX_MCP_STDERR_LINE_BYTES, &mut stderr_discarding), if stderr_open => {
                 match stderr_res {
                     Ok(BoundedLine::Line(data)) => {
                         let _ = send_response(write_half, &ExecResponse::McpStdioStderr { data }).await;
@@ -515,7 +562,9 @@ async fn handle_mcp_stdio_session(
         }
     }
 
-    drop(child_stdin);
+    drop(stdin_tx);
+    stdin_writer.abort();
+    let _ = stdin_writer.await;
     let (exit_code, signal) =
         terminate_mcp_child_and_cleanup(child, pid, prepared.job_tmp_dir).await;
     if send_exit_frame {
@@ -1314,6 +1363,7 @@ mod tests {
         let (mut w, r) = tokio::io::duplex(256);
         let mut reader = BufReader::new(r);
         let mut buf = Vec::new();
+        let mut discarding = false;
 
         w.write_all(b"{\"part1\":").await.unwrap();
         let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
@@ -1322,7 +1372,7 @@ mod tests {
         // First poll consumes the partial chunk, then cancels via select! when rx resolves.
         let interrupted = tokio::select! {
             biased;
-            res = read_bounded_line(&mut reader, &mut buf, 64) => {
+            res = read_bounded_line(&mut reader, &mut buf, 64, &mut discarding) => {
                 assert!(res.is_err(), "should not finish without newline: {res:?}");
                 false
             }
@@ -1332,12 +1382,17 @@ mod tests {
         assert_eq!(buf, b"{\"part1\":");
 
         w.write_all(b"\"part2\"}\n").await.unwrap();
-        let got = read_bounded_line(&mut reader, &mut buf, 64).await.unwrap();
+        let got = read_bounded_line(&mut reader, &mut buf, 64, &mut discarding).await.unwrap();
         assert_eq!(got, BoundedLine::Line("{\"part1\":\"part2\"}".to_owned()));
 
-        // Oversized line without newline must return TooLarge cleanly.
+        // Oversized line drains silently until newline without duplicate TooLarge frames or tail leak.
         w.write_all(&[b'x'; 100]).await.unwrap();
-        let got_oversized = read_bounded_line(&mut reader, &mut buf, 32).await.unwrap();
+        let got_oversized = read_bounded_line(&mut reader, &mut buf, 32, &mut discarding).await.unwrap();
         assert_eq!(got_oversized, BoundedLine::TooLarge);
+        assert!(discarding);
+        w.write_all(b"TAIL_LEAK\nafter_ok\n").await.unwrap();
+        let got_next = read_bounded_line(&mut reader, &mut buf, 32, &mut discarding).await.unwrap();
+        assert_eq!(got_next, BoundedLine::Line("after_ok".to_owned()));
+        assert!(!discarding);
     }
 }

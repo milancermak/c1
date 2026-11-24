@@ -714,7 +714,8 @@ function wrapToolWithGateway<Tool extends ToolRegistration>(
 		// An explicit operator denial for this callId is terminal even if the executor
 		// restarted (changing executorGeneration/scopeDigest) or a policy rule was added later.
 		const existingApprovals = await api.snapshot(ApprovalsDoc, api.conversationId, context);
-		if (existingApprovals?.items[api.callId]?.status === "denied") {
+		const existingEntry = existingApprovals?.items[api.callId];
+		if (existingEntry?.status === "denied") {
 			return {
 				isError: true,
 				diagnostics: [
@@ -726,6 +727,16 @@ function wrapToolWithGateway<Tool extends ToolRegistration>(
 				],
 			};
 		}
+
+		const clearStalePendingApproval = async (): Promise<void> => {
+			if (existingEntry?.status !== "pending") return;
+			await api.commit(async (tx) => {
+				const doc = await tx.doc(ApprovalsDoc, api.conversationId);
+				if (doc.items[api.callId]?.status === "pending") {
+					delete doc.items[api.callId];
+				}
+			}, context);
+		};
 
 		const epoch = policy.getEpoch();
 		let effectiveArgs: unknown = args;
@@ -746,6 +757,7 @@ function wrapToolWithGateway<Tool extends ToolRegistration>(
 
 		if (extensionName === "c1.mcp" && tool.name === "mcp_invoke") {
 			if (policy.resolveMcpInvoke === undefined) {
+				await clearStalePendingApproval();
 				return {
 					isError: true,
 					diagnostics: [
@@ -759,6 +771,7 @@ function wrapToolWithGateway<Tool extends ToolRegistration>(
 			}
 			const resolved = await policy.resolveMcpInvoke(args);
 			if (!resolved.ok) {
+				await clearStalePendingApproval();
 				return {
 					isError: true,
 					diagnostics: [{ severity: "error", code: resolved.code, message: resolved.message }],
@@ -779,6 +792,7 @@ function wrapToolWithGateway<Tool extends ToolRegistration>(
 		}
 
 		if (classification.tier === 1) {
+			await clearStalePendingApproval();
 			return originalExecute(effectiveArgs, api, context);
 		}
 

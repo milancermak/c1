@@ -208,7 +208,7 @@ function buildFtsQueries(rawQuery: string): { readonly primary: string; readonly
 	const expanded = splitIdentifierTokens(rawQuery);
 	const rawTokens = expanded
 		.toLowerCase()
-		.split(/[^a-z0-9]+/)
+		.split(/[^\p{L}\p{N}]+/u)
 		.map((t) => t.trim())
 		.filter((t) => t.length > 0);
 	const uniqueTokens = [...new Set(rawTokens)].slice(0, 12);
@@ -302,8 +302,14 @@ export class McpCatalogStore {
 
 	replaceServerTools(serverId: string, serverName: string, tools: readonly McpSdkTool[]): ServerCatalogDiff {
 		const now = Date.now();
-		const normalized = tools
-			.filter((t) => typeof t.name === "string" && t.name.trim().length > 0)
+		const dedupedByName = new Map<string, McpSdkTool>();
+		for (const t of tools) {
+			if (typeof t.name !== "string") continue;
+			const trimmedName = t.name.trim();
+			if (trimmedName.length === 0) continue;
+			dedupedByName.set(trimmedName, t);
+		}
+		const normalized = [...dedupedByName.values()]
 			.map((tool) => {
 				const name = tool.name.trim();
 				const title = typeof tool.title === "string" ? tool.title.trim() : (tool.annotations?.title?.trim() ?? "");

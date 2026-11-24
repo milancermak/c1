@@ -40,6 +40,26 @@ export interface McpSecretStore {
 const DEFAULT_BASE_SERVICE = "dev.c1.credentials";
 const SAFE_ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const SAFE_HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,128}$/;
+const FORBIDDEN_HTTP_HEADERS = new Set(["host", "content-length", "transfer-encoding", "connection"]);
+
+export function isDisallowedMcpEnvKey(key: string): boolean {
+	const upper = key.toUpperCase();
+	return (
+		upper === "C1_EXECD_SECRET" ||
+		upper === "C1_WEB_PAIR_TOKEN" ||
+		upper === "TMPDIR" ||
+		upper === "BASH_ENV" ||
+		upper === "ENV" ||
+		upper === "IFS" ||
+		upper === "ZDOTDIR" ||
+		upper.startsWith("LD_") ||
+		upper.startsWith("DYLD_")
+	);
+}
+
+export function isForbiddenMcpHeaderName(headerName: string): boolean {
+	return FORBIDDEN_HTTP_HEADERS.has(headerName.trim().toLowerCase());
+}
 
 export function makeMcpSecretAccountKey(projectId: string, serverId: string): string {
 	const digest = createHash("sha256").update(`${projectId}\0${serverId}`, "utf8").digest("hex").slice(0, 24);
@@ -60,8 +80,8 @@ export function normalizeSecretBundle(bundle: McpServerSecretBundle): {
 		const key = rawKey.trim();
 		const val = rawVal.trim();
 		if (key.length === 0 || val.length === 0) continue;
-		if (!SAFE_HEADER_NAME_RE.test(key)) {
-			throw new Error(`Invalid MCP secret header name: ${key}`);
+		if (!SAFE_HEADER_NAME_RE.test(key) || isForbiddenMcpHeaderName(key)) {
+			throw new Error(`Invalid or forbidden MCP secret header name: ${key}`);
 		}
 		if (/[\r\n\0]/.test(val)) {
 			throw new Error(`Invalid control characters in MCP secret header ${key}`);
@@ -76,14 +96,7 @@ export function normalizeSecretBundle(bundle: McpServerSecretBundle): {
 		if (!SAFE_ENV_KEY_RE.test(key)) {
 			throw new Error(`Invalid MCP secret env var name: ${key}`);
 		}
-		const upper = key.toUpperCase();
-		if (
-			upper === "C1_EXECD_SECRET" ||
-			upper === "C1_WEB_PAIR_TOKEN" ||
-			upper === "LD_PRELOAD" ||
-			upper === "LD_LIBRARY_PATH" ||
-			upper.startsWith("DYLD_")
-		) {
+		if (isDisallowedMcpEnvKey(key)) {
 			throw new Error(`Refusing disallowed env var ${key} as MCP secret`);
 		}
 		if (rawVal.includes("\0")) {
@@ -150,6 +163,7 @@ export class KeychainMcpSecretStore implements McpSecretStore {
 	private readonly serviceName: string;
 	private readonly allowInsecureTextualKeyring: boolean;
 	private writeChain: Promise<unknown> = Promise.resolve();
+	private writeVersion = 0;
 	private readonly cache = new Map<string, McpServerSecretBundle | undefined>();
 	private indexCache: Set<string> | null = null;
 
@@ -170,25 +184,35 @@ export class KeychainMcpSecretStore implements McpSecretStore {
 	}
 
 	async hasSecret(projectId: string, serverId: string): Promise<boolean> {
+		await this.writeChain;
 		const accountKey = makeMcpSecretAccountKey(projectId, serverId);
 		if (this.cache.has(accountKey)) {
 			return this.cache.get(accountKey) !== undefined;
 		}
 		if (this.indexCache === null) {
+			const ver = this.writeVersion;
 			const resp = await this.invoke({ op: "list" });
-			this.indexCache = new Set((resp.entries ?? []).map((e) => e.providerId));
+			const entries = new Set((resp.entries ?? []).map((e) => e.providerId));
+			if (this.writeVersion === ver) {
+				this.indexCache = entries;
+			}
+			return entries.has(accountKey);
 		}
 		return this.indexCache.has(accountKey);
 	}
 
 	async getSecret(projectId: string, serverId: string): Promise<McpServerSecretBundle | undefined> {
+		await this.writeChain;
 		const accountKey = makeMcpSecretAccountKey(projectId, serverId);
 		if (this.cache.has(accountKey)) {
 			return this.cache.get(accountKey);
 		}
+		const ver = this.writeVersion;
 		const resp = await this.invoke({ op: "get", provider_id: accountKey });
 		if (!resp.credential_json) {
-			this.cache.set(accountKey, undefined);
+			if (this.writeVersion === ver) {
+				this.cache.set(accountKey, undefined);
+			}
 			return undefined;
 		}
 		const parsed = JSON.parse(resp.credential_json) as StoredSecretEnvelope;
@@ -197,7 +221,9 @@ export class KeychainMcpSecretStore implements McpSecretStore {
 			...(parsed.headers === undefined ? {} : { headers: parsed.headers }),
 			...(parsed.env === undefined ? {} : { env: parsed.env }),
 		};
-		this.cache.set(accountKey, bundle);
+		if (this.writeVersion === ver) {
+			this.cache.set(accountKey, bundle);
+		}
 		return bundle;
 	}
 
@@ -217,6 +243,7 @@ export class KeychainMcpSecretStore implements McpSecretStore {
 				credential_type: "mcp_secret",
 				credential_json: JSON.stringify(envelope),
 			});
+			this.writeVersion += 1;
 			this.cache.set(accountKey, normalized);
 			if (this.indexCache !== null) {
 				this.indexCache.add(accountKey);
@@ -229,6 +256,7 @@ export class KeychainMcpSecretStore implements McpSecretStore {
 		const accountKey = makeMcpSecretAccountKey(projectId, serverId);
 		await this.enqueueWrite(async () => {
 			await this.invoke({ op: "delete", provider_id: accountKey });
+			this.writeVersion += 1;
 			this.cache.set(accountKey, undefined);
 			if (this.indexCache !== null) {
 				this.indexCache.delete(accountKey);
@@ -271,7 +299,7 @@ export class KeychainMcpSecretStore implements McpSecretStore {
 				stderr += chunk.toString("utf8");
 			});
 			proc.on("error", (err) => finish(err));
-			proc.on("exit", (code) => {
+			proc.on("close", (code) => {
 				const trimmed = stdout.trim();
 				if (trimmed.length > 0) {
 					try {

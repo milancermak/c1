@@ -37,6 +37,7 @@ export interface StoredMcpServerConfig extends JsonObject {
 	hasBearerToken: boolean;
 	secretHeaderNames: string[];
 	secretEnvKeys: string[];
+	secretRevision: number;
 	configDigest: string;
 	catalogDigest: string | null;
 	acknowledgedCatalogDigest: string | null;
@@ -115,6 +116,7 @@ export function computeMcpServerConfigDigest(spec: {
 	readonly hasBearerToken: boolean;
 	readonly secretHeaderNames: readonly string[];
 	readonly secretEnvKeys: readonly string[];
+	readonly secretRevision?: number;
 }): string {
 	const canonicalHeaders = Object.keys(spec.headers)
 		.sort()
@@ -139,6 +141,7 @@ export function computeMcpServerConfigDigest(spec: {
 				hasBearerToken: spec.hasBearerToken,
 				secretHeaderNames: [...spec.secretHeaderNames].sort(),
 				secretEnvKeys: [...spec.secretEnvKeys].sort(),
+				secretRevision: spec.secretRevision ?? 0,
 			}),
 			"utf8",
 		)
@@ -187,6 +190,7 @@ export function cloneStoredMcpServer(server: StoredMcpServerConfig): StoredMcpSe
 		hasBearerToken: server.hasBearerToken,
 		secretHeaderNames: [...server.secretHeaderNames],
 		secretEnvKeys: [...server.secretEnvKeys],
+		secretRevision: server.secretRevision ?? 0,
 		configDigest: server.configDigest,
 		catalogDigest: server.catalogDigest,
 		acknowledgedCatalogDigest: server.acknowledgedCatalogDigest,
@@ -556,7 +560,7 @@ function searchModuleTools(
 }[] {
 	const trimmed = query.trim().toLowerCase();
 	const tokens = trimmed
-		.split(/[^a-z0-9]+/)
+		.split(/[^\p{L}\p{N}]+/u)
 		.map((t) => t.trim())
 		.filter((t) => t.length > 0);
 

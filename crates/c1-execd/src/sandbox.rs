@@ -620,14 +620,10 @@ const DISALLOWED_INJECTED_ENV_VARS: &[&str] = &[
     "C1_EXECD_SECRET",
     "C1_WEB_PAIR_TOKEN",
     "TMPDIR",
-    "LD_PRELOAD",
-    "LD_LIBRARY_PATH",
-    "DYLD_INSERT_LIBRARIES",
-    "DYLD_LIBRARY_PATH",
-    "DYLD_FRAMEWORK_PATH",
-    "DYLD_FALLBACK_LIBRARY_PATH",
     "BASH_ENV",
     "ENV",
+    "IFS",
+    "ZDOTDIR",
 ];
 
 fn is_valid_env_key(key: &str) -> bool {
@@ -649,9 +645,12 @@ pub fn validate_injected_env_vars(env_vars: &BTreeMap<String, String>) -> Result
         if !is_valid_env_key(k) {
             return Err(format!("invalid env var name '{k}'"));
         }
-        if DISALLOWED_INJECTED_ENV_VARS
-            .iter()
-            .any(|blocked| k.eq_ignore_ascii_case(blocked))
+        let is_loader_var = (k.len() >= 3 && k[..3].eq_ignore_ascii_case("LD_"))
+            || (k.len() >= 5 && k[..5].eq_ignore_ascii_case("DYLD_"));
+        if is_loader_var
+            || DISALLOWED_INJECTED_ENV_VARS
+                .iter()
+                .any(|blocked| k.eq_ignore_ascii_case(blocked))
         {
             return Err(format!("refusing disallowed injected env var '{k}'"));
         }
@@ -1574,8 +1573,16 @@ mod tests {
         .expect("missing sandbox backend must fail closed");
         assert_eq!(err_none.0, "sandbox_unavailable");
 
-        // 3. Disallowed env vars (C1_EXECD_SECRET, LD_PRELOAD, DYLD_INSERT_LIBRARIES) are rejected.
-        for bad_key in ["C1_EXECD_SECRET", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "TMPDIR"] {
+        // 3. Disallowed env vars (C1_EXECD_SECRET, LD_*, DYLD_*, TMPDIR, BASH_ENV) are rejected.
+        for bad_key in [
+            "C1_EXECD_SECRET",
+            "LD_PRELOAD",
+            "LD_AUDIT",
+            "DYLD_INSERT_LIBRARIES",
+            "DYLD_FORCE_FLAT_NAMESPACE",
+            "TMPDIR",
+            "BASH_ENV",
+        ] {
             let mut bad_env = BTreeMap::new();
             bad_env.insert(bad_key.to_owned(), "evil".to_owned());
             let err = validate_injected_env_vars(&bad_env)

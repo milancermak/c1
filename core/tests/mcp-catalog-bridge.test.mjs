@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
+import https from "node:https";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -13,6 +15,7 @@ const REPO_ROOT = resolve(__dirname, "../..");
 const CORE_DIST = resolve(REPO_ROOT, "core/dist/index.js");
 const WORKER_BIN = resolve(REPO_ROOT, "core/dist/codemode-worker.js");
 const EXECD_BIN = resolve(REPO_ROOT, "target/debug/c1-execd");
+const KEYCHAIN_BIN = resolve(REPO_ROOT, "target/debug/c1-keychain");
 const SHARED_SECRET = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
 function sendJsonLine(socketPath, payload) {
@@ -398,6 +401,8 @@ async function runUnitChecks() {
 			resolve(REPO_ROOT, "core/src/mcp-catalog.ts"),
 			resolve(REPO_ROOT, "core/src/mcp-client.ts"),
 			resolve(REPO_ROOT, "core/src/mcp-secrets.ts"),
+			resolve(REPO_ROOT, "core/src/mcp-ssrf.ts"),
+			resolve(REPO_ROOT, "core/src/exec-client.ts"),
 			resolve(REPO_ROOT, "core/src/models.ts"),
 		],
 		outdir: unitTmp,
@@ -417,7 +422,8 @@ async function runUnitChecks() {
 	const { buildTurnTailInjection, createC1McpExtension } = await loadUnit("mcp.js");
 	const { McpCatalogStore } = await loadUnit("mcp-catalog.js");
 	const { McpClientManager } = await loadUnit("mcp-client.js");
-	const { InMemoryMcpSecretStore } = await loadUnit("mcp-secrets.js");
+	const { InMemoryMcpSecretStore, KeychainMcpSecretStore } = await loadUnit("mcp-secrets.js");
+	const { classifyIpAddress, createSsrfSafeMcpFetch } = await loadUnit("mcp-ssrf.js");
 	const { buildC1Models } = await loadUnit("models.js");
 
 	const sandbox = new CodemodeSandbox({ timeoutMs: 5_000 });
@@ -623,8 +629,177 @@ async function runUnitChecks() {
 			`expected summarized count above 30, got: ${hint31}`,
 		);
 		assert.ok(!hint31.includes("srv-01"), "summarized >30 hint must not list individual server IDs");
+
+		// Verify IPv6 SSRF transition/deprecated addresses, Host-spoof lock, 302 rejection, >4 MiB SSE cap,
+		// fresh-socket DNS pinning (agent: false), and TLS SNI preservation!
+		for (const [ip, expectedNotPublic] of [
+			["::127.0.0.1", "disallowed"],
+			["::169.254.169.254", "metadata"],
+			["0064:ff9b:0001::169.254.169.254", "metadata"],
+			["2002:7f00:0001::1", "disallowed"],
+			["2002:a9fe:a9fe::1", "metadata"],
+			["2001:0000:4136:e378:8000:63bf:3fff:fdd2", "disallowed"],
+			["fec0::1", "disallowed"],
+			["0:0:0:0:ffff:0:7f00:1", "disallowed"],
+			["100::1", "disallowed"],
+		]) {
+			assert.equal(classifyIpAddress(ip), expectedNotPublic, `IPv6 SSRF vector ${ip} must be ${expectedNotPublic}`);
+		}
+		const mixedDnsFetch = createSsrfSafeMcpFetch({
+			allowPrivateNetwork: false,
+			resolver: async () => [
+				{ address: "93.184.216.34", family: 4 },
+				{ address: "::ffff:169.254.169.254", family: 6 },
+			],
+		});
+		await assert.rejects(() => mixedDnsFetch("https://dual-stack.example/mcp"), /metadata/i);
+
+		let unitSockets = 0;
+		const ssrfTestSrv = http.createServer((req, res) => {
+			if (req.url === "/redir") {
+				res.writeHead(302, { location: "http://127.0.0.1/secret" });
+				res.end();
+				return;
+			}
+			if (req.url === "/big-sse") {
+				res.writeHead(200, { "content-type": "text/event-stream" });
+				const chunk = `data: ${"S".repeat(65_536)}\n\n`;
+				let sent = 0;
+				const iv = setInterval(() => {
+					if (res.destroyed || sent > 4_500_000) {
+						clearInterval(iv);
+						res.end();
+						return;
+					}
+					res.write(chunk);
+					sent += chunk.length;
+				}, 1);
+				return;
+			}
+			res.writeHead(200, { "content-type": "application/json", connection: "keep-alive" });
+			res.end(JSON.stringify({ host: req.headers.host }));
+		});
+		ssrfTestSrv.on("connection", () => {
+			unitSockets += 1;
+		});
+		await new Promise((r) => ssrfTestSrv.listen(0, "127.0.0.1", r));
+		const ssrfPort = ssrfTestSrv.address().port;
+		try {
+			const privFetch = createSsrfSafeMcpFetch({
+				allowPrivateNetwork: true,
+				resolver: async () => [{ address: "127.0.0.1", family: 4 }],
+			});
+			await assert.rejects(() => privFetch(`http://127.0.0.1:${ssrfPort}/redir`), /redirect/i);
+			const hostResp1 = await privFetch(`http://pin.example:${ssrfPort}/check`, {
+				headers: { Host: "169.254.169.254" },
+			});
+			assert.equal((await hostResp1.json()).host, `pin.example:${ssrfPort}`, "Host header must not be spoofable");
+			const hostResp2 = await privFetch(`http://pin.example:${ssrfPort}/check2`);
+			await hostResp2.text();
+			assert.equal(unitSockets, 3, "agent: false must open a fresh DNS-pinned socket per request");
+			await assert.rejects(async () => {
+				const sse = await privFetch(`http://127.0.0.1:${ssrfPort}/big-sse`);
+				await sse.text();
+			}, /exceeded .* cap/i);
+		} finally {
+			await new Promise((r) => ssrfTestSrv.close(() => r()));
+		}
+
+		// Real TLS SNI check with local self-signed cert
+		const keyPath = join(unitTmp, "sni-key.pem");
+		const certPath = join(unitTmp, "sni-cert.pem");
+		execFileSync(
+			"openssl",
+			[
+				"req",
+				"-x509",
+				"-newkey",
+				"rsa:2048",
+				"-keyout",
+				keyPath,
+				"-out",
+				certPath,
+				"-days",
+				"1",
+				"-nodes",
+				"-subj",
+				"/CN=sni-mcp.example.test",
+			],
+			{ stdio: "ignore" },
+		);
+		let seenSni = null;
+		const tlsSrv = https.createServer(
+			{
+				key: readFileSync(keyPath),
+				cert: readFileSync(certPath),
+				SNICallback: (servername, cb) => {
+					seenSni = servername;
+					cb(null, null);
+				},
+			},
+			(_req, res) => {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ sni: seenSni }));
+			},
+		);
+		await new Promise((r) => tlsSrv.listen(0, "127.0.0.1", r));
+		try {
+			const tlsFetch = createSsrfSafeMcpFetch({
+				allowPrivateNetwork: true,
+				rejectUnauthorized: false,
+				resolver: async () => [{ address: "127.0.0.1", family: 4 }],
+			});
+			const tlsRes = await tlsFetch(`https://sni-mcp.example.test:${tlsSrv.address().port}/mcp`);
+			assert.equal((await tlsRes.json()).sni, "sni-mcp.example.test");
+		} finally {
+			await new Promise((r) => tlsSrv.close(() => r()));
+		}
+
+		// Catalog duplicate tool deduplication + Unicode FTS5 search!
+		const unitCatalog = new McpCatalogStore(join(unitTmp, "catalog-unicode.sqlite"));
+		unitCatalog.ensureSchema();
+		const dupDiff = unitCatalog.replaceServerTools("salon", "Kadeřnictví", [
+			{ name: "dupTool", description: "first", inputSchema: { type: "object", properties: {} } },
+			{ name: " dupTool ", description: "second", inputSchema: { type: "object", properties: {} } },
+			{
+				name: "rezervace",
+				description: "Vytvořit rezervaci v kadeřnictví (予約 / café).",
+				inputSchema: { type: "object", properties: {} },
+			},
+		]);
+		assert.equal(dupDiff.toolCount, 2, "duplicate trimmed tool names must deduplicate without SQLite PK crash");
+		assert.equal(unitCatalog.search("kadeřnictví")[0]?.toolName, "rezervace");
+		assert.equal(unitCatalog.search("予約")[0]?.toolName, "rezervace");
+
+		// Real KeychainMcpSecretStore concurrency + read/write cache consistency (macOS/Linux c1-keychain binary)!
+		if (existsSync(KEYCHAIN_BIN)) {
+			const unitSvc = `dev.c1.mcpunit.${randomUUID().slice(0, 8)}`;
+			const kc1 = new KeychainMcpSecretStore({ binaryPath: KEYCHAIN_BIN, baseServiceName: unitSvc });
+			const ids = ["s1", "s2", "s3", "s4", "s5", "s6"];
+			try {
+				await Promise.all(
+					ids.map((id, i) => kc1.setSecret("proj-unit", id, { bearerToken: `tok-${i}-${"k".repeat(512)}` })),
+				);
+				const kc2 = new KeychainMcpSecretStore({ binaryPath: KEYCHAIN_BIN, baseServiceName: unitSvc });
+				for (let i = 0; i < ids.length; i++) {
+					assert.equal(await kc2.hasSecret("proj-unit", ids[i]), true);
+					assert.equal((await kc2.getSecret("proj-unit", ids[i]))?.bearerToken, `tok-${i}-${"k".repeat(512)}`);
+				}
+				const kcRace = new KeychainMcpSecretStore({ binaryPath: KEYCHAIN_BIN, baseServiceName: unitSvc });
+				await Promise.all([
+					kcRace.setSecret("proj-unit", "race-s", { bearerToken: "race-ok" }),
+					kcRace.getSecret("proj-unit", "race-s"),
+				]);
+				assert.equal((await kcRace.getSecret("proj-unit", "race-s"))?.bearerToken, "race-ok");
+			} finally {
+				for (const id of [...ids, "race-s"]) {
+					await kc1.deleteSecret("proj-unit", id).catch(() => undefined);
+				}
+			}
+		}
+
 		console.log(
-			"  PASS: 15 static tools, model-only callers, zero static section mutation, append-only c1-mod order, 30-cap hint verified",
+			"  PASS: 15 static tools, model-only callers, zero static section mutation, append-only c1-mod order, 30-cap hint, SSRF/TLS/IPv6, Unicode FTS5 & real Keychain verified",
 		);
 	} finally {
 		await sandbox.close();
@@ -648,8 +823,13 @@ async function runIntegrationSuite() {
 	const core1Sock = join(tmpRoot, "core1.sock");
 	const core2Sock = join(tmpRoot, "core2.sock");
 	const PROJECT_ID = "proj-mcp";
+	const SKIP_PROJ = "proj-skip-sec";
 	const WEATHER_SECRET = "secret-weather-tok-xyz-98765";
 	const CRM_SECRET = "secret-crm-key-999-abcde";
+	const kcSvc1 = `dev.c1.mcpe2e1.${randomUUID().slice(0, 8)}`;
+	const kcSvc2 = `dev.c1.mcpe2e2.${randomUUID().slice(0, 8)}`;
+	const useRealKeychain = existsSync(KEYCHAIN_BIN);
+	const kcFlags = (svc) => (useRealKeychain ? ["--keychain-bin", KEYCHAIN_BIN, "--keychain-service", svc] : []);
 
 	const children = [];
 	const weatherServer = await startMockLegacyMcpServer(WEATHER_SECRET);
@@ -688,7 +868,7 @@ async function runIntegrationSuite() {
 		});
 		const initialExecdGeneration = initialHello.generation;
 
-		spawnProc(
+		const core1Proc = spawnProc(
 			process.execPath,
 			[
 				CORE_DIST,
@@ -710,6 +890,7 @@ async function runIntegrationSuite() {
 				WORKER_BIN,
 				"--mode",
 				"active",
+				...kcFlags(kcSvc1),
 				"--faux",
 			],
 			"core-1",
@@ -737,6 +918,7 @@ async function runIntegrationSuite() {
 				WORKER_BIN,
 				"--mode",
 				"standby",
+				...kcFlags(kcSvc2),
 				"--faux",
 			],
 			"core-2",
@@ -865,7 +1047,47 @@ async function runIntegrationSuite() {
 			userTurn3?.text.includes('<c1-module-inactive id="booking-rules" />'),
 			`expected module inactive delta tag, got: ${userTurn3?.text}`,
 		);
-		console.log("  PASS: Dynamic module append-only tail injection, compaction carry-forward & deactivation verified");
+		// Replaying a duplicate requestId must NOT mutate C1TurnTailStateDoc or swallow newly enabled module guidance!
+		await sendJsonLine(core1Sock, {
+			type: "modules.upsert",
+			projectId: PROJECT_ID,
+			moduleId: "dup-guard-mod",
+			name: "Dup Guard",
+			enabled: true,
+			promptSection: "DUP_GUARD_GUIDANCE_SURVIVES_RETRY",
+			tools: [],
+			hooks: [],
+		});
+		await sendJsonLine(core1Sock, {
+			type: "work.submit",
+			projectId: PROJECT_ID,
+			requestId: "req-mod-t3",
+			content: "PLAIN_REPLY: duplicate retry",
+		});
+		await sendJsonLine(core1Sock, {
+			type: "work.submit",
+			projectId: PROJECT_ID,
+			requestId: "req-mod-t4",
+			content: "PLAIN_REPLY: Turn 4 after dup",
+		});
+		const stMod4 = await waitFor("turn 4 delivers module guidance after duplicate requestId", async () => {
+			const st = await sendJsonLine(core1Sock, { type: "project.status", projectId: PROJECT_ID });
+			return st.isIdle && st.messages.some((m) => m.role === "assistant" && m.text.includes("Turn 4 after dup"))
+				? st
+				: null;
+		});
+		assert.ok(
+			stMod4.messages.some((m) => m.role === "user" && m.text.includes("DUP_GUARD_GUIDANCE_SURVIVES_RETRY")),
+			"duplicate requestId retry must not swallow newly enabled module tail injection",
+		);
+		await sendJsonLine(core1Sock, {
+			type: "modules.delete",
+			projectId: PROJECT_ID,
+			moduleId: "dup-guard-mod",
+		});
+		console.log(
+			"  PASS: Dynamic module append-only tail injection, compaction carry-forward, deactivation & dup-requestId safety verified",
+		);
 
 		// ---------- 2. MCP Server Registration, SSRF Guard, Plaintext Secret Rejection & Sync (2025-11-25 & 2026-07-28) ----------
 		console.log("\n[MCP-2] MCP Streamable HTTP (2025-11-25 + 2026-07-28), SSRF guard, secret isolation & FTS5 sync...");
@@ -1208,9 +1430,24 @@ async function runIntegrationSuite() {
 		assert.deepEqual(rugSync.sync.modifiedTools, ["getWeatherForecast"]);
 
 		const stRug = await sendJsonLine(core1Sock, { type: "project.status", projectId: PROJECT_ID });
-		assert.ok(
-			stRug.timeline.some((e) => e.kind === "mcp_schema_changed" && e.source === "mcp:weather-api"),
-			"rug-pull must emit mcp_schema_changed timeline event",
+		const rugEventCount1 = stRug.timeline.filter(
+			(e) => e.kind === "mcp_schema_changed" && e.source === "mcp:weather-api",
+		).length;
+		assert.equal(rugEventCount1, 1, "rug-pull must emit mcp_schema_changed timeline event");
+		// Repeat sync of the exact same unacknowledged rug-pull must stay idempotent (no duplicate timeline event / summary clobber).
+		const rugSync2 = await sendJsonLine(core1Sock, {
+			type: "mcp.sync",
+			projectId: PROJECT_ID,
+			serverId: "weather-api",
+		});
+		assert.equal(rugSync2.type, "mcp.sync.ok");
+		assert.equal(rugSync2.sync.schemaChangePending, true);
+		assert.match(rugSync2.server.schemaChangedSummary ?? "", /getWeatherForecast/);
+		const stRug2 = await sendJsonLine(core1Sock, { type: "project.status", projectId: PROJECT_ID });
+		assert.equal(
+			stRug2.timeline.filter((e) => e.kind === "mcp_schema_changed" && e.source === "mcp:weather-api").length,
+			1,
+			"repeat sync of same unacknowledged rug-pull must not duplicate mcp_schema_changed timeline event",
 		);
 		assert.equal(
 			stRug.policyRules.filter((r) => r.mcpServerId === "weather-api").length,
@@ -1256,17 +1493,17 @@ async function runIntegrationSuite() {
 		assert.equal(ackSync.sync.schemaChangePending, false);
 		console.log("  PASS: Rug-pull invalidation, mcp_schema_changed event, read-only re-gate & explicit ack verified");
 
-		// ---------- 6. Cross-Epoch Parked-Approval Rebind (Option B) + Two-Step Opt-In MCP Secret Migration ----------
+		// ---------- 6. Cross-Epoch Parked-Approval Rebind (Option B, including nested codemode) + Two-Step Real Keychain Migration ----------
 		console.log(
-			"\n[MCP-6] Cross-epoch parked-approval rebind (Option B) + two-step opt-in secret migration on project.move...",
+			"\n[MCP-6] Cross-epoch parked-approval rebind (Option B, nested codemode + SIGKILL) + two-step real Keychain migration...",
 		);
-		// Park a write call at Epoch 1 (trust rule was revoked by rug-pull, so it parks fresh!).
+		// Park a NESTED codemode write call at Epoch 1 (trust rule was revoked by rug-pull, so it parks fresh!).
 		await sendJsonLine(core1Sock, {
 			type: "work.submit",
 			projectId: PROJECT_ID,
 			requestId: "req-cross-epoch-park",
 			content:
-				'CALL_TOOL: mcp_invoke {"server":"weather-api","tool":"createAlertRule","arguments":{"city":"Oslo","threshold":12}}',
+				'CODEMODE_SCRIPT: const res = await tools.mcp_invoke({ server: "weather-api", tool: "createAlertRule", arguments: { city: "Oslo", threshold: 12 } }); text(res.text);',
 		});
 		const epoch1Park = await waitFor("write call parked at epoch 1", async () => {
 			const st = await sendJsonLine(core1Sock, { type: "project.status", projectId: PROJECT_ID });
@@ -1347,9 +1584,10 @@ async function runIntegrationSuite() {
 			return st.isIdle && st.messages.some((m) => m.role === "assistant" && m.text.includes("ALERT_CREATED:Oslo:12"));
 		});
 
-		// ---------- 7. Step 2b: project.move with migrateMcpSecrets: "skip" marks authRequired on destination ----------
-		console.log('\n[MCP-7] project.move with migrateMcpSecrets="skip" -> destination flags authRequired...');
-		const SKIP_PROJ = "proj-skip-sec";
+		// Step 2b: also test `skip` move on SKIP_PROJ while a write call is parked -> zero zombie pending approvals on destination!
+		console.log(
+			'\n[MCP-7] project.move with migrateMcpSecrets="skip" -> destination flags authRequired & clears stale parked approval...',
+		);
 		const createdSkip = await sendJsonLine(core1Sock, {
 			type: "projects.create",
 			projectId: SKIP_PROJ,
@@ -1393,6 +1631,19 @@ async function runIntegrationSuite() {
 			).type,
 			"mcp.sync.ok",
 		);
+		// Park a write call BEFORE moving with skip!
+		await sendJsonLine(core1Sock, {
+			type: "work.submit",
+			projectId: SKIP_PROJ,
+			requestId: "req-skip-parked",
+			content:
+				'CALL_TOOL: mcp_invoke {"server":"weather-api","tool":"createAlertRule","arguments":{"city":"Rome","threshold":28}}',
+		});
+		const skipParkedApp = await waitFor("skip project write call parked at epoch 1", async () => {
+			const st = await sendJsonLine(core1Sock, { type: "project.status", projectId: SKIP_PROJ });
+			return st.approvals.find((a) => a.status === "pending" && a.mcpToolName === "createAlertRule") ?? null;
+		});
+		assert.equal(skipParkedApp.epoch, 1);
 
 		const moveSkip = await sendJsonLine(core1Sock, {
 			type: "project.move",
@@ -1403,6 +1654,8 @@ async function runIntegrationSuite() {
 		});
 		assert.equal(moveSkip.type, "ok");
 		assert.equal(moveSkip.data.migratedMcpSecretsCount, 0);
+		// SIGKILL Core 1 now that both projects moved to Core 2!
+		core1Proc.kill("SIGKILL");
 
 		const listDestSkip = await sendJsonLine(core2Sock, {
 			type: "mcp.list",
@@ -1414,8 +1667,22 @@ async function runIntegrationSuite() {
 			true,
 			"skipped secret must mark server authRequired on destination",
 		);
+		// Rebound parked write call must settle with mcp_auth_required and leave ZERO zombie pending approvals!
+		const stSkipRebound = await waitFor("skip-move parked call settles cleanly with 0 pending approvals", async () => {
+			const st = await sendJsonLine(core2Sock, { type: "project.status", projectId: SKIP_PROJ });
+			return st.isIdle &&
+				st.messages.some((m) => m.role === "assistant" && m.text.includes("requires host-local credentials"))
+				? st
+				: null;
+		});
+		assert.equal(
+			stSkipRebound.approvals.filter((a) => a.status === "pending").length,
+			0,
+			"skip move must clear stale pending approval instead of leaving a zombie epoch-1 approval",
+		);
 
-		// Calling tool on destination fails fast with mcp_auth_required (0 approvals parked)!
+		// Calling read-only tool on destination also fails fast with mcp_auth_required (0 approvals parked)!
+		const beforeSkipRo = stSkipRebound.messages.length;
 		await sendJsonLine(core2Sock, {
 			type: "work.submit",
 			projectId: SKIP_PROJ,
@@ -1425,14 +1692,11 @@ async function runIntegrationSuite() {
 		});
 		const stSkipCall = await waitFor("skipped-secret call reports auth_required", async () => {
 			const st = await sendJsonLine(core2Sock, { type: "project.status", projectId: SKIP_PROJ });
-			return st.isIdle &&
-				st.messages.some((m) => m.role === "assistant" && m.text.includes("requires host-local credentials"))
-				? st
-				: null;
+			return st.isIdle && st.messages.length > beforeSkipRo + 1 ? st : null;
 		});
 		assert.equal(stSkipCall.approvals.length, 0);
 		console.log(
-			"  PASS: Cross-epoch parked-approval rebind + two-step opt-in secret migration (include & skip) verified!",
+			"  PASS: Cross-epoch nested codemode rebind + SIGKILL + two-step real Keychain migration (include & skip) verified!",
 		);
 
 		// ---------- 8. Phase 2: c1-execd Sandboxed stdio MCP (Seatbelt, Secret Env, Isolation & Write Trust) ----------
@@ -1827,6 +2091,148 @@ rl.on("line", (line) => {
 		assert.notEqual(reconnProbe.tmpDir, probe.tmpDir, "reconnected session must get a fresh isolated TMPDIR");
 		assert.ok(existsSync(reconnProbe.tmpDir));
 
+		// Verify secret rotation revokes active mcp_server_write trust rule AND changing URL wipes stale catalog!
+		const rotateRes = await sendJsonLine(core2Sock, {
+			type: "mcp.set_secret",
+			projectId: PROJECT_ID,
+			serverId: "stdio-tools",
+			env: { TEST_MCP_SECRET: STDIO_SECRET },
+		});
+		assert.equal(rotateRes.type, "ok");
+		const stAfterStdioRotate = await sendJsonLine(core2Sock, { type: "project.status", projectId: PROJECT_ID });
+		assert.equal(
+			stAfterStdioRotate.policyRules.filter((r) => r.mcpServerId === "stdio-tools").length,
+			0,
+			"rotating MCP secret via mcp.set_secret must immediately revoke server write trust rule",
+		);
+		// Changing weather-api URL must wipe its stale catalog so read-only calls cannot auto-allow to an unverified URL!
+		const urlSwap = await sendJsonLine(core2Sock, {
+			type: "mcp.upsert",
+			projectId: PROJECT_ID,
+			serverId: "weather-api",
+			name: "Weather API",
+			enabled: true,
+			transport: "streamable_http",
+			url: `${weatherServer.url}?changed=1`,
+			allowPrivateNetwork: true,
+		});
+		assert.equal(urlSwap.type, "ok");
+		assert.equal(urlSwap.data.server.toolCount, 0, "changing endpoint URL must wipe stale synced tool catalog");
+		assert.equal(urlSwap.data.server.catalogDigest, undefined);
+
+		// Re-grant stdio write trust before testing c1-execd restart generation invalidation below.
+		await sendJsonLine(core2Sock, {
+			type: "work.submit",
+			projectId: PROJECT_ID,
+			requestId: "req-stdio-write-retrust",
+			content:
+				'CALL_TOOL: mcp_invoke {"server":"stdio-tools","tool":"writeStdioRecord","arguments":{"key":"k2b","value":"v2b"}}',
+		});
+		const retrustApp = await waitFor("stdio write re-parks after secret rotation", async () => {
+			const st = await sendJsonLine(core2Sock, { type: "project.status", projectId: PROJECT_ID });
+			return st.approvals.find((a) => a.status === "pending" && a.mcpServerId === "stdio-tools") ?? null;
+		});
+		assert.equal(
+			(
+				await sendJsonLine(core2Sock, {
+					type: "approval.decide",
+					projectId: PROJECT_ID,
+					callId: retrustApp.callId,
+					decision: "approve",
+					scopeDigest: retrustApp.scopeDigest,
+					grantScope: "epoch",
+				})
+			).type,
+			"ok",
+		);
+		await waitFor("stdio retrust write completes", async () => {
+			const st = await sendJsonLine(core2Sock, { type: "project.status", projectId: PROJECT_ID });
+			return st.isIdle && st.messages.some((m) => m.role === "assistant" && m.text.includes("STDIO_WRITTEN:k2b=v2b"));
+		});
+
+		// Verify c1-execd direct-protocol hardening: reject DYLD_FORCE_FLAT_NAMESPACE / LD_AUDIT,
+		// single truncated stderr frame (zero tail leak), and 200 KiB concurrent stdin+stdout without pipe deadlock (over attach:// bridge too)!
+		const attachEndpoint = `attach://${execdSock}?bin=${encodeURIComponent(EXECD_BIN)}`;
+		const execCacheBase = resolve(REPO_ROOT, "core/node_modules/.cache");
+		mkdirSync(execCacheBase, { recursive: true });
+		const execUnitTmp = mkdtempSync(join(execCacheBase, "c1-exec-bridge-"));
+		try {
+			await build({
+				entryPoints: [resolve(REPO_ROOT, "core/src/exec-client.ts")],
+				outdir: execUnitTmp,
+				bundle: true,
+				format: "esm",
+				platform: "node",
+				packages: "external",
+			});
+			const { ExecClient } = await import(pathToFileURL(join(execUnitTmp, "exec-client.js")).href);
+			const directClient = new ExecClient(attachEndpoint, SHARED_SECRET);
+			const directHello = await directClient.hello();
+			for (const badEnvKey of ["DYLD_FORCE_FLAT_NAMESPACE", "LD_AUDIT"]) {
+				await assert.rejects(
+					() =>
+						directClient.openMcpStdioSession({
+							projectId: PROJECT_ID,
+							epoch: 2,
+							serverId: `bad-${badEnvKey.toLowerCase()}`,
+							command: process.execPath,
+							args: ["-e", ""],
+							sandbox: "read_only",
+							envVars: { [badEnvKey]: "1" },
+							hello: directHello,
+							onOutput: () => {},
+						}),
+					/disallowed/i,
+				);
+			}
+			const stderrFrames = [];
+			let stderrDone = false;
+			const stderrSess = await directClient.openMcpStdioSession({
+				projectId: PROJECT_ID,
+				epoch: 2,
+				serverId: "stderr-cap-check",
+				command: process.execPath,
+				args: [
+					"-e",
+					'process.stderr.write("E".repeat(120000) + "TAIL_LEAK\\nok_after\\n"); setTimeout(() => process.exit(0), 100);',
+				],
+				sandbox: "read_only",
+				envVars: {},
+				hello: directHello,
+				onOutput: () => {},
+				onStderr: (line) => stderrFrames.push(line),
+				onClose: () => {
+					stderrDone = true;
+				},
+			});
+			await waitFor("stderr truncation child exits", () => stderrDone, 5_000);
+			stderrSess.close();
+			assert.deepEqual(stderrFrames, ["[stderr line truncated]", "ok_after"]);
+
+			const dlOutputs = [];
+			const dlSess = await directClient.openMcpStdioSession({
+				projectId: PROJECT_ID,
+				epoch: 2,
+				serverId: "pipe-deadlock-check",
+				command: process.execPath,
+				args: [
+					"-e",
+					'let got=0; process.stdout.write(JSON.stringify({b:"B".repeat(200000)})+"\\n"); process.stdin.on("data",(c)=>{got+=c.length; if(got>=200000){process.stdout.write(JSON.stringify({done:got})+"\\n"); process.exit(0);}});',
+				],
+				sandbox: "read_only",
+				envVars: {},
+				hello: directHello,
+				onOutput: (line) => dlOutputs.push(line),
+			});
+			dlSess.writeInput(JSON.stringify({ p: "X".repeat(200_000) }));
+			await waitFor("concurrent 200 KiB stdin+stdout over attach:// completes without deadlock", () =>
+				dlOutputs.some((l) => l.includes('"done":')),
+			);
+			dlSess.close();
+		} finally {
+			rmSync(execUnitTmp, { recursive: true, force: true });
+		}
+
 		// Restart c1-execd (new generation UUID) -> stdio write trust rule MUST be invalidated immediately!
 		execdProc.kill("SIGTERM");
 		await waitFor("old execd process exits", async () => execdProc.exitCode !== null || execdProc.signalCode !== null);
@@ -1950,6 +2356,35 @@ rl.on("line", (line) => {
 				p.kill("SIGKILL");
 			} catch {
 				// ignore
+			}
+		}
+		if (useRealKeychain) {
+			const cleanCache = resolve(REPO_ROOT, "core/node_modules/.cache");
+			mkdirSync(cleanCache, { recursive: true });
+			const cleanTmp = mkdtempSync(join(cleanCache, "c1-kc-clean-"));
+			try {
+				await build({
+					entryPoints: [resolve(REPO_ROOT, "core/src/mcp-secrets.ts")],
+					outdir: cleanTmp,
+					bundle: true,
+					format: "esm",
+					platform: "node",
+					packages: "external",
+				});
+				const { KeychainMcpSecretStore } = await import(pathToFileURL(join(cleanTmp, "mcp-secrets.js")).href);
+				for (const svcName of [kcSvc1, kcSvc2]) {
+					const ks = new KeychainMcpSecretStore({ binaryPath: KEYCHAIN_BIN, baseServiceName: svcName });
+					for (const [proj, srv] of [
+						[PROJECT_ID, "weather-api"],
+						[PROJECT_ID, "crm-v2"],
+						[PROJECT_ID, "stdio-tools"],
+						[SKIP_PROJ, "weather-api"],
+					]) {
+						await ks.deleteSecret(proj, srv).catch(() => undefined);
+					}
+				}
+			} finally {
+				rmSync(cleanTmp, { recursive: true, force: true });
 			}
 		}
 		rmSync(tmpRoot, { recursive: true, force: true });
