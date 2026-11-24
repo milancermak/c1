@@ -29,6 +29,14 @@ const STRICT_HOST_LOCAL_AUTH_CONTEXT: AuthContext = {
 	fileExists: async () => false,
 };
 
+export function stripC1TurnTailTags(text: string): string {
+	return text
+		.replace(/\n*<c1-module-active\b[^>]*>[\s\S]*?<\/c1-module-active>/gi, "")
+		.replace(/\n*<c1-module-inactive\b[^>]*\/>/gi, "")
+		.replace(/\n*<c1-integrations-hint\b[^>]*>[\s\S]*?<\/c1-integrations-hint>/gi, "")
+		.trim();
+}
+
 export function extractMessageText(message: Message): string {
 	if (typeof message.content === "string") return message.content;
 	if (!Array.isArray(message.content)) return "";
@@ -75,9 +83,9 @@ export function buildC1Models(options: {
 				return fauxAssistantMessage(`FINAL_SUMMARY:${text}`);
 			}
 			const turnIndex = transcript.messages.length;
-			const userText = lastMsg ? extractMessageText(lastMsg) : "";
-			if (isCompactionPromptText(userText)) {
-				const modeTag = userText.replaceAll("\r\n", "\n").trimStart().startsWith("<conversation>\n")
+			const rawUserText = lastMsg ? extractMessageText(lastMsg) : "";
+			if (isCompactionPromptText(rawUserText)) {
+				const modeTag = rawUserText.replaceAll("\r\n", "\n").trimStart().startsWith("<conversation>\n")
 					? "school_a"
 					: "school_b";
 				const hasPriorCheckpoint = transcript.messages.some(
@@ -109,6 +117,7 @@ export function buildC1Models(options: {
 					].join("\n"),
 				);
 			}
+			const userText = stripC1TurnTailTags(rawUserText);
 			if (userText.startsWith("Independent read-only verifier reported concerns:")) {
 				return fauxAssistantMessage("Addressed independent verifier concerns with verified evidence.");
 			}
@@ -129,6 +138,15 @@ export function buildC1Models(options: {
 				return fauxAssistantMessage([fauxToolCall(toolName, parsedArgs, { id: `call-tool-${turnIndex}` })], {
 					stopReason: "toolUse",
 				});
+			}
+			if (userText.startsWith("CODEMODE_SCRIPT:")) {
+				const script = userText.slice("CODEMODE_SCRIPT:".length).trim();
+				return fauxAssistantMessage(
+					[fauxToolCall("codemode", { code: script }, { id: `call-cm-script-${turnIndex}` })],
+					{
+						stopReason: "toolUse",
+					},
+				);
 			}
 			if (userText.startsWith("DIRECT_EXEC:")) {
 				const cmd = userText.slice("DIRECT_EXEC:".length).trim() || fauxCommand;

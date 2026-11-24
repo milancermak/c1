@@ -540,7 +540,13 @@ async function main() {
 		assert.equal(postExplainStatus.messages.length, preExplainMsgCount);
 		assert.equal(postExplainStatus.draft, "KEEP MY UNSENT DRAFT");
 
-		// Verify c1_operator_context returns local time + learned preference with ZERO approval prompt!
+		// Verify c1_operator_context has been removed from C1's static toolset and learned preferences live in prefs.list.
+		const prefsListAfterExplain = await sendJsonLine(core2Sock, { type: "prefs.list" });
+		assert.equal(prefsListAfterExplain.type, "prefs.list.ok");
+		assert.ok(
+			prefsListAfterExplain.preferences.some((p) => p.key === "clarity-examples"),
+			"learned communication preference should be stored in prefs.list",
+		);
 		const ctxSub = await sendJsonLine(core2Sock, {
 			type: "work.submit",
 			projectId: "proj-a",
@@ -548,18 +554,18 @@ async function main() {
 			content: "CALL_TOOL: c1_operator_context {}",
 		});
 		assert.equal(ctxSub.type, "ok");
-
-		await waitFor("c1_operator_context reply", async () => {
+		await waitFor("removed c1_operator_context settles with zero approvals", async () => {
 			const st = await sendJsonLine(core2Sock, { type: "project.status", projectId: "proj-a" });
 			assert.equal(st.type, "project.status.ok");
-			return st.messages.find(
-				(m) =>
-					m.role === "assistant" &&
-					m.text.includes("2026-11-21T10:16:00+01:00") &&
-					m.text.includes("Europe/Berlin") &&
-					m.text.includes("clarity-examples"),
-			);
+			return st.isIdle && st.messages.length > preExplainMsgCount ? st : null;
 		});
+		const afterRemovedCtx = await sendJsonLine(core2Sock, { type: "project.status", projectId: "proj-a" });
+		assert.equal(afterRemovedCtx.type, "project.status.ok");
+		assert.equal(
+			afterRemovedCtx.approvals.filter((a) => a.toolName === "c1_operator_context").length,
+			0,
+			"removed c1_operator_context must never execute or create approval entries",
+		);
 
 		// Upsert custom preference, verify delete requires confirmed: true, then sync tombstone to Core 3!
 		const prefAdd = await sendJsonLine(core2Sock, {

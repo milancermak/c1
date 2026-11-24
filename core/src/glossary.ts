@@ -14,96 +14,11 @@ export interface PresetModuleDefinition {
 	readonly hooks: readonly ProjectModuleHookSpec[];
 }
 
-export const C1_MODULE_PRESETS: readonly PresetModuleDefinition[] = [
-	{
-		preset: {
-			presetId: "glossary-keeper",
-			name: "Glossary Keeper",
-			description: "Tracks domain terminology and invariants across chats and syncs GLOSSARY.md.",
-			kind: "glossary",
-		},
-		moduleId: "glossary-keeper",
-		promptSection: [
-			"Glossary Keeper is active for this project.",
-			"- Notice new, evolving, or disputed domain terminology and invariants during work.",
-			"- Persist agreed glossary terms via `c1_memory_write` with kind `glossary` and invariants with kind `decision` tagged `invariant`.",
-			"- Surface ambiguous or conflicting definitions for operator resolution rather than picking silently; never store secrets or private excerpts in GLOSSARY.md.",
-		].join("\n"),
-		tools: [
-			{
-				name: "glossary_inspect_workspace",
-				description: "List GLOSSARY.md and docs/ files in the workspace (read-only check).",
-				kind: "exec_template",
-				commandTemplate: "ls -la GLOSSARY.md docs 2>/dev/null || echo 'No GLOSSARY.md yet'",
-			},
-		],
-		hooks: [
-			{
-				trigger: "afterRun",
-				action: "record_timeline",
-				eventKind: "glossary",
-			},
-		],
-	},
-	{
-		preset: {
-			presetId: "security-auditor",
-			name: "Security Auditor",
-			description: "Runs read-only onYield security verification and workspace hygiene checks.",
-			kind: "security",
-		},
-		moduleId: "security-auditor",
-		promptSection: [
-			"Security Auditor is active for this project.",
-			"- Check for accidental plaintext secrets, unsafe shell/path handling, and unnecessary privileges.",
-			"- Prefer OS Keychain/Secret Service storage, least-privilege scoping, and verifiable evidence before claiming safety.",
-		].join("\n"),
-		tools: [
-			{
-				name: "audit_workspace_files",
-				description: "Inspect tracked workspace status and detect stray .env files (read-only).",
-				kind: "exec_template",
-				commandTemplate:
-					"git status --short 2>/dev/null || true; found=$(ls -1a . 2>/dev/null | grep -E '^\\.env($|\\.|rc$)|\\.env$' || true); if [ -n \"$found\" ]; then printf 'Detected .env files (contents blocked by sandbox):\\n%s\\n' \"$found\"; else echo 'No .env files in workspace root'; fi",
-			},
-		],
-		hooks: [
-			{
-				trigger: "onYield",
-				action: "verify_answer",
-				continueOnConcerns: false,
-			},
-		],
-	},
-	{
-		preset: {
-			presetId: "release-tracker",
-			name: "Release Tracker",
-			description: "Records completed runs on the project timeline and inspects recent Git history.",
-			kind: "release",
-		},
-		moduleId: "release-tracker",
-		promptSection: [
-			"Release Tracker is active for this project.",
-			"- Summarize verified build, test, and deployment checkpoints clearly with exact commit/artifact evidence.",
-		].join("\n"),
-		tools: [
-			{
-				name: "release_git_log",
-				description: "Read the 5 most recent commits in the workspace repository.",
-				kind: "exec_template",
-				commandTemplate: "git log -n 5 --oneline 2>/dev/null || echo 'Not a git repository'",
-			},
-		],
-		hooks: [
-			{
-				trigger: "afterRun",
-				action: "record_timeline",
-				eventKind: "release",
-			},
-		],
-	},
-];
+/**
+ * C1's built-in core ships domain-agnostic with zero hardcoded developer-specific
+ * presets; projects install domain-tailored modules via `modules.upsert` or `modules.import`.
+ */
+export const C1_MODULE_PRESETS: readonly PresetModuleDefinition[] = [];
 
 export function findModulePreset(presetId: string): PresetModuleDefinition | undefined {
 	const normalized = presetId.trim().toLowerCase();

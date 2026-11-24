@@ -1779,6 +1779,7 @@ impl C1Client {
                     project_id: project_id.clone(),
                     target_socket: target_socket.clone(),
                     target_owner_id,
+                    migrate_mcp_secrets: None,
                 };
                 return match rpc::send_request(endpoint, &req) {
                     Ok(C1Response::Ok { .. }) => {
@@ -1790,8 +1791,9 @@ impl C1Client {
                         self.native.changed(TOPIC_WORKSPACE);
                         Ok(ok_ack())
                     }
-                    Ok(C1Response::ProjectMoved { message, .. }) => Ok(err_ack(message)),
-                    Ok(C1Response::Error { message, .. }) => Ok(err_ack(message)),
+                    Ok(C1Response::ProjectMoveSecretsRequired { message, .. })
+                    | Ok(C1Response::ProjectMoved { message, .. })
+                    | Ok(C1Response::Error { message, .. }) => Ok(err_ack(message)),
                     Ok(_) => Ok(ok_ack()),
                     Err(err) => Ok(err_ack(err)),
                 };

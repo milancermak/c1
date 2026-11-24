@@ -23,13 +23,13 @@ export const ApprovalDecisionSignal = defineSignal({
 	name: "c1.approval.decision",
 	version: 1,
 	schema: obj({
-		decision: union([lit("approve"), lit("deny")]),
+		decision: union([lit("approve"), lit("deny"), lit("rebind")]),
 		scopeDigest: str(),
 	}),
 });
 
 export type ApprovalTier = 1 | 2 | 3;
-export type PolicyScopeKind = "workspace_write_files" | "exec_workspace_write";
+export type PolicyScopeKind = "workspace_write_files" | "exec_workspace_write" | "mcp_server_write";
 export type ApprovalGrantSource = "explicit" | "policy_rule";
 
 export interface StoredApprovalEntry extends JsonObject {
@@ -52,6 +52,10 @@ export interface StoredApprovalEntry extends JsonObject {
 	executorId: string;
 	executorGeneration: string;
 	workspaceRoot: string;
+	mcpServerId: string | null;
+	mcpToolName: string | null;
+	mcpConfigDigest: string | null;
+	mcpCatalogDigest: string | null;
 }
 
 export interface ApprovalsState extends JsonObject {
@@ -66,6 +70,9 @@ export interface StoredPolicyRule extends JsonObject {
 	executorGeneration: string;
 	workspaceRoot: string;
 	scopeKind: PolicyScopeKind;
+	mcpServerId: string | null;
+	mcpConfigDigest: string | null;
+	mcpCatalogDigest: string | null;
 	createdAtMs: number;
 	revokedAtMs: number | null;
 }
@@ -130,6 +137,10 @@ export function policyRuleToView(rule: StoredPolicyRule): PolicyRuleView {
 		executorId: rule.executorId,
 		executorGeneration: rule.executorGeneration,
 		workspaceRoot: rule.workspaceRoot,
+		...(rule.mcpServerId === null || rule.mcpServerId === undefined ? {} : { mcpServerId: rule.mcpServerId }),
+		...(rule.mcpCatalogDigest === null || rule.mcpCatalogDigest === undefined
+			? {}
+			: { mcpCatalogDigest: rule.mcpCatalogDigest }),
 		createdAtMs: rule.createdAtMs,
 	};
 }
@@ -143,17 +154,33 @@ export function policyRuleMatchesContext(
 		readonly executorGeneration: string;
 		readonly workspaceRoot: string;
 		readonly scopeKind: PolicyScopeKind;
+		readonly mcpServerId?: string;
+		readonly mcpConfigDigest?: string;
+		readonly mcpCatalogDigest?: string;
 	},
 ): boolean {
-	return (
-		rule.revokedAtMs === null &&
-		rule.projectId === ctx.projectId &&
-		rule.epoch === ctx.epoch &&
-		rule.executorId === ctx.executorId &&
-		rule.executorGeneration === ctx.executorGeneration &&
-		rule.workspaceRoot === ctx.workspaceRoot &&
-		rule.scopeKind === ctx.scopeKind
-	);
+	if (
+		rule.revokedAtMs !== null ||
+		rule.projectId !== ctx.projectId ||
+		rule.epoch !== ctx.epoch ||
+		rule.executorId !== ctx.executorId ||
+		rule.executorGeneration !== ctx.executorGeneration ||
+		rule.workspaceRoot !== ctx.workspaceRoot ||
+		rule.scopeKind !== ctx.scopeKind
+	) {
+		return false;
+	}
+	if (ctx.scopeKind === "mcp_server_write") {
+		return (
+			ctx.mcpServerId !== undefined &&
+			ctx.mcpConfigDigest !== undefined &&
+			ctx.mcpCatalogDigest !== undefined &&
+			rule.mcpServerId === ctx.mcpServerId &&
+			rule.mcpConfigDigest === ctx.mcpConfigDigest &&
+			rule.mcpCatalogDigest === ctx.mcpCatalogDigest
+		);
+	}
+	return true;
 }
 
 export const C1DraftDoc = defineDoc<DraftState>({
@@ -202,6 +229,9 @@ export function computeScopeDigest(params: {
 	readonly toolName: string;
 	readonly args: unknown;
 	readonly allowSensitive: boolean;
+	readonly mcpServerId?: string;
+	readonly mcpConfigDigest?: string;
+	readonly mcpCatalogDigest?: string;
 }): string {
 	const canonical = JSON.stringify(
 		canonicalizeJson({
@@ -216,10 +246,34 @@ export function computeScopeDigest(params: {
 			toolName: params.toolName,
 			args: params.args,
 			allowSensitive: params.allowSensitive,
+			...(params.mcpServerId === undefined ? {} : { mcpServerId: params.mcpServerId }),
+			...(params.mcpConfigDigest === undefined ? {} : { mcpConfigDigest: params.mcpConfigDigest }),
+			...(params.mcpCatalogDigest === undefined ? {} : { mcpCatalogDigest: params.mcpCatalogDigest }),
 		}),
 	);
 	return createHash("sha256").update(canonical, "utf8").digest("hex");
 }
+
+export type McpGateResolution =
+	| {
+			readonly ok: false;
+			readonly code: string;
+			readonly message: string;
+	  }
+	| {
+			readonly ok: true;
+			readonly effectiveArgs: Record<string, JsonValue>;
+			readonly classification: ToolCallClassification;
+			readonly executorIdentity: {
+				readonly executorId: string;
+				readonly executorGeneration: string;
+				readonly workspaceRoot: string;
+			};
+			readonly mcpServerId: string;
+			readonly mcpToolName: string;
+			readonly mcpConfigDigest: string;
+			readonly mcpCatalogDigest: string;
+	  };
 
 export interface SecurityPolicyContext {
 	readonly projectId: string;
@@ -229,21 +283,24 @@ export interface SecurityPolicyContext {
 		readonly executorGeneration: string;
 		readonly workspaceRoot: string;
 	}>;
+	resolveMcpInvoke?: (rawArgs: unknown) => Promise<McpGateResolution>;
+	getModuleOrder?: (moduleId: string) => number;
 }
 
 /**
  * Tools exempt from approval prompts:
  * - `codemode` is a pure QuickJS sandbox whose nested calls still pass through this gateway.
+ * - `catalog_search` is a strictly read-only FTS5 lookup over this project's synced MCP + module catalog.
  * - `c1_memory_search` is a strictly read-only FTS5 query scoped to this project's SQLite DB.
  * - `c1_ask_questions` parks directly on explicit operator input (no external side effects).
- * - `c1_operator_context` is a strictly read-only lookup of operator local time & communication prefs.
  * - `c1_classify` is a stateless, toolless, read-only schema-validated classifier helper (grants zero authority).
- * Every mutating, cross-project (`c1_inspect_project`), external, administrative, or hot-installed
+ * Every mutating, cross-project (`c1_inspect_project`), external (`mcp_invoke`), administrative, or hot-installed
  * module tool is ALWAYS gated below extensions.
  */
 const APPROVAL_EXEMPT_BY_EXTENSION: ReadonlyMap<string, ReadonlySet<string>> = new Map([
 	["codemode", new Set(["codemode"])],
-	["c1-os", new Set(["c1_memory_search", "c1_ask_questions", "c1_operator_context", "c1_classify"])],
+	["c1.mcp", new Set(["catalog_search"])],
+	["c1-os", new Set(["c1_memory_search", "c1_ask_questions", "c1_classify"])],
 ]);
 
 function isApprovalExemptTool(extensionName: string, toolName: string): boolean {
@@ -671,11 +728,58 @@ function wrapToolWithGateway<Tool extends ToolRegistration>(
 		}
 
 		const epoch = policy.getEpoch();
-		const execId = await policy.getExecutorIdentity();
-		const classification = classifyToolCall(tool.name, args, execId.workspaceRoot, extensionName);
+		let effectiveArgs: unknown = args;
+		let execId: {
+			readonly executorId: string;
+			readonly executorGeneration: string;
+			readonly workspaceRoot: string;
+		};
+		let classification: ToolCallClassification;
+		let mcpMeta:
+			| {
+					readonly mcpServerId: string;
+					readonly mcpToolName: string;
+					readonly mcpConfigDigest: string;
+					readonly mcpCatalogDigest: string;
+			  }
+			| undefined;
+
+		if (extensionName === "c1.mcp" && tool.name === "mcp_invoke") {
+			if (policy.resolveMcpInvoke === undefined) {
+				return {
+					isError: true,
+					diagnostics: [
+						{
+							severity: "error",
+							code: "mcp_unavailable",
+							message: "MCP security resolver is not configured on this Core",
+						},
+					],
+				};
+			}
+			const resolved = await policy.resolveMcpInvoke(args);
+			if (!resolved.ok) {
+				return {
+					isError: true,
+					diagnostics: [{ severity: "error", code: resolved.code, message: resolved.message }],
+				};
+			}
+			effectiveArgs = resolved.effectiveArgs;
+			execId = resolved.executorIdentity;
+			classification = resolved.classification;
+			mcpMeta = {
+				mcpServerId: resolved.mcpServerId,
+				mcpToolName: resolved.mcpToolName,
+				mcpConfigDigest: resolved.mcpConfigDigest,
+				mcpCatalogDigest: resolved.mcpCatalogDigest,
+			};
+		} else {
+			execId = await policy.getExecutorIdentity();
+			classification = classifyToolCall(tool.name, args, execId.workspaceRoot, extensionName);
+		}
 
 		if (classification.tier === 1) {
-			return originalExecute(args, api, context);
+			return originalExecute(effectiveArgs, api, context);
 		}
 
 		const scopeDigest = computeScopeDigest({
@@ -687,13 +791,21 @@ function wrapToolWithGateway<Tool extends ToolRegistration>(
 			taskId: String(api.taskId),
 			callId: api.callId,
 			toolName: tool.name,
-			args,
+			args: effectiveArgs,
 			allowSensitive: classification.allowSensitive,
+			...(mcpMeta === undefined
+				? {}
+				: {
+						mcpServerId: mcpMeta.mcpServerId,
+						mcpConfigDigest: mcpMeta.mcpConfigDigest,
+						mcpCatalogDigest: mcpMeta.mcpCatalogDigest,
+					}),
 		});
 
 		// Check if a durable signal was already delivered for this exact scopeDigest.
+		// `"rebind"` signals are strictly wakeups for cross-epoch re-parking and NEVER authorize execution.
 		const signalState = await api.readSignal(ApprovalDecisionSignal, scopeDigest, context);
-		if (signalState !== undefined && "value" in signalState) {
+		if (signalState !== undefined && "value" in signalState && signalState.value.decision !== "rebind") {
 			if (signalState.value.scopeDigest !== scopeDigest) {
 				return {
 					isError: true,
@@ -718,11 +830,14 @@ function wrapToolWithGateway<Tool extends ToolRegistration>(
 					],
 				};
 			}
-			return originalExecute(args, api, context);
+			if (signalState.value.decision === "approve") {
+				return originalExecute(effectiveArgs, api, context);
+			}
 		}
 
 		// Tier-2 session/epoch policy check: strictly bound to the live 5-tuple
-		// (projectId, epoch, executorId, executorGeneration, workspaceRoot) + scopeKind,
+		// (projectId, epoch, executorId, executorGeneration, workspaceRoot) + scopeKind
+		// (and for MCP writes, also mcpServerId + mcpConfigDigest + mcpCatalogDigest),
 		// and NEVER grants sensitive access (`allowSensitive` is always `false`).
 		if (
 			classification.tier === 2 &&
@@ -739,6 +854,13 @@ function wrapToolWithGateway<Tool extends ToolRegistration>(
 					executorGeneration: execId.executorGeneration,
 					workspaceRoot: execId.workspaceRoot,
 					scopeKind: classification.policyScopeKind as PolicyScopeKind,
+					...(mcpMeta === undefined
+						? {}
+						: {
+								mcpServerId: mcpMeta.mcpServerId,
+								mcpConfigDigest: mcpMeta.mcpConfigDigest,
+								mcpCatalogDigest: mcpMeta.mcpCatalogDigest,
+							}),
 				}),
 			);
 			if (matchedRule !== undefined) {
@@ -751,7 +873,7 @@ function wrapToolWithGateway<Tool extends ToolRegistration>(
 						taskId: String(api.taskId),
 						rawTaskId: Number(api.taskId),
 						toolName: tool.name,
-						args: (args ?? {}) as Record<string, JsonValue>,
+						args: (effectiveArgs ?? {}) as Record<string, JsonValue>,
 						scopeDigest,
 						epoch,
 						status: "approved",
@@ -766,9 +888,13 @@ function wrapToolWithGateway<Tool extends ToolRegistration>(
 						executorId: execId.executorId,
 						executorGeneration: execId.executorGeneration,
 						workspaceRoot: execId.workspaceRoot,
+						mcpServerId: mcpMeta?.mcpServerId ?? null,
+						mcpToolName: mcpMeta?.mcpToolName ?? null,
+						mcpConfigDigest: mcpMeta?.mcpConfigDigest ?? null,
+						mcpCatalogDigest: mcpMeta?.mcpCatalogDigest ?? null,
 					};
 				}, context);
-				return originalExecute(args, api, context);
+				return originalExecute(effectiveArgs, api, context);
 			}
 		}
 
@@ -785,7 +911,7 @@ function wrapToolWithGateway<Tool extends ToolRegistration>(
 				taskId: String(api.taskId),
 				rawTaskId: Number(api.taskId),
 				toolName: tool.name,
-				args: (args ?? {}) as Record<string, JsonValue>,
+				args: (effectiveArgs ?? {}) as Record<string, JsonValue>,
 				scopeDigest,
 				epoch,
 				status: "pending",
@@ -800,6 +926,10 @@ function wrapToolWithGateway<Tool extends ToolRegistration>(
 				executorId: execId.executorId,
 				executorGeneration: execId.executorGeneration,
 				workspaceRoot: execId.workspaceRoot,
+				mcpServerId: mcpMeta?.mcpServerId ?? null,
+				mcpToolName: mcpMeta?.mcpToolName ?? null,
+				mcpConfigDigest: mcpMeta?.mcpConfigDigest ?? null,
+				mcpCatalogDigest: mcpMeta?.mcpCatalogDigest ?? null,
 			};
 			return "pending" as const;
 		}, context);
@@ -830,7 +960,7 @@ function wrapToolWithGateway<Tool extends ToolRegistration>(
 			};
 		}
 
-		return originalExecute(args, api, context);
+		return originalExecute(effectiveArgs, api, context);
 	};
 
 	return {
@@ -843,7 +973,13 @@ export function asTaskId(raw: number): TaskId {
 	return raw as TaskId;
 }
 
-const CANONICAL_BUILTIN_EXTENSION_ORDER: readonly string[] = ["codemode", "c1.exec", "c1-os", "c1-compaction"];
+const CANONICAL_BUILTIN_EXTENSION_ORDER: readonly string[] = [
+	"codemode",
+	"c1.exec",
+	"c1.mcp",
+	"c1-os",
+	"c1-compaction",
+];
 
 function compareCodeUnits(a: string, b: string): number {
 	return a < b ? -1 : a > b ? 1 : 0;
@@ -856,9 +992,18 @@ function canonicalExtensionRank(name: string): number {
 	return 1_000;
 }
 
-function compareExtensionsCanonically<Tool extends ToolRegistration>(a: Extension<Tool>, b: Extension<Tool>): number {
+function compareExtensionsCanonically<Tool extends ToolRegistration>(
+	a: Extension<Tool>,
+	b: Extension<Tool>,
+	policy: SecurityPolicyContext,
+): number {
 	const rankDiff = canonicalExtensionRank(a.name) - canonicalExtensionRank(b.name);
 	if (rankDiff !== 0) return rankDiff;
+	if (a.name.startsWith("c1-mod:") && b.name.startsWith("c1-mod:") && policy.getModuleOrder !== undefined) {
+		const orderDiff =
+			policy.getModuleOrder(a.name.slice("c1-mod:".length)) - policy.getModuleOrder(b.name.slice("c1-mod:".length));
+		if (orderDiff !== 0) return orderDiff;
+	}
 	return compareCodeUnits(a.name, b.name);
 }
 
@@ -888,7 +1033,7 @@ function wrapExtension<Tool extends ToolRegistration>(
  * Mandatory Core-enforced RegistryReader wrapper.
  * Wraps EVERY side-effecting tool in every returned extension so no conversation's
  * `AgentDoc.extensions` configuration can ever omit or bypass C1 approval gating, and
- * enforces canonical lexicographical extension/section/tool ordering so provider KV
+ * enforces canonical extension/section/tool ordering (append-only for `c1-mod:*`) so provider KV
  * prefix caches stay byte-identical across hot-reloads, restarts, and Core moves.
  */
 export function createC1SecurityGate<Tool extends ToolRegistration>(
@@ -907,7 +1052,7 @@ export function createC1SecurityGate<Tool extends ToolRegistration>(
 				return wrapped;
 			};
 			const orderedInstalled = (): readonly Extension<Tool>[] =>
-				[...base.installed()].sort(compareExtensionsCanonically).map(getWrapped);
+				[...base.installed()].sort((a, b) => compareExtensionsCanonically(a, b, policy)).map(getWrapped);
 			return {
 				installed: orderedInstalled,
 				extension: (name: string) => {

@@ -45,6 +45,8 @@ const SAFE_MODULE_ID_RE = /^[a-z0-9][a-z0-9._-]{0,47}$/;
 const SAFE_TOOL_NAME_RE = /^[a-z][a-z0-9_]{1,47}$/;
 const RESERVED_MODULE_TOOL_NAMES = new Set([
 	"codemode",
+	"catalog_search",
+	"mcp_invoke",
 	"exec_job",
 	"fs_read",
 	"fs_write",
@@ -108,6 +110,7 @@ export interface StoredModuleSpec extends JsonObject {
 	promptSection: string | null;
 	tools: StoredModuleTool[];
 	hooks: StoredModuleHook[];
+	createdAtMs: number | null;
 	updatedAtMs: number;
 }
 
@@ -983,11 +986,6 @@ export interface ModuleRuntimeDeps {
 	readonly isCoreClosing?: () => boolean;
 	readonly onModulesChanged: () => Promise<void>;
 	readonly inspectProject: (projectId: string, query?: string) => Promise<string>;
-	readonly getOperatorContext: () => {
-		readonly localTimeIso?: string;
-		readonly timezone?: string;
-		readonly preferences: readonly OperatorPreferenceView[];
-	};
 }
 
 function compileModuleTool(moduleId: string, spec: StoredModuleTool, deps: ModuleRuntimeDeps): ToolRegistration {
@@ -1078,11 +1076,9 @@ export function moduleExtensionName(moduleId: string): string {
 }
 
 export function compileProjectModuleExtension(spec: StoredModuleSpec, deps: ModuleRuntimeDeps): Extension {
-	const sections =
-		spec.promptSection !== null && spec.promptSection.trim().length > 0
-			? [section(`c1_module_${spec.moduleId.replaceAll(/[^a-zA-Z0-9_]/g, "_")}`, () => spec.promptSection ?? undefined)]
-			: [];
-
+	// Dynamic module `promptSection` guidance is delivered via append-only user-turn tail injection
+	// (`C1TurnTailStateDoc`) and deterministic SSSM compaction carry-forward (`<c1-active-modules>`)
+	// instead of static system `sections`, so installing or editing modules never busts KV prefix cache.
 	const tools = [...spec.tools]
 		.filter((t) => isSafeToolName(t.name))
 		.sort((a, b) => a.name.localeCompare(b.name))
@@ -1133,7 +1129,6 @@ export function compileProjectModuleExtension(spec: StoredModuleSpec, deps: Modu
 
 	return defineExtension({
 		name: moduleExtensionName(spec.moduleId),
-		...(sections.length === 0 ? {} : { sections }),
 		...(tools.length === 0 ? {} : { tools }),
 		...(hooks.length === 0 ? {} : { hooks }),
 	});
@@ -1146,12 +1141,12 @@ export function compileProjectModuleExtension(spec: StoredModuleSpec, deps: Modu
  */
 export const C1_OPERATING_GUIDE = [
 	"You are running inside C1 (Client · Core · Executor), a local-first durable AI OS.",
-	"- Execution & safety: Workspace & shell tools (`fs_read`, `fs_edit`, `fs_write`, `fs_list`, `fs_search`, `exec_job`, `codemode`, module tools) execute in detached `c1-execd` and are gated below extensions by C1's mandatory approval boundary. Never claim an unverified side effect succeeded.",
+	"- Execution & safety: Workspace, external MCP, and module tools (`fs_read`, `fs_edit`, `fs_write`, `fs_list`, `fs_search`, `exec_job`, `mcp_invoke`, `codemode`, module tools) are gated below extensions by C1's mandatory approval boundary. Never claim an unverified side effect succeeded.",
 	"- ACI workspace tools: Prefer `fs_list`, `fs_search` (`<path>:<line>:<2-char-hash>| <text>`), `fs_read` (`<line>:<2-char-hash>| <content>` with pagination), `fs_edit` (hashline range replacement with optimistic concurrency check or `oldText`/`newText` fuzzy fallback), and `fs_write` (atomic sibling temp + rename) over raw shell `cat`/`sed`/`grep`. Compose multi-step reads and edits in `codemode` when appropriate.",
+	"- External integrations & catalog: Call `catalog_search` before concluding you lack a capability or falling back to shell/manual workarounds; invoke discovered MCP tools via `mcp_invoke` (directly or inside `codemode`).",
 	"- Project memory: Use `c1_memory_search` (read-only) to recall project facts, decisions, and glossary terms stored in SQLite FTS5; use `c1_memory_write` (approval-gated) to persist durable knowledge.",
 	"- Clarifying questions: Use `c1_ask_questions` when a structured operator choice is needed; it parks durably across restarts and Core moves.",
 	"- Cross-project visibility: Use `c1_inspect_project` (read-only, approval-gated) to inspect another project's status without acquiring write authority.",
-	"- Operator context: Use `c1_operator_context` (read-only) when local time or learned communication preferences are relevant.",
 	"- Project malleability: Root chats can propose live project modules via `c1_module_upsert` (approval-gated).",
 ].join("\n");
 
@@ -1167,6 +1162,7 @@ export function createC1OsExtension(deps: ModuleRuntimeDeps): Extension {
 			options: opt(arr(str({ description: "Suggested quick-pick answer option" }))),
 			allowFreeText: opt(bool({ description: "Whether the operator may type a custom answer (default true)" })),
 		}),
+		callers: ["model"],
 		replay: "safe",
 		execute: async (args, api, context) => {
 			const questionId = `q:${api.callId}`;
@@ -1232,36 +1228,11 @@ export function createC1OsExtension(deps: ModuleRuntimeDeps): Extension {
 			projectId: str({ description: "Target project ID from the Operator Directory" }),
 			query: opt(str({ description: "Optional FTS5 memory search query on the target project" })),
 		}),
+		callers: ["model"],
 		replay: "safe",
 		execute: async (args) => {
 			const summary = await deps.inspectProject(args.projectId.trim(), args.query?.trim());
 			return { output: [{ type: "text", text: summary }] };
-		},
-	});
-
-	const operatorContextTool = defineTool({
-		name: "c1_operator_context",
-		description: "Read-only lookup of the operator's latest local time/timezone and learned communication preferences.",
-		parameters: obj({}),
-		replay: "safe",
-		execute: async () => {
-			const ctx = deps.getOperatorContext();
-			const lines: string[] = [];
-			if (ctx.localTimeIso) {
-				lines.push(`Local time: ${ctx.localTimeIso}${ctx.timezone ? ` (${ctx.timezone})` : ""}`);
-			} else {
-				lines.push("Local time: not reported on recent turn");
-			}
-			const commPrefs = ctx.preferences.filter((p) => p.category === "communication");
-			if (commPrefs.length === 0) {
-				lines.push("Learned communication preferences: none");
-			} else {
-				lines.push("Learned communication preferences:");
-				for (const pref of commPrefs) {
-					lines.push(`- [${pref.key}] ${pref.label}: ${pref.value}`);
-				}
-			}
-			return { output: [{ type: "text", text: lines.join("\n") }] };
 		},
 	});
 
@@ -1418,6 +1389,7 @@ export function createC1OsExtension(deps: ModuleRuntimeDeps): Extension {
 			toolDescription: opt(str({ description: "Optional custom tool description" })),
 			toolCommandTemplate: opt(str({ description: "Optional shell template for exec_template tool" })),
 		}),
+		callers: ["model"],
 		replay: "unsafe",
 		execute: async (args, api, context) => {
 			if (!isSafeModuleId(args.moduleId)) {
@@ -1476,6 +1448,7 @@ export function createC1OsExtension(deps: ModuleRuntimeDeps): Extension {
 					promptSection: args.promptSection ?? null,
 					tools,
 					hooks,
+					createdAtMs: prev?.createdAtMs ?? prev?.updatedAtMs ?? now,
 					updatedAtMs: now,
 				};
 				const timeline = await tx.doc(C1TimelineDoc, ROOT_CONVERSATION_ID);
@@ -1502,15 +1475,7 @@ export function createC1OsExtension(deps: ModuleRuntimeDeps): Extension {
 	return defineExtension({
 		name: "c1-os",
 		sections: [operatingGuideSection],
-		tools: [
-			askQuestionsTool,
-			classifyTool,
-			inspectProjectTool,
-			memorySearchTool,
-			memoryWriteTool,
-			moduleUpsertTool,
-			operatorContextTool,
-		],
+		tools: [askQuestionsTool, classifyTool, inspectProjectTool, memorySearchTool, memoryWriteTool, moduleUpsertTool],
 		tasks: [C1TimelineRecordTask, C1ScheduleRunnerTask, C1VerifyAnswerTask, C1CouncilRunnerTask],
 	});
 }

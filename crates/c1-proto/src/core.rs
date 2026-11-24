@@ -1,5 +1,6 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 pub const PROTOCOL_VERSION: &str = "c1.proto/1";
 
@@ -202,6 +203,10 @@ pub struct PendingApprovalView {
     pub grant_source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_scope_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_server_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_tool_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,6 +218,10 @@ pub struct PolicyRuleView {
     pub executor_id: String,
     pub executor_generation: String,
     pub workspace_root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_server_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp_catalog_digest: Option<String>,
     pub created_at_ms: u64,
 }
 
@@ -622,6 +631,113 @@ pub struct CompactionStatusView {
     pub last_decision: Option<CompactionDecisionView>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpServerView {
+    pub server_id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub transport: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub allow_private_network: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    pub sandbox: String,
+    #[serde(default)]
+    pub has_secret: bool,
+    #[serde(default)]
+    pub has_bearer_token: bool,
+    #[serde(default)]
+    pub secret_header_names: Vec<String>,
+    #[serde(default)]
+    pub secret_env_keys: Vec<String>,
+    #[serde(default)]
+    pub auth_required: bool,
+    pub config_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acknowledged_catalog_digest: Option<String>,
+    #[serde(default)]
+    pub schema_change_pending: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_changed_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_changed_summary: Option<String>,
+    #[serde(default)]
+    pub tool_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synced_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub created_at_ms: u64,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpSyncResultView {
+    pub tool_count: u64,
+    pub catalog_digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_catalog_digest: Option<String>,
+    #[serde(default)]
+    pub added_tools: Vec<String>,
+    #[serde(default)]
+    pub removed_tools: Vec<String>,
+    #[serde(default)]
+    pub modified_tools: Vec<String>,
+    #[serde(default)]
+    pub changed: bool,
+    #[serde(default)]
+    pub schema_change_pending: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpCatalogToolView {
+    pub server_id: String,
+    pub server_name: String,
+    pub tool_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: String,
+    pub ts_signature: String,
+    pub schema_hash: String,
+    #[serde(default)]
+    pub read_only_hint: bool,
+    #[serde(default)]
+    pub destructive_hint: bool,
+    #[serde(default)]
+    pub idempotent_hint: bool,
+    #[serde(default)]
+    pub open_world_hint: bool,
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpMoveSecretServiceView {
+    pub server_id: String,
+    pub name: String,
+    pub transport: String,
+    #[serde(default)]
+    pub secret_kinds: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum C1Request {
@@ -925,6 +1041,8 @@ pub enum C1Request {
         project_id: String,
         target_socket: String,
         target_owner_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        migrate_mcp_secrets: Option<String>,
     },
     #[serde(rename = "fs.read", rename_all = "camelCase")]
     FsRead { project_id: String, path: String },
@@ -1016,6 +1134,71 @@ pub enum C1Request {
         )]
         override_model: Option<Option<ModelSelection>>,
     },
+    #[serde(rename = "mcp.list", rename_all = "camelCase")]
+    McpList { project_id: String },
+    #[serde(rename = "mcp.upsert", rename_all = "camelCase")]
+    McpUpsert {
+        project_id: String,
+        server_id: String,
+        name: String,
+        enabled: bool,
+        transport: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        headers: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_private_network: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sandbox: Option<String>,
+    },
+    #[serde(rename = "mcp.delete", rename_all = "camelCase")]
+    McpDelete {
+        project_id: String,
+        server_id: String,
+        confirmed: bool,
+    },
+    #[serde(rename = "mcp.sync", rename_all = "camelCase")]
+    McpSync {
+        project_id: String,
+        server_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        acknowledge_schema_change: Option<bool>,
+    },
+    #[serde(rename = "mcp.set_secret", rename_all = "camelCase")]
+    McpSetSecret {
+        project_id: String,
+        server_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bearer_token: Option<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        headers: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
+    },
+    #[serde(rename = "mcp.delete_secret", rename_all = "camelCase")]
+    McpDeleteSecret {
+        project_id: String,
+        server_id: String,
+        confirmed: bool,
+    },
+    #[serde(rename = "mcp.catalog_search", rename_all = "camelCase")]
+    McpCatalogSearch {
+        project_id: String,
+        query: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
     #[serde(rename = "shutdown")]
     Shutdown,
 }
@@ -1051,6 +1234,8 @@ pub struct ProjectStatusPayload {
     pub chats: Vec<ChatSummaryView>,
     #[serde(default)]
     pub modules: Vec<ProjectModuleView>,
+    #[serde(default)]
+    pub mcp_servers: Vec<McpServerView>,
     #[serde(default)]
     pub memory_nodes: Vec<MemoryNodeView>,
     #[serde(default)]
@@ -1171,6 +1356,24 @@ pub enum C1Response {
     },
     #[serde(rename = "modules.preview_import.ok", rename_all = "camelCase")]
     ModulesPreviewImportOk { preview: ModuleImportPreview },
+    #[serde(rename = "mcp.list.ok", rename_all = "camelCase")]
+    McpListOk { servers: Vec<McpServerView> },
+    #[serde(rename = "mcp.sync.ok", rename_all = "camelCase")]
+    McpSyncOk {
+        server: Box<McpServerView>,
+        sync: McpSyncResultView,
+    },
+    #[serde(rename = "mcp.catalog_search.ok", rename_all = "camelCase")]
+    McpCatalogSearchOk { tools: Vec<McpCatalogToolView> },
+    #[serde(rename = "project.move.secrets_required", rename_all = "camelCase")]
+    ProjectMoveSecretsRequired {
+        project_id: String,
+        target_owner_id: String,
+        target_socket: String,
+        #[serde(default)]
+        services: Vec<McpMoveSecretServiceView>,
+        message: String,
+    },
     #[serde(rename = "project.status.ok")]
     ProjectStatusOk(Box<ProjectStatusPayload>),
     #[serde(rename = "ok")]
@@ -1397,5 +1600,56 @@ mod tests {
         assert!(payload.approvals[0].can_grant_epoch);
         assert_eq!(payload.policy_rules.len(), 1);
         assert_eq!(payload.policy_rules[0].scope_kind, "workspace_write_files");
+    }
+
+    #[test]
+    fn mcp_rpcs_and_move_secrets_required_roundtrip() {
+        let upsert = C1Request::McpUpsert {
+            project_id: "p1".to_owned(),
+            server_id: "linear".to_owned(),
+            name: "Linear".to_owned(),
+            enabled: true,
+            transport: "streamable_http".to_owned(),
+            url: Some("https://mcp.linear.app/mcp".to_owned()),
+            headers: BTreeMap::new(),
+            allow_private_network: Some(false),
+            command: None,
+            args: Vec::new(),
+            cwd: None,
+            env: BTreeMap::new(),
+            sandbox: None,
+        };
+        let raw = serde_json::to_string(&upsert).unwrap();
+        assert!(raw.contains(r#""type":"mcp.upsert""#), "got {raw}");
+        assert!(raw.contains(r#""serverId":"linear""#), "got {raw}");
+        let back: C1Request = serde_json::from_str(&raw).unwrap();
+        assert!(matches!(
+            back,
+            C1Request::McpUpsert {
+                ref server_id,
+                enabled: true,
+                ..
+            } if server_id == "linear"
+        ));
+
+        let prompt_json = r#"{
+            "type": "project.move.secrets_required",
+            "projectId": "p1",
+            "targetOwnerId": "core-2",
+            "targetSocket": "/tmp/core-2.sock",
+            "services": [{
+                "serverId": "linear",
+                "name": "Linear",
+                "transport": "streamable_http",
+                "secretKinds": ["bearer_token"]
+            }],
+            "message": "Confirm MCP secret migration"
+        }"#;
+        let resp: C1Response = serde_json::from_str(prompt_json).unwrap();
+        assert!(matches!(
+            resp,
+            C1Response::ProjectMoveSecretsRequired { ref services, .. }
+                if services.len() == 1 && services[0].server_id == "linear"
+        ));
     }
 }

@@ -661,11 +661,30 @@ async function run() {
 			`expected timeout diagnostic, got: ${afterTimeout.messages.at(-1).text}`,
 		);
 
-		// 3g. security-auditor preset does NOT false-negative on .env* under Seatbelt!
+		// 3g. Workspace audit module does NOT false-negative on .env* under Seatbelt!
 		const installAudit = await sendRpc(CORE1_SOCK, {
-			type: "modules.install_preset",
+			type: "modules.upsert",
 			projectId: PROJECT_ID,
-			presetId: "security-auditor",
+			moduleId: "security-auditor",
+			name: "Security Auditor",
+			enabled: true,
+			promptSection: "Inspect tracked workspace hygiene without reading secret file contents.",
+			tools: [
+				{
+					name: "audit_workspace_files",
+					description: "Inspect tracked workspace status and detect stray .env files (read-only).",
+					kind: "exec_template",
+					commandTemplate:
+						"git status --short 2>/dev/null || true; found=$(ls -1a . 2>/dev/null | grep -E '^\\.env($|\\.|rc$)|\\.env$' || true); if [ -n \"$found\" ]; then printf 'Detected .env files (contents blocked by sandbox):\\n%s\\n' \"$found\"; else echo 'No .env files in workspace root'; fi",
+				},
+			],
+			hooks: [
+				{
+					trigger: "onYield",
+					action: "verify_answer",
+					continueOnConcerns: false,
+				},
+			],
 		});
 		assert.equal(installAudit.type, "ok");
 		await submitTool(CORE1_SOCK, "audit_workspace_files", {}, "sec-auditor");
@@ -687,8 +706,16 @@ async function run() {
 		);
 
 		// 3h. Module tool-name spoofing: modules MUST NOT be able to register reserved built-in tool names
-		//     (`fs_read`, `c1_memory_search`, `exec_job`, etc.) to hijack exempt/Tier-1/Tier-2 privileges!
-		for (const spoofedName of ["fs_read", "fs_write", "exec_job", "codemode", "c1_memory_search"]) {
+		//     (`fs_read`, `c1_memory_search`, `exec_job`, `catalog_search`, `mcp_invoke`, etc.) to hijack privileges!
+		for (const spoofedName of [
+			"fs_read",
+			"fs_write",
+			"exec_job",
+			"codemode",
+			"catalog_search",
+			"mcp_invoke",
+			"c1_memory_search",
+		]) {
 			const spoofRes = await sendRpc(CORE1_SOCK, {
 				type: "modules.upsert",
 				projectId: PROJECT_ID,

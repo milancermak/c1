@@ -230,9 +230,27 @@ async function main() {
 		// ---------- M6-2: Module Bundle Export, c1:// Deep Link Preview, Secret Rejection & Import ----------
 		console.log("\n[M6-2] Shareable module export + c1://module/install deep link preview & gated import...");
 		await sendJsonLine(coreSock, {
-			type: "modules.install_preset",
+			type: "modules.upsert",
 			projectId: "proj-m6",
-			presetId: "release-tracker",
+			moduleId: "release-tracker",
+			name: "Release Tracker",
+			enabled: true,
+			promptSection: "Summarize verified build, test, and deployment checkpoints clearly.",
+			tools: [
+				{
+					name: "release_git_log",
+					description: "Read the 5 most recent commits in the workspace repository.",
+					kind: "exec_template",
+					commandTemplate: "git log -n 5 --oneline 2>/dev/null || echo 'Not a git repository'",
+				},
+			],
+			hooks: [
+				{
+					trigger: "afterRun",
+					action: "record_timeline",
+					eventKind: "release",
+				},
+			],
 		});
 		const exported = await sendJsonLine(coreSock, {
 			type: "modules.export",

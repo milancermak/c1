@@ -321,6 +321,7 @@ pub(crate) fn answer_web(
             project_id: arg_str(args, 0, source)?.to_owned(),
             target_owner_id: arg_str(args, 1, source)?.to_owned(),
             target_socket: arg_str(args, 2, source)?.to_owned(),
+            migrate_mcp_secrets: None,
         },
         "openRecoveryItem" => C1Request::ProjectSelect {
             project_id: arg_str(args, 0, source)?.to_owned(),

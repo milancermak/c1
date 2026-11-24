@@ -194,21 +194,44 @@ async function main() {
 
 		await Promise.all([waitForFile(core1Sock), waitForFile(core2Sock)]);
 
-		// ---------- M5-1: Ready-made module presets & live C1SecurityGate enforcement ----------
-		console.log("\n[M5-1] Ready-made module presets + live C1SecurityGate enforcement...");
+		// ---------- M5-1: Domain-agnostic empty core presets & custom project module C1SecurityGate enforcement ----------
+		console.log("\n[M5-1] Domain-agnostic core presets (empty) + live custom module C1SecurityGate enforcement...");
 		const presetsResp = await sendJsonLine(core1Sock, { type: "modules.presets" });
 		assert.equal(presetsResp.type, "modules.presets.ok");
-		assert.equal(presetsResp.presets.length, 3);
-		assert.ok(presetsResp.presets.some((p) => p.presetId === "glossary-keeper"));
-		assert.ok(presetsResp.presets.some((p) => p.presetId === "security-auditor"));
-		assert.ok(presetsResp.presets.some((p) => p.presetId === "release-tracker"));
+		assert.equal(presetsResp.presets.length, 0, "dev-specific built-in module presets must be stripped from core");
 
-		const installPreset = await sendJsonLine(core1Sock, {
+		const removedPreset = await sendJsonLine(core1Sock, {
 			type: "modules.install_preset",
 			projectId: "proj-m5",
 			presetId: "glossary-keeper",
 		});
-		assert.equal(installPreset.type, "ok");
+		assert.equal(removedPreset.type, "error");
+		assert.equal(removedPreset.code, "not_found");
+
+		const installCustom = await sendJsonLine(core1Sock, {
+			type: "modules.upsert",
+			projectId: "proj-m5",
+			moduleId: "glossary-keeper",
+			name: "Glossary Keeper",
+			enabled: true,
+			promptSection: "Track domain terminology and invariants in project memory.",
+			tools: [
+				{
+					name: "glossary_inspect_workspace",
+					description: "List GLOSSARY.md and docs/ files in the workspace (read-only check).",
+					kind: "exec_template",
+					commandTemplate: "ls -la GLOSSARY.md docs 2>/dev/null || echo 'No GLOSSARY.md yet'",
+				},
+			],
+			hooks: [
+				{
+					trigger: "afterRun",
+					action: "record_timeline",
+					eventKind: "glossary",
+				},
+			],
+		});
+		assert.equal(installCustom.type, "ok");
 
 		// Prove preset tool is still strictly gated by C1SecurityGate!
 		await sendJsonLine(core1Sock, {

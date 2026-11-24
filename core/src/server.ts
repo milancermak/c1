@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdirSync, unlinkSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { dirname, join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { JsonValue } from "@earendil-works/chord/json";
 import type { CredentialStore, Models, Usage } from "@earendil-works/pi-ai";
 import { CodemodeSandbox } from "@earendil-works/pi-codemode";
 import {
@@ -20,6 +21,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { createCodemodeExtension } from "@earendil-works/pi-durable/codemode";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
+import type { Tool as McpSdkTool } from "@modelcontextprotocol/client";
 import {
 	checkpointAndReadSnapshotSync,
 	initOrReadAuthoritySync,
@@ -46,7 +48,7 @@ import {
 	createC1CompactionExtension,
 } from "./compaction.js";
 import { KeychainCredentialStore } from "./credentials.js";
-import { ExecClient, openExecTransport, parseSshRemoteSocket } from "./exec-client.js";
+import { ExecClient, openExecTransport, parseSandboxTier, parseSshRemoteSocket } from "./exec-client.js";
 import { C1_MODULE_PRESETS, findModulePreset, renderGlossaryMarkdown, scanGlossaryCandidates } from "./glossary.js";
 import {
 	C1ChatsDoc,
@@ -79,6 +81,31 @@ import {
 	timelineToView,
 	verificationToView,
 } from "./malleability.js";
+import {
+	buildTurnTailInjection,
+	C1McpServersDoc,
+	C1TurnTailStateDoc,
+	catalogToolToView,
+	cloneStoredMcpServer,
+	computeMcpServerConfigDigest,
+	createC1McpExtension,
+	hasUnacknowledgedSchemaChange,
+	isSafeMcpServerId,
+	MCP_HTTP_EXECUTOR_SENTINEL,
+	mcpServerToConnectConfig,
+	mcpServerToView,
+	type StoredMcpServerConfig,
+	validateAndPrepareMcpInvokeCall,
+} from "./mcp.js";
+import { McpCatalogStore, type ServerCatalogDiff } from "./mcp-catalog.js";
+import { isMcpAuthError, McpClientManager } from "./mcp-client.js";
+import {
+	InMemoryMcpSecretStore,
+	KeychainMcpSecretStore,
+	type McpSecretStore,
+	type normalizeSecretBundle,
+} from "./mcp-secrets.js";
+import { validateMcpHttpUrl } from "./mcp-ssrf.js";
 import { ProjectMemoryStore } from "./memory.js";
 import { buildC1Models, extractMessageText } from "./models.js";
 import { exportModuleBundle, parseModuleBundleOrLink } from "./module-share.js";
@@ -91,6 +118,9 @@ import type {
 	ChatSummaryView,
 	CredentialStatusEntry,
 	LiveToolView,
+	McpMoveSecretServiceView,
+	McpServerSecretTransferEntry,
+	McpServerView,
 	ModelCatalogEntry,
 	ModelSelection,
 	OperatorPreferenceView,
@@ -111,6 +141,7 @@ import {
 	C1JobsDoc,
 	C1PolicyRulesDoc,
 	createC1SecurityGate,
+	type McpGateResolution,
 	policyRuleMatchesContext,
 	policyRuleToView,
 } from "./security.js";
@@ -145,6 +176,8 @@ interface ProjectSlot {
 	readonly dbPath: string;
 	readonly lock: ProjectLock;
 	readonly memory: ProjectMemoryStore;
+	readonly mcpCatalog: McpCatalogStore;
+	readonly mcpClients: McpClientManager;
 	authority: AuthorityRecord | null;
 	readOnly: boolean;
 	coreClosing: boolean;
@@ -152,10 +185,12 @@ interface ProjectSlot {
 	sandbox: CodemodeSandbox | null;
 	rawRegistry: Registry | null;
 	installedModuleIds: Set<string>;
+	moduleOrderById: Map<string, number>;
 	customExecClient: ExecClient | null;
 	executorView: ProjectExecutorView | null;
 	standbySyncTimer: ReturnType<typeof setTimeout> | null;
 	stagedMeta?: { readonly name: string; readonly workspacePath: string };
+	stagedMcpSecrets?: readonly McpServerSecretTransferEntry[];
 }
 
 async function sendCoreRequest(endpoint: string, req: C1Request, timeoutMs = 15_000): Promise<C1Response> {
@@ -212,6 +247,8 @@ const READONLY_RPC_TYPES = new Set<string>([
 	"project.verify_backup",
 	"modules.export",
 	"modules.preview_import",
+	"mcp.list",
+	"mcp.catalog_search",
 ]);
 
 const BUSY_TRIGGER_RPC_TYPES = new Set<string>([
@@ -272,10 +309,9 @@ export class C1CoreDaemon {
 	private server: Server | null = null;
 	private readonly models: Models;
 	private readonly credentials: CredentialStore;
+	private readonly mcpSecrets: McpSecretStore;
 	private readonly oauthFlows: OAuthFlowManager;
 	private defaultModel: ModelSelection;
-	private lastLocalTimeIso: string | undefined;
-	private lastTimezone: string | undefined;
 	private readonly changeListeners = new Set<() => void>();
 	private busyUntilMs = 0;
 
@@ -295,6 +331,14 @@ export class C1CoreDaemon {
 					...(config.allowInsecureTextualKeyring ? { allowInsecureTextualKeyring: true } : {}),
 				})
 			: undefined;
+
+		this.mcpSecrets = config.keychainBin
+			? new KeychainMcpSecretStore({
+					binaryPath: config.keychainBin,
+					...(config.keychainService === undefined ? {} : { baseServiceName: config.keychainService }),
+					...(config.allowInsecureTextualKeyring ? { allowInsecureTextualKeyring: true } : {}),
+				})
+			: new InMemoryMcpSecretStore();
 
 		const built = buildC1Models({
 			mode: config.modelMode,
@@ -317,6 +361,15 @@ export class C1CoreDaemon {
 			dbPath,
 			lock: new ProjectLock(projectLockPath(this.config.dataDir, projectId)),
 			memory: new ProjectMemoryStore(dbPath),
+			mcpCatalog: new McpCatalogStore(dbPath),
+			mcpClients: new McpClientManager({
+				onToolsListChanged: (serverId, tools) => {
+					if (slot.readOnly || slot.coreClosing || slot.harness === null) return;
+					void this.applyMcpCatalogUpdate(slot, serverId, tools, undefined, false).catch(() => {
+						// Best-effort background catalog refresh on tools/list_changed notification.
+					});
+				},
+			}),
 			authority: readAuthoritySync(dbPath),
 			readOnly: false,
 			coreClosing: false,
@@ -324,6 +377,7 @@ export class C1CoreDaemon {
 			sandbox: null,
 			rawRegistry: null,
 			installedModuleIds: new Set<string>(),
+			moduleOrderById: new Map<string, number>(),
 			customExecClient: null,
 			executorView: null,
 			standbySyncTimer: null,
@@ -432,6 +486,7 @@ export class C1CoreDaemon {
 		if (agent.model === undefined) {
 			await root.configure({ model: this.defaultModel }, BACKGROUND_CONTEXT);
 		}
+		await this.rebindStaleEpochApprovals(slot);
 		harness.resume();
 		return true;
 	}
@@ -441,6 +496,7 @@ export class C1CoreDaemon {
 		const db = await openHardenedProjectDb(slot.dbPath, readOnly ? "read-only" : "read-write");
 		if (!readOnly) {
 			slot.memory.ensureSchema();
+			slot.mcpCatalog.ensureSchema();
 		}
 		const storage = await SqliteStorage.open(db);
 
@@ -461,6 +517,27 @@ export class C1CoreDaemon {
 				getExecClient: () => this.getSlotExecClient(slot),
 				getEpoch: () => slot.authority?.epoch ?? 1,
 				isCoreClosing: () => slot.coreClosing,
+			}),
+		);
+		rawRegistry.install(
+			createC1McpExtension({
+				projectId: slot.projectId,
+				catalog: slot.mcpCatalog,
+				clients: slot.mcpClients,
+				secrets: this.mcpSecrets,
+				getServers: async () => {
+					if (slot.harness === null) return {};
+					const doc = await slot.harness.snapshot(C1McpServersDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+					return doc?.items ?? {};
+				},
+				getModules: async () => {
+					if (slot.harness === null) return {};
+					const doc = await slot.harness.snapshot(C1ModulesDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+					return doc?.items ?? {};
+				},
+				markServerAuthRequired: async (serverId, reason) => {
+					await this.markMcpServerAuthRequired(slot, serverId, reason);
+				},
 			}),
 		);
 		rawRegistry.install(createC1OsExtension(moduleDeps));
@@ -507,6 +584,8 @@ export class C1CoreDaemon {
 					workspaceRoot: h.workspace_root,
 				};
 			},
+			resolveMcpInvoke: (rawArgs) => this.resolveMcpInvokeForGate(slot, rawArgs),
+			getModuleOrder: (moduleId) => slot.moduleOrderById.get(moduleId) ?? Number.MAX_SAFE_INTEGER,
 		});
 
 		const harnessSettings = {
@@ -534,6 +613,276 @@ export class C1CoreDaemon {
 		await this.syncSlotExecutor(slot);
 		await this.syncSlotModules(slot);
 		return harness;
+	}
+
+	private async resolveMcpInvokeForGate(slot: ProjectSlot, rawArgs: unknown): Promise<McpGateResolution> {
+		const serversDoc =
+			slot.harness === null
+				? undefined
+				: await slot.harness.snapshot(C1McpServersDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+		const prepared = validateAndPrepareMcpInvokeCall({
+			rawArgs,
+			servers: serversDoc?.items ?? {},
+			catalog: slot.mcpCatalog,
+		});
+		if (!prepared.ok) {
+			return prepared;
+		}
+		const { server, tool, validatedArgs, schemaChangePending } = prepared;
+		let executorIdentity: {
+			readonly executorId: string;
+			readonly executorGeneration: string;
+			readonly workspaceRoot: string;
+		};
+		if (server.transport === "streamable_http") {
+			executorIdentity = {
+				executorId: MCP_HTTP_EXECUTOR_SENTINEL,
+				executorGeneration: server.configDigest,
+				workspaceRoot: server.url ?? "",
+			};
+		} else {
+			const h = await this.getSlotExecClient(slot).hello();
+			executorIdentity = {
+				executorId: h.executor_id,
+				executorGeneration: h.generation,
+				workspaceRoot: h.workspace_root,
+			};
+		}
+
+		const catalogDigest = server.catalogDigest ?? "";
+		const rugPullOrUnverified = schemaChangePending || server.catalogDigest === null;
+		let classification: McpGateResolution & { ok: true } extends { classification: infer C } ? C : never;
+		if (rugPullOrUnverified) {
+			classification = {
+				tier: 3,
+				allowSensitive: false,
+				riskReason: `MCP server "${server.name}" tool schema changed since last acknowledged sync (rug-pull protection)`,
+				canGrantEpoch: false,
+			};
+		} else if (tool.destructiveHint) {
+			classification = {
+				tier: 3,
+				allowSensitive: false,
+				riskReason: `Destructive MCP tool ${server.serverId}/${tool.toolName} requires explicit per-call approval`,
+				canGrantEpoch: false,
+			};
+		} else if (tool.readOnlyHint) {
+			classification = {
+				tier: 1,
+				allowSensitive: false,
+				riskReason: `Read-only MCP tool ${server.serverId}/${tool.toolName}`,
+				canGrantEpoch: false,
+			};
+		} else {
+			classification = {
+				tier: 2,
+				allowSensitive: false,
+				riskReason: `Write operation on MCP server "${server.name}" — approve once or trust server & allow writes for this epoch`,
+				canGrantEpoch: true,
+				policyScopeKind: "mcp_server_write",
+			};
+		}
+
+		return {
+			ok: true,
+			effectiveArgs: {
+				server: server.serverId,
+				tool: tool.toolName,
+				arguments: validatedArgs as JsonValue,
+			},
+			classification,
+			executorIdentity,
+			mcpServerId: server.serverId,
+			mcpToolName: tool.toolName,
+			mcpConfigDigest: server.configDigest,
+			mcpCatalogDigest: catalogDigest,
+		};
+	}
+
+	private async markMcpServerAuthRequired(slot: ProjectSlot, serverId: string, reason: string): Promise<void> {
+		if (slot.readOnly || slot.harness === null) return;
+		const root = await slot.harness.root(BACKGROUND_CONTEXT);
+		const now = Date.now();
+		await root.commit(async (tx) => {
+			const doc = await tx.doc(C1McpServersDoc, ROOT_CONVERSATION_ID);
+			const srv = doc.items[serverId];
+			if (srv === undefined) return;
+			srv.authRequired = true;
+			srv.lastError = reason.slice(0, 400);
+			srv.updatedAtMs = now;
+		}, BACKGROUND_CONTEXT);
+	}
+
+	private async applyMcpCatalogUpdate(
+		slot: ProjectSlot,
+		serverId: string,
+		tools: readonly McpSdkTool[],
+		protocolVersion: string | undefined,
+		acknowledgeSchemaChange: boolean,
+	): Promise<{ readonly server: StoredMcpServerConfig; readonly diff: ServerCatalogDiff } | null> {
+		if (slot.readOnly || slot.harness === null) return null;
+		const serversDoc = await slot.harness.snapshot(C1McpServersDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+		const existing = serversDoc?.items[serverId];
+		if (existing === undefined) return null;
+
+		const diff = slot.mcpCatalog.replaceServerTools(serverId, existing.name, tools);
+		const now = Date.now();
+		const root = await slot.harness.root(BACKGROUND_CONTEXT);
+		let saved: StoredMcpServerConfig | null = null;
+		await root.commit(async (tx) => {
+			const doc = await tx.doc(C1McpServersDoc, ROOT_CONVERSATION_ID);
+			const srv = doc.items[serverId];
+			if (srv === undefined) return;
+
+			const prevAck = srv.acknowledgedCatalogDigest;
+			const isFirstSync = prevAck === null && srv.catalogDigest === null;
+			const mutatedFromAck = prevAck !== null && prevAck !== diff.catalogDigest;
+
+			srv.catalogDigest = diff.catalogDigest;
+			srv.toolCount = diff.toolCount;
+			srv.lastSyncedAtMs = now;
+			srv.lastError = null;
+			srv.authRequired = false;
+			if (protocolVersion !== undefined) {
+				srv.protocolVersion = protocolVersion;
+			}
+			srv.updatedAtMs = now;
+
+			if (isFirstSync || acknowledgeSchemaChange) {
+				srv.acknowledgedCatalogDigest = diff.catalogDigest;
+				srv.schemaChangedAtMs = null;
+				srv.schemaChangedSummary = null;
+			} else if (mutatedFromAck) {
+				const summaryParts: string[] = [];
+				if (diff.addedTools.length > 0) summaryParts.push(`added: ${diff.addedTools.join(", ")}`);
+				if (diff.modifiedTools.length > 0) summaryParts.push(`modified: ${diff.modifiedTools.join(", ")}`);
+				if (diff.removedTools.length > 0) summaryParts.push(`removed: ${diff.removedTools.join(", ")}`);
+				const summary = summaryParts.join("; ") || "tool schema digest changed";
+				srv.schemaChangedAtMs = now;
+				srv.schemaChangedSummary = summary;
+
+				// Immediately revoke any server-scoped write trust rules on schema mutation (rug-pull protection).
+				const policyDoc = await tx.doc(C1PolicyRulesDoc, ROOT_CONVERSATION_ID);
+				for (const rule of Object.values(policyDoc.items)) {
+					if (rule.revokedAtMs === null && rule.scopeKind === "mcp_server_write" && rule.mcpServerId === serverId) {
+						rule.revokedAtMs = now;
+					}
+				}
+
+				const timeline = await tx.doc(C1TimelineDoc, ROOT_CONVERSATION_ID);
+				pushTimelineEvent(timeline, {
+					eventId: `evt-${randomUUID().slice(0, 8)}`,
+					kind: "mcp_schema_changed",
+					source: `mcp:${serverId}`,
+					title: `MCP schema changed on "${srv.name}" — re-approval required`,
+					detail: summary.slice(0, 240),
+					chatId: null,
+					entryId: null,
+					createdAtMs: now,
+				});
+			}
+
+			saved = cloneStoredMcpServer(srv);
+		}, BACKGROUND_CONTEXT);
+
+		if (saved === null) return null;
+		this.scheduleStandbySync(slot);
+		return { server: saved, diff };
+	}
+
+	private async reconcileMcpAuthOnDestination(slot: ProjectSlot): Promise<void> {
+		if (slot.readOnly || slot.harness === null) return;
+		const doc = await slot.harness.snapshot(C1McpServersDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+		const servers = Object.values(doc?.items ?? {});
+		if (servers.length === 0) return;
+
+		const updates: { readonly serverId: string; readonly missing: boolean }[] = [];
+		for (const srv of servers) {
+			if (!srv.hasSecret) continue;
+			const present = await this.mcpSecrets.hasSecret(slot.projectId, srv.serverId);
+			updates.push({ serverId: srv.serverId, missing: !present });
+		}
+		if (updates.length === 0) return;
+
+		const root = await slot.harness.root(BACKGROUND_CONTEXT);
+		const now = Date.now();
+		await root.commit(async (tx) => {
+			const liveDoc = await tx.doc(C1McpServersDoc, ROOT_CONVERSATION_ID);
+			for (const u of updates) {
+				const srv = liveDoc.items[u.serverId];
+				if (srv === undefined) continue;
+				if (u.missing) {
+					srv.authRequired = true;
+					srv.lastError = "Host-local MCP credentials were not migrated to this Core host";
+					srv.updatedAtMs = now;
+				} else if (srv.authRequired) {
+					srv.authRequired = false;
+					srv.lastError = null;
+					srv.updatedAtMs = now;
+				}
+			}
+		}, BACKGROUND_CONTEXT);
+	}
+
+	/**
+	 * Cross-epoch parked-approval rebind (Option B): when a project opens writable at a higher epoch
+	 * (after `project.move`, `project.takeover`, or `project.restore_backup`), wake any pending
+	 * `ApprovalsDoc` entries parked on stale `epoch < currentEpoch` signals so `wrapToolWithGateway`
+	 * recomputes `scopeDigest` under the destination epoch/executor and re-parks cleanly for explicit
+	 * operator approval instead of deadlocking with `stale_epoch`.
+	 */
+	private async rebindStaleEpochApprovals(slot: ProjectSlot): Promise<void> {
+		if (slot.readOnly || slot.harness === null) return;
+		const currentEpoch = slot.authority?.epoch ?? 1;
+		const chatsDoc = await slot.harness.snapshot(C1ChatsDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+		const convIds: ConversationId[] = [ROOT_CONVERSATION_ID];
+		for (const c of Object.values(chatsDoc?.items ?? {})) {
+			const parsed = parseConversationId(c.chatId);
+			if (parsed !== ROOT_CONVERSATION_ID && !convIds.includes(parsed)) {
+				convIds.push(parsed);
+			}
+		}
+
+		const reboundTargets: { readonly convId: ConversationId; readonly callIds: string[] }[] = [];
+		for (const convId of convIds) {
+			const approvalsDoc = await slot.harness.snapshot(ApprovalsDoc, convId, BACKGROUND_CONTEXT);
+			const stale = Object.values(approvalsDoc?.items ?? {}).filter(
+				(a) => a.status === "pending" && a.epoch < currentEpoch,
+			);
+			if (stale.length === 0) continue;
+			const conv = await slot.harness.conversation(convId, BACKGROUND_CONTEXT);
+			if (conv === undefined) continue;
+			await conv.commit(async (tx) => {
+				for (const entry of stale) {
+					await tx.signal(asTaskId(entry.rawTaskId), ApprovalDecisionSignal, entry.scopeDigest, {
+						decision: "rebind",
+						scopeDigest: entry.scopeDigest,
+					});
+				}
+			}, BACKGROUND_CONTEXT);
+			reboundTargets.push({ convId, callIds: stale.map((s) => s.callId) });
+		}
+
+		if (reboundTargets.length === 0) return;
+		slot.harness.resume();
+
+		const deadline = Date.now() + 2_000;
+		while (Date.now() < deadline) {
+			let allRebound = true;
+			for (const target of reboundTargets) {
+				const doc = await slot.harness.snapshot(ApprovalsDoc, target.convId, BACKGROUND_CONTEXT);
+				for (const callId of target.callIds) {
+					const item = doc?.items[callId];
+					if (item !== undefined && item.status === "pending" && item.epoch < currentEpoch) {
+						allRebound = false;
+						break;
+					}
+				}
+				if (!allRebound) break;
+			}
+			if (allRebound) break;
+			await new Promise((r) => setTimeout(r, 25));
+		}
 	}
 
 	private getSlotExecClient(slot: ProjectSlot): ExecClient {
@@ -574,11 +923,6 @@ export class C1CoreDaemon {
 				this.scheduleStandbySync(slot);
 			},
 			inspectProject: (targetProjectId, query) => this.inspectProjectReadOnly(targetProjectId, query),
-			getOperatorContext: () => ({
-				...(this.lastLocalTimeIso === undefined ? {} : { localTimeIso: this.lastLocalTimeIso }),
-				...(this.lastTimezone === undefined ? {} : { timezone: this.lastTimezone }),
-				preferences: this.profile.listOperatorPreferences(),
-			}),
 		};
 	}
 
@@ -586,6 +930,10 @@ export class C1CoreDaemon {
 		if (slot.harness === null || slot.rawRegistry === null) return;
 		const modulesDoc = await slot.harness.snapshot(C1ModulesDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
 		if (modulesDoc === undefined) return;
+		slot.moduleOrderById.clear();
+		for (const spec of Object.values(modulesDoc.items)) {
+			slot.moduleOrderById.set(spec.moduleId, spec.createdAtMs ?? spec.updatedAtMs);
+		}
 		syncModulesToRegistry(
 			slot.rawRegistry,
 			modulesDoc.items,
@@ -886,6 +1234,7 @@ export class C1CoreDaemon {
 			slot.standbySyncTimer = null;
 		}
 		slot.coreClosing = true;
+		await slot.mcpClients.closeAll();
 		if (slot.sandbox !== null) {
 			try {
 				await slot.sandbox.close();
@@ -900,6 +1249,7 @@ export class C1CoreDaemon {
 		}
 		slot.rawRegistry = null;
 		slot.installedModuleIds.clear();
+		slot.moduleOrderById.clear();
 	}
 
 	private getStandbyConfig(projectId: string): StandbyPeerView | undefined {
@@ -1401,6 +1751,7 @@ export class C1CoreDaemon {
 					conversationId: String(ROOT_CONVERSATION_ID),
 					chats: [{ chatId: String(ROOT_CONVERSATION_ID), title: "Main", createdAtMs: 0 }] as ChatSummaryView[],
 					modules: [],
+					mcpServers: [] as McpServerView[],
 					memoryNodes: req.memoryQuery ? slot.memory.search(req.memoryQuery) : slot.memory.listNodes(),
 					timeline: [],
 					schedules: [],
@@ -1459,6 +1810,7 @@ export class C1CoreDaemon {
 				const liveDoc = await slot.harness.snapshot(LiveDoc, conv.id, BACKGROUND_CONTEXT);
 				const chatsDoc = await slot.harness.snapshot(C1ChatsDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
 				const modulesDoc = await slot.harness.snapshot(C1ModulesDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+				const mcpServersDoc = await slot.harness.snapshot(C1McpServersDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
 				const timelineDoc = await slot.harness.snapshot(C1TimelineDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
 				const schedulesDoc = await slot.harness.snapshot(C1SchedulesDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
 				const verificationsDoc = await slot.harness.snapshot(
@@ -1484,17 +1836,41 @@ export class C1CoreDaemon {
 
 				const currentEpoch = slot.authority?.epoch ?? 1;
 				const activeExecutorId = slot.executorView?.executorId;
+				const mcpServerMap = mcpServersDoc?.items ?? {};
 				const candidateRules = slot.readOnly
 					? []
-					: Object.values(policyRulesDoc?.items ?? {}).filter(
-							(rule) =>
-								rule.revokedAtMs === null &&
-								rule.projectId === slot.projectId &&
-								rule.epoch === currentEpoch &&
-								(activeExecutorId === undefined || rule.executorId === activeExecutorId),
-						);
+					: Object.values(policyRulesDoc?.items ?? {}).filter((rule) => {
+							if (rule.revokedAtMs !== null || rule.projectId !== slot.projectId || rule.epoch !== currentEpoch) {
+								return false;
+							}
+							if (rule.scopeKind === "mcp_server_write") {
+								const srv = rule.mcpServerId ? mcpServerMap[rule.mcpServerId] : undefined;
+								if (
+									srv === undefined ||
+									!srv.enabled ||
+									srv.configDigest !== rule.mcpConfigDigest ||
+									srv.catalogDigest === null ||
+									srv.catalogDigest !== rule.mcpCatalogDigest ||
+									hasUnacknowledgedSchemaChange(srv)
+								) {
+									return false;
+								}
+								if (srv.transport === "streamable_http") {
+									return (
+										rule.executorId === MCP_HTTP_EXECUTOR_SENTINEL &&
+										rule.executorGeneration === srv.configDigest &&
+										rule.workspaceRoot === (srv.url ?? "")
+									);
+								}
+								return activeExecutorId === undefined || rule.executorId === activeExecutorId;
+							}
+							return activeExecutorId === undefined || rule.executorId === activeExecutorId;
+						});
+				const needsExecHello = candidateRules.some(
+					(rule) => !(rule.scopeKind === "mcp_server_write" && rule.executorId === MCP_HTTP_EXECUTOR_SENTINEL),
+				);
 				let livePolicyHello: Awaited<ReturnType<ExecClient["hello"]>> | null = null;
-				if (candidateRules.length > 0) {
+				if (needsExecHello) {
 					try {
 						livePolicyHello = await this.getSlotExecClient(slot).hello();
 					} catch {
@@ -1502,13 +1878,16 @@ export class C1CoreDaemon {
 					}
 				}
 				const policyRules: PolicyRuleView[] = candidateRules
-					.filter((rule) =>
-						livePolicyHello === null
+					.filter((rule) => {
+						if (rule.scopeKind === "mcp_server_write" && rule.executorId === MCP_HTTP_EXECUTOR_SENTINEL) {
+							return true;
+						}
+						return livePolicyHello === null
 							? true
 							: rule.executorId === livePolicyHello.executor_id &&
-								rule.executorGeneration === livePolicyHello.generation &&
-								rule.workspaceRoot === livePolicyHello.workspace_root,
-					)
+									rule.executorGeneration === livePolicyHello.generation &&
+									rule.workspaceRoot === livePolicyHello.workspace_root;
+					})
 					.sort((a, b) => a.createdAtMs - b.createdAtMs)
 					.map(policyRuleToView);
 
@@ -1529,6 +1908,8 @@ export class C1CoreDaemon {
 					...(item.policyScopeKind === undefined || item.policyScopeKind === null
 						? {}
 						: { policyScopeKind: item.policyScopeKind }),
+					...(item.mcpServerId === undefined || item.mcpServerId === null ? {} : { mcpServerId: item.mcpServerId }),
+					...(item.mcpToolName === undefined || item.mcpToolName === null ? {} : { mcpToolName: item.mcpToolName }),
 				}));
 				const jobs: TrackedJobView[] = Object.values(jobsDoc?.items ?? {}).map((item) => ({
 					callId: item.callId,
@@ -1600,6 +1981,9 @@ export class C1CoreDaemon {
 				const modules = Object.values(modulesDoc?.items ?? {})
 					.map(moduleToView)
 					.sort((a, b) => a.name.localeCompare(b.name));
+				const mcpServers = Object.values(mcpServerMap)
+					.map(mcpServerToView)
+					.sort((a, b) => (a.serverId < b.serverId ? -1 : a.serverId > b.serverId ? 1 : 0));
 				const memoryNodes = req.memoryQuery ? slot.memory.search(req.memoryQuery) : slot.memory.listNodes();
 				const timeline = [...(timelineDoc?.events ?? [])].reverse().slice(0, 40).map(timelineToView);
 				const schedules = Object.values(schedulesDoc?.items ?? {})
@@ -1641,6 +2025,7 @@ export class C1CoreDaemon {
 					submissions,
 					chats,
 					modules,
+					mcpServers,
 					memoryNodes,
 					timeline,
 					schedules,
@@ -1674,19 +2059,23 @@ export class C1CoreDaemon {
 				if (harness === null) return { type: "error", code: "internal", message: "Harness not open" };
 				const conv = await this.resolveConversation(resolved.slot, req.conversationId);
 				if (conv === undefined) return { type: "error", code: "not_found", message: "Conversation not found" };
-				if (req.localTimeIso && req.localTimeIso.trim().length > 0) {
-					this.lastLocalTimeIso = req.localTimeIso.trim();
-				}
-				if (req.timezone && req.timezone.trim().length > 0) {
-					this.lastTimezone = req.timezone.trim();
-				}
+
+				const modulesDoc = await harness.snapshot(C1ModulesDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+				const mcpDoc = await harness.snapshot(C1McpServersDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
 
 				const submissionId = await conv.commit(async (tx) => {
 					const draft = await tx.doc(C1DraftDoc, conv.id);
+					const tailState = await tx.doc(C1TurnTailStateDoc, conv.id);
+					const tailXml = buildTurnTailInjection({
+						state: tailState,
+						modules: modulesDoc?.items ?? {},
+						mcpServers: mcpDoc?.items ?? {},
+					});
+					const content = tailXml.length > 0 ? `${req.content}\n\n${tailXml}` : req.content;
 					const subId = await conv.submit(tx, {
 						type: "input",
 						requestId: req.requestId,
-						content: req.content,
+						content,
 						whenBusy: "followUp",
 					});
 					if (req.expectedDraft === undefined || draft.text === req.expectedDraft) {
@@ -1747,12 +2136,6 @@ export class C1CoreDaemon {
 				const passage = req.passage.trim();
 				if (passage.length === 0) {
 					return { type: "error", code: "invalid_argument", message: "Passage is required" };
-				}
-				if (req.localTimeIso && req.localTimeIso.trim().length > 0) {
-					this.lastLocalTimeIso = req.localTimeIso.trim();
-				}
-				if (req.timezone && req.timezone.trim().length > 0) {
-					this.lastTimezone = req.timezone.trim();
 				}
 				const conv = resolved.slot.harness
 					? await this.resolveConversation(resolved.slot, req.conversationId)
@@ -1926,14 +2309,20 @@ export class C1CoreDaemon {
 
 				let liveHello: Awaited<ReturnType<ExecClient["hello"]>> | null = null;
 				if (grantScope === "epoch") {
-					try {
-						liveHello = await this.getSlotExecClient(slot).hello();
-					} catch (err) {
-						return {
-							type: "error",
-							code: "executor_unreachable",
-							message: `Cannot grant epoch policy rule: executor handshake failed (${err instanceof Error ? err.message : String(err)})`,
-						};
+					const preApprovals = await harness.snapshot(ApprovalsDoc, conv.id, BACKGROUND_CONTEXT);
+					const preEntry = preApprovals?.items[req.callId];
+					const isHttpMcpGrant =
+						preEntry?.policyScopeKind === "mcp_server_write" && preEntry.executorId === MCP_HTTP_EXECUTOR_SENTINEL;
+					if (!isHttpMcpGrant) {
+						try {
+							liveHello = await this.getSlotExecClient(slot).hello();
+						} catch (err) {
+							return {
+								type: "error",
+								code: "executor_unreachable",
+								message: `Cannot grant epoch policy rule: executor handshake failed (${err instanceof Error ? err.message : String(err)})`,
+							};
+						}
 					}
 				}
 
@@ -1975,28 +2364,118 @@ export class C1CoreDaemon {
 								message: `Tool call ${entry.toolName} (${req.callId}) is Tier 3 and cannot grant a session/epoch policy rule`,
 							};
 						}
-						if (
-							liveHello === null ||
-							liveHello.executor_id !== entry.executorId ||
-							liveHello.generation !== entry.executorGeneration ||
-							liveHello.workspace_root !== entry.workspaceRoot
-						) {
-							return {
-								ok: false as const,
-								code: "executor_mismatch",
-								message:
-									"Refusing epoch policy grant: active executor identity or generation changed since approval was created",
-							};
+
+						let ruleExecutorId: string;
+						let ruleExecutorGeneration: string;
+						let ruleWorkspaceRoot: string;
+						let ruleMcpServerId: string | null = null;
+						let ruleMcpConfigDigest: string | null = null;
+						let ruleMcpCatalogDigest: string | null = null;
+						let timelineTitle = `Granted session policy: ${entry.policyScopeKind}`;
+						let timelineDetail = `epoch=${entry.epoch}`;
+
+						if (entry.policyScopeKind === "mcp_server_write") {
+							if (
+								entry.mcpServerId === null ||
+								entry.mcpServerId === undefined ||
+								entry.mcpConfigDigest === null ||
+								entry.mcpConfigDigest === undefined ||
+								entry.mcpCatalogDigest === null ||
+								entry.mcpCatalogDigest === undefined
+							) {
+								return {
+									ok: false as const,
+									code: "invalid_mcp_grant",
+									message: "Refusing MCP server write grant: missing MCP digest binding on approval entry",
+								};
+							}
+							const mcpDoc = await tx.doc(C1McpServersDoc, ROOT_CONVERSATION_ID);
+							const srv = mcpDoc.items[entry.mcpServerId];
+							if (
+								srv === undefined ||
+								!srv.enabled ||
+								srv.configDigest !== entry.mcpConfigDigest ||
+								srv.catalogDigest === null ||
+								srv.catalogDigest !== entry.mcpCatalogDigest ||
+								hasUnacknowledgedSchemaChange(srv)
+							) {
+								return {
+									ok: false as const,
+									code: "mcp_config_changed",
+									message:
+										"Refusing MCP server trust grant: server config or tool catalog changed since approval was created",
+								};
+							}
+							if (srv.transport === "streamable_http") {
+								if (
+									entry.executorId !== MCP_HTTP_EXECUTOR_SENTINEL ||
+									entry.executorGeneration !== srv.configDigest ||
+									entry.workspaceRoot !== (srv.url ?? "")
+								) {
+									return {
+										ok: false as const,
+										code: "mcp_config_changed",
+										message: "Refusing HTTP MCP server trust grant: endpoint or config digest mismatch",
+									};
+								}
+								ruleExecutorId = MCP_HTTP_EXECUTOR_SENTINEL;
+								ruleExecutorGeneration = srv.configDigest;
+								ruleWorkspaceRoot = srv.url ?? "";
+							} else {
+								if (
+									liveHello === null ||
+									liveHello.executor_id !== entry.executorId ||
+									liveHello.generation !== entry.executorGeneration ||
+									liveHello.workspace_root !== entry.workspaceRoot
+								) {
+									return {
+										ok: false as const,
+										code: "executor_mismatch",
+										message:
+											"Refusing stdio MCP server trust grant: active executor identity or generation changed since approval was created",
+									};
+								}
+								ruleExecutorId = liveHello.executor_id;
+								ruleExecutorGeneration = liveHello.generation;
+								ruleWorkspaceRoot = liveHello.workspace_root;
+							}
+							ruleMcpServerId = entry.mcpServerId;
+							ruleMcpConfigDigest = entry.mcpConfigDigest;
+							ruleMcpCatalogDigest = entry.mcpCatalogDigest;
+							timelineTitle = `Trusted MCP server "${srv.name}" for writes`;
+							timelineDetail = `server=${srv.serverId} · epoch=${entry.epoch} · catalog=${entry.mcpCatalogDigest.slice(0, 12)}`;
+						} else {
+							if (
+								liveHello === null ||
+								liveHello.executor_id !== entry.executorId ||
+								liveHello.generation !== entry.executorGeneration ||
+								liveHello.workspace_root !== entry.workspaceRoot
+							) {
+								return {
+									ok: false as const,
+									code: "executor_mismatch",
+									message:
+										"Refusing epoch policy grant: active executor identity or generation changed since approval was created",
+								};
+							}
+							ruleExecutorId = liveHello.executor_id;
+							ruleExecutorGeneration = liveHello.generation;
+							ruleWorkspaceRoot = liveHello.workspace_root;
+							timelineDetail = `epoch=${entry.epoch} · executor=${liveHello.executor_id}`;
 						}
+
 						const policyDoc = await tx.doc(C1PolicyRulesDoc, ROOT_CONVERSATION_ID);
 						const existingRule = Object.values(policyDoc.items).find((rule) =>
 							policyRuleMatchesContext(rule, {
 								projectId: slot.projectId,
 								epoch: entry.epoch,
-								executorId: liveHello.executor_id,
-								executorGeneration: liveHello.generation,
-								workspaceRoot: liveHello.workspace_root,
+								executorId: ruleExecutorId,
+								executorGeneration: ruleExecutorGeneration,
+								workspaceRoot: ruleWorkspaceRoot,
 								scopeKind: entry.policyScopeKind as NonNullable<typeof entry.policyScopeKind>,
+								...(ruleMcpServerId === null ? {} : { mcpServerId: ruleMcpServerId }),
+								...(ruleMcpConfigDigest === null ? {} : { mcpConfigDigest: ruleMcpConfigDigest }),
+								...(ruleMcpCatalogDigest === null ? {} : { mcpCatalogDigest: ruleMcpCatalogDigest }),
 							}),
 						);
 						if (existingRule !== undefined) {
@@ -2007,10 +2486,13 @@ export class C1CoreDaemon {
 								ruleId,
 								projectId: slot.projectId,
 								epoch: entry.epoch,
-								executorId: liveHello.executor_id,
-								executorGeneration: liveHello.generation,
-								workspaceRoot: liveHello.workspace_root,
+								executorId: ruleExecutorId,
+								executorGeneration: ruleExecutorGeneration,
+								workspaceRoot: ruleWorkspaceRoot,
 								scopeKind: entry.policyScopeKind,
+								mcpServerId: ruleMcpServerId,
+								mcpConfigDigest: ruleMcpConfigDigest,
+								mcpCatalogDigest: ruleMcpCatalogDigest,
 								createdAtMs: now,
 								revokedAtMs: null,
 							};
@@ -2020,8 +2502,8 @@ export class C1CoreDaemon {
 								eventId: `evt-${randomUUID().slice(0, 8)}`,
 								kind: "security",
 								source: "policy",
-								title: `Granted session policy: ${entry.policyScopeKind}`,
-								detail: `epoch=${entry.epoch} · executor=${liveHello.executor_id}`,
+								title: timelineTitle,
+								detail: timelineDetail,
 								chatId: String(conv.id),
 								entryId: null,
 								createdAtMs: now,
@@ -2320,6 +2802,7 @@ export class C1CoreDaemon {
 								: req.promptSection.trim(),
 						tools,
 						hooks,
+						createdAtMs: prev?.createdAtMs ?? prev?.updatedAtMs ?? now,
 						updatedAtMs: now,
 					};
 					const timeline = await tx.doc(C1TimelineDoc, ROOT_CONVERSATION_ID);
@@ -2771,6 +3254,8 @@ export class C1CoreDaemon {
 						createdAtMs: Date.now(),
 					});
 				}, BACKGROUND_CONTEXT);
+				await this.reconcileMcpAuthOnDestination(slot);
+				await this.rebindStaleEpochApprovals(slot);
 				harness.resume();
 				return {
 					type: "ok",
@@ -3051,6 +3536,7 @@ export class C1CoreDaemon {
 						});
 					}, BACKGROUND_CONTEXT);
 					await this.syncSlotExecutor(slot);
+					await slot.mcpClients.closeAll();
 					this.scheduleStandbySync(slot);
 					return { type: "ok", data: { executor: slot.executorView } };
 				}
@@ -3095,6 +3581,7 @@ export class C1CoreDaemon {
 					});
 				}, BACKGROUND_CONTEXT);
 				await this.syncSlotExecutor(slot);
+				await slot.mcpClients.closeAll();
 				this.scheduleStandbySync(slot);
 				return { type: "ok", data: { executor: slot.executorView } };
 			}
@@ -3218,6 +3705,7 @@ export class C1CoreDaemon {
 						});
 					}, BACKGROUND_CONTEXT);
 				}
+				await this.rebindStaleEpochApprovals(slot);
 				slot.harness?.resume();
 				this.scheduleStandbySync(slot);
 				return {
@@ -3309,6 +3797,65 @@ export class C1CoreDaemon {
 				const { slot } = resolved;
 				const current = slot.authority;
 				if (current === null) return { type: "error", code: "internal", message: "Missing authority" };
+				const migrateMode = req.migrateMcpSecrets ?? "prompt";
+				if (migrateMode !== "prompt" && migrateMode !== "include" && migrateMode !== "skip") {
+					return {
+						type: "error",
+						code: "invalid_argument",
+						message: `Unsupported migrateMcpSecrets mode "${String(req.migrateMcpSecrets)}"; expected "prompt", "include", or "skip"`,
+					};
+				}
+
+				// Two-step opt-in project MCP secret migration: inspect non-secret metadata FIRST (zero OS keychain prompts).
+				const mcpDoc =
+					slot.harness === null
+						? undefined
+						: await slot.harness.snapshot(C1McpServersDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+				const secretServers = Object.values(mcpDoc?.items ?? {})
+					.filter((s) => s.hasSecret)
+					.sort((a, b) => (a.serverId < b.serverId ? -1 : a.serverId > b.serverId ? 1 : 0));
+
+				let mcpSecretsToTransfer: McpServerSecretTransferEntry[] | undefined;
+				if (secretServers.length > 0) {
+					if (migrateMode === "prompt") {
+						const services: McpMoveSecretServiceView[] = secretServers.map((s) => {
+							const secretKinds: ("bearer_token" | "headers" | "env")[] = [];
+							if (s.hasBearerToken) secretKinds.push("bearer_token");
+							if (s.secretHeaderNames.length > 0) secretKinds.push("headers");
+							if (s.secretEnvKeys.length > 0) secretKinds.push("env");
+							return {
+								serverId: s.serverId,
+								name: s.name,
+								transport: s.transport,
+								secretKinds,
+							};
+						});
+						const names = services.map((s) => `${s.name} (${s.serverId})`).join(", ");
+						return {
+							type: "project.move.secrets_required",
+							projectId: req.projectId,
+							targetOwnerId: req.targetOwnerId,
+							targetSocket: req.targetSocket,
+							services,
+							message: `This project has host-local MCP secrets configured for: ${names}. Confirm migrateMcpSecrets="include" to read them from your OS keychain and transfer in-memory to ${req.targetOwnerId}, or migrateMcpSecrets="skip" to move without secrets.`,
+						};
+					}
+					if (migrateMode === "include") {
+						mcpSecretsToTransfer = [];
+						for (const srv of secretServers) {
+							const bundle = await this.mcpSecrets.getSecret(req.projectId, srv.serverId);
+							if (bundle !== undefined) {
+								mcpSecretsToTransfer.push({
+									serverId: srv.serverId,
+									...(bundle.bearerToken === undefined ? {} : { bearerToken: bundle.bearerToken }),
+									...(bundle.headers === undefined ? {} : { headers: bundle.headers }),
+									...(bundle.env === undefined ? {} : { env: bundle.env }),
+								});
+							}
+						}
+					}
+				}
+
 				const newEpoch = current.epoch + 1;
 				const existingMeta = this.profile.getProject(req.projectId);
 				const projectName = existingMeta?.name ?? this.config.projectName ?? req.projectId;
@@ -3336,6 +3883,9 @@ export class C1CoreDaemon {
 						sourceOwnerId: this.config.ownerId,
 						sqliteBase64: snapshot.bytes.toString("base64"),
 						sha256: snapshot.sha256,
+						...(mcpSecretsToTransfer !== undefined && mcpSecretsToTransfer.length > 0
+							? { mcpSecrets: mcpSecretsToTransfer }
+							: {}),
 					});
 				} catch (err) {
 					await rollbackPreFenceFreeze();
@@ -3395,6 +3945,7 @@ export class C1CoreDaemon {
 						previousEpoch: current.epoch,
 						newEpoch,
 						movedTo: slot.authority.movedTo,
+						migratedMcpSecretsCount: mcpSecretsToTransfer?.length ?? 0,
 					},
 				};
 			}
@@ -3423,6 +3974,8 @@ export class C1CoreDaemon {
 					name: req.projectName ?? this.config.projectName ?? req.projectId,
 					workspacePath: req.workspacePath ?? this.config.workspacePath ?? process.cwd(),
 				};
+				// Staged MCP secrets stay strictly in memory until `transfer.activate` writes them to host-local keychain.
+				slot.stagedMcpSecrets = req.mcpSecrets;
 				return { type: "ok", data: { state: slot.authority.state, epoch: slot.authority.epoch } };
 			}
 
@@ -3438,6 +3991,18 @@ export class C1CoreDaemon {
 						code: "invalid_stage",
 						message: `Cannot activate: staged authority is ${JSON.stringify(staged)}, expected staging@${req.newEpoch}`,
 					};
+				}
+				const stagedSecrets = slot.stagedMcpSecrets;
+				slot.stagedMcpSecrets = undefined;
+				if (stagedSecrets !== undefined && stagedSecrets.length > 0) {
+					for (const entry of stagedSecrets) {
+						if (!isSafeMcpServerId(entry.serverId)) continue;
+						await this.mcpSecrets.setSecret(req.projectId, entry.serverId, {
+							...(entry.bearerToken === undefined ? {} : { bearerToken: entry.bearerToken }),
+							...(entry.headers === undefined ? {} : { headers: entry.headers }),
+							...(entry.env === undefined ? {} : { env: entry.env }),
+						});
+					}
 				}
 				slot.lock.acquire(this.config.ownerId);
 				slot.authority = updateAuthoritySync(slot.dbPath, "active", {
@@ -3456,6 +4021,8 @@ export class C1CoreDaemon {
 				slot.readOnly = false;
 				this.activeProjectId = req.projectId;
 				await this.openSlotHarness(slot, false);
+				await this.reconcileMcpAuthOnDestination(slot);
+				await this.rebindStaleEpochApprovals(slot);
 				slot.harness?.resume();
 				return { type: "ok", data: { state: slot.authority.state, epoch: slot.authority.epoch } };
 			}
@@ -3579,6 +4146,520 @@ export class C1CoreDaemon {
 						conversationId: String(conv.id),
 						compaction: compactionDocToView(updatedDoc),
 					},
+				};
+			}
+
+			case "mcp.list": {
+				const resolved = await this.resolveSlot(req.projectId);
+				if ("error" in resolved) return resolved.error;
+				const { slot } = resolved;
+				const doc =
+					slot.harness === null
+						? undefined
+						: await slot.harness.snapshot(C1McpServersDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+				const servers = Object.values(doc?.items ?? {})
+					.map(mcpServerToView)
+					.sort((a, b) => (a.serverId < b.serverId ? -1 : a.serverId > b.serverId ? 1 : 0));
+				return { type: "mcp.list.ok", servers };
+			}
+
+			case "mcp.upsert": {
+				const resolved = await this.resolveWritableSlot(req.projectId);
+				if ("error" in resolved) return resolved.error;
+				const serverId = req.serverId.trim().toLowerCase();
+				const name = req.name.trim();
+				if (!isSafeMcpServerId(serverId) || name.length === 0) {
+					return {
+						type: "error",
+						code: "invalid_argument",
+						message: "Valid lowercase serverId and non-empty name are required",
+					};
+				}
+				if (req.transport !== "streamable_http" && req.transport !== "stdio") {
+					return {
+						type: "error",
+						code: "invalid_argument",
+						message: `Unsupported MCP transport "${String(req.transport)}"; expected "streamable_http" or "stdio"`,
+					};
+				}
+
+				let normalizedUrl: string | null = null;
+				const normalizedHeaders: Record<string, string> = {};
+				const allowPrivateNetwork = req.allowPrivateNetwork === true;
+				let normalizedCommand: string | null = null;
+				let normalizedArgs: string[] = [];
+				let normalizedCwd: string | null = null;
+				const normalizedEnv: Record<string, string> = {};
+				let normalizedSandbox = parseSandboxTier(req.sandbox ?? "read_only");
+
+				if (req.transport === "streamable_http") {
+					if (!req.url || req.url.trim().length === 0) {
+						return {
+							type: "error",
+							code: "invalid_argument",
+							message: "Streamable HTTP MCP server requires a valid http/https URL",
+						};
+					}
+					try {
+						normalizedUrl = validateMcpHttpUrl(req.url.trim()).toString();
+					} catch (err) {
+						return {
+							type: "error",
+							code: "invalid_argument",
+							message: err instanceof Error ? err.message : String(err),
+						};
+					}
+					for (const [rawKey, rawVal] of Object.entries(req.headers ?? {})) {
+						const k = rawKey.trim();
+						const v = rawVal.trim();
+						if (k.length === 0) continue;
+						if (k.toLowerCase() === "authorization") {
+							return {
+								type: "error",
+								code: "invalid_argument",
+								message: "Refusing Authorization header in plaintext MCP config; use mcp.set_secret instead",
+							};
+						}
+						if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,128}$/.test(k) || /[\r\n\0]/.test(v)) {
+							return {
+								type: "error",
+								code: "invalid_argument",
+								message: `Invalid MCP header "${k}"`,
+							};
+						}
+						normalizedHeaders[k] = v;
+					}
+					normalizedSandbox = "read_only";
+				} else {
+					const cmd = req.command?.trim() ?? "";
+					if (cmd.length === 0 || /[\r\n\0]/.test(cmd)) {
+						return {
+							type: "error",
+							code: "invalid_argument",
+							message: "stdio MCP server requires a non-empty command executable (without NUL/newlines)",
+						};
+					}
+					if (normalizedSandbox === null || normalizedSandbox === "unsandboxed") {
+						return {
+							type: "error",
+							code: "invalid_argument",
+							message:
+								'stdio MCP sandbox must be "read_only", "workspace_write", or "workspace_write_net" (never unsandboxed)',
+						};
+					}
+					normalizedCommand = cmd;
+					normalizedArgs = (req.args ?? []).map((a) => String(a));
+					if (normalizedArgs.some((a) => a.includes("\0"))) {
+						return {
+							type: "error",
+							code: "invalid_argument",
+							message: "stdio MCP args must not contain NUL bytes",
+						};
+					}
+					normalizedCwd = req.cwd?.trim() ? req.cwd.trim() : null;
+					if (normalizedCwd !== null && /[\r\n\0]/.test(normalizedCwd)) {
+						return {
+							type: "error",
+							code: "invalid_argument",
+							message: "stdio MCP cwd contains invalid control characters",
+						};
+					}
+					for (const [rawKey, rawVal] of Object.entries(req.env ?? {})) {
+						const k = rawKey.trim();
+						if (k.length === 0) continue;
+						if (!/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(k) || rawVal.includes("\0")) {
+							return {
+								type: "error",
+								code: "invalid_argument",
+								message: `Invalid MCP env var "${k}"`,
+							};
+						}
+						if (k === "C1_EXECD_SECRET" || k === "C1_WEB_PAIR_TOKEN") {
+							return {
+								type: "error",
+								code: "invalid_argument",
+								message: `Refusing reserved C1 internal env var "${k}"`,
+							};
+						}
+						normalizedEnv[k] = rawVal;
+					}
+				}
+
+				const { slot } = resolved;
+				const root = await slot.harness?.root(BACKGROUND_CONTEXT);
+				if (root === undefined) return { type: "error", code: "internal", message: "Missing root conversation" };
+				const now = Date.now();
+				let savedServer: StoredMcpServerConfig | null = null;
+				let configChanged = false;
+				await root.commit(async (tx) => {
+					const doc = await tx.doc(C1McpServersDoc, ROOT_CONVERSATION_ID);
+					const prev = doc.items[serverId];
+					const hasSecret = prev?.hasSecret ?? false;
+					const hasBearerToken = prev?.hasBearerToken ?? false;
+					const secretHeaderNames = [...(prev?.secretHeaderNames ?? [])];
+					const secretEnvKeys = [...(prev?.secretEnvKeys ?? [])];
+					const configDigest = computeMcpServerConfigDigest({
+						serverId,
+						transport: req.transport,
+						url: normalizedUrl,
+						headers: normalizedHeaders,
+						allowPrivateNetwork,
+						command: normalizedCommand,
+						args: normalizedArgs,
+						cwd: normalizedCwd,
+						env: normalizedEnv,
+						sandbox: normalizedSandbox ?? "read_only",
+						hasBearerToken,
+						secretHeaderNames,
+						secretEnvKeys,
+					});
+					configChanged = prev !== undefined && (prev.configDigest !== configDigest || prev.enabled !== req.enabled);
+					const next: StoredMcpServerConfig = {
+						serverId,
+						name,
+						enabled: req.enabled,
+						transport: req.transport,
+						url: normalizedUrl,
+						headers: normalizedHeaders,
+						allowPrivateNetwork,
+						command: normalizedCommand,
+						args: normalizedArgs,
+						cwd: normalizedCwd,
+						env: normalizedEnv,
+						sandbox: normalizedSandbox ?? "read_only",
+						hasSecret,
+						hasBearerToken,
+						secretHeaderNames,
+						secretEnvKeys,
+						configDigest,
+						catalogDigest: prev?.catalogDigest ?? null,
+						acknowledgedCatalogDigest: prev?.acknowledgedCatalogDigest ?? null,
+						schemaChangedAtMs: prev?.schemaChangedAtMs ?? null,
+						schemaChangedSummary: prev?.schemaChangedSummary ?? null,
+						toolCount: prev?.toolCount ?? 0,
+						protocolVersion: prev?.protocolVersion ?? null,
+						lastSyncedAtMs: prev?.lastSyncedAtMs ?? null,
+						lastError: prev?.lastError ?? null,
+						authRequired: prev?.authRequired ?? false,
+						createdAtMs: prev?.createdAtMs ?? now,
+						updatedAtMs: now,
+					};
+					doc.items[serverId] = next;
+					savedServer = cloneStoredMcpServer(next);
+
+					if (configChanged) {
+						const policyDoc = await tx.doc(C1PolicyRulesDoc, ROOT_CONVERSATION_ID);
+						for (const rule of Object.values(policyDoc.items)) {
+							if (rule.revokedAtMs === null && rule.scopeKind === "mcp_server_write" && rule.mcpServerId === serverId) {
+								rule.revokedAtMs = now;
+							}
+						}
+					}
+
+					const timeline = await tx.doc(C1TimelineDoc, ROOT_CONVERSATION_ID);
+					pushTimelineEvent(timeline, {
+						eventId: `evt-${randomUUID().slice(0, 8)}`,
+						kind: "mcp",
+						source: `mcp:${serverId}`,
+						title: `${prev ? "Updated" : "Configured"} MCP server "${name}" (${req.transport})`,
+						detail: req.enabled ? "enabled" : "disabled",
+						chatId: null,
+						entryId: null,
+						createdAtMs: now,
+					});
+				}, BACKGROUND_CONTEXT);
+
+				if (configChanged || !req.enabled) {
+					await slot.mcpClients.closeServer(serverId);
+				}
+				this.scheduleStandbySync(slot);
+				return {
+					type: "ok",
+					data: { server: savedServer === null ? null : mcpServerToView(savedServer) },
+				};
+			}
+
+			case "mcp.delete": {
+				const resolved = await this.resolveWritableSlot(req.projectId);
+				if ("error" in resolved) return resolved.error;
+				if (!req.confirmed) {
+					return {
+						type: "error",
+						code: "confirmation_required",
+						message: "Deleting an MCP server requires explicit confirmation",
+					};
+				}
+				const serverId = req.serverId.trim().toLowerCase();
+				if (!isSafeMcpServerId(serverId)) {
+					return { type: "error", code: "invalid_argument", message: `Invalid serverId ${serverId}` };
+				}
+				const { slot } = resolved;
+				const root = await slot.harness?.root(BACKGROUND_CONTEXT);
+				if (root === undefined) return { type: "error", code: "internal", message: "Missing root conversation" };
+
+				await slot.mcpClients.closeServer(serverId);
+				slot.mcpCatalog.deleteServerTools(serverId);
+				await this.mcpSecrets.deleteSecret(slot.projectId, serverId);
+
+				const now = Date.now();
+				await root.commit(async (tx) => {
+					const doc = await tx.doc(C1McpServersDoc, ROOT_CONVERSATION_ID);
+					const existing = doc.items[serverId];
+					if (existing !== undefined) {
+						delete doc.items[serverId];
+						const policyDoc = await tx.doc(C1PolicyRulesDoc, ROOT_CONVERSATION_ID);
+						for (const rule of Object.values(policyDoc.items)) {
+							if (rule.revokedAtMs === null && rule.scopeKind === "mcp_server_write" && rule.mcpServerId === serverId) {
+								rule.revokedAtMs = now;
+							}
+						}
+						const timeline = await tx.doc(C1TimelineDoc, ROOT_CONVERSATION_ID);
+						pushTimelineEvent(timeline, {
+							eventId: `evt-${randomUUID().slice(0, 8)}`,
+							kind: "mcp",
+							source: `mcp:${serverId}`,
+							title: `Removed MCP server "${existing.name}"`,
+							detail: null,
+							chatId: null,
+							entryId: null,
+							createdAtMs: now,
+						});
+					}
+				}, BACKGROUND_CONTEXT);
+				this.scheduleStandbySync(slot);
+				return { type: "ok", data: { serverId, deleted: true } };
+			}
+
+			case "mcp.set_secret": {
+				const resolved = await this.resolveWritableSlot(req.projectId);
+				if ("error" in resolved) return resolved.error;
+				const serverId = req.serverId.trim().toLowerCase();
+				if (!isSafeMcpServerId(serverId)) {
+					return { type: "error", code: "invalid_argument", message: `Invalid serverId ${serverId}` };
+				}
+				const { slot } = resolved;
+				const serversDoc = await slot.harness?.snapshot(C1McpServersDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+				if (serversDoc?.items[serverId] === undefined) {
+					return { type: "error", code: "not_found", message: `Unknown MCP server ${serverId}` };
+				}
+				let metadata: ReturnType<typeof normalizeSecretBundle>["metadata"];
+				try {
+					metadata = await this.mcpSecrets.setSecret(slot.projectId, serverId, {
+						...(req.bearerToken === undefined ? {} : { bearerToken: req.bearerToken }),
+						...(req.headers === undefined ? {} : { headers: req.headers }),
+						...(req.env === undefined ? {} : { env: req.env }),
+					});
+				} catch (err) {
+					return {
+						type: "error",
+						code: "invalid_argument",
+						message: err instanceof Error ? err.message : String(err),
+					};
+				}
+
+				await slot.mcpClients.closeServer(serverId);
+				const root = await slot.harness?.root(BACKGROUND_CONTEXT);
+				if (root === undefined) return { type: "error", code: "internal", message: "Missing root conversation" };
+				const now = Date.now();
+				let updatedServer: StoredMcpServerConfig | null = null;
+				await root.commit(async (tx) => {
+					const doc = await tx.doc(C1McpServersDoc, ROOT_CONVERSATION_ID);
+					const srv = doc.items[serverId];
+					if (srv === undefined) return;
+					srv.hasSecret = true;
+					srv.hasBearerToken = metadata.hasBearerToken;
+					srv.secretHeaderNames = [...metadata.secretHeaderNames];
+					srv.secretEnvKeys = [...metadata.secretEnvKeys];
+					srv.authRequired = false;
+					srv.lastError = null;
+					srv.configDigest = computeMcpServerConfigDigest({
+						serverId: srv.serverId,
+						transport: srv.transport,
+						url: srv.url,
+						headers: srv.headers,
+						allowPrivateNetwork: srv.allowPrivateNetwork,
+						command: srv.command,
+						args: srv.args,
+						cwd: srv.cwd,
+						env: srv.env,
+						sandbox: srv.sandbox,
+						hasBearerToken: srv.hasBearerToken,
+						secretHeaderNames: srv.secretHeaderNames,
+						secretEnvKeys: srv.secretEnvKeys,
+					});
+					srv.updatedAtMs = now;
+					updatedServer = cloneStoredMcpServer(srv);
+				}, BACKGROUND_CONTEXT);
+				this.scheduleStandbySync(slot);
+				return {
+					type: "ok",
+					data: { server: updatedServer === null ? null : mcpServerToView(updatedServer) },
+				};
+			}
+
+			case "mcp.delete_secret": {
+				const resolved = await this.resolveWritableSlot(req.projectId);
+				if ("error" in resolved) return resolved.error;
+				if (!req.confirmed) {
+					return {
+						type: "error",
+						code: "confirmation_required",
+						message: "Deleting host-local MCP secrets requires explicit confirmation",
+					};
+				}
+				const serverId = req.serverId.trim().toLowerCase();
+				if (!isSafeMcpServerId(serverId)) {
+					return { type: "error", code: "invalid_argument", message: `Invalid serverId ${serverId}` };
+				}
+				const { slot } = resolved;
+				const root = await slot.harness?.root(BACKGROUND_CONTEXT);
+				if (root === undefined) return { type: "error", code: "internal", message: "Missing root conversation" };
+
+				await this.mcpSecrets.deleteSecret(slot.projectId, serverId);
+				await slot.mcpClients.closeServer(serverId);
+				const now = Date.now();
+				let updatedServer: StoredMcpServerConfig | null = null;
+				await root.commit(async (tx) => {
+					const doc = await tx.doc(C1McpServersDoc, ROOT_CONVERSATION_ID);
+					const srv = doc.items[serverId];
+					if (srv === undefined) return;
+					srv.hasSecret = false;
+					srv.hasBearerToken = false;
+					srv.secretHeaderNames = [];
+					srv.secretEnvKeys = [];
+					srv.configDigest = computeMcpServerConfigDigest({
+						serverId: srv.serverId,
+						transport: srv.transport,
+						url: srv.url,
+						headers: srv.headers,
+						allowPrivateNetwork: srv.allowPrivateNetwork,
+						command: srv.command,
+						args: srv.args,
+						cwd: srv.cwd,
+						env: srv.env,
+						sandbox: srv.sandbox,
+						hasBearerToken: false,
+						secretHeaderNames: [],
+						secretEnvKeys: [],
+					});
+					srv.updatedAtMs = now;
+					updatedServer = cloneStoredMcpServer(srv);
+				}, BACKGROUND_CONTEXT);
+				this.scheduleStandbySync(slot);
+				return {
+					type: "ok",
+					data: {
+						serverId,
+						deleted: true,
+						...(updatedServer === null ? {} : { server: mcpServerToView(updatedServer) }),
+					},
+				};
+			}
+
+			case "mcp.sync": {
+				const resolved = await this.resolveWritableSlot(req.projectId);
+				if ("error" in resolved) return resolved.error;
+				const serverId = req.serverId.trim().toLowerCase();
+				if (!isSafeMcpServerId(serverId)) {
+					return { type: "error", code: "invalid_argument", message: `Invalid serverId ${serverId}` };
+				}
+				const { slot } = resolved;
+				const serversDoc = await slot.harness?.snapshot(C1McpServersDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+				const srv = serversDoc?.items[serverId];
+				if (srv === undefined) {
+					return { type: "error", code: "not_found", message: `Unknown MCP server ${serverId}` };
+				}
+				const secretBundle = await this.mcpSecrets.getSecret(slot.projectId, serverId);
+				if (srv.hasSecret && secretBundle === undefined) {
+					await this.markMcpServerAuthRequired(
+						slot,
+						serverId,
+						"Host-local MCP credentials are missing on this Core host",
+					);
+					return {
+						type: "error",
+						code: "mcp_auth_required",
+						message: `MCP server "${serverId}" requires host-local credentials on this Core host`,
+					};
+				}
+
+				try {
+					const listed = await slot.mcpClients.listTools(mcpServerToConnectConfig(srv), secretBundle);
+					const applied = await this.applyMcpCatalogUpdate(
+						slot,
+						serverId,
+						listed.tools,
+						listed.protocolVersion,
+						req.acknowledgeSchemaChange === true,
+					);
+					if (applied === null) {
+						return { type: "error", code: "not_found", message: `MCP server ${serverId} disappeared during sync` };
+					}
+					return {
+						type: "mcp.sync.ok",
+						server: mcpServerToView(applied.server),
+						sync: {
+							toolCount: applied.diff.toolCount,
+							catalogDigest: applied.diff.catalogDigest,
+							...(applied.diff.previousCatalogDigest === null
+								? {}
+								: { previousCatalogDigest: applied.diff.previousCatalogDigest }),
+							addedTools: applied.diff.addedTools,
+							removedTools: applied.diff.removedTools,
+							modifiedTools: applied.diff.modifiedTools,
+							changed: applied.diff.changed,
+							schemaChangePending: hasUnacknowledgedSchemaChange(applied.server),
+						},
+					};
+				} catch (err) {
+					const msg = err instanceof Error ? err.message : String(err);
+					if (isMcpAuthError(err)) {
+						await this.markMcpServerAuthRequired(slot, serverId, msg);
+						return {
+							type: "error",
+							code: "mcp_auth_required",
+							message: `Authentication failed while syncing MCP server "${serverId}": ${msg}`,
+						};
+					}
+					const root = await slot.harness?.root(BACKGROUND_CONTEXT);
+					if (root !== undefined) {
+						await root.commit(async (tx) => {
+							const doc = await tx.doc(C1McpServersDoc, ROOT_CONVERSATION_ID);
+							const target = doc.items[serverId];
+							if (target !== undefined) {
+								target.lastError = msg.slice(0, 400);
+								target.updatedAtMs = Date.now();
+							}
+						}, BACKGROUND_CONTEXT);
+					}
+					return {
+						type: "error",
+						code: "mcp_sync_failed",
+						message: `Failed to sync MCP server "${serverId}": ${msg}`,
+					};
+				}
+			}
+
+			case "mcp.catalog_search": {
+				const resolved = await this.resolveSlot(req.projectId);
+				if ("error" in resolved) return resolved.error;
+				const { slot } = resolved;
+				const doc =
+					slot.harness === null
+						? undefined
+						: await slot.harness.snapshot(C1McpServersDoc, ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT);
+				const enabledServerIds = Object.values(doc?.items ?? {})
+					.filter((s) => s.enabled)
+					.map((s) => s.serverId);
+				const filterServer = req.serverId?.trim().toLowerCase() || undefined;
+				const hits = slot.mcpCatalog.search(req.query, {
+					...(filterServer === undefined ? {} : { serverId: filterServer }),
+					enabledServerIds,
+					...(req.limit === undefined ? {} : { limit: req.limit }),
+				});
+				return {
+					type: "mcp.catalog_search.ok",
+					tools: hits.map(catalogToolToView),
 				};
 			}
 

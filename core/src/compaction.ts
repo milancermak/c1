@@ -39,6 +39,7 @@ import {
 	hook,
 	type JsonObject,
 	ProviderDoc,
+	ROOT_CONVERSATION_ID,
 	SystemEntry,
 	UserEntry,
 } from "@earendil-works/pi-durable";
@@ -53,7 +54,8 @@ import {
 	type ModelFamily,
 	resolveCompactionPromptSpec,
 } from "./compaction-prompts.js";
-import { extractMessageText } from "./models.js";
+import { C1ModulesDoc, type StoredModuleSpec } from "./malleability.js";
+import { extractMessageText, stripC1TurnTailTags } from "./models.js";
 import type {
 	CompactionDecisionView,
 	CompactionStatusView,
@@ -755,15 +757,23 @@ export interface DeterministicCommandExit {
 	readonly isError: boolean;
 }
 
+export interface DeterministicActiveModule {
+	readonly moduleId: string;
+	readonly name: string;
+	readonly version: number;
+	readonly promptSection: string;
+}
+
 export interface DeterministicCheckpointState {
 	readonly operatorMessages: readonly string[];
 	readonly modifiedFiles: readonly DeterministicModifiedFile[];
 	readonly verifiedAnchors: Readonly<Record<string, readonly string[]>>;
 	readonly commandExits: readonly DeterministicCommandExit[];
+	readonly activeModules?: readonly DeterministicActiveModule[];
 }
 
 const RESERVED_TAG_RE =
-	/<(\/?)(c1-sssm-checkpoint|c1-operator-messages|c1-modified-files|c1-verified-anchors|c1-command-exits)\b/gi;
+	/<(\/?)(c1-sssm-checkpoint|c1-operator-messages|c1-modified-files|c1-verified-anchors|c1-command-exits|c1-active-modules|c1-module-active|c1-module-inactive|c1-integrations-hint)\b/gi;
 
 function sanitizeReservedTags(text: string): string {
 	return text.replace(RESERVED_TAG_RE, "[tag:$1$2");
@@ -856,7 +866,34 @@ export function parsePriorCheckpointDeterministicState(text: string): Determinis
 		}
 	}
 
-	return { operatorMessages, modifiedFiles, verifiedAnchors, commandExits };
+	const activeModules: DeterministicActiveModule[] = [];
+	const modsBlock = extractXmlBlock(text, "c1-active-modules");
+	if (modsBlock !== null && modsBlock !== "(none)") {
+		const modRe =
+			/<c1-module-active\s+id="([^"]+)"\s+name="([^"]+)"\s+version="(\d+)">([\s\S]*?)<\/c1-module-active>/gi;
+		for (const match of modsBlock.matchAll(modRe)) {
+			const moduleId = match[1]?.trim() ?? "";
+			const name = match[2]?.trim() ?? "";
+			const version = Number(match[3] ?? "1");
+			const promptSection = match[4]?.trim() ?? "";
+			if (moduleId.length > 0 && promptSection.length > 0) {
+				activeModules.push({
+					moduleId,
+					name: name || moduleId,
+					version: Number.isFinite(version) ? version : 1,
+					promptSection,
+				});
+			}
+		}
+	}
+
+	return {
+		operatorMessages,
+		modifiedFiles,
+		verifiedAnchors,
+		commandExits,
+		...(activeModules.length === 0 ? {} : { activeModules }),
+	};
 }
 
 function normalizeWorkspacePath(raw: string): string {
@@ -918,6 +955,7 @@ export function extractDeterministicState(input: {
 	readonly entries?: readonly EntryRecord[];
 	readonly messages: readonly Message[];
 	readonly jobs?: Readonly<Record<string, StoredJobRecord>>;
+	readonly modules?: Readonly<Record<string, StoredModuleSpec>>;
 }): DeterministicCheckpointState {
 	const operatorMessages: string[] = [];
 	const modifiedByPath = new Map<string, "edited" | "written">();
@@ -925,6 +963,7 @@ export function extractDeterministicState(input: {
 	const anchorsByFile = new Map<string, Map<number, string>>();
 	const fileTouchOrder: string[] = [];
 	const commandExits: DeterministicCommandExit[] = [];
+	const priorActiveModulesById = new Map<string, DeterministicActiveModule>();
 
 	const touchFile = (filePath: string): void => {
 		const idx = fileTouchOrder.indexOf(filePath);
@@ -977,6 +1016,9 @@ export function extractDeterministicState(input: {
 		for (const cmd of prior.commandExits) {
 			commandExits.push(cmd);
 		}
+		for (const mod of prior.activeModules ?? []) {
+			priorActiveModulesById.set(mod.moduleId, mod);
+		}
 	}
 
 	// 2. Collect verbatim operator messages (distinguishing real operator turns from synthetic compaction summaries).
@@ -985,7 +1027,7 @@ export function extractDeterministicState(input: {
 			if (entry.kind === CompactionEntry.kind) continue;
 			for (const msg of entry.model ?? []) {
 				if (msg.role !== "user") continue;
-				const text = extractMessageText(msg).replaceAll("\r\n", "\n").trim();
+				const text = stripC1TurnTailTags(extractMessageText(msg).replaceAll("\r\n", "\n")).trim();
 				if (text.length === 0 || isSyntheticCompactionText(text)) continue;
 				if (entry.kind === UserEntry.kind || !entry.kind.startsWith("pi.")) {
 					const bounded =
@@ -999,7 +1041,7 @@ export function extractDeterministicState(input: {
 	} else {
 		for (const msg of input.messages) {
 			if (msg.role !== "user") continue;
-			const text = extractMessageText(msg).replaceAll("\r\n", "\n").trim();
+			const text = stripC1TurnTailTags(extractMessageText(msg).replaceAll("\r\n", "\n")).trim();
 			if (text.length === 0 || isSyntheticCompactionText(text)) continue;
 			const bounded =
 				text.length > MAX_OPERATOR_MESSAGE_CHARS ? `${text.slice(0, MAX_OPERATOR_MESSAGE_CHARS)}...` : text;
@@ -1235,12 +1277,25 @@ export function extractDeterministicState(input: {
 	}
 
 	const recentCommandExits = commandExits.slice(-MAX_COMMAND_EXITS);
+	const activeModules: DeterministicActiveModule[] =
+		input.modules !== undefined
+			? Object.values(input.modules)
+					.filter((m) => m.enabled && m.promptSection !== null && m.promptSection.trim().length > 0)
+					.sort((a, b) => compareCodeUnits(a.moduleId, b.moduleId))
+					.map((m) => ({
+						moduleId: m.moduleId,
+						name: m.name,
+						version: m.version,
+						promptSection: m.promptSection?.trim() ?? "",
+					}))
+			: [...priorActiveModulesById.values()].sort((a, b) => compareCodeUnits(a.moduleId, b.moduleId));
 
 	return {
 		operatorMessages: boundedOperatorMessages,
 		modifiedFiles,
 		verifiedAnchors,
 		commandExits: recentCommandExits,
+		...(activeModules.length === 0 ? {} : { activeModules }),
 	};
 }
 
@@ -1327,6 +1382,19 @@ export function renderSssmCheckpoint(params: {
 					.join("\n");
 
 	const promptId = resolveCompactionPromptSpec(params.family).id;
+	const activeModules = params.deterministic.activeModules ?? [];
+	const activeModulesLines =
+		activeModules.length === 0
+			? []
+			: [
+					"",
+					"<c1-active-modules>",
+					...activeModules.map(
+						(m) =>
+							`<c1-module-active id="${sanitizeReservedTags(m.moduleId).replaceAll('"', "")}" name="${sanitizeReservedTags(m.name).replaceAll('"', "")}" version="${m.version}">\n${sanitizeReservedTags(m.promptSection)}\n</c1-module-active>`,
+					),
+					"</c1-active-modules>",
+				];
 
 	return [
 		`<c1-sssm-checkpoint version="${SSSM_CHECKPOINT_KIND}" strategy="${params.strategy}" model="${sanitizeReservedTags(params.modelLabel)}" family="${params.family}" prompt="${promptId}" reason="${params.reason}">`,
@@ -1347,6 +1415,7 @@ export function renderSssmCheckpoint(params: {
 		"<c1-command-exits>",
 		cmdBlock,
 		"</c1-command-exits>",
+		...activeModulesLines,
 		"</c1-sssm-checkpoint>",
 	].join("\n");
 }
@@ -1915,6 +1984,7 @@ export function createC1CompactionExtension(deps: C1CompactionExtensionDeps = {}
 
 			const compactionDoc = await api.snapshot(C1CompactionDoc, api.conversationId, context);
 			const jobsDoc = await api.snapshot(C1JobsDoc, api.conversationId, context);
+			const modulesDoc = await api.snapshot(C1ModulesDoc, ROOT_CONVERSATION_ID, context);
 			const providerDoc = await api.snapshot(ProviderDoc, api.conversationId, context);
 			const overrideModel =
 				compactionDoc !== undefined && compactionDoc.overrideProvider !== null && compactionDoc.overrideModelId !== null
@@ -2000,6 +2070,7 @@ export function createC1CompactionExtension(deps: C1CompactionExtensionDeps = {}
 				entries: compaction.entries,
 				messages: compaction.messages,
 				...(jobsDoc === undefined ? {} : { jobs: jobsDoc.items }),
+				...(modulesDoc === undefined ? {} : { modules: modulesDoc.items }),
 			});
 
 			let usedStrategy: CompactionStrategy =

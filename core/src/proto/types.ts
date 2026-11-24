@@ -118,7 +118,7 @@ export interface PreferenceEntry {
 }
 
 export type ApprovalSandboxTier = "read_only" | "workspace_write" | "workspace_write_net" | "unsandboxed";
-export type PolicyScopeKindView = "workspace_write_files" | "exec_workspace_write";
+export type PolicyScopeKindView = "workspace_write_files" | "exec_workspace_write" | "mcp_server_write";
 
 export interface PendingApprovalView {
 	readonly callId: string;
@@ -135,6 +135,8 @@ export interface PendingApprovalView {
 	readonly canGrantEpoch?: boolean;
 	readonly grantSource?: "explicit" | "policy_rule";
 	readonly policyScopeKind?: PolicyScopeKindView;
+	readonly mcpServerId?: string;
+	readonly mcpToolName?: string;
 }
 
 export interface PolicyRuleView {
@@ -144,6 +146,8 @@ export interface PolicyRuleView {
 	readonly executorId: string;
 	readonly executorGeneration: string;
 	readonly workspaceRoot: string;
+	readonly mcpServerId?: string;
+	readonly mcpCatalogDigest?: string;
 	readonly createdAtMs: number;
 }
 
@@ -425,6 +429,80 @@ export interface CompactionStatusView {
 	readonly lastDecision?: CompactionDecisionView;
 }
 
+export type McpTransportKind = "streamable_http" | "stdio";
+
+export interface McpServerView {
+	readonly serverId: string;
+	readonly name: string;
+	readonly enabled: boolean;
+	readonly transport: McpTransportKind;
+	readonly url?: string;
+	readonly headers: Readonly<Record<string, string>>;
+	readonly allowPrivateNetwork: boolean;
+	readonly command?: string;
+	readonly args: readonly string[];
+	readonly cwd?: string;
+	readonly env: Readonly<Record<string, string>>;
+	readonly sandbox: ApprovalSandboxTier;
+	readonly hasSecret: boolean;
+	readonly hasBearerToken: boolean;
+	readonly secretHeaderNames: readonly string[];
+	readonly secretEnvKeys: readonly string[];
+	readonly authRequired: boolean;
+	readonly configDigest: string;
+	readonly catalogDigest?: string;
+	readonly acknowledgedCatalogDigest?: string;
+	readonly schemaChangePending: boolean;
+	readonly schemaChangedAtMs?: number;
+	readonly schemaChangedSummary?: string;
+	readonly toolCount: number;
+	readonly protocolVersion?: string;
+	readonly lastSyncedAtMs?: number;
+	readonly lastError?: string;
+	readonly createdAtMs: number;
+	readonly updatedAtMs: number;
+}
+
+export interface McpSyncResultView {
+	readonly toolCount: number;
+	readonly catalogDigest: string;
+	readonly previousCatalogDigest?: string;
+	readonly addedTools: readonly string[];
+	readonly removedTools: readonly string[];
+	readonly modifiedTools: readonly string[];
+	readonly changed: boolean;
+	readonly schemaChangePending: boolean;
+}
+
+export interface McpCatalogToolView {
+	readonly serverId: string;
+	readonly serverName: string;
+	readonly toolName: string;
+	readonly title?: string;
+	readonly description: string;
+	readonly tsSignature: string;
+	readonly schemaHash: string;
+	readonly readOnlyHint: boolean;
+	readonly destructiveHint: boolean;
+	readonly idempotentHint: boolean;
+	readonly openWorldHint: boolean;
+	readonly updatedAtMs: number;
+}
+
+export interface McpMoveSecretServiceView {
+	readonly serverId: string;
+	readonly name: string;
+	readonly transport: McpTransportKind;
+	readonly secretKinds: readonly ("bearer_token" | "headers" | "env")[];
+}
+
+export interface McpServerSecretTransferEntry {
+	readonly serverId: string;
+	readonly bearerToken?: string;
+	readonly headers?: Readonly<Record<string, string>>;
+	readonly env?: Readonly<Record<string, string>>;
+}
+
 export type C1Request =
 	| { readonly type: "hello" }
 	| { readonly type: "projects.list" }
@@ -673,6 +751,7 @@ export type C1Request =
 			readonly projectId: string;
 			readonly targetSocket: string;
 			readonly targetOwnerId: string;
+			readonly migrateMcpSecrets?: "prompt" | "include" | "skip";
 	  }
 	| {
 			readonly type: "transfer.stage";
@@ -683,6 +762,7 @@ export type C1Request =
 			readonly sourceOwnerId: string;
 			readonly sqliteBase64: string;
 			readonly sha256: string;
+			readonly mcpSecrets?: readonly McpServerSecretTransferEntry[];
 	  }
 	| {
 			readonly type: "transfer.activate";
@@ -763,6 +843,59 @@ export type C1Request =
 			readonly keepRecentTokens?: number;
 			readonly backgroundTokens?: number;
 			readonly overrideModel?: ModelSelection | null;
+	  }
+	| {
+			readonly type: "mcp.list";
+			readonly projectId: string;
+	  }
+	| {
+			readonly type: "mcp.upsert";
+			readonly projectId: string;
+			readonly serverId: string;
+			readonly name: string;
+			readonly enabled: boolean;
+			readonly transport: McpTransportKind;
+			readonly url?: string;
+			readonly headers?: Readonly<Record<string, string>>;
+			readonly allowPrivateNetwork?: boolean;
+			readonly command?: string;
+			readonly args?: readonly string[];
+			readonly cwd?: string;
+			readonly env?: Readonly<Record<string, string>>;
+			readonly sandbox?: ApprovalSandboxTier;
+	  }
+	| {
+			readonly type: "mcp.delete";
+			readonly projectId: string;
+			readonly serverId: string;
+			readonly confirmed: boolean;
+	  }
+	| {
+			readonly type: "mcp.sync";
+			readonly projectId: string;
+			readonly serverId: string;
+			readonly acknowledgeSchemaChange?: boolean;
+	  }
+	| {
+			readonly type: "mcp.set_secret";
+			readonly projectId: string;
+			readonly serverId: string;
+			readonly bearerToken?: string;
+			readonly headers?: Readonly<Record<string, string>>;
+			readonly env?: Readonly<Record<string, string>>;
+	  }
+	| {
+			readonly type: "mcp.delete_secret";
+			readonly projectId: string;
+			readonly serverId: string;
+			readonly confirmed: boolean;
+	  }
+	| {
+			readonly type: "mcp.catalog_search";
+			readonly projectId: string;
+			readonly query: string;
+			readonly serverId?: string;
+			readonly limit?: number;
 	  }
 	| { readonly type: "shutdown" };
 
@@ -877,6 +1010,27 @@ export type C1Response =
 			readonly preview: ModuleImportPreview;
 	  }
 	| {
+			readonly type: "mcp.list.ok";
+			readonly servers: readonly McpServerView[];
+	  }
+	| {
+			readonly type: "mcp.sync.ok";
+			readonly server: McpServerView;
+			readonly sync: McpSyncResultView;
+	  }
+	| {
+			readonly type: "mcp.catalog_search.ok";
+			readonly tools: readonly McpCatalogToolView[];
+	  }
+	| {
+			readonly type: "project.move.secrets_required";
+			readonly projectId: string;
+			readonly targetOwnerId: string;
+			readonly targetSocket: string;
+			readonly services: readonly McpMoveSecretServiceView[];
+			readonly message: string;
+	  }
+	| {
 			readonly type: "project.status.ok";
 			readonly authority: AuthorityRecord | null;
 			readonly readOnly: boolean;
@@ -900,6 +1054,7 @@ export type C1Response =
 			}[];
 			readonly chats: readonly ChatSummaryView[];
 			readonly modules: readonly ProjectModuleView[];
+			readonly mcpServers?: readonly McpServerView[];
 			readonly memoryNodes: readonly MemoryNodeView[];
 			readonly timeline: readonly TimelineEventView[];
 			readonly schedules: readonly ScheduleView[];
