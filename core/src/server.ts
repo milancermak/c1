@@ -98,7 +98,7 @@ import {
 	validateAndPrepareMcpInvokeCall,
 } from "./mcp.js";
 import { McpCatalogStore, type ServerCatalogDiff } from "./mcp-catalog.js";
-import { isMcpAuthError, McpClientManager } from "./mcp-client.js";
+import { C1ExecdStdioTransport, isMcpAuthError, McpClientManager } from "./mcp-client.js";
 import {
 	InMemoryMcpSecretStore,
 	KeychainMcpSecretStore,
@@ -363,6 +363,14 @@ export class C1CoreDaemon {
 			memory: new ProjectMemoryStore(dbPath),
 			mcpCatalog: new McpCatalogStore(dbPath),
 			mcpClients: new McpClientManager({
+				createStdioTransport: async (config, secretBundle) =>
+					new C1ExecdStdioTransport({
+						projectId: slot.projectId,
+						epoch: slot.authority?.epoch ?? 1,
+						config,
+						secretBundle,
+						execClient: this.getSlotExecClient(slot),
+					}),
 				onToolsListChanged: (serverId, tools) => {
 					if (slot.readOnly || slot.coreClosing || slot.harness === null) return;
 					void this.applyMcpCatalogUpdate(slot, serverId, tools, undefined, false).catch(() => {
@@ -4213,11 +4221,17 @@ export class C1CoreDaemon {
 						const k = rawKey.trim();
 						const v = rawVal.trim();
 						if (k.length === 0) continue;
-						if (k.toLowerCase() === "authorization") {
+						const lower = k.toLowerCase();
+						if (
+							lower === "authorization" ||
+							lower === "proxy-authorization" ||
+							lower === "cookie" ||
+							/(?:^|-)(?:token|secret|password|api-?key|auth-?key|credential)(?:$|-)/i.test(k)
+						) {
 							return {
 								type: "error",
 								code: "invalid_argument",
-								message: "Refusing Authorization header in plaintext MCP config; use mcp.set_secret instead",
+								message: `Refusing secret header "${k}" in plaintext MCP config; use mcp.set_secret instead`,
 							};
 						}
 						if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,128}$/.test(k) || /[\r\n\0]/.test(v)) {
@@ -4274,11 +4288,29 @@ export class C1CoreDaemon {
 								message: `Invalid MCP env var "${k}"`,
 							};
 						}
-						if (k === "C1_EXECD_SECRET" || k === "C1_WEB_PAIR_TOKEN") {
+						const upper = k.toUpperCase();
+						if (
+							upper === "C1_EXECD_SECRET" ||
+							upper === "C1_WEB_PAIR_TOKEN" ||
+							upper === "LD_PRELOAD" ||
+							upper === "LD_LIBRARY_PATH" ||
+							upper.startsWith("DYLD_")
+						) {
 							return {
 								type: "error",
 								code: "invalid_argument",
-								message: `Refusing reserved C1 internal env var "${k}"`,
+								message: `Refusing disallowed env var "${k}"`,
+							};
+						}
+						if (
+							/(?:^|_)(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY|PRIVATE_KEY|ACCESS_KEY|AUTH_KEY|CREDENTIAL|CREDENTIALS)(?:$|_)/i.test(
+								k,
+							)
+						) {
+							return {
+								type: "error",
+								code: "invalid_argument",
+								message: `Refusing secret env var "${k}" in plaintext MCP config; use mcp.set_secret instead`,
 							};
 						}
 						normalizedEnv[k] = rawVal;

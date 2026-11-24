@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -401,12 +401,10 @@ pub fn build_seatbelt_profile(
         lines.push(format!("(deny file-read* file-write* (literal \"{s}\"))"));
     }
 
-    // Re-allow ONLY this job's isolated TMPDIR after denying the shared per-UID jobtmp parent.
-    if matches!(
-        sandbox,
-        SandboxTier::WorkspaceWrite | SandboxTier::WorkspaceWriteNet
-    ) && let Some(tmp) = job_tmp_dir
-    {
+    // Re-allow ONLY this job/session's isolated TMPDIR after denying the shared per-UID jobtmp parent.
+    // Shell jobs pass `None` on `ReadOnly`; stdio MCP sessions pass `Some(session_tmp)` so package
+    // caches (`NPM_CONFIG_CACHE`, `UV_CACHE_DIR`, `XDG_CACHE_HOME`) work while keeping workspace read-only.
+    if let Some(tmp) = job_tmp_dir {
         let tmp_str = escape_sbpl_string(validate_sbpl_path(tmp)?.trim_end_matches('/'));
         lines.push(format!(
             "(allow file-read* file-write* (subpath \"{tmp_str}\"))"
@@ -618,15 +616,59 @@ fn push_bwrap_mask(args: &mut Vec<String>, seen_masks: &mut HashSet<PathBuf>, pa
     }
 }
 
-/// Builds Linux `bwrap` (bubblewrap) arguments enforcing mount, network, and secret isolation.
-/// Omits `--new-session` so `.process_group(0)` PGID cancellation works cleanly.
-pub fn build_bwrap_args(
+const DISALLOWED_INJECTED_ENV_VARS: &[&str] = &[
+    "C1_EXECD_SECRET",
+    "C1_WEB_PAIR_TOKEN",
+    "TMPDIR",
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "DYLD_INSERT_LIBRARIES",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FRAMEWORK_PATH",
+    "DYLD_FALLBACK_LIBRARY_PATH",
+    "BASH_ENV",
+    "ENV",
+];
+
+fn is_valid_env_key(key: &str) -> bool {
+    if key.is_empty() || key.len() > 128 {
+        return false;
+    }
+    let mut bytes = key.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+pub fn validate_injected_env_vars(env_vars: &BTreeMap<String, String>) -> Result<(), String> {
+    for (k, v) in env_vars {
+        if !is_valid_env_key(k) {
+            return Err(format!("invalid env var name '{k}'"));
+        }
+        if DISALLOWED_INJECTED_ENV_VARS
+            .iter()
+            .any(|blocked| k.eq_ignore_ascii_case(blocked))
+        {
+            return Err(format!("refusing disallowed injected env var '{k}'"));
+        }
+        if v.contains('\0') {
+            return Err(format!("env var '{k}' contains NUL byte"));
+        }
+    }
+    Ok(())
+}
+
+fn build_bwrap_prefix(
     ctx: &SandboxContext,
     sandbox: SandboxTier,
     allow_sensitive: bool,
     cwd: &Path,
     job_tmp_dir: Option<&Path>,
-    command: &str,
+    allowed_env_keys: &HashSet<&str>,
 ) -> Vec<String> {
     let ws_str = ctx.workspace_root.to_string_lossy().into_owned();
     let cwd_str = cwd.to_string_lossy().into_owned();
@@ -655,11 +697,15 @@ pub fn build_bwrap_args(
         }
     }
 
-    for var in ALWAYS_SCRUBBED_ENV_VARS
-        .iter()
-        .chain(SANDBOX_SCRUBBED_ENV_VARS.iter())
-    {
+    // Always strip C1 daemon secrets; strip ambient sandbox-scrubbed keys EXCEPT keys explicitly
+    // authorized in `allowed_env_keys` (which are injected via inherited `cmd.env()`, NEVER `--setenv`).
+    for var in ALWAYS_SCRUBBED_ENV_VARS {
         args.extend(["--unsetenv".to_owned(), (*var).to_owned()]);
+    }
+    for var in SANDBOX_SCRUBBED_ENV_VARS {
+        if !allowed_env_keys.contains(var) {
+            args.extend(["--unsetenv".to_owned(), (*var).to_owned()]);
+        }
     }
 
     let (denied_subpaths, denied_literals) = collect_denied_subpaths(ctx, false);
@@ -671,12 +717,8 @@ pub fn build_bwrap_args(
         push_bwrap_mask(&mut args, &mut seen_masks, &lit);
     }
 
-    // Bind ONLY this job's isolated TMPDIR AFTER masking the per-UID jobtmp parent with `--tmpfs`.
-    if matches!(
-        sandbox,
-        SandboxTier::WorkspaceWrite | SandboxTier::WorkspaceWriteNet
-    ) && let Some(tmp) = job_tmp_dir
-    {
+    // Bind ONLY this job/session's isolated TMPDIR AFTER masking the per-UID jobtmp parent with `--tmpfs`.
+    if let Some(tmp) = job_tmp_dir {
         let tmp_str = tmp.to_string_lossy().into_owned();
         args.extend([
             "--bind".to_owned(),
@@ -701,14 +743,47 @@ pub fn build_bwrap_args(
         }
     }
 
-    args.extend([
-        "--chdir".to_owned(),
-        cwd_str,
-        "--".to_owned(),
-        "/bin/sh".to_owned(),
-        "-c".to_owned(),
-        command.to_owned(),
-    ]);
+    args.extend(["--chdir".to_owned(), cwd_str, "--".to_owned()]);
+    args
+}
+
+/// Builds Linux `bwrap` (bubblewrap) arguments enforcing mount, network, and secret isolation.
+/// Omits `--new-session` so `.process_group(0)` PGID cancellation works cleanly.
+pub fn build_bwrap_args(
+    ctx: &SandboxContext,
+    sandbox: SandboxTier,
+    allow_sensitive: bool,
+    cwd: &Path,
+    job_tmp_dir: Option<&Path>,
+    command: &str,
+) -> Vec<String> {
+    let empty_keys = HashSet::new();
+    let mut args = build_bwrap_prefix(ctx, sandbox, allow_sensitive, cwd, job_tmp_dir, &empty_keys);
+    args.extend(["/bin/sh".to_owned(), "-c".to_owned(), command.to_owned()]);
+    args
+}
+
+/// Builds Linux `bwrap` arguments for direct-argv execution (no `/bin/sh -c`).
+/// Never passes secret values on CLI argv (`--setenv`); callers inject secrets exclusively via inherited `cmd.env()`.
+pub fn build_bwrap_argv_args(
+    ctx: &SandboxContext,
+    sandbox: SandboxTier,
+    cwd: &Path,
+    session_tmp_dir: &Path,
+    program: &str,
+    program_args: &[String],
+    allowed_env_keys: &HashSet<&str>,
+) -> Vec<String> {
+    let mut args = build_bwrap_prefix(
+        ctx,
+        sandbox,
+        false,
+        cwd,
+        Some(session_tmp_dir),
+        allowed_env_keys,
+    );
+    args.push(program.to_owned());
+    args.extend(program_args.iter().cloned());
     args
 }
 
@@ -903,6 +978,171 @@ pub fn prepare_job_command_with_backend(
             if let Some(dir) = job_tmp_dir {
                 let _ = std::fs::remove_dir_all(dir);
             }
+            Err(err)
+        }
+    }
+}
+
+/// Prepares a fail-closed, OS-sandboxed direct-argv child process (no `/bin/sh -c`) for `stdio` MCP servers.
+/// Always uses `.stdin(Stdio::piped())`, `.process_group(0)`, isolated `0700` `TMPDIR` (with `NPM_CONFIG_CACHE`,
+/// `UV_CACHE_DIR`, `XDG_CACHE_HOME`), `c1_sys` rlimits, and in-memory inherited `cmd.env()` secret injection.
+pub fn prepare_argv_command(
+    ctx: &SandboxContext,
+    session_id: &str,
+    program: &str,
+    program_args: &[String],
+    cwd: &Path,
+    sandbox: SandboxTier,
+    env_vars: &BTreeMap<String, String>,
+) -> Result<PreparedJobCommand, (String, String)> {
+    prepare_argv_command_with_backend(
+        ctx,
+        detect_sandbox_backend(),
+        session_id,
+        program,
+        program_args,
+        cwd,
+        sandbox,
+        env_vars,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_argv_command_with_backend(
+    ctx: &SandboxContext,
+    backend: SandboxBackend,
+    session_id: &str,
+    program: &str,
+    program_args: &[String],
+    cwd: &Path,
+    sandbox: SandboxTier,
+    env_vars: &BTreeMap<String, String>,
+) -> Result<PreparedJobCommand, (String, String)> {
+    if sandbox == SandboxTier::Unsandboxed {
+        return Err((
+            "unsandboxed_forbidden".to_owned(),
+            "Refusing unsandboxed stdio MCP server; OS sandbox tier (read_only, workspace_write, or workspace_write_net) is required".to_owned(),
+        ));
+    }
+    if backend == SandboxBackend::None {
+        return Err((
+            "sandbox_unavailable".to_owned(),
+            format!(
+                "Refusing sandboxed stdio MCP tier '{}' because no OS sandbox backend (Seatbelt/bwrap) is available on this host",
+                sandbox.as_str()
+            ),
+        ));
+    }
+    let trimmed_program = program.trim();
+    if trimmed_program.is_empty()
+        || trimmed_program.contains('\0')
+        || trimmed_program.contains('\n')
+        || trimmed_program.contains('\r')
+    {
+        return Err((
+            "invalid_argument".to_owned(),
+            "stdio MCP command must be a non-empty executable without control characters".to_owned(),
+        ));
+    }
+    if program_args.iter().any(|a| a.contains('\0')) {
+        return Err((
+            "invalid_argument".to_owned(),
+            "stdio MCP arguments must not contain NUL bytes".to_owned(),
+        ));
+    }
+    validate_injected_env_vars(env_vars).map_err(|msg| ("invalid_argument".to_owned(), msg))?;
+
+    let session_tmp_dir = create_isolated_job_tmp(session_id)
+        .map_err(|msg| ("start_failed".to_owned(), msg))?;
+    let npm_cache = session_tmp_dir.join("npm-cache");
+    let uv_cache = session_tmp_dir.join("uv-cache");
+    let xdg_cache = session_tmp_dir.join("xdg-cache");
+    for cache_dir in [&npm_cache, &uv_cache, &xdg_cache] {
+        if let Err(err) = std::fs::create_dir_all(cache_dir) {
+            let _ = std::fs::remove_dir_all(&session_tmp_dir);
+            return Err((
+                "start_failed".to_owned(),
+                format!("failed to create session cache dir: {err}"),
+            ));
+        }
+    }
+
+    let allowed_env_keys: HashSet<&str> = env_vars.keys().map(String::as_str).collect();
+    let build_result: Result<Command, (String, String)> = match backend {
+        SandboxBackend::Seatbelt => {
+            let profile = build_seatbelt_profile(ctx, sandbox, false, Some(&session_tmp_dir))
+                .map_err(|msg| ("sandbox_unavailable".to_owned(), msg))?;
+            let mut cmd = Command::new(SEATBELT_BIN);
+            cmd.arg("-p")
+                .arg(profile)
+                .arg("--")
+                .arg(trimmed_program)
+                .args(program_args)
+                .current_dir(cwd)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .process_group(0);
+            Ok(cmd)
+        }
+        SandboxBackend::Bwrap => {
+            let Some(bwrap_bin) = find_bwrap_binary() else {
+                let _ = std::fs::remove_dir_all(&session_tmp_dir);
+                return Err((
+                    "sandbox_unavailable".to_owned(),
+                    "bwrap binary not found on host".to_owned(),
+                ));
+            };
+            let args = build_bwrap_argv_args(
+                ctx,
+                sandbox,
+                cwd,
+                &session_tmp_dir,
+                trimmed_program,
+                program_args,
+                &allowed_env_keys,
+            );
+            let mut cmd = Command::new(bwrap_bin);
+            cmd.args(args)
+                .current_dir(cwd)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .process_group(0);
+            Ok(cmd)
+        }
+        SandboxBackend::None => Err((
+            "sandbox_unavailable".to_owned(),
+            "no OS sandbox backend available".to_owned(),
+        )),
+    };
+
+    match build_result {
+        Ok(mut cmd) => {
+            apply_env_scrubbing(&mut cmd, sandbox, Some(&session_tmp_dir));
+            cmd.env("NPM_CONFIG_CACHE", &npm_cache)
+                .env("UV_CACHE_DIR", &uv_cache)
+                .env("XDG_CACHE_HOME", &xdg_cache);
+            for (k, v) in env_vars {
+                cmd.env(k, v);
+            }
+            let rlimits = match c1_sys::resolve_default_job_rlimits() {
+                Ok(limits) => limits,
+                Err(msg) => {
+                    let _ = std::fs::remove_dir_all(&session_tmp_dir);
+                    return Err(("start_failed".to_owned(), msg));
+                }
+            };
+            c1_sys::apply_pre_exec_rlimits(cmd.as_std_mut(), rlimits);
+            Ok(PreparedJobCommand {
+                command: cmd,
+                job_tmp_dir: Some(session_tmp_dir),
+            })
+        }
+        Err(err) => {
+            let _ = std::fs::remove_dir_all(&session_tmp_dir);
             Err(err)
         }
     }
@@ -1285,5 +1525,152 @@ mod tests {
         apply_env_scrubbing(&mut unsandboxed, SandboxTier::Unsandboxed, None);
         let out_un = unsandboxed.output().await.unwrap();
         assert_eq!(String::from_utf8_lossy(&out_un.stdout), "||sk-test");
+    }
+
+    #[test]
+    fn prepare_argv_rejects_unsandboxed_disallowed_env_and_never_leaks_secrets_in_bwrap_argv() {
+        let base = std::env::temp_dir().join(format!("c1-argv-sb-{}", Uuid::new_v4()));
+        let ws = base.join("ws");
+        let state = base.join("state");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        let ctx = SandboxContext {
+            workspace_root: std::fs::canonicalize(&ws).unwrap(),
+            state_dir: std::fs::canonicalize(&state).unwrap(),
+            socket_path: state.join("execd.sock"),
+        };
+
+        let mut env_vars = BTreeMap::new();
+        env_vars.insert("GITHUB_TOKEN".to_owned(), "ghp_super_secret_token_999".to_owned());
+        env_vars.insert("CUSTOM_MCP_KEY".to_owned(), "custom-secret-value-123".to_owned());
+
+        // 1. Unsandboxed is strictly forbidden for stdio MCP.
+        let err_unsb = prepare_argv_command_with_backend(
+            &ctx,
+            SandboxBackend::Seatbelt,
+            "mcp-test-1",
+            "/usr/bin/env",
+            &[],
+            &ctx.workspace_root,
+            SandboxTier::Unsandboxed,
+            &env_vars,
+        )
+        .err()
+        .expect("unsandboxed stdio MCP must be rejected");
+        assert_eq!(err_unsb.0, "unsandboxed_forbidden");
+
+        // 2. SandboxBackend::None fails closed.
+        let err_none = prepare_argv_command_with_backend(
+            &ctx,
+            SandboxBackend::None,
+            "mcp-test-2",
+            "/usr/bin/env",
+            &[],
+            &ctx.workspace_root,
+            SandboxTier::ReadOnly,
+            &env_vars,
+        )
+        .err()
+        .expect("missing sandbox backend must fail closed");
+        assert_eq!(err_none.0, "sandbox_unavailable");
+
+        // 3. Disallowed env vars (C1_EXECD_SECRET, LD_PRELOAD, DYLD_INSERT_LIBRARIES) are rejected.
+        for bad_key in ["C1_EXECD_SECRET", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "TMPDIR"] {
+            let mut bad_env = BTreeMap::new();
+            bad_env.insert(bad_key.to_owned(), "evil".to_owned());
+            let err = validate_injected_env_vars(&bad_env)
+                .expect_err("disallowed env var must be rejected");
+            assert!(err.contains("disallowed"), "got: {err}");
+        }
+
+        // 4. bwrap argv NEVER uses /bin/sh -c, NEVER passes secret values via --setenv,
+        //    omits --unsetenv ONLY for explicitly authorized keys (GITHUB_TOKEN),
+        //    and STILL unsets non-authorized ambient secrets (OPENAI_API_KEY, C1_EXECD_SECRET).
+        let session_tmp = create_isolated_job_tmp(&format!("bwrap-mcp-{}", Uuid::new_v4())).unwrap();
+        let allowed_keys: HashSet<&str> = env_vars.keys().map(String::as_str).collect();
+        let bwrap_args = build_bwrap_argv_args(
+            &ctx,
+            SandboxTier::ReadOnly,
+            &ctx.workspace_root,
+            &session_tmp,
+            "node",
+            &["server.mjs".to_owned()],
+            &allowed_keys,
+        );
+        assert!(!bwrap_args.iter().any(|a| a == "/bin/sh"), "must never invoke /bin/sh");
+        assert!(
+            !bwrap_args.iter().any(|a| a.contains("ghp_super_secret_token_999") || a.contains("custom-secret-value-123")),
+            "secret values must NEVER appear in bwrap CLI argv: {bwrap_args:?}"
+        );
+        assert!(
+            !bwrap_args.windows(2).any(|w| w[0] == "--unsetenv" && w[1] == "GITHUB_TOKEN"),
+            "explicitly authorized GITHUB_TOKEN must NOT be unset by bwrap"
+        );
+        assert!(
+            bwrap_args.windows(2).any(|w| w[0] == "--unsetenv" && w[1] == "OPENAI_API_KEY"),
+            "non-authorized ambient OPENAI_API_KEY must still be unset by bwrap"
+        );
+        assert!(
+            bwrap_args.windows(2).any(|w| w[0] == "--unsetenv" && w[1] == "C1_EXECD_SECRET"),
+            "C1_EXECD_SECRET must ALWAYS be unset by bwrap"
+        );
+        assert!(
+            bwrap_args.windows(3).any(|w| w[0] == "--bind" && w[1] == session_tmp.to_string_lossy()),
+            "ReadOnly stdio MCP must still bind its own isolated session TMPDIR"
+        );
+        assert_eq!(bwrap_args.last().map(String::as_str), Some("server.mjs"));
+
+        let _ = std::fs::remove_dir_all(&session_tmp);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_seatbelt_argv_mcp_sandbox_injects_secret_env_and_isolates_workspace() {
+        let short_id = &Uuid::new_v4().simple().to_string()[..8];
+        let base = std::env::temp_dir().join(format!("c1-mcp-sb-{short_id}"));
+        let ws = base.join("ws");
+        let state = base.join("state");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(ws.join(".env.local"), "WS_SECRET=blocked\n").unwrap();
+        let ctx = SandboxContext {
+            workspace_root: std::fs::canonicalize(&ws).unwrap(),
+            state_dir: std::fs::canonicalize(&state).unwrap(),
+            socket_path: state.join("execd.sock"),
+        };
+
+        let mut env_vars = BTreeMap::new();
+        env_vars.insert("GITHUB_TOKEN".to_owned(), "ghp_injected_mcp_secret".to_owned());
+        env_vars.insert("MCP_API_TOKEN".to_owned(), "tok_mcp_12345".to_owned());
+
+        let mut prep = prepare_argv_command(
+            &ctx,
+            &format!("mcp-{short_id}"),
+            "/usr/bin/env",
+            &[],
+            &ctx.workspace_root,
+            SandboxTier::ReadOnly,
+            &env_vars,
+        )
+        .unwrap();
+        let tmp_dir = prep.job_tmp_dir.clone().expect("session tmp created");
+        let out = prep.command.output().await.unwrap();
+        assert!(out.status.success(), "env failed: {:?}", out.status);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("GITHUB_TOKEN=ghp_injected_mcp_secret"), "got: {stdout}");
+        assert!(stdout.contains("MCP_API_TOKEN=tok_mcp_12345"), "got: {stdout}");
+        assert!(!stdout.contains("C1_EXECD_SECRET="), "got: {stdout}");
+        assert!(
+            stdout.contains(&format!("NPM_CONFIG_CACHE={}/npm-cache", tmp_dir.display())),
+            "got: {stdout}"
+        );
+        assert!(
+            stdout.contains(&format!("UV_CACHE_DIR={}/uv-cache", tmp_dir.display())),
+            "got: {stdout}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

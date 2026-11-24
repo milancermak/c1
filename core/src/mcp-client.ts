@@ -1,15 +1,106 @@
 import {
 	type CallToolResult,
 	Client,
+	type JSONRPCMessage,
 	type Tool as McpSdkTool,
 	SdkHttpError,
 	StreamableHTTPClientTransport,
 	type Transport,
 	UnauthorizedError,
 } from "@modelcontextprotocol/client";
-import type { SandboxTier } from "./exec-client.js";
+import type { ExecClient, McpStdioSession, SandboxTier } from "./exec-client.js";
 import { fingerprintSecretBundle, type McpServerSecretBundle } from "./mcp-secrets.js";
 import { createSsrfSafeMcpFetch, validateMcpHttpUrl } from "./mcp-ssrf.js";
+
+export interface C1ExecdStdioTransportOptions {
+	readonly projectId: string;
+	readonly epoch: number;
+	readonly config: McpConnectConfig;
+	readonly secretBundle: McpServerSecretBundle | undefined;
+	readonly execClient: ExecClient;
+}
+
+/**
+ * MCP `Transport` backed by a fail-closed, OS-sandboxed `c1-execd` `mcp_stdio_start` session.
+ * Never spawns local processes inside Core; works identically over local Unix sockets and SSH remote Executors.
+ */
+export class C1ExecdStdioTransport implements Transport {
+	private readonly options: C1ExecdStdioTransportOptions;
+	private session: McpStdioSession | null = null;
+	private started = false;
+	private closed = false;
+
+	onclose?: () => void;
+	onerror?: (error: Error) => void;
+	onmessage?: <T extends JSONRPCMessage>(message: T) => void;
+
+	constructor(options: C1ExecdStdioTransportOptions) {
+		this.options = options;
+	}
+
+	async start(): Promise<void> {
+		if (this.started) {
+			throw new Error("C1ExecdStdioTransport already started");
+		}
+		this.started = true;
+		const { config, secretBundle, execClient, projectId, epoch } = this.options;
+		if (!config.command) {
+			throw new Error(`MCP stdio server ${config.serverId} is missing a command`);
+		}
+		const hello = await execClient.hello();
+		const mergedEnv: Record<string, string> = {
+			...config.env,
+			...(secretBundle?.env ?? {}),
+		};
+		this.session = await execClient.openMcpStdioSession({
+			projectId,
+			epoch,
+			serverId: config.serverId,
+			command: config.command,
+			args: config.args,
+			...(config.cwd === null ? {} : { cwd: config.cwd }),
+			sandbox: config.sandbox,
+			envVars: mergedEnv,
+			hello,
+			onOutput: (line) => {
+				const trimmed = line.trim();
+				if (trimmed.length === 0) return;
+				try {
+					const parsed = JSON.parse(trimmed) as JSONRPCMessage;
+					this.onmessage?.(parsed);
+				} catch (err) {
+					this.onerror?.(new Error(`Invalid JSON-RPC from stdio MCP ${config.serverId}: ${String(err)}`));
+				}
+			},
+			onError: (err) => {
+				this.onerror?.(err);
+			},
+			onClose: () => {
+				if (!this.closed) {
+					this.closed = true;
+					this.session = null;
+					this.onclose?.();
+				}
+			},
+		});
+	}
+
+	async send(message: JSONRPCMessage): Promise<void> {
+		if (this.closed || this.session === null) {
+			throw new Error(`MCP stdio transport for ${this.options.config.serverId} is not connected`);
+		}
+		this.session.writeInput(JSON.stringify(message));
+	}
+
+	async close(): Promise<void> {
+		if (this.closed) return;
+		this.closed = true;
+		const active = this.session;
+		this.session = null;
+		active?.close();
+		this.onclose?.();
+	}
+}
 
 export interface McpConnectConfig {
 	readonly serverId: string;
@@ -235,7 +326,8 @@ export class McpClientManager {
 			return await tryConnect("auto");
 		} catch (err) {
 			// Strict legacy stdio servers may exit when probed with unknown pre-initialize `server/discover`.
-			if (config.transport === "stdio" && !isMcpAuthError(err)) {
+			const msg = err instanceof Error ? err.message : String(err);
+			if (config.transport === "stdio" && !isMcpAuthError(err) && !/execd mcp_stdio_start failed/i.test(msg)) {
 				return tryConnect("legacy");
 			}
 			throw err;

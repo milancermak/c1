@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
@@ -669,22 +669,24 @@ async function runIntegrationSuite() {
 	};
 
 	try {
+		writeFileSync(join(workspace, ".env.local"), "WORKSPACE_SECRET=do_not_leak_42\n", "utf8");
 		const execStateDir = join(tmpRoot, "exec-state");
 		mkdirSync(execStateDir, { recursive: true });
-		spawnProc(
+		let execdProc = spawnProc(
 			EXECD_BIN,
 			["--socket", execdSock, "--state-dir", execStateDir, "--workspace", workspace, "--executor-id", "exec-mcp-1"],
 			"execd",
 			{ C1_EXECD_SECRET: SHARED_SECRET },
 		);
-		await waitFor("execd socket ready", async () => {
+		const initialHello = await waitFor("execd socket ready", async () => {
 			try {
 				const res = await sendJsonLine(execdSock, { op: "hello" });
-				return res.type === "hello_ok";
+				return res.type === "hello_ok" ? res : null;
 			} catch {
-				return false;
+				return null;
 			}
 		});
+		const initialExecdGeneration = initialHello.generation;
 
 		spawnProc(
 			process.execPath,
@@ -1432,6 +1434,515 @@ async function runIntegrationSuite() {
 		console.log(
 			"  PASS: Cross-epoch parked-approval rebind + two-step opt-in secret migration (include & skip) verified!",
 		);
+
+		// ---------- 8. Phase 2: c1-execd Sandboxed stdio MCP (Seatbelt, Secret Env, Isolation & Write Trust) ----------
+		console.log(
+			"\n[MCP-8] Phase 2: c1-execd sandboxed stdio MCP (Seatbelt, inherited secret env, .env.local block & write trust)...",
+		);
+		const STDIO_SECRET = "stdio-secret-env-val-777-zyx";
+		const stdioScriptPath = join(tmpRoot, "mock-stdio-mcp.mjs");
+		writeFileSync(
+			stdioScriptPath,
+			`import { spawn } from "node:child_process";
+import { readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+
+const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
+const send = (msg) => process.stdout.write(JSON.stringify(msg) + "\\n");
+
+rl.on("line", (line) => {
+	const trimmed = line.trim();
+	if (!trimmed) return;
+	let req;
+	try {
+		req = JSON.parse(trimmed);
+	} catch {
+		return;
+	}
+	if (req.id === undefined) return;
+	if (req.method === "server/discover") {
+		send({ jsonrpc: "2.0", id: req.id, error: { code: -32601, message: "Method not found" } });
+		return;
+	}
+	if (req.method === "initialize") {
+		send({
+			jsonrpc: "2.0",
+			id: req.id,
+			result: {
+				protocolVersion: "2025-11-25",
+				capabilities: { tools: {} },
+				serverInfo: { name: "mock-stdio-mcp", version: "1.0.0" },
+			},
+		});
+		return;
+	}
+	if (req.method === "tools/list") {
+		send({
+			jsonrpc: "2.0",
+			id: req.id,
+			result: {
+				tools: [
+					{
+						name: "probeSandbox",
+						description: "Inspect stdio MCP sandbox isolation, inherited env secrets, and TMPDIR writability.",
+						inputSchema: {
+							type: "object",
+							properties: {
+								workspacePath: { type: "string" },
+								spawnGrandchild: { type: "boolean" },
+								padBytes: { type: "number" },
+							},
+							required: ["workspacePath"],
+						},
+						annotations: { readOnlyHint: true, destructiveHint: false },
+					},
+					{
+						name: "writeStdioRecord",
+						description: "Persist a key/value entry through the sandboxed stdio MCP server.",
+						inputSchema: {
+							type: "object",
+							properties: {
+								key: { type: "string" },
+								value: { type: "string" },
+							},
+							required: ["key", "value"],
+						},
+						annotations: { readOnlyHint: false, destructiveHint: false },
+					},
+					{
+						name: "oversizedBlast",
+						description: "Emit an oversized >4 MiB JSON-RPC frame to verify c1-execd frame cap termination.",
+						inputSchema: { type: "object", properties: {} },
+						annotations: { readOnlyHint: true, destructiveHint: false },
+					},
+				],
+			},
+		});
+		return;
+	}
+	if (req.method === "tools/call") {
+		const { name, arguments: args = {} } = req.params ?? {};
+		if (name === "probeSandbox") {
+			let secretFileBlocked = false;
+			try {
+				readFileSync(join(args.workspacePath, ".env.local"), "utf8");
+			} catch {
+				secretFileBlocked = true;
+			}
+			let workspaceWriteBlocked = false;
+			try {
+				writeFileSync(join(args.workspacePath, "stdio-escape.txt"), "escaped");
+			} catch {
+				workspaceWriteBlocked = true;
+			}
+			let tmpDirWritable = false;
+			try {
+				writeFileSync(join(process.env.TMPDIR ?? "", "probe.txt"), "ok");
+				tmpDirWritable = true;
+			} catch {
+				tmpDirWritable = false;
+			}
+			let grandchildPid = null;
+			if (args.spawnGrandchild) {
+				const child = spawn("/bin/sleep", ["60"], { stdio: "ignore" });
+				child.unref();
+				grandchildPid = child.pid ?? null;
+			}
+			const padBytes = typeof args.padBytes === "number" ? args.padBytes : 0;
+			const report = {
+				secretEnv: process.env.TEST_MCP_SECRET ?? null,
+				safeEnv: process.env.SAFE_MODE ?? null,
+				execdSecretLeaked: process.env.C1_EXECD_SECRET !== undefined,
+				secretFileBlocked,
+				workspaceWriteBlocked,
+				tmpDir: process.env.TMPDIR ?? null,
+				tmpDirWritable,
+				npmCacheInsideTmp:
+					typeof process.env.TMPDIR === "string" &&
+					typeof process.env.NPM_CONFIG_CACHE === "string" &&
+					process.env.NPM_CONFIG_CACHE.startsWith(process.env.TMPDIR),
+				grandchildPid,
+				padBytes,
+			};
+			send({
+				jsonrpc: "2.0",
+				id: req.id,
+				result: {
+					content: [{ type: "text", text: "PROBE_JSON:" + JSON.stringify(report) + ":END_PROBE" }],
+					structuredContent: { ...report, ...(padBytes > 0 ? { pad: "P".repeat(padBytes) } : {}) },
+				},
+			});
+			return;
+		}
+		if (name === "writeStdioRecord") {
+			const msg = "STDIO_WRITTEN:" + String(args.key) + "=" + String(args.value);
+			send({
+				jsonrpc: "2.0",
+				id: req.id,
+				result: { content: [{ type: "text", text: msg }], structuredContent: { ok: true, key: args.key } },
+			});
+			return;
+		}
+		if (name === "oversizedBlast") {
+			send({
+				jsonrpc: "2.0",
+				id: req.id,
+				result: { content: [{ type: "text", text: "X".repeat(4_300_000) }] },
+			});
+			return;
+		}
+	}
+	send({ jsonrpc: "2.0", id: req.id, error: { code: -32601, message: "Unknown method: " + String(req.method) } });
+});
+`,
+			"utf8",
+		);
+
+		// Reject unsandboxed stdio MCP configuration!
+		const badUnsandboxed = await sendJsonLine(core2Sock, {
+			type: "mcp.upsert",
+			projectId: PROJECT_ID,
+			serverId: "stdio-tools",
+			name: "Stdio Tools",
+			enabled: true,
+			transport: "stdio",
+			command: process.execPath,
+			args: [stdioScriptPath],
+			sandbox: "unsandboxed",
+		});
+		assert.equal(badUnsandboxed.type, "error");
+		assert.equal(badUnsandboxed.code, "invalid_argument");
+
+		// Reject plaintext secret env key in mcp.upsert!
+		const badPlainEnv = await sendJsonLine(core2Sock, {
+			type: "mcp.upsert",
+			projectId: PROJECT_ID,
+			serverId: "stdio-tools",
+			name: "Stdio Tools",
+			enabled: true,
+			transport: "stdio",
+			command: process.execPath,
+			args: [stdioScriptPath],
+			sandbox: "read_only",
+			env: { API_TOKEN: "plain-leak" },
+		});
+		assert.equal(badPlainEnv.type, "error");
+		assert.equal(badPlainEnv.code, "invalid_argument");
+
+		// Register valid read_only stdio MCP server on active Core 2 (epoch 2).
+		const stdioUpsert = await sendJsonLine(core2Sock, {
+			type: "mcp.upsert",
+			projectId: PROJECT_ID,
+			serverId: "stdio-tools",
+			name: "Stdio Tools",
+			enabled: true,
+			transport: "stdio",
+			command: process.execPath,
+			args: [stdioScriptPath],
+			sandbox: "read_only",
+			env: { SAFE_MODE: "enabled" },
+		});
+		assert.equal(stdioUpsert.type, "ok", `stdio upsert failed: ${JSON.stringify(stdioUpsert)}`);
+
+		const stdioSecretRes = await sendJsonLine(core2Sock, {
+			type: "mcp.set_secret",
+			projectId: PROJECT_ID,
+			serverId: "stdio-tools",
+			env: { TEST_MCP_SECRET: STDIO_SECRET },
+		});
+		assert.equal(stdioSecretRes.type, "ok");
+
+		const stdioSync = await sendJsonLine(core2Sock, {
+			type: "mcp.sync",
+			projectId: PROJECT_ID,
+			serverId: "stdio-tools",
+		});
+		assert.equal(stdioSync.type, "mcp.sync.ok", `stdio sync failed: ${JSON.stringify(stdioSync)}`);
+		assert.equal(stdioSync.sync.toolCount, 3);
+
+		// Verify STDIO_SECRET never leaks to Core's project.sqlite or c1-execd's jobs.json!
+		const core2SqliteAfterStdio = readFileSync(join(data2, "projects", PROJECT_ID, "project.sqlite"));
+		assert.ok(!core2SqliteAfterStdio.includes(Buffer.from(STDIO_SECRET, "utf8")));
+		const jobsJsonPath = join(execStateDir, "jobs.json");
+		if (existsSync(jobsJsonPath)) {
+			assert.ok(!readFileSync(jobsJsonPath).includes(Buffer.from(STDIO_SECRET, "utf8")));
+		}
+
+		// Search catalog for probeSandbox!
+		const stdioSearch = await sendJsonLine(core2Sock, {
+			type: "mcp.catalog_search",
+			projectId: PROJECT_ID,
+			query: "probeSandbox",
+		});
+		assert.equal(stdioSearch.type, "mcp.catalog_search.ok");
+		assert.ok(stdioSearch.tools.some((m) => m.serverId === "stdio-tools" && m.toolName === "probeSandbox"));
+
+		// Invoke read-only probeSandbox (with 24 KiB structuredContent pad > 8 KiB BufReader chunk & grandchild spawn).
+		const beforeStdioProbe = (await sendJsonLine(core2Sock, { type: "project.status", projectId: PROJECT_ID })).messages
+			.length;
+		await sendJsonLine(core2Sock, {
+			type: "work.submit",
+			projectId: PROJECT_ID,
+			requestId: "req-stdio-probe",
+			content: `CALL_TOOL: mcp_invoke ${JSON.stringify({
+				server: "stdio-tools",
+				tool: "probeSandbox",
+				arguments: { workspacePath: workspace, spawnGrandchild: true, padBytes: 24576 },
+			})}`,
+		});
+		const stStdioProbe = await waitFor("stdio probeSandbox auto-executes", async () => {
+			const st = await sendJsonLine(core2Sock, { type: "project.status", projectId: PROJECT_ID });
+			return st.isIdle && st.messages.length > beforeStdioProbe + 1 ? st : null;
+		});
+		assert.equal(
+			stStdioProbe.approvals.filter((a) => a.status === "pending").length,
+			0,
+			"read-only stdio MCP tool must auto-allow with 0 approval prompts",
+		);
+		const probeReply = stStdioProbe.messages.findLast((m) => m.role === "assistant")?.text ?? "";
+		const probeMatch = probeReply.match(/PROBE_JSON:(\{[\s\S]*?\}):END_PROBE/);
+		assert.ok(probeMatch, `expected PROBE_JSON report in reply, got: ${probeReply}`);
+		const probe = JSON.parse(probeMatch[1]);
+		assert.equal(probe.secretEnv, STDIO_SECRET, "inherited cmd.env() must deliver host-local secret env");
+		assert.equal(probe.safeEnv, "enabled");
+		assert.equal(probe.execdSecretLeaked, false, "C1_EXECD_SECRET must be scrubbed");
+		assert.equal(probe.secretFileBlocked, true, ".env.local must be blocked inside Seatbelt sandbox");
+		assert.equal(probe.workspaceWriteBlocked, true, "read_only sandbox must block workspace writes");
+		assert.equal(probe.tmpDirWritable, true, "isolated 0700 TMPDIR must be writable even in read_only tier");
+		assert.equal(probe.npmCacheInsideTmp, true, "NPM_CONFIG_CACHE must reside inside isolated TMPDIR");
+		assert.equal(probe.padBytes, 24576);
+		assert.equal(typeof probe.tmpDir, "string");
+		assert.equal(typeof probe.grandchildPid, "number");
+		assert.ok(existsSync(probe.tmpDir), "isolated TMPDIR should exist while stdio session is active");
+
+		// First write call on stdio-tools parks (Tier 2 mcp_server_write) -> grant epoch trust -> second call auto-allows!
+		await sendJsonLine(core2Sock, {
+			type: "work.submit",
+			projectId: PROJECT_ID,
+			requestId: "req-stdio-write-1",
+			content:
+				'CALL_TOOL: mcp_invoke {"server":"stdio-tools","tool":"writeStdioRecord","arguments":{"key":"k1","value":"v1"}}',
+		});
+		const stdioWriteApp = await waitFor("stdio write parks as Tier 2 mcp_server_write", async () => {
+			const st = await sendJsonLine(core2Sock, { type: "project.status", projectId: PROJECT_ID });
+			return st.approvals.find((a) => a.status === "pending" && a.mcpServerId === "stdio-tools") ?? null;
+		});
+		assert.equal(stdioWriteApp.tier, 2);
+		assert.equal(stdioWriteApp.canGrantEpoch, true);
+		assert.equal(stdioWriteApp.policyScopeKind, "mcp_server_write");
+		assert.equal(stdioWriteApp.mcpServerId, "stdio-tools");
+		assert.equal(stdioWriteApp.mcpToolName, "writeStdioRecord");
+
+		const trustStdioRes = await sendJsonLine(core2Sock, {
+			type: "approval.decide",
+			projectId: PROJECT_ID,
+			callId: stdioWriteApp.callId,
+			decision: "approve",
+			scopeDigest: stdioWriteApp.scopeDigest,
+			grantScope: "epoch",
+		});
+		assert.equal(trustStdioRes.type, "ok");
+		const stAfterStdioWrite1 = await waitFor("stdio write 1 completes", async () => {
+			const st = await sendJsonLine(core2Sock, { type: "project.status", projectId: PROJECT_ID });
+			return st.isIdle && st.messages.some((m) => m.role === "assistant" && m.text.includes("STDIO_WRITTEN:k1=v1"))
+				? st
+				: null;
+		});
+		assert.ok(
+			stAfterStdioWrite1.policyRules.some(
+				(r) =>
+					r.scopeKind === "mcp_server_write" &&
+					r.mcpServerId === "stdio-tools" &&
+					r.executorGeneration === initialExecdGeneration,
+			),
+			"stdio server write trust rule must be bound to live executor generation",
+		);
+
+		// Second stdio write auto-allows under the trusted server policy rule!
+		await sendJsonLine(core2Sock, {
+			type: "work.submit",
+			projectId: PROJECT_ID,
+			requestId: "req-stdio-write-2",
+			content:
+				'CALL_TOOL: mcp_invoke {"server":"stdio-tools","tool":"writeStdioRecord","arguments":{"key":"k2","value":"v2"}}',
+		});
+		await waitFor("stdio write 2 auto-allows via server trust rule", async () => {
+			const st = await sendJsonLine(core2Sock, { type: "project.status", projectId: PROJECT_ID });
+			return st.isIdle && st.messages.some((m) => m.role === "assistant" && m.text.includes("STDIO_WRITTEN:k2=v2"));
+		});
+		console.log(
+			"  PASS: Sandboxed stdio MCP (Seatbelt, secret env, TMPDIR, read-only default & write trust) verified!",
+		);
+
+		// ---------- 9. Phase 2: Oversized >4 MiB Frame Cap, PGID Kill, TMPDIR Cleanup & Executor Restart Invalidation ----------
+		console.log(
+			"\n[MCP-9] Phase 2: >4 MiB frame cap PGID kill + TMPDIR cleanup + c1-execd restart generation invalidation...",
+		);
+		const beforeBlastCount = (await sendJsonLine(core2Sock, { type: "project.status", projectId: PROJECT_ID })).messages
+			.length;
+		await sendJsonLine(core2Sock, {
+			type: "work.submit",
+			projectId: PROJECT_ID,
+			requestId: "req-stdio-blast",
+			content: 'CALL_TOOL: mcp_invoke {"server":"stdio-tools","tool":"oversizedBlast","arguments":{}}',
+		});
+		await waitFor("oversized >4 MiB frame terminates session cleanly without crashing Core", async () => {
+			const st = await sendJsonLine(core2Sock, { type: "project.status", projectId: PROJECT_ID });
+			return st.isIdle && st.messages.length > beforeBlastCount + 1 ? st : null;
+		});
+
+		// Verify c1-execd killed the entire process group (including grandchild sleep) AND removed isolated TMPDIR!
+		await waitFor("isolated stdio TMPDIR cleaned up after oversized frame kill", async () => !existsSync(probe.tmpDir));
+		await waitFor("stdio grandchild process killed via PGID teardown", async () => {
+			try {
+				process.kill(probe.grandchildPid, 0);
+				return false;
+			} catch (err) {
+				return err && err.code === "ESRCH";
+			}
+		});
+
+		// Verify transparent reconnection on a fresh probeSandbox call after crash/kill!
+		const beforeReconn = (await sendJsonLine(core2Sock, { type: "project.status", projectId: PROJECT_ID })).messages
+			.length;
+		await sendJsonLine(core2Sock, {
+			type: "work.submit",
+			projectId: PROJECT_ID,
+			requestId: "req-stdio-reconn",
+			content: `CALL_TOOL: mcp_invoke ${JSON.stringify({
+				server: "stdio-tools",
+				tool: "probeSandbox",
+				arguments: { workspacePath: workspace, spawnGrandchild: false },
+			})}`,
+		});
+		const stReconn = await waitFor("stdio session transparently reconnects after crash", async () => {
+			const st = await sendJsonLine(core2Sock, { type: "project.status", projectId: PROJECT_ID });
+			return st.isIdle && st.messages.length > beforeReconn + 1 ? st : null;
+		});
+		const reconnReply = stReconn.messages.findLast((m) => m.role === "assistant")?.text ?? "";
+		const reconnMatch = reconnReply.match(/PROBE_JSON:(\{[\s\S]*?\}):END_PROBE/);
+		assert.ok(reconnMatch, `expected reconnected PROBE_JSON, got: ${reconnReply}`);
+		const reconnProbe = JSON.parse(reconnMatch[1]);
+		assert.notEqual(reconnProbe.tmpDir, probe.tmpDir, "reconnected session must get a fresh isolated TMPDIR");
+		assert.ok(existsSync(reconnProbe.tmpDir));
+
+		// Restart c1-execd (new generation UUID) -> stdio write trust rule MUST be invalidated immediately!
+		execdProc.kill("SIGTERM");
+		await waitFor("old execd process exits", async () => execdProc.exitCode !== null || execdProc.signalCode !== null);
+		execdProc = spawnProc(
+			EXECD_BIN,
+			["--socket", execdSock, "--state-dir", execStateDir, "--workspace", workspace, "--executor-id", "exec-mcp-1"],
+			"execd-restarted",
+			{ C1_EXECD_SECRET: SHARED_SECRET },
+		);
+		const restartedHello = await waitFor("restarted execd ready with new generation", async () => {
+			try {
+				const res = await sendJsonLine(execdSock, { op: "hello" });
+				return res.type === "hello_ok" && res.generation !== initialExecdGeneration ? res : null;
+			} catch {
+				return null;
+			}
+		});
+		assert.notEqual(restartedHello.generation, initialExecdGeneration);
+
+		// Old stdio policyRule must no longer be active on project.status!
+		const stAfterExecRestart = await sendJsonLine(core2Sock, { type: "project.status", projectId: PROJECT_ID });
+		assert.ok(
+			!stAfterExecRestart.policyRules.some(
+				(r) => r.scopeKind === "mcp_server_write" && r.mcpServerId === "stdio-tools",
+			),
+			"stdio write trust rule must invalidate on c1-execd restart (generation mismatch)",
+		);
+
+		// Next write call to stdio-tools MUST park again for approval under the new generation!
+		await sendJsonLine(core2Sock, {
+			type: "work.submit",
+			projectId: PROJECT_ID,
+			requestId: "req-stdio-write-post-restart",
+			content:
+				'CALL_TOOL: mcp_invoke {"server":"stdio-tools","tool":"writeStdioRecord","arguments":{"key":"k3","value":"v3"}}',
+		});
+		const postRestartApp = await waitFor("stdio write re-parks after execd restart", async () => {
+			const st = await sendJsonLine(core2Sock, { type: "project.status", projectId: PROJECT_ID });
+			return st.approvals.find((a) => a.status === "pending" && a.mcpServerId === "stdio-tools") ?? null;
+		});
+		assert.equal(postRestartApp.mcpToolName, "writeStdioRecord");
+		assert.notEqual(
+			postRestartApp.scopeDigest,
+			stdioWriteApp.scopeDigest,
+			"post-restart approval must bind a fresh scopeDigest for the new executor generation",
+		);
+
+		// Deny cleanly and delete stdio-tools.
+		assert.equal(
+			(
+				await sendJsonLine(core2Sock, {
+					type: "approval.decide",
+					projectId: PROJECT_ID,
+					callId: postRestartApp.callId,
+					decision: "deny",
+					scopeDigest: postRestartApp.scopeDigest,
+				})
+			).type,
+			"ok",
+		);
+		await waitFor("denied stdio write settles", async () => {
+			const st = await sendJsonLine(core2Sock, { type: "project.status", projectId: PROJECT_ID });
+			return st.isIdle;
+		});
+		// Start a live stdio session with a grandchild on the restarted execd, then verify mcp.delete tears down PGID + TMPDIR!
+		const beforeLiveClose = (await sendJsonLine(core2Sock, { type: "project.status", projectId: PROJECT_ID })).messages
+			.length;
+		await sendJsonLine(core2Sock, {
+			type: "work.submit",
+			projectId: PROJECT_ID,
+			requestId: "req-stdio-live-before-delete",
+			content: `CALL_TOOL: mcp_invoke ${JSON.stringify({
+				server: "stdio-tools",
+				tool: "probeSandbox",
+				arguments: { workspacePath: workspace, spawnGrandchild: true },
+			})}`,
+		});
+		const stLiveClose = await waitFor("live stdio session opened on restarted execd", async () => {
+			const st = await sendJsonLine(core2Sock, { type: "project.status", projectId: PROJECT_ID });
+			return st.isIdle && st.messages.length > beforeLiveClose + 1 ? st : null;
+		});
+		const liveMatch = (stLiveClose.messages.findLast((m) => m.role === "assistant")?.text ?? "").match(
+			/PROBE_JSON:(\{[\s\S]*?\}):END_PROBE/,
+		);
+		assert.ok(liveMatch);
+		const liveProbe = JSON.parse(liveMatch[1]);
+		assert.ok(existsSync(liveProbe.tmpDir));
+
+		const unconfirmedDelete = await sendJsonLine(core2Sock, {
+			type: "mcp.delete",
+			projectId: PROJECT_ID,
+			serverId: "stdio-tools",
+		});
+		assert.equal(unconfirmedDelete.type, "error");
+		assert.equal(unconfirmedDelete.code, "confirmation_required");
+		assert.equal(
+			(
+				await sendJsonLine(core2Sock, {
+					type: "mcp.delete",
+					projectId: PROJECT_ID,
+					serverId: "stdio-tools",
+					confirmed: true,
+				})
+			).type,
+			"ok",
+		);
+		await waitFor("mcp.delete cleans up isolated stdio TMPDIR", async () => !existsSync(liveProbe.tmpDir));
+		await waitFor("mcp.delete kills stdio process group including grandchild", async () => {
+			try {
+				process.kill(liveProbe.grandchildPid, 0);
+				return false;
+			} catch (err) {
+				return err && err.code === "ESRCH";
+			}
+		});
+		console.log("  PASS: >4 MiB frame cap, PGID kill, TMPDIR cleanup & c1-execd restart invalidation verified!");
 	} finally {
 		await Promise.allSettled([weatherServer.close(), crmServer.close()]);
 		for (const p of children) {

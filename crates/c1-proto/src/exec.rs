@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 pub const PROTOCOL_VERSION: &str = "c1.exec/1";
 
@@ -130,6 +131,25 @@ pub enum ExecRequest {
         #[serde(default)]
         allow_sensitive: bool,
     },
+    McpStdioStart {
+        project_id: String,
+        epoch: u64,
+        server_id: String,
+        ticket: String,
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        sandbox: SandboxTier,
+        #[serde(default)]
+        env_vars: BTreeMap<String, String>,
+    },
+    McpStdioInput {
+        data: String,
+    },
+    McpStdioClose,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,8 +267,62 @@ pub enum ExecResponse {
         matches: Vec<FsSearchMatch>,
         truncated: bool,
     },
+    McpStdioStarted {
+        pid: u32,
+    },
+    McpStdioOutput {
+        data: String,
+    },
+    McpStdioStderr {
+        data: String,
+    },
+    McpStdioExited {
+        exit_code: Option<i32>,
+        signal: Option<i32>,
+    },
     Error {
         code: String,
         message: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_stdio_exec_protocol_roundtrips() {
+        let mut env_vars = BTreeMap::new();
+        env_vars.insert("TEST_API_KEY".to_owned(), "secret-val".to_owned());
+        let start = ExecRequest::McpStdioStart {
+            project_id: "proj-1".to_owned(),
+            epoch: 2,
+            server_id: "local-mcp".to_owned(),
+            ticket: "deadbeef".to_owned(),
+            command: "node".to_owned(),
+            args: vec!["server.mjs".to_owned()],
+            cwd: Some(".".to_owned()),
+            sandbox: SandboxTier::ReadOnly,
+            env_vars,
+        };
+        let raw = serde_json::to_string(&start).unwrap();
+        assert!(raw.contains(r#""op":"mcp_stdio_start""#), "got {raw}");
+        let back: ExecRequest = serde_json::from_str(&raw).unwrap();
+        assert!(matches!(
+            back,
+            ExecRequest::McpStdioStart {
+                ref server_id,
+                sandbox: SandboxTier::ReadOnly,
+                ..
+            } if server_id == "local-mcp"
+        ));
+
+        let out = ExecResponse::McpStdioOutput {
+            data: r#"{"jsonrpc":"2.0","id":1,"result":{}}"#.to_owned(),
+        };
+        let out_raw = serde_json::to_string(&out).unwrap();
+        assert!(out_raw.contains(r#""type":"mcp_stdio_output""#), "got {out_raw}");
+        let out_back: ExecResponse = serde_json::from_str(&out_raw).unwrap();
+        assert!(matches!(out_back, ExecResponse::McpStdioOutput { .. }));
+    }
 }

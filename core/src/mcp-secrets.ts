@@ -76,8 +76,15 @@ export function normalizeSecretBundle(bundle: McpServerSecretBundle): {
 		if (!SAFE_ENV_KEY_RE.test(key)) {
 			throw new Error(`Invalid MCP secret env var name: ${key}`);
 		}
-		if (key === "C1_EXECD_SECRET" || key === "C1_WEB_PAIR_TOKEN") {
-			throw new Error(`Refusing reserved C1 internal env var ${key} as MCP secret`);
+		const upper = key.toUpperCase();
+		if (
+			upper === "C1_EXECD_SECRET" ||
+			upper === "C1_WEB_PAIR_TOKEN" ||
+			upper === "LD_PRELOAD" ||
+			upper === "LD_LIBRARY_PATH" ||
+			upper.startsWith("DYLD_")
+		) {
+			throw new Error(`Refusing disallowed env var ${key} as MCP secret`);
 		}
 		if (rawVal.includes("\0")) {
 			throw new Error(`Invalid NUL byte in MCP secret env var ${key}`);

@@ -112,7 +112,17 @@ export type ExecResponse =
 			readonly matches: readonly ExecFsSearchMatch[];
 			readonly truncated: boolean;
 	  }
+	| { readonly type: "mcp_stdio_started"; readonly pid: number }
+	| { readonly type: "mcp_stdio_output"; readonly data: string }
+	| { readonly type: "mcp_stdio_stderr"; readonly data: string }
+	| { readonly type: "mcp_stdio_exited"; readonly exit_code: number | null; readonly signal: number | null }
 	| { readonly type: "error"; readonly code: string; readonly message: string };
+
+export interface McpStdioSession {
+	readonly pid: number;
+	readonly writeInput: (data: string) => void;
+	readonly close: () => void;
+}
 
 export interface ExecTransport {
 	readonly writeLine: (line: string) => void;
@@ -865,6 +875,176 @@ export class ExecClient {
 					job_id: params.jobId,
 					epoch: params.epoch,
 					cursor: params.cursor,
+				}),
+			);
+		});
+	}
+
+	async openMcpStdioSession(params: {
+		readonly projectId: string;
+		readonly epoch: number;
+		readonly serverId: string;
+		readonly command: string;
+		readonly args: readonly string[];
+		readonly cwd?: string;
+		readonly sandbox: SandboxTier;
+		readonly envVars: Readonly<Record<string, string>>;
+		readonly hello: ExecHelloOk;
+		readonly onOutput: (data: string) => void;
+		readonly onStderr?: (data: string) => void;
+		readonly onError?: (err: Error) => void;
+		readonly onClose?: (info?: { readonly exitCode: number | null; readonly signal: number | null }) => void;
+	}): Promise<McpStdioSession> {
+		const argsDigest = digestFields(params.args);
+		const sortedEnvKeys = Object.keys(params.envVars).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+		const envDigest = digestFields(sortedEnvKeys.map((k) => `${k}=${params.envVars[k] ?? ""}`));
+		const payloadDigest = digestFields([
+			"mcp.stdio.start",
+			params.serverId,
+			params.command,
+			argsDigest,
+			optStrField(params.cwd),
+			params.sandbox,
+			envDigest,
+		]);
+		const ticket = this.signTicket({
+			executorId: params.hello.executor_id,
+			generation: params.hello.generation,
+			workspaceRoot: params.hello.workspace_root,
+			projectId: params.projectId,
+			epoch: params.epoch,
+			action: "mcp.stdio.start",
+			idempotencyKey: params.serverId,
+			payloadDigest,
+		});
+
+		return new Promise<McpStdioSession>((resolve, reject) => {
+			const transport = openExecTransport(this.endpoint);
+			let buffer = "";
+			let started = false;
+			let closed = false;
+			let exitInfo: { readonly exitCode: number | null; readonly signal: number | null } | undefined;
+
+			const emitClose = (): void => {
+				if (closed) return;
+				closed = true;
+				params.onClose?.(exitInfo);
+			};
+
+			const closeSession = (): void => {
+				if (closed) return;
+				try {
+					transport.writeLine(JSON.stringify({ op: "mcp_stdio_close" }));
+				} catch {
+					// Best-effort close frame before destroying socket.
+				}
+				transport.destroy();
+				emitClose();
+			};
+
+			transport.onData((chunk: Buffer) => {
+				buffer += chunk.toString("utf8");
+				let newlineIdx = buffer.indexOf("\n");
+				while (newlineIdx !== -1) {
+					const line = buffer.slice(0, newlineIdx).trim();
+					buffer = buffer.slice(newlineIdx + 1);
+					newlineIdx = buffer.indexOf("\n");
+					if (!line) continue;
+					let msg: ExecResponse;
+					try {
+						msg = JSON.parse(line) as ExecResponse;
+					} catch (parseErr) {
+						const err = new Error(`Invalid JSON from execd mcp_stdio: ${String(parseErr)}`);
+						if (!started) {
+							started = true;
+							transport.destroy();
+							reject(err);
+						} else {
+							params.onError?.(err);
+							closeSession();
+						}
+						return;
+					}
+
+					if (!started) {
+						if (msg.type === "mcp_stdio_started") {
+							started = true;
+							resolve({
+								pid: msg.pid,
+								writeInput: (data: string) => {
+									if (closed) throw new Error("MCP stdio session is closed");
+									transport.writeLine(JSON.stringify({ op: "mcp_stdio_input", data }));
+								},
+								close: closeSession,
+							});
+							continue;
+						}
+						if (msg.type === "error") {
+							started = true;
+							transport.destroy();
+							reject(new Error(`execd mcp_stdio_start failed (${msg.code}): ${msg.message}`));
+							return;
+						}
+						started = true;
+						transport.destroy();
+						reject(new Error(`Unexpected execd mcp_stdio_start response: ${JSON.stringify(msg)}`));
+						return;
+					}
+
+					if (msg.type === "mcp_stdio_output") {
+						params.onOutput(msg.data);
+					} else if (msg.type === "mcp_stdio_stderr") {
+						params.onStderr?.(msg.data);
+					} else if (msg.type === "mcp_stdio_exited") {
+						exitInfo = { exitCode: msg.exit_code, signal: msg.signal };
+						transport.destroy();
+						emitClose();
+						return;
+					} else if (msg.type === "error") {
+						params.onError?.(new Error(`execd mcp_stdio error (${msg.code}): ${msg.message}`));
+						transport.destroy();
+						emitClose();
+						return;
+					}
+				}
+			});
+
+			transport.onError((err) => {
+				if (!started) {
+					started = true;
+					transport.destroy();
+					reject(err);
+				} else {
+					params.onError?.(err);
+					emitClose();
+				}
+			});
+
+			transport.onClose(() => {
+				if (!started) {
+					started = true;
+					reject(new Error("execd transport closed before mcp_stdio_started"));
+				} else {
+					emitClose();
+				}
+			});
+
+			const canonicalEnvVars: Record<string, string> = {};
+			for (const k of sortedEnvKeys) {
+				canonicalEnvVars[k] = params.envVars[k] ?? "";
+			}
+			transport.writeLine(
+				JSON.stringify({
+					op: "mcp_stdio_start",
+					project_id: params.projectId,
+					epoch: params.epoch,
+					server_id: params.serverId,
+					ticket,
+					command: params.command,
+					args: [...params.args],
+					...(params.cwd === undefined ? {} : { cwd: params.cwd }),
+					sandbox: params.sandbox,
+					env_vars: canonicalEnvVars,
 				}),
 			);
 		});
