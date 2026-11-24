@@ -510,14 +510,36 @@ async function main() {
 		await page.locator('[data-testid="mcp-tool-weather-api-getWeatherForecast"]').waitFor({ timeout: 10_000 });
 		await page.locator('[data-testid="mcp-tool-weather-api-createAlertRule"]').waitFor({ timeout: 10_000 });
 
-		// Add a stdio server to verify transport switching & remove it cleanly.
+		// Add a stdio server with a single-quote arg, edit + save round-trip, set & clear secret env, then remove cleanly.
 		await page.locator('[data-testid="mcp-transport-select"]').selectOption("stdio");
 		await page.locator('[data-testid="mcp-id-input"]').fill("local-stdio");
 		await page.locator('[data-testid="mcp-name-input"]').fill("Local Stdio");
 		await page.locator('[data-testid="mcp-cmd-input"]').fill("/bin/echo");
-		await page.locator('[data-testid="mcp-args-input"]').fill("--hello world");
+		await page.locator('[data-testid="mcp-args-input"]').fill(`--hello "it's"`);
 		await page.locator('[data-testid="mcp-save-btn"]').click();
 		await page.locator('[data-testid="mcp-srv-local-stdio"]').waitFor({ timeout: 10_000 });
+		await page.locator('[data-testid="edit-mcp-local-stdio"]').click();
+		await page.locator('[data-testid="mcp-editing-id"]').waitFor({ timeout: 10_000 });
+		await page.locator('[data-testid="mcp-save-btn"]').click();
+		await page.locator('[data-testid="mcp-editing-id"]').waitFor({ state: "detached", timeout: 10_000 });
+		assert.equal(
+			await page.locator('[data-testid="project-os-error"]').count(),
+			0,
+			"Editing stdio server with single-quote arg must round-trip cleanly without error",
+		);
+		await page.locator('[data-testid="secrets-mcp-local-stdio"]').click();
+		await page.locator('[data-testid="mcp-secret-env-input"]').waitFor({ timeout: 10_000 });
+		await page.locator('[data-testid="mcp-secret-env-input"]').fill("API_TOKEN=stdio-secret-42");
+		await page.locator('[data-testid="mcp-secret-save-btn"]').click();
+		await page
+			.locator('[data-testid="mcp-secret-meta-local-stdio"]', { hasText: "Env (API_TOKEN)" })
+			.waitFor({ timeout: 10_000 });
+		await page.locator('[data-testid="secrets-mcp-local-stdio"]').click();
+		await page.locator('[data-testid="mcp-secret-delete-btn"]').waitFor({ timeout: 10_000 });
+		await page.locator('[data-testid="mcp-secret-delete-btn"]').click();
+		await page.locator('[data-testid="confirm-delete-mcp-secret-ok"]').waitFor({ timeout: 10_000 });
+		await page.locator('[data-testid="confirm-delete-mcp-secret-ok"]').click();
+		await page.locator('[data-testid="mcp-secret-meta-local-stdio"]').waitFor({ state: "detached", timeout: 10_000 });
 		await page.locator('[data-testid="remove-mcp-local-stdio"]').click();
 		await page.locator('[data-testid="confirm-remove-mcp-ok"]').waitFor({ timeout: 10_000 });
 		await page.locator('[data-testid="confirm-remove-mcp-ok"]').click();

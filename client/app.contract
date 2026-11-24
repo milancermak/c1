@@ -374,6 +374,7 @@ component C1App
   state mcpSecretServerName = ""
   state mcpSecretTransport = "streamable_http"
   state mcpSecretCurrentSummary = ""
+  state mcpSecretAuthRequired = false
   state mcpSecretBearerInput = ""
   state mcpSecretHeadersInput = ""
   state mcpSecretEnvInput = ""
@@ -574,23 +575,24 @@ component C1App
     if err != ""
       actionError = err
 
+  action resetMcpUiState
+    mcpStatus = ""
+    mcpStatusWarning = false
+    mcpCatalogQuery = ""
+    mcpCatalogServer = ""
+    cancelEditMcp()
+    closeMcpSecretEditor()
+    moveSecretsTargetId = ""
+    moveSecretsTargetSocket = ""
+    moveSecretsHostName = ""
+    moveSecretsSummary = ""
+
   action pickProject(projectId: string, ownerSocket: string)
     actionError = ""
     draftSeeded = false
     draft = ""
     memSearchInput = ""
-    mcpStatus = ""
-    mcpCatalogQuery = ""
-    mcpCatalogServer = ""
-    mcpEditing = false
-    mcpSecretServerId = ""
-    mcpSecretBearerInput = ""
-    mcpSecretHeadersInput = ""
-    mcpSecretEnvInput = ""
-    moveSecretsTargetId = ""
-    moveSecretsTargetSocket = ""
-    moveSecretsHostName = ""
-    moveSecretsSummary = ""
+    resetMcpUiState()
     send projectSelected = selectProject(projectId, ownerSocket)
 
   action afterProjectSelect
@@ -614,6 +616,7 @@ component C1App
       actionError = ""
       draftSeeded = false
       draft = ""
+      resetMcpUiState()
       send coreSwitched = switchCore(workspace.movedToSocket, workspace.projectId)
 
   action afterCoreSwitch
@@ -682,10 +685,8 @@ component C1App
     moveSecretsTargetSocket = ""
     moveSecretsHostName = ""
     moveSecretsSummary = ""
-    mcpSecretServerId = ""
-    mcpSecretBearerInput = ""
-    mcpSecretHeadersInput = ""
-    mcpSecretEnvInput = ""
+    cancelEditMcp()
+    closeMcpSecretEditor()
     nav = back(nav)
 
   action pickOsTab(tab: string)
@@ -750,6 +751,7 @@ component C1App
     else
       newProjectName = ""
       newProjectPath = ""
+      resetMcpUiState()
       nav = back(nav)
 
   action editHostId(v: string)
@@ -845,10 +847,7 @@ component C1App
     else if err != ""
       actionError = err
     else
-      moveSecretsTargetId = ""
-      moveSecretsTargetSocket = ""
-      moveSecretsHostName = ""
-      moveSecretsSummary = ""
+      resetMcpUiState()
       nav = back(nav)
 
   action triggerStandbySync(hostId: string, endpoint: string)
@@ -1038,6 +1037,8 @@ component C1App
       mcpStatusWarning = false
       mcpStatus = mcpEditing ? `Updated ${mcpServerIdInput.trim()}` : `Saved ${mcpServerIdInput.trim()}`
       cancelEditMcp()
+      if workspace.projectId != ""
+        send mcpCatalogSearched = searchMcpCatalog(workspace.projectId, mcpCatalogQuery, mcpCatalogServer)
 
   action flipMcpEnabled(serverId: string, currentlyEnabled: bool)
     actionError = ""
@@ -1102,13 +1103,14 @@ component C1App
     else
       send mcpCatalogSearched = searchMcpCatalog(workspace.projectId, mcpCatalogQuery, mcpCatalogServer)
 
-  action openMcpSecretEditor(serverId: string, name: string, transport: string, secretSummary: string)
+  action openMcpSecretEditor(serverId: string, name: string, transport: string, secretSummary: string, authRequired: bool)
     actionError = ""
     mcpStatus = ""
     mcpSecretServerId = serverId
     mcpSecretServerName = name
     mcpSecretTransport = transport
     mcpSecretCurrentSummary = secretSummary
+    mcpSecretAuthRequired = authRequired
     mcpSecretBearerInput = ""
     mcpSecretHeadersInput = ""
     mcpSecretEnvInput = ""
@@ -1117,6 +1119,7 @@ component C1App
     mcpSecretServerId = ""
     mcpSecretServerName = ""
     mcpSecretCurrentSummary = ""
+    mcpSecretAuthRequired = false
     mcpSecretBearerInput = ""
     mcpSecretHeadersInput = ""
     mcpSecretEnvInput = ""
@@ -1142,7 +1145,7 @@ component C1App
       actionError = err
     else
       mcpStatusWarning = false
-      mcpStatus = `Saved credentials for ${mcpSecretServerId}`
+      mcpStatus = mcpSecretServerId == "" ? "Saved MCP credentials" : `Saved credentials for ${mcpSecretServerId}`
       closeMcpSecretEditor()
 
   action askDeleteMcpSecret(serverId: string)
@@ -1338,6 +1341,7 @@ component C1App
     actionError = ""
     draftSeeded = false
     draft = ""
+    resetMcpUiState()
     send recoveryOpened = openRecoveryItem(projectId, ownerSocket, conversationId)
 
   action afterRecoveryOpen
@@ -2105,22 +2109,23 @@ component C1App
                   section
                     header
                       text `MCP Secrets · ${moveSecretsHostName == "" ? moveSecretsTargetId : moveSecretsHostName}`
-                    column gap=8 padding="10px 12px" border-radius=10 background-color="surface.warn" border="1px solid text.warning" testId="move-secrets-prompt"
-                      text `Transfer host-local MCP secrets to ${moveSecretsHostName == "" ? moveSecretsTargetId : moveSecretsHostName}?` font="-exact-subheadline" color="text.warning"
-                      if workspace.moveSecretServices.length > 0
-                        for svc in workspace.moveSecretServices key=svc.serverId
-                          row gap=8 align-items="center" testId=`move-secret-svc-${svc.serverId}`
-                            text `${svc.name} (${svc.serverId})` font="-exact-body" color="text.primary" flex=1 min-width=0
-                            text `${svc.transport} · ${svc.secretKinds}` font="-exact-caption1" color="text.secondary"
-                      else if moveSecretsSummary != ""
-                        text moveSecretsSummary font="-exact-footnote" color="text.primary" white-space="pre-wrap"
-                      row gap=8 justify-content="flex-end" flex-wrap="wrap"
-                        button press=cancelMoveSecrets disabled=pending(projectMoved) buttonStyle="bordered" testId="move-secrets-cancel-btn"
-                          text "Cancel"
-                        button press=confirmMoveSkipSecrets disabled=pending(projectMoved) buttonStyle="bordered" testId="move-secrets-skip-btn"
-                          text "Skip secrets"
-                        button press=confirmMoveIncludeSecrets disabled=pending(projectMoved) appearance="none" padding="6px 14px" border-radius=8 background-color="accent.fill" opacity=(pending(projectMoved) ? 0.35 : 1) testId="move-secrets-include-btn"
-                          text "Include secrets" font="-exact-subheadline" color="text.on-accent"
+                    row
+                      column flex=1 min-width=0 gap=10 padding="10px 12px" border-radius=10 background-color="surface.warn" border="1px solid text.warning" testId="move-secrets-prompt"
+                        text `Transfer host-local MCP secrets to ${moveSecretsHostName == "" ? moveSecretsTargetId : moveSecretsHostName}?` font="-exact-subheadline" color="text.warning"
+                        if workspace.moveSecretServices.length > 0
+                          for svc in workspace.moveSecretServices key=svc.serverId
+                            row gap=8 align-items="center" testId=`move-secret-svc-${svc.serverId}`
+                              text `${svc.name} (${svc.serverId})` font="-exact-body" color="text.primary" flex=1 min-width=0
+                              text `${svc.transport} · ${svc.secretKinds}` font="-exact-caption1" color="text.secondary"
+                        else if moveSecretsSummary != ""
+                          text moveSecretsSummary font="-exact-footnote" color="text.primary" white-space="pre-wrap"
+                        row gap=8 justify-content="flex-end" align-items="center" flex-wrap="wrap" padding="2px 0 0 0"
+                          button press=cancelMoveSecrets disabled=pending(projectMoved) buttonStyle="bordered" testId="move-secrets-cancel-btn"
+                            text "Cancel"
+                          button press=confirmMoveSkipSecrets disabled=pending(projectMoved) buttonStyle="bordered" testId="move-secrets-skip-btn"
+                            text "Skip secrets"
+                          button press=confirmMoveIncludeSecrets disabled=pending(projectMoved) appearance="none" padding="6px 14px" border-radius=8 background-color="accent.fill" opacity=(pending(projectMoved) ? 0.35 : 1) testId="move-secrets-include-btn"
+                            text "Include secrets" font="-exact-subheadline" color="text.on-accent"
 
                 section
                   header
@@ -2388,11 +2393,11 @@ component C1App
                             text s.name font="-exact-body" color="text.primary" flex=1 min-width=0 line-clamp=1
                             text s.statusLabel font="-exact-caption1" color=(s.statusTone == "danger" ? "text.danger" : (s.statusTone == "warning" ? "text.warning" : (s.statusTone == "success" ? "text.success" : "text.secondary"))) testId=`mcp-status-${s.serverId}`
                           text `${s.serverId} · ${s.detailLabel}` font="-exact-footnote" color="text.secondary" line-clamp=2
-                          if s.hasSecret
+                          if s.hasSecret and not s.authRequired
                             text `Keychain: ${s.secretSummary}` font="-exact-caption1" color="text.success" testId=`mcp-secret-meta-${s.serverId}`
                           if s.authRequired
                             row padding="6px 10px" border-radius=8 background-color="surface.danger" border="1px solid text.danger" testId=`mcp-auth-req-${s.serverId}`
-                              text "Credentials required on this Core host" font="-exact-caption1" color="text.danger" flex=1 min-width=0
+                              text (s.lastError == "" ? "Credentials required on this Core host" : s.lastError) font="-exact-caption1" color="text.danger" flex=1 min-width=0
                           if s.schemaChangePending
                             row padding="6px 10px" border-radius=8 background-color="surface.warn" border="1px solid text.warning" testId=`mcp-rugpull-${s.serverId}`
                               text (s.schemaChangedSummary == "" ? "Tool schemas changed — review and acknowledge before read-only auto-run resumes" : s.schemaChangedSummary) font="-exact-caption1" color="text.warning" flex=1 min-width=0
@@ -2400,17 +2405,26 @@ component C1App
                             text s.lastError font="-exact-caption1" color="text.danger" line-clamp=2 testId=`mcp-err-${s.serverId}`
                           row gap=6 align-items="center" flex-wrap="wrap"
                             if not workspace.readOnly
+                              if s.authRequired
+                                button press=openMcpSecretEditor(s.serverId, s.name, s.transport, s.secretSummary, s.authRequired) appearance="none" padding="6px 12px" border-radius=8 background-color="accent.fill" testId=`secrets-mcp-${s.serverId}`
+                                  text "Set Secret" font="-exact-subheadline" color="text.on-accent"
                               if s.schemaChangePending
-                                button press=askAckMcp(s.serverId) disabled=pending(mcpSynced) appearance="none" padding="7px 12px" border-radius=8 background-color="accent.fill" opacity=(pending(mcpSynced) ? 0.35 : 1) testId=`ack-mcp-${s.serverId}`
-                                  text "Acknowledge & Sync" font="-exact-subheadline" color="text.on-accent"
+                                if s.authRequired
+                                  button press=askAckMcp(s.serverId) disabled=pending(mcpSynced) buttonStyle="bordered" testId=`ack-mcp-${s.serverId}`
+                                    text "Acknowledge & Sync"
+                                else
+                                  button press=askAckMcp(s.serverId) disabled=pending(mcpSynced) appearance="none" padding="6px 12px" border-radius=8 background-color="accent.fill" opacity=(pending(mcpSynced) ? 0.35 : 1) testId=`ack-mcp-${s.serverId}`
+                                    text "Acknowledge & Sync" font="-exact-subheadline" color="text.on-accent"
                               else
                                 button press=syncMcpAction(s.serverId) disabled=pending(mcpSynced) buttonStyle="bordered" testId=`sync-mcp-${s.serverId}`
                                   text "Sync"
-                            button press=inspectMcpServerTools(s.serverId) buttonStyle="bordered" testId=`tools-mcp-${s.serverId}`
-                              text "Tools"
+                            if s.enabled
+                              button press=inspectMcpServerTools(s.serverId) buttonStyle="bordered" testId=`tools-mcp-${s.serverId}`
+                                text "Tools"
                             if not workspace.readOnly
-                              button press=openMcpSecretEditor(s.serverId, s.name, s.transport, s.secretSummary) buttonStyle="bordered" testId=`secrets-mcp-${s.serverId}`
-                                text (s.authRequired ? "Set Secret" : "Secrets")
+                              if not s.authRequired
+                                button press=openMcpSecretEditor(s.serverId, s.name, s.transport, s.secretSummary, s.authRequired) buttonStyle="bordered" testId=`secrets-mcp-${s.serverId}`
+                                  text "Secrets"
                               button press=startEditMcp(s.serverId, s.name, s.enabled, s.transport, s.url, s.headersText, s.allowPrivateNetwork, s.command, s.argsText, s.cwd, s.envText, s.sandbox) buttonStyle="bordered" testId=`edit-mcp-${s.serverId}`
                                 text "Edit"
                               button press=flipMcpEnabled(s.serverId, s.enabled) disabled=pending(mcpToggled) buttonStyle="bordered" testId=`toggle-mcp-${s.serverId}`
@@ -2424,20 +2438,22 @@ component C1App
                         text `Credentials · ${mcpSecretServerName}`
                       if mcpSecretCurrentSummary != ""
                         row gap=8 align-items="center" testId="mcp-secret-current"
-                          text `Keychain: ${mcpSecretCurrentSummary}` font="-exact-footnote" color="text.success" flex=1 min-width=0
+                          text (mcpSecretAuthRequired ? `Missing on this host: ${mcpSecretCurrentSummary}` : `Keychain: ${mcpSecretCurrentSummary}`) font="-exact-footnote" color=(mcpSecretAuthRequired ? "text.danger" : "text.success") flex=1 min-width=0
                           button press=askDeleteMcpSecret(mcpSecretServerId) disabled=pending(mcpSecretRemoved) buttonStyle="bordered" destructive=true testId="mcp-secret-delete-btn"
                             text "Clear Secret"
                       if mcpSecretTransport == "streamable_http"
                         row gap=8 align-items="center"
                           text "Bearer" width="6rem"
                           input type="password" value=mcpSecretBearerInput input=editMcpSecretBearer submit=saveMcpSecretAction placeholder="Bearer token" aria-label="Bearer token" testId="mcp-secret-bearer-input" flex=1 min-width=0
-                        row gap=8 align-items="flex-start"
-                          text "Headers" width="6rem" padding="6px 0"
-                          textarea value=mcpSecretHeadersInput input=editMcpSecretHeaders rows=2 placeholder="X-Api-Key: secret" aria-label="Secret headers" testId="mcp-secret-headers-input" flex=1 min-width=0 appearance="none" outline="none" border="none" background-color="transparent"
+                        row
+                          column flex=1 min-width=0 gap=4 padding="2px 0"
+                            text "Secret Headers" font="-exact-footnote" color="text.secondary"
+                            textarea value=mcpSecretHeadersInput input=editMcpSecretHeaders rows=2 placeholder="X-Api-Key: secret" aria-label="Secret headers" testId="mcp-secret-headers-input" width="100%" appearance="none" outline="none" border="none" background-color="transparent"
                       else
-                        row gap=8 align-items="flex-start"
-                          text "Secret Env" width="6rem" padding="6px 0"
-                          textarea value=mcpSecretEnvInput input=editMcpSecretEnv rows=3 placeholder="API_TOKEN=secret" aria-label="Secret environment variables" testId="mcp-secret-env-input" flex=1 min-width=0 appearance="none" outline="none" border="none" background-color="transparent"
+                        row
+                          column flex=1 min-width=0 gap=4 padding="2px 0"
+                            text "Secret Env" font="-exact-footnote" color="text.secondary"
+                            textarea value=mcpSecretEnvInput input=editMcpSecretEnv rows=3 placeholder="API_TOKEN=secret" aria-label="Secret environment variables" testId="mcp-secret-env-input" width="100%" appearance="none" outline="none" border="none" background-color="transparent"
                       row justify-content="flex-end" gap=8 testId="mcp-secret-section"
                         button press=closeMcpSecretEditor buttonStyle="bordered" testId="mcp-secret-cancel-btn"
                           text "Cancel"
@@ -2492,9 +2508,10 @@ component C1App
                         row gap=8 align-items="center"
                           text "URL" width="6rem"
                           input value=mcpUrlInput input=editMcpUrl submit=saveMcpAction placeholder="https://mcp.example.com/mcp" aria-label="MCP server URL" testId="mcp-url-input" flex=1 min-width=0
-                        row gap=8 align-items="flex-start"
-                          text "Headers" width="6rem" padding="6px 0"
-                          textarea value=mcpHeadersInput input=editMcpHeaders rows=2 placeholder="X-Client: c1" aria-label="Non-secret HTTP headers" testId="mcp-headers-input" flex=1 min-width=0 appearance="none" outline="none" border="none" background-color="transparent"
+                        row
+                          column flex=1 min-width=0 gap=4 padding="2px 0"
+                            text "Headers" font="-exact-footnote" color="text.secondary"
+                            textarea value=mcpHeadersInput input=editMcpHeaders rows=2 placeholder="X-Client: c1" aria-label="Non-secret HTTP headers" testId="mcp-headers-input" width="100%" appearance="none" outline="none" border="none" background-color="transparent"
                         row gap=8 align-items="center"
                           text "Private Net" width="6rem"
                           button press=toggleMcpPrivateNet buttonStyle=(mcpAllowPrivateNet ? "bordered-prominent" : "bordered") testId="mcp-private-net-btn"
@@ -2515,9 +2532,10 @@ component C1App
                             option "Read-only" value="read_only"
                             option "Workspace write" value="workspace_write"
                             option "Workspace write + net" value="workspace_write_net"
-                        row gap=8 align-items="flex-start"
-                          text "Env" width="6rem" padding="6px 0"
-                          textarea value=mcpEnvInput input=editMcpEnv rows=2 placeholder="LOG_LEVEL=info" aria-label="Non-secret environment variables" testId="mcp-env-input" flex=1 min-width=0 appearance="none" outline="none" border="none" background-color="transparent"
+                        row
+                          column flex=1 min-width=0 gap=4 padding="2px 0"
+                            text "Env" font="-exact-footnote" color="text.secondary"
+                            textarea value=mcpEnvInput input=editMcpEnv rows=2 placeholder="LOG_LEVEL=info" aria-label="Non-secret environment variables" testId="mcp-env-input" width="100%" appearance="none" outline="none" border="none" background-color="transparent"
                       row justify-content="flex-end" gap=8 testId="mcp-form-actions"
                         if mcpEditing
                           button press=cancelEditMcp buttonStyle="bordered" testId="mcp-cancel-edit-btn"

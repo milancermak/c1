@@ -70,6 +70,7 @@ pub struct C1Client {
     pub(crate) memory_query: String,
     pub(crate) glossary_candidates: Vec<GlossaryCandidateRow>,
     pub(crate) mcp_catalog_tools: Vec<McpCatalogToolRow>,
+    pub(crate) mcp_catalog_last_query: Option<(String, String, String)>,
     pub(crate) move_secret_services: Vec<MoveSecretService>,
     #[cfg(not(target_arch = "wasm32"))]
     feedback_attachments: Vec<feedback::CapturedAttachment>,
@@ -243,7 +244,7 @@ pub(crate) fn format_mcp_args(args: &[String]) -> String {
             if arg.is_empty()
                 || arg
                     .chars()
-                    .any(|c| c.is_whitespace() || c == '"' || c == '\\')
+                    .any(|c| c.is_whitespace() || c == '"' || c == '\'' || c == '\\')
             {
                 let escaped = arg.replace('\\', "\\\\").replace('"', "\\\"");
                 format!("\"{escaped}\"")
@@ -1285,6 +1286,40 @@ pub(crate) fn err_oauth(message: impl Into<String>) -> Value {
     .to_value()
 }
 
+pub(crate) fn error_for_source(source: &str, message: &str) -> Value {
+    match source {
+        "explainPassage" => err_explain(message),
+        "moveProject" => err_move_project(message),
+        "syncMcpServer" => err_mcp_sync(message),
+        "startOAuth" | "pollOAuth" | "submitOAuthCode" | "cancelOAuth" => err_oauth(message),
+        "scanGlossary"
+        | "syncGlossaryFile"
+        | "verifyHost"
+        | "createProjectBackup"
+        | "verifyProjectBackup"
+        | "restoreProjectBackup"
+        | "exportModule"
+        | "previewModuleImport"
+        | "submitFeedback" => err_verify(message),
+        _ => err_ack(message),
+    }
+}
+
+pub(crate) fn parse_mcp_catalog_query_key(
+    args: &[Value],
+) -> Result<(String, String, String), DataError> {
+    let source = "searchMcpCatalog";
+    let project_id = arg_str(args, 0, source)?.to_owned();
+    let query_raw = arg_str(args, 1, source)?.trim();
+    let query = if query_raw.is_empty() {
+        "*".to_owned()
+    } else {
+        query_raw.to_owned()
+    };
+    let server_id = arg_str(args, 2, source)?.trim().to_lowercase();
+    Ok((project_id, query, server_id))
+}
+
 pub(crate) fn arg_str<'a>(
     args: &'a [Value],
     index: usize,
@@ -1765,6 +1800,42 @@ impl C1Client {
         }))
     }
 
+    pub(crate) fn clear_project_local_caches(&mut self) {
+        self.glossary_candidates.clear();
+        self.mcp_catalog_tools.clear();
+        self.mcp_catalog_last_query = None;
+        self.move_secret_services.clear();
+    }
+
+    pub(crate) fn apply_mcp_catalog_search_response(
+        &mut self,
+        key: &(String, String, String),
+        response: &Result<C1Response, String>,
+    ) -> Value {
+        let stale = self.mcp_catalog_last_query.as_ref() != Some(key)
+            || self
+                .selected_project_id
+                .as_deref()
+                .is_some_and(|sel| !sel.is_empty() && sel != key.0);
+        if stale {
+            return ok_ack();
+        }
+        match response {
+            Ok(C1Response::McpCatalogSearchOk { tools }) => {
+                self.mcp_catalog_tools = tools
+                    .iter()
+                    .cloned()
+                    .map(mcp_catalog_tool_to_row)
+                    .collect();
+                ok_ack()
+            }
+            Ok(C1Response::Error { message, .. })
+            | Ok(C1Response::ProjectMoved { message, .. }) => err_ack(message),
+            Ok(_) => err_ack("Unexpected response from Core"),
+            Err(err) => err_ack(err),
+        }
+    }
+
     pub(crate) fn apply_move_project_response(
         &mut self,
         response: &Result<C1Response, String>,
@@ -1818,8 +1889,7 @@ impl C1Client {
                         self.selected_project_id = Some(new_id.to_owned());
                         self.selected_conversation_id = None;
                         self.memory_query.clear();
-                        self.mcp_catalog_tools.clear();
-                        self.move_secret_services.clear();
+                        self.clear_project_local_caches();
                         #[cfg(not(target_arch = "wasm32"))]
                         self.push_poll_target();
                     }
@@ -1997,9 +2067,7 @@ impl C1Client {
                     safety_backup_id,
                     new_epoch,
                 }) => {
-                    self.glossary_candidates.clear();
-                    self.mcp_catalog_tools.clear();
-                    self.move_secret_services.clear();
+                    self.clear_project_local_caches();
                     ok_verify(format!(
                         "Restored {backup_id} at e{new_epoch} (safety backup: {safety_backup_id})"
                     ))
@@ -2018,20 +2086,6 @@ impl C1Client {
                 | Ok(C1Response::ProjectMoved { message, .. }) => err_mcp_sync(message),
                 Ok(_) => err_mcp_sync("Unexpected response from Core"),
                 Err(err) => err_mcp_sync(err),
-            }),
-            "searchMcpCatalog" => Some(match response {
-                Ok(C1Response::McpCatalogSearchOk { tools }) => {
-                    self.mcp_catalog_tools = tools
-                        .iter()
-                        .cloned()
-                        .map(mcp_catalog_tool_to_row)
-                        .collect();
-                    ok_ack()
-                }
-                Ok(C1Response::Error { message, .. })
-                | Ok(C1Response::ProjectMoved { message, .. }) => err_ack(message),
-                Ok(_) => err_ack("Unexpected response from Core"),
-                Err(err) => err_ack(err),
             }),
             "exportModule" => Some(match response {
                 Ok(C1Response::ModulesExportOk { deep_link, .. }) => ok_verify(deep_link.clone()),
@@ -2206,13 +2260,13 @@ impl C1Client {
         let mem_q = if self.memory_query.trim().is_empty() {
             None
         } else {
-            Some(self.memory_query.as_str())
+            Some(self.memory_query.clone())
         };
         let snap = match fetch_workspace_once(
             &endpoint,
             self.selected_project_id.as_deref(),
             self.selected_conversation_id.as_deref(),
-            mem_q,
+            mem_q.as_deref(),
         ) {
             FetchResult::Snapshot(snap) => {
                 if snap.connected && !snap.project_id.is_empty() {
@@ -2227,11 +2281,9 @@ impl C1Client {
                 self.active_endpoint = Some(new_endpoint.clone());
                 self.selected_project_id = Some(project_id.clone());
                 self.selected_conversation_id = None;
-                self.glossary_candidates.clear();
-                self.mcp_catalog_tools.clear();
-                self.move_secret_services.clear();
+                self.clear_project_local_caches();
                 self.push_poll_target();
-                match fetch_workspace_once(&new_endpoint, Some(&project_id), None, mem_q) {
+                match fetch_workspace_once(&new_endpoint, Some(&project_id), None, mem_q.as_deref()) {
                     FetchResult::Snapshot(snap) => *snap,
                     FetchResult::Redirect { .. } => empty_snapshot(),
                 }
@@ -2307,7 +2359,7 @@ impl C1Client {
         }
 
         let Some(endpoint) = self.current_endpoint() else {
-            return Ok(err_ack("Core endpoint is not configured"));
+            return Ok(error_for_source(source, "Core endpoint is not configured"));
         };
         self.dispatch_mutation_to(&endpoint, source, args)
     }
@@ -2341,8 +2393,7 @@ impl C1Client {
                         self.selected_project_id = Some(project_id);
                         self.selected_conversation_id = None;
                         self.memory_query.clear();
-                        self.mcp_catalog_tools.clear();
-                        self.move_secret_services.clear();
+                        self.clear_project_local_caches();
                         self.push_poll_target();
                         self.native.changed(TOPIC_WORKSPACE);
                         return Ok(ok_ack());
@@ -2361,16 +2412,14 @@ impl C1Client {
                             self.selected_project_id = Some(project_id);
                             self.selected_conversation_id = None;
                             self.memory_query.clear();
-                            self.mcp_catalog_tools.clear();
-                            self.move_secret_services.clear();
+                            self.clear_project_local_caches();
                             self.push_poll_target();
                             self.native.changed(TOPIC_WORKSPACE);
                             return Ok(ok_ack());
                         }
                         self.selected_project_id = Some(project_id);
                         self.selected_conversation_id = None;
-                        self.mcp_catalog_tools.clear();
-                        self.move_secret_services.clear();
+                        self.clear_project_local_caches();
                         self.push_poll_target();
                         self.native.changed(TOPIC_WORKSPACE);
                         return Ok(err_ack(message));
@@ -2379,8 +2428,7 @@ impl C1Client {
                     Ok(_) => {
                         self.selected_project_id = Some(project_id);
                         self.selected_conversation_id = None;
-                        self.mcp_catalog_tools.clear();
-                        self.move_secret_services.clear();
+                        self.clear_project_local_caches();
                         self.push_poll_target();
                         self.native.changed(TOPIC_WORKSPACE);
                         return Ok(ok_ack());
@@ -2405,8 +2453,7 @@ impl C1Client {
                 self.active_endpoint = Some(target_endpoint.to_owned());
                 self.selected_project_id = Some(project_id);
                 self.selected_conversation_id = None;
-                self.mcp_catalog_tools.clear();
-                self.move_secret_services.clear();
+                self.clear_project_local_caches();
                 self.push_poll_target();
                 self.native.changed(TOPIC_WORKSPACE);
                 return Ok(ok_ack());
@@ -2422,7 +2469,7 @@ impl C1Client {
                         self.active_endpoint = Some(target_socket);
                     }
                     self.selected_project_id = Some(project_id);
-                    self.mcp_catalog_tools.clear();
+                    self.clear_project_local_caches();
                     self.push_poll_target();
                 }
                 self.native.changed(TOPIC_WORKSPACE);
@@ -2502,28 +2549,22 @@ impl C1Client {
                 return Ok(self.apply_standard_rpc_response(source, resp));
             }
             "searchMcpCatalog" => {
-                let project_id = arg_str(args, 0, source)?.to_owned();
-                let query_raw = arg_str(args, 1, source)?.trim();
-                let server_raw = arg_str(args, 2, source)?.trim();
+                let key = parse_mcp_catalog_query_key(args)?;
+                self.mcp_catalog_last_query = Some(key.clone());
                 let req = C1Request::McpCatalogSearch {
-                    project_id,
-                    query: if query_raw.is_empty() {
-                        "*".to_owned()
-                    } else {
-                        query_raw.to_owned()
-                    },
-                    server_id: if server_raw.is_empty() {
+                    project_id: key.0.clone(),
+                    query: key.1.clone(),
+                    server_id: if key.2.is_empty() {
                         None
                     } else {
-                        Some(server_raw.to_lowercase())
+                        Some(key.2.clone())
                     },
                     limit: Some(25),
                 };
                 let resp = rpc::send_request(endpoint, &req);
+                let out = self.apply_mcp_catalog_search_response(&key, &resp);
                 self.native.changed(TOPIC_WORKSPACE);
-                return Ok(self
-                    .map_special_rpc_response(source, &resp)
-                    .unwrap_or_else(|| err_ack("Unexpected response from Core")));
+                return Ok(out);
             }
             "toggleModule" => {
                 let project_id = arg_str(args, 0, source)?.to_owned();
@@ -2593,6 +2634,7 @@ impl C1Client {
                             Some(conversation_id)
                         };
                         self.memory_query.clear();
+                        self.clear_project_local_caches();
                         self.push_poll_target();
                         self.native.changed(TOPIC_WORKSPACE);
                         return Ok(ok_ack());
@@ -2607,6 +2649,8 @@ impl C1Client {
                         } else {
                             Some(conversation_id)
                         };
+                        self.memory_query.clear();
+                        self.clear_project_local_caches();
                         self.push_poll_target();
                         self.native.changed(TOPIC_WORKSPACE);
                         return Ok(ok_ack());
@@ -3698,11 +3742,29 @@ mod tests {
             "-y".to_owned(),
             "hello world".to_owned(),
             "--x=\"1\"".to_owned(),
+            "it's".to_owned(),
+            "--expr='a b'".to_owned(),
+            r"C:\tmp\it's".to_owned(),
+            String::new(),
         ];
         assert_eq!(
             parse_mcp_args(&format_mcp_args(&roundtrip_args)).unwrap(),
             roundtrip_args
         );
+        // Verify error_for_source returns matching contract shapes when endpoint is absent.
+        let missing_move = MoveProjectReply::from_value(&error_for_source(
+            "moveProject",
+            "Core endpoint is not configured",
+        ))
+        .unwrap();
+        assert!(!missing_move.ok);
+        assert!(!missing_move.secrets_required);
+        let missing_sync = McpSyncReply::from_value(&error_for_source(
+            "syncMcpServer",
+            "Core endpoint is not configured",
+        ))
+        .unwrap();
+        assert!(!missing_sync.ok);
 
         let headers = parse_header_lines("X-Client: c1\n\nAccept: application/json").unwrap();
         assert_eq!(headers.get("X-Client").map(String::as_str), Some("c1"));
@@ -4029,6 +4091,75 @@ mod tests {
         assert!(Ack::from_value(&cat_ack).unwrap().ok);
         assert_eq!(client.mcp_catalog_tools.len(), 1);
         assert_eq!(client.mcp_catalog_tools[0].safety_label, "read-only");
+
+        // 4. Out-of-order searchMcpCatalog response must NOT overwrite newer query results.
+        let slow_args = [Value::from("proj-1"), Value::from("a"), Value::from("")];
+        let fast_args = [Value::from("proj-1"), Value::from("ab"), Value::from("")];
+        let _ = web::answer_web(&mut client, "searchMcpCatalog", &slow_args).unwrap();
+        let _ = web::answer_web(&mut client, "searchMcpCatalog", &fast_args).unwrap();
+        let fast_reply = br#"{"type":"mcp.catalog_search.ok","tools":[{"serverId":"weather-api","serverName":"Weather API","toolName":"fastTool","description":"Fast","tsSignature":"fastTool(): Promise<unknown>","schemaHash":"hf","readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"updatedAtMs":11}]}"#;
+        let _ = web::parse_web(
+            &mut client,
+            "searchMcpCatalog",
+            &fast_args,
+            Outcome::Response(Response {
+                status: 200,
+                headers: Vec::new(),
+                body: fast_reply.to_vec(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(client.mcp_catalog_tools.len(), 1);
+        assert_eq!(client.mcp_catalog_tools[0].tool_name, "fastTool");
+
+        let stale_reply = br#"{"type":"mcp.catalog_search.ok","tools":[{"serverId":"weather-api","serverName":"Weather API","toolName":"staleTool","description":"Stale","tsSignature":"staleTool(): Promise<unknown>","schemaHash":"hs","readOnlyHint":true,"destructiveHint":false,"idempotentHint":true,"openWorldHint":false,"updatedAtMs":10}]}"#;
+        let _ = web::parse_web(
+            &mut client,
+            "searchMcpCatalog",
+            &slow_args,
+            Outcome::Response(Response {
+                status: 200,
+                headers: Vec::new(),
+                body: stale_reply.to_vec(),
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            client.mcp_catalog_tools[0].tool_name, "fastTool",
+            "stale out-of-order searchMcpCatalog response must be ignored"
+        );
+
+        // 5. Switching projects clears catalog & ignores in-flight responses from prior project.
+        let _ = web::answer_web(&mut client, "searchMcpCatalog", &fast_args).unwrap();
+        let sel_args = [Value::from("proj-2"), Value::from("")];
+        let _ = web::answer_web(&mut client, "selectProject", &sel_args).unwrap();
+        let _ = web::parse_web(
+            &mut client,
+            "selectProject",
+            &sel_args,
+            Outcome::Response(Response {
+                status: 200,
+                headers: Vec::new(),
+                body: br#"{"type":"ok"}"#.to_vec(),
+            }),
+        )
+        .unwrap();
+        assert!(client.mcp_catalog_tools.is_empty());
+        let _ = web::parse_web(
+            &mut client,
+            "searchMcpCatalog",
+            &fast_args,
+            Outcome::Response(Response {
+                status: 200,
+                headers: Vec::new(),
+                body: fast_reply.to_vec(),
+            }),
+        )
+        .unwrap();
+        assert!(
+            client.mcp_catalog_tools.is_empty(),
+            "in-flight searchMcpCatalog from proj-1 must not bleed into proj-2"
+        );
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -4044,7 +4175,7 @@ mod tests {
 
         let server = std::thread::spawn(move || {
             let mut seen = Vec::new();
-            for stream in listener.incoming().take(11) {
+            for stream in listener.incoming().take(12) {
                 let mut stream = stream.unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut line = String::new();
@@ -4053,6 +4184,7 @@ mod tests {
                 let req_type = req["type"].as_str().unwrap().to_owned();
                 seen.push(req_type.clone());
                 let reply = match req_type.as_str() {
+                    "project.select" => r#"{"type":"ok"}"#,
                     "mcp.upsert" => r#"{"type":"ok","data":{"server":{"serverId":"weather-api"}}}"#,
                     "mcp.set_secret" => {
                         assert_eq!(req["bearerToken"].as_str(), Some("tok-123"));
@@ -4316,8 +4448,34 @@ mod tests {
         assert!(!m2.secrets_required);
         assert!(client.move_secret_services.is_empty());
 
+        // 12. Native openRecoveryItem clears cached catalog tools and move_secret_services.
+        client.mcp_catalog_tools.push(McpCatalogToolRow {
+            key: "s::t".to_owned(),
+            server_id: "s".to_owned(),
+            tool_name: "t".to_owned(),
+            description: String::new(),
+            ts_signature: String::new(),
+            safety_label: "read-only".to_owned(),
+            safety_tone: "success".to_owned(),
+        });
+        assert!(
+            Ack::from_value(
+                &client
+                    .dispatch_mutation_to(
+                        &sock_str,
+                        "openRecoveryItem",
+                        &[Value::from("proj-2"), Value::from(""), Value::from("0")],
+                    )
+                    .unwrap(),
+            )
+            .unwrap()
+            .ok
+        );
+        assert!(client.mcp_catalog_tools.is_empty());
+        assert!(client.move_secret_services.is_empty());
+
         let seen = server.join().unwrap();
-        assert_eq!(seen.len(), 11);
+        assert_eq!(seen.len(), 12);
         let _ = std::fs::remove_file(&sock_str);
     }
 }

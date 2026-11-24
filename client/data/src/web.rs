@@ -5,8 +5,8 @@ use exact_runner::{Answer, DataError, Outcome, Request, Value};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    arg_bool, arg_str, assemble_workspace_from_responses, err_ack, err_explain, err_mcp_sync,
-    err_move_project, err_oauth, err_verify, ok_ack,
+    arg_bool, arg_str, assemble_workspace_from_responses, err_ack, err_verify, error_for_source,
+    ok_ack, parse_mcp_catalog_query_key,
     shapes::{self, ContractValue},
     C1Client, WorkspaceBundleResponses,
 };
@@ -388,20 +388,12 @@ pub(crate) fn answer_web(
             acknowledge_schema_change: Some(arg_bool(args, 2, source)?),
         },
         "searchMcpCatalog" => {
-            let query_raw = arg_str(args, 1, source)?.trim();
-            let server_raw = arg_str(args, 2, source)?.trim();
+            let key = parse_mcp_catalog_query_key(args)?;
+            client.mcp_catalog_last_query = Some(key.clone());
             C1Request::McpCatalogSearch {
-                project_id: arg_str(args, 0, source)?.to_owned(),
-                query: if query_raw.is_empty() {
-                    "*".to_owned()
-                } else {
-                    query_raw.to_owned()
-                },
-                server_id: if server_raw.is_empty() {
-                    None
-                } else {
-                    Some(server_raw.to_lowercase())
-                },
+                project_id: key.0,
+                query: key.1,
+                server_id: if key.2.is_empty() { None } else { Some(key.2) },
                 limit: Some(25),
             }
         }
@@ -616,8 +608,7 @@ pub(crate) fn parse_web(
         client.web.csrf_token = None;
         client.selected_project_id = None;
         client.selected_conversation_id = None;
-        client.mcp_catalog_tools.clear();
-        client.move_secret_services.clear();
+        client.clear_project_local_caches();
         return Ok(Answer::Now(ok_ack()));
     }
 
@@ -757,8 +748,7 @@ pub(crate) fn parse_web(
                     client.selected_project_id = Some(project_id);
                     client.selected_conversation_id = None;
                     client.memory_query.clear();
-                    client.mcp_catalog_tools.clear();
-                    client.move_secret_services.clear();
+                    client.clear_project_local_caches();
                     ok_ack()
                 }
                 Ok(C1Response::Error { message, .. })
@@ -774,8 +764,7 @@ pub(crate) fn parse_web(
                 Ok(_) => {
                     client.selected_project_id = Some(project_id);
                     client.selected_conversation_id = None;
-                    client.mcp_catalog_tools.clear();
-                    client.move_secret_services.clear();
+                    client.clear_project_local_caches();
                     ok_ack()
                 }
                 Err(err) => err_ack(err),
@@ -784,9 +773,15 @@ pub(crate) fn parse_web(
         "moveProject" => {
             let (val, moved_ok) = client.apply_move_project_response(&rpc_resp);
             if moved_ok {
-                client.mcp_catalog_tools.clear();
+                client.clear_project_local_caches();
             }
             return Ok(Answer::Now(val));
+        }
+        "searchMcpCatalog" => {
+            let key = parse_mcp_catalog_query_key(args)?;
+            return Ok(Answer::Now(
+                client.apply_mcp_catalog_search_response(&key, &rpc_resp),
+            ));
         }
         "openRecoveryItem" => {
             let project_id = arg_str(args, 0, source)?.to_owned();
@@ -798,8 +793,7 @@ pub(crate) fn parse_web(
                     client.selected_project_id = Some(project_id);
                     client.selected_conversation_id = if conv.is_empty() { None } else { Some(conv) };
                     client.memory_query.clear();
-                    client.mcp_catalog_tools.clear();
-                    client.move_secret_services.clear();
+                    client.clear_project_local_caches();
                     ok_ack()
                 }
                 Err(err) => err_ack(err),
@@ -834,24 +828,5 @@ fn decode_rpc_outcome(outcome: Outcome) -> Result<C1Response, String> {
         }
         Outcome::Failed { message, .. } => Err(message),
         _ => Err("Unexpected host outcome".to_owned()),
-    }
-}
-
-fn error_for_source(source: &str, message: &str) -> Value {
-    match source {
-        "explainPassage" => err_explain(message),
-        "moveProject" => err_move_project(message),
-        "syncMcpServer" => err_mcp_sync(message),
-        "startOAuth" | "pollOAuth" | "submitOAuthCode" | "cancelOAuth" => err_oauth(message),
-        "scanGlossary"
-        | "syncGlossaryFile"
-        | "verifyHost"
-        | "createProjectBackup"
-        | "verifyProjectBackup"
-        | "restoreProjectBackup"
-        | "exportModule"
-        | "previewModuleImport"
-        | "submitFeedback" => err_verify(message),
-        _ => err_ack(message),
     }
 }
