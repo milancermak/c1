@@ -6,7 +6,11 @@ client/.exact/
 .build/
 dist/
 client/dist.gen/
+client/dist.gen.reaped
+client/dist.leases/
 client/dist.lock
+client/dist.previous/
+client/dist.stage-*/
 target/
 node_modules/
 
