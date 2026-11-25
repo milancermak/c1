@@ -525,7 +525,7 @@ version = "1.6.0"
 upstream = "cloudflare.js"
 sha256 = "db734638eff2e3ac65a60725d57e4ddc9298f424a847724db7d112ea76d698ad"
 status = "dropped"
-note = "Cloudflare Worker / JS-only shim"
+note = "Cloudflare Worker / Node worker_threads JS-only shim"
 
 [[files]]
 package = "@earendil-works/pi-codemode"
@@ -549,7 +549,7 @@ version = "1.6.0"
 upstream = "index.js"
 sha256 = "d5f2e933e3a3465d0a9d6237a8ebf33638ee4c4bb550aa4a09d308ccc93d84ed"
 status = "phase4"
-target = "crates/pi-codemode/src/index.rs"
+target = "crates/pi-codemode/src/lib.rs"
 
 [[files]]
 package = "@earendil-works/pi-codemode"
@@ -557,7 +557,7 @@ version = "1.6.0"
 upstream = "portable.js"
 sha256 = "72f8c7384c4c768a9f0dee5479d86d529a062f0c89152d9264de83fc6098b3b1"
 status = "dropped"
-note = "Cloudflare Worker / JS-only shim"
+note = "Cloudflare Worker / Node worker_threads JS-only shim"
 
 [[files]]
 package = "@earendil-works/pi-codemode"
@@ -565,7 +565,7 @@ version = "1.6.0"
 upstream = "runtime/execution.js"
 sha256 = "38d8b4965c7a3ffc8526aa83c03224ae18c06fe7359dde4171563bbb9af99ac9"
 status = "phase4"
-target = "crates/pi-codemode/src/runtime/execution.rs"
+target = "crates/pi-codemode/src/execution.rs"
 
 [[files]]
 package = "@earendil-works/pi-codemode"
@@ -573,7 +573,7 @@ version = "1.6.0"
 upstream = "runtime/host.js"
 sha256 = "74715f56e02642913caf8247abd9cf0c559f9ed1a5e7be210e43c104e8e70da4"
 status = "phase4"
-target = "crates/pi-codemode/src/runtime/host.rs"
+target = "crates/pi-codemode/src/sandbox.rs"
 
 [[files]]
 package = "@earendil-works/pi-codemode"
@@ -581,7 +581,7 @@ version = "1.6.0"
 upstream = "runtime/inline.js"
 sha256 = "bc76a3002e61f4c751c464e505df9ba1599f06f28e66643c3c2566c3a450f7ec"
 status = "phase4"
-target = "crates/pi-codemode/src/runtime/inline.rs"
+target = "crates/pi-codemode/src/sandbox.rs"
 
 [[files]]
 package = "@earendil-works/pi-codemode"
@@ -589,7 +589,7 @@ version = "1.6.0"
 upstream = "runtime/prelude-source.js"
 sha256 = "2e985f5967370c1ebda7af9fc261c8d62ab94129d734912cba7f47e9bf7f1fe3"
 status = "phase4"
-target = "crates/pi-codemode/src/runtime/prelude_source.rs"
+target = "crates/pi-codemode/assets/prelude.js"
 
 [[files]]
 package = "@earendil-works/pi-codemode"
@@ -597,15 +597,15 @@ version = "1.6.0"
 upstream = "runtime/protocol.js"
 sha256 = "7adbeb01f54eb65a6bec783b5ea8a1ad2bd803b1df79769ce7aa2360b620cb6b"
 status = "phase4"
-target = "crates/pi-codemode/src/runtime/protocol.rs"
+target = "crates/pi-codemode/src/protocol.rs"
 
 [[files]]
 package = "@earendil-works/pi-codemode"
 version = "1.6.0"
 upstream = "runtime/remote.js"
 sha256 = "10fcb47ff77992d7fbbba8c5fddbba0c8ac556e8cdc0088751abbb16fe531055"
-status = "phase4"
-target = "crates/pi-codemode/src/runtime/remote.rs"
+status = "dropped"
+note = "Cloudflare Worker / Node worker_threads JS-only shim"
 
 [[files]]
 package = "@earendil-works/pi-codemode"
@@ -613,15 +613,15 @@ version = "1.6.0"
 upstream = "runtime/vm.js"
 sha256 = "279c77a80ac3d6bc1f883b02a28d892608ff43cc0b7e91dbfa3aece218c7c47b"
 status = "phase4"
-target = "crates/pi-codemode/src/runtime/vm.rs"
+target = "crates/pi-codemode/src/vm.rs"
 
 [[files]]
 package = "@earendil-works/pi-codemode"
 version = "1.6.0"
 upstream = "runtime/worker.js"
 sha256 = "22f72950eaaa7e7e3a816db5ce1203f2a685de0328ea097278fd74b11263d813"
-status = "phase4"
-target = "crates/pi-codemode/src/runtime/worker.rs"
+status = "dropped"
+note = "Cloudflare Worker / Node worker_threads JS-only shim"
 
 [[files]]
 package = "@earendil-works/pi-codemode"
@@ -637,7 +637,7 @@ version = "1.6.0"
 upstream = "types.js"
 sha256 = "01ae2a5b120382f9a648ced7ee8507493a134f216d100fc61600c6c9738235d2"
 status = "dropped"
-note = "Cloudflare Worker / JS-only shim"
+note = "Cloudflare Worker / Node worker_threads JS-only shim"
 
 [[files]]
 package = "@earendil-works/pi-codemode"
@@ -645,7 +645,7 @@ version = "1.6.0"
 upstream = "wasm.js"
 sha256 = "69aec098994dd4f9f3d249e0e88e6d0cd89e88872b9446164963bf6e924228b2"
 status = "phase4"
-target = "crates/pi-codemode/src/wasm.rs"
+target = "crates/pi-codemode/src/qjs.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -661,7 +661,7 @@ version = "1.6.0"
 upstream = "api/anthropic-messages.lazy.js"
 sha256 = "8915ff69b112469fa7bf48f59eeae87bb3d82ce49d3fbddbb2acb1da9675cb39"
 status = "dropped"
-note = "Legacy/CLI/Cloudflare-binding/unused wire adapter"
+note = "Legacy/CLI/Cloudflare-binding/ambient-env/unused wire adapter"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -685,7 +685,7 @@ version = "1.6.0"
 upstream = "api/azure-openai-responses.lazy.js"
 sha256 = "7ed84bd0e2dcd46223cc741b4217051e88c4972c4482e2f12367e5e5e3361dd7"
 status = "dropped"
-note = "Legacy/CLI/Cloudflare-binding/unused wire adapter"
+note = "Legacy/CLI/Cloudflare-binding/ambient-env/unused wire adapter"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -701,7 +701,7 @@ version = "1.6.0"
 upstream = "api/bedrock-converse-stream.lazy.js"
 sha256 = "c0627af43e438eac0d01d9853de71a0f16edf5f8be3c1640408c01352ef436ee"
 status = "dropped"
-note = "Legacy/CLI/Cloudflare-binding/unused wire adapter"
+note = "Legacy/CLI/Cloudflare-binding/ambient-env/unused wire adapter"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -717,7 +717,7 @@ version = "1.6.0"
 upstream = "api/cloudflare-ai-binding.js"
 sha256 = "4a0fba5a6cc07b1d8366cfb50a93e404a5157483a2250225477450843d2dc39d"
 status = "dropped"
-note = "Legacy/CLI/Cloudflare-binding/unused wire adapter"
+note = "Legacy/CLI/Cloudflare-binding/ambient-env/unused wire adapter"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -725,7 +725,7 @@ version = "1.6.0"
 upstream = "api/cloudflare-workers-ai-system-one.js"
 sha256 = "5716639fed706375c8dd9040feb964617edebae16aeae902387682c0da04eb87"
 status = "dropped"
-note = "Legacy/CLI/Cloudflare-binding/unused wire adapter"
+note = "Legacy/CLI/Cloudflare-binding/ambient-env/unused wire adapter"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -733,7 +733,7 @@ version = "1.6.0"
 upstream = "api/cloudflare-workers-ai-system-one.lazy.js"
 sha256 = "12339f3ef1ebf42d4148098734c6e1035d704a58656f95f4cd601b1bb8f7e96c"
 status = "dropped"
-note = "Legacy/CLI/Cloudflare-binding/unused wire adapter"
+note = "Legacy/CLI/Cloudflare-binding/ambient-env/unused wire adapter"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -741,7 +741,7 @@ version = "1.6.0"
 upstream = "api/cloudflare.js"
 sha256 = "5227d5b29a437d7371690dae10e04d704622692385738977a6f1c32f74f74298"
 status = "dropped"
-note = "Legacy/CLI/Cloudflare-binding/unused wire adapter"
+note = "Legacy/CLI/Cloudflare-binding/ambient-env/unused wire adapter"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -773,7 +773,7 @@ version = "1.6.0"
 upstream = "api/google-generative-ai.lazy.js"
 sha256 = "5bd07bbf12fc55c73b0e2a26770f192026036aff6d9e4e39a9edda57b214d0a0"
 status = "dropped"
-note = "Legacy/CLI/Cloudflare-binding/unused wire adapter"
+note = "Legacy/CLI/Cloudflare-binding/ambient-env/unused wire adapter"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -797,7 +797,7 @@ version = "1.6.0"
 upstream = "api/google-vertex.lazy.js"
 sha256 = "944686a19ce1563146a82464dc35532725c006ecff1b66a3e00e5cbce41fb170"
 status = "dropped"
-note = "Legacy/CLI/Cloudflare-binding/unused wire adapter"
+note = "Legacy/CLI/Cloudflare-binding/ambient-env/unused wire adapter"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -813,7 +813,7 @@ version = "1.6.0"
 upstream = "api/llama-cpp-classify.js"
 sha256 = "980cb1cc9e98e28f83731ab542dd66fe8c691503869e90a26018cc416ec6ec84"
 status = "dropped"
-note = "Legacy/CLI/Cloudflare-binding/unused wire adapter"
+note = "Legacy/CLI/Cloudflare-binding/ambient-env/unused wire adapter"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -821,7 +821,7 @@ version = "1.6.0"
 upstream = "api/llama-cpp-classify.lazy.js"
 sha256 = "6c84b196abf0adbe46acea77acb89dbe4f027122c95eb6165bdf4b7d713253c2"
 status = "dropped"
-note = "Legacy/CLI/Cloudflare-binding/unused wire adapter"
+note = "Legacy/CLI/Cloudflare-binding/ambient-env/unused wire adapter"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -829,7 +829,7 @@ version = "1.6.0"
 upstream = "api/mistral-conversations.js"
 sha256 = "89a328672625d840ebe615e22c96e358761ba321b797a422d717c6e2ceba8ed7"
 status = "dropped"
-note = "Legacy/CLI/Cloudflare-binding/unused wire adapter"
+note = "Legacy/CLI/Cloudflare-binding/ambient-env/unused wire adapter"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -837,7 +837,7 @@ version = "1.6.0"
 upstream = "api/mistral-conversations.lazy.js"
 sha256 = "df0028011c26593830914429185f22bc60fa942e86ac871faa361abd2eaaf83e"
 status = "dropped"
-note = "Legacy/CLI/Cloudflare-binding/unused wire adapter"
+note = "Legacy/CLI/Cloudflare-binding/ambient-env/unused wire adapter"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -853,7 +853,7 @@ version = "1.6.0"
 upstream = "api/openai-codex-responses.lazy.js"
 sha256 = "cc69ef7cb93175b8ae30e9b6f749cc5c978cd0c168d0bf379ed48a3d7e9c120a"
 status = "dropped"
-note = "Legacy/CLI/Cloudflare-binding/unused wire adapter"
+note = "Legacy/CLI/Cloudflare-binding/ambient-env/unused wire adapter"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -869,7 +869,7 @@ version = "1.6.0"
 upstream = "api/openai-completions.lazy.js"
 sha256 = "a3d37d272ed600ddae2a9b05884e1c11c65487c1d8aa30d0b19ba571ffc7ea76"
 status = "dropped"
-note = "Legacy/CLI/Cloudflare-binding/unused wire adapter"
+note = "Legacy/CLI/Cloudflare-binding/ambient-env/unused wire adapter"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -885,7 +885,7 @@ version = "1.6.0"
 upstream = "api/openai-decisions.lazy.js"
 sha256 = "53ecd3713b1c3f1d4966e45618047acb3315aba420bd34c8c01a376b096c25c0"
 status = "dropped"
-note = "Legacy/CLI/Cloudflare-binding/unused wire adapter"
+note = "Legacy/CLI/Cloudflare-binding/ambient-env/unused wire adapter"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -917,7 +917,7 @@ version = "1.6.0"
 upstream = "api/openai-responses.lazy.js"
 sha256 = "ff6755b78f76a83ab50aee5603eb8f5efd8b9608be449a535847d49c0be0f0ca"
 status = "dropped"
-note = "Legacy/CLI/Cloudflare-binding/unused wire adapter"
+note = "Legacy/CLI/Cloudflare-binding/ambient-env/unused wire adapter"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -933,7 +933,7 @@ version = "1.6.0"
 upstream = "api/openrouter-images.lazy.js"
 sha256 = "0ae9c490e8050e8e958d076a9c7ecb21715aa8bc5f85127619d822ca10bc62a6"
 status = "dropped"
-note = "Legacy/CLI/Cloudflare-binding/unused wire adapter"
+note = "Legacy/CLI/Cloudflare-binding/ambient-env/unused wire adapter"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -941,7 +941,7 @@ version = "1.6.0"
 upstream = "api/pi-messages.js"
 sha256 = "762c1f0ed385f88fa7005ac7ef80595aa92d6c280158eb80f02199c94f876a38"
 status = "dropped"
-note = "Legacy/CLI/Cloudflare-binding/unused wire adapter"
+note = "Legacy/CLI/Cloudflare-binding/ambient-env/unused wire adapter"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -949,7 +949,7 @@ version = "1.6.0"
 upstream = "api/pi-messages.lazy.js"
 sha256 = "857a77e2a89923a9c88c136bc06072b9c9577574dd01da97ce2966a646f7d430"
 status = "dropped"
-note = "Legacy/CLI/Cloudflare-binding/unused wire adapter"
+note = "Legacy/CLI/Cloudflare-binding/ambient-env/unused wire adapter"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -997,7 +997,7 @@ version = "1.6.0"
 upstream = "api/typesafe-system-one.lazy.js"
 sha256 = "9dff2f5316c78d265d02a1c908047bc890c4fa0b13769806f07f326d71adfac2"
 status = "dropped"
-note = "Legacy/CLI/Cloudflare-binding/unused wire adapter"
+note = "Legacy/CLI/Cloudflare-binding/ambient-env/unused wire adapter"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1005,7 +1005,7 @@ version = "1.6.0"
 upstream = "auth/context.js"
 sha256 = "5d0ea91a2fd2acf84e3b9717ce59e75006933c68d8efa91873894a9d963d41a0"
 status = "phase2"
-target = "crates/pi-ai/src/auth/context.rs"
+target = "crates/pi-ai/src/auth/resolve.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1021,7 +1021,7 @@ version = "1.6.0"
 upstream = "auth/helpers.js"
 sha256 = "afa67f03895ace888d574c0c86c226cab35521cecc51fe4c0320ba710fb32a97"
 status = "phase2"
-target = "crates/pi-ai/src/auth/helpers.rs"
+target = "crates/pi-ai/src/auth/resolve.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1036,8 +1036,8 @@ package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "auth/oauth/callback-server.js"
 sha256 = "2dda468f4937edcf7bb5e8528de4bf7753efbe5b48610a3f9ea47ff2c4908ede"
-status = "phase2"
-target = "crates/pi-ai/src/auth/oauth/callback_server.rs"
+status = "dropped"
+note = "Unused vendor OAuth flow or local callback HTTP server"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1045,7 +1045,7 @@ version = "1.6.0"
 upstream = "auth/oauth/device-code.js"
 sha256 = "8f197cc9af67be64b82939573d719d1b55388f96f2e53cb8c47f9618fc1297eb"
 status = "phase2"
-target = "crates/pi-ai/src/auth/oauth/device_code.rs"
+target = "crates/pi-ai/src/auth/oauth/mod.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1060,16 +1060,16 @@ package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "auth/oauth/kimi-coding.js"
 sha256 = "49d62d8a59e05e37ea6868c41784c52408797cb940dadc7b0de1cfb75176fcbd"
-status = "phase2"
-target = "crates/pi-ai/src/auth/oauth/kimi_coding.rs"
+status = "dropped"
+note = "Unused vendor OAuth flow or local callback HTTP server"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "auth/oauth/load.js"
 sha256 = "d91ed193afe81b53026b5e1afad659ee9771b3562b89842f1fdbb0251d5217df"
-status = "phase2"
-target = "crates/pi-ai/src/auth/oauth/load.rs"
+status = "dropped"
+note = "Unused vendor OAuth flow or local callback HTTP server"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1077,7 +1077,7 @@ version = "1.6.0"
 upstream = "auth/oauth/meta.js"
 sha256 = "ac46ea86a9eda96c8cb528cb5c89c97cbdd7b1b4e771290d8db23bd641e226d0"
 status = "phase2"
-target = "crates/pi-ai/src/auth/oauth/meta.rs"
+target = "crates/pi-ai/src/auth/oauth/mod.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1085,7 +1085,7 @@ version = "1.6.0"
 upstream = "auth/oauth/openai-chatgpt.js"
 sha256 = "4cf9fc758a07ffe4ee022326404b5dcc86767ee4154945c0417c7f95eaecdcc2"
 status = "phase2"
-target = "crates/pi-ai/src/auth/oauth/openai_chatgpt.rs"
+target = "crates/pi-ai/src/auth/oauth/openai_codex.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1100,8 +1100,8 @@ package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "auth/oauth/openrouter.js"
 sha256 = "b69e807ed855095aa17b2c0d1a15f350c77e3a49f2a66853f227916daacb4703"
-status = "phase2"
-target = "crates/pi-ai/src/auth/oauth/openrouter.rs"
+status = "dropped"
+note = "Unused vendor OAuth flow or local callback HTTP server"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1116,8 +1116,8 @@ package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "auth/oauth/radius.js"
 sha256 = "b067a81142c495c0077a04170cad5a1bc4218d1acffd97520b42aecc3df8a386"
-status = "phase2"
-target = "crates/pi-ai/src/auth/oauth/radius.rs"
+status = "dropped"
+note = "Unused vendor OAuth flow or local callback HTTP server"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1125,15 +1125,15 @@ version = "1.6.0"
 upstream = "auth/oauth/trusted-url.js"
 sha256 = "d9b646305f2ae986eb1743841e80a0461ce71b5b273d8a2d3322c03bd088b7c2"
 status = "phase2"
-target = "crates/pi-ai/src/auth/oauth/trusted_url.rs"
+target = "crates/pi-ai/src/auth/oauth/mod.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "auth/oauth/xai.js"
 sha256 = "d34783560dc2ac75d6e717b248136eb75a902fbd53b3e56fb9f2ec50c6c793d7"
-status = "phase2"
-target = "crates/pi-ai/src/auth/oauth/xai.rs"
+status = "dropped"
+note = "Unused vendor OAuth flow or local callback HTTP server"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1156,16 +1156,16 @@ package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "bedrock-provider.js"
 sha256 = "96834cdb63f47c93cdb0cf13622c1ffa7b3d4b0866c46dc4b2a84ed1338c79b4"
-status = "phase2"
-target = "crates/pi-ai/src/bedrock_provider.rs"
+status = "dropped"
+note = "Legacy/CLI/Cloudflare-binding/ambient-env/unused wire adapter"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "bun-oauth.js"
 sha256 = "f1f860158642e327c06fc8c3b5d566f115d4924463673d22d8a07e8e056ae593"
-status = "phase2"
-target = "crates/pi-ai/src/bun_oauth.rs"
+status = "dropped"
+note = "Legacy/CLI/Cloudflare-binding/ambient-env/unused wire adapter"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1173,7 +1173,7 @@ version = "1.6.0"
 upstream = "cache-warming.js"
 sha256 = "22ec1ee804bfad2a15832a44e7c758a47456e9ccfd6ea7bddeaafe6157bb3995"
 status = "phase2"
-target = "crates/pi-ai/src/cache_warming.rs"
+target = "crates/pi-ai/src/cache_rules.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1181,7 +1181,7 @@ version = "1.6.0"
 upstream = "cli.js"
 sha256 = "537a6b379328181915327338beb9099f38529e799a0a50f2b301a43c3fa9e258"
 status = "dropped"
-note = "Legacy/CLI/Cloudflare-binding/unused wire adapter"
+note = "Legacy/CLI/Cloudflare-binding/ambient-env/unused wire adapter"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1189,7 +1189,7 @@ version = "1.6.0"
 upstream = "compat.js"
 sha256 = "df55dca273cb2a7053187b7b29d0fe5b91966a5099ab02d2efe38bb31c3f9738"
 status = "dropped"
-note = "Legacy/CLI/Cloudflare-binding/unused wire adapter"
+note = "Legacy/CLI/Cloudflare-binding/ambient-env/unused wire adapter"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1197,15 +1197,15 @@ version = "1.6.0"
 upstream = "compat/extension-oauth-types.js"
 sha256 = "2c46620284590b553d57375ddac9aa1ef3361448a3db883c2c58793be68242e7"
 status = "dropped"
-note = "Legacy/CLI/Cloudflare-binding/unused wire adapter"
+note = "Legacy/CLI/Cloudflare-binding/ambient-env/unused wire adapter"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "env-api-keys.js"
 sha256 = "08f297d487f11a3de954fc9f94e3475c5c60fb54e6e15a8e5c643bad8980018b"
-status = "phase2"
-target = "crates/pi-ai/src/env_api_keys.rs"
+status = "dropped"
+note = "Legacy/CLI/Cloudflare-binding/ambient-env/unused wire adapter"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1237,23 +1237,23 @@ version = "1.6.0"
 upstream = "index.js"
 sha256 = "dae2e8973404eab96233f9c36a99f0981fbb14205f07fec1b0bcbc84f476fffe"
 status = "phase2"
-target = "crates/pi-ai/src/index.rs"
+target = "crates/pi-ai/src/lib.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "lazy-bedrock-provider.js"
 sha256 = "3ab398fefee3b596805a4db4c2e75f4678d341781929d0ba2d2d600537f6582d"
-status = "phase2"
-target = "crates/pi-ai/src/lazy_bedrock_provider.rs"
+status = "dropped"
+note = "Legacy/CLI/Cloudflare-binding/ambient-env/unused wire adapter"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "lazy-oauth.js"
 sha256 = "03ce10cbaea01b178e5844a9b076933456bfefdb698ce3374c9cbea1f9d59d24"
-status = "phase2"
-target = "crates/pi-ai/src/lazy_oauth.rs"
+status = "dropped"
+note = "Legacy/CLI/Cloudflare-binding/ambient-env/unused wire adapter"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1261,7 +1261,7 @@ version = "1.6.0"
 upstream = "legacy-api-aliases.js"
 sha256 = "1b0f1077431ce2d8eeea25172e721c58e6fc1c1a396a731ffb62f2b54672bd12"
 status = "dropped"
-note = "Legacy/CLI/Cloudflare-binding/unused wire adapter"
+note = "Legacy/CLI/Cloudflare-binding/ambient-env/unused wire adapter"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1269,7 +1269,7 @@ version = "1.6.0"
 upstream = "model-catalog.js"
 sha256 = "dc494ba6ee6eaae2be181d8ad5b3247d0bb16c665ee34c26a27d71811935d200"
 status = "phase2"
-target = "crates/pi-ai/src/model_catalog.rs"
+target = "crates/pi-ai/src/catalog.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1285,7 +1285,7 @@ version = "1.6.0"
 upstream = "models.generated.js"
 sha256 = "523505cb45698abc4f8073d6e64feefbde471fa7d7586962f95e2af7262d1777"
 status = "phase2"
-target = "crates/pi-ai/src/models.generated.rs"
+target = "crates/pi-ai/src/catalog.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1301,7 +1301,7 @@ version = "1.6.0"
 upstream = "oauth.js"
 sha256 = "bcdee371a91250a4d60f56b272d03959c9f6c401e73c3a1065d0a0dd002eec1a"
 status = "phase2"
-target = "crates/pi-ai/src/oauth.rs"
+target = "crates/pi-ai/src/auth/oauth/mod.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1309,39 +1309,39 @@ version = "1.6.0"
 upstream = "providers/all.js"
 sha256 = "659c1eac079ce2bd0f695afa092c3aae16322bd25edb316cb0c2be225fc2badf"
 status = "phase2"
-target = "crates/pi-ai/src/providers/all.rs"
+target = "crates/pi-ai/src/catalog.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/amazon-bedrock.js"
 sha256 = "2529299b0e820465cb3bcbec1ef4d4f2e3513385084e25b80c0e4c016779fa2e"
-status = "phase2"
-target = "crates/pi-ai/src/providers/amazon_bedrock.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/amazon-bedrock.models.js"
 sha256 = "74d55ec86b8b897dd748a2f8f2fce75a539434a723352f16279d512b0487684a"
-status = "phase2"
-target = "crates/pi-ai/src/providers/amazon_bedrock.models.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/ant-ling.js"
 sha256 = "518587507d88641fa3ca4da014297b72a4d80900c21fe423bb513fd147836504"
-status = "phase2"
-target = "crates/pi-ai/src/providers/ant_ling.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/ant-ling.models.js"
 sha256 = "84c0dcd8574d4afe72d871008a89de56274dc258696ab42d1077a768a7c7b075"
-status = "phase2"
-target = "crates/pi-ai/src/providers/ant_ling.models.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1349,7 +1349,7 @@ version = "1.6.0"
 upstream = "providers/anthropic.js"
 sha256 = "55a84e43fa8ee4382c41aa6872985f098080eaf73a5b8aa4451d7ce6db8c131d"
 status = "phase2"
-target = "crates/pi-ai/src/providers/anthropic.rs"
+target = "crates/pi-ai/src/catalog.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1357,103 +1357,103 @@ version = "1.6.0"
 upstream = "providers/anthropic.models.js"
 sha256 = "ce70bb4ce4064362823edb4934a89f9f41c06fe385b61de08e1aa948392e47e0"
 status = "phase2"
-target = "crates/pi-ai/src/providers/anthropic.models.rs"
+target = "crates/pi-ai/src/catalog.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/azure.js"
 sha256 = "365152aaae1ffde873497da5e3af4b93faebf2628ffb7a798c989be06bda7e71"
-status = "phase2"
-target = "crates/pi-ai/src/providers/azure.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/azure.models.js"
 sha256 = "84d521cf42c0fad8730bc457cb785722176b096df9e6129407772d468f732b24"
-status = "phase2"
-target = "crates/pi-ai/src/providers/azure.models.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/baseten.js"
 sha256 = "cf6a2d4b2ead54db5a44fe7231ca4a48df782c68c5e04a88388dcb2fb9cb5809"
-status = "phase2"
-target = "crates/pi-ai/src/providers/baseten.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/baseten.models.js"
 sha256 = "69535143a7b40eb8647db1660711648325987b664a0a8d7cbf044c5b5c942511"
-status = "phase2"
-target = "crates/pi-ai/src/providers/baseten.models.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/cerebras.js"
 sha256 = "54ad3fdb12d934bf06d69bfc7e586a7e038966eab579539583e02349860784cd"
-status = "phase2"
-target = "crates/pi-ai/src/providers/cerebras.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/cerebras.models.js"
 sha256 = "b36806464fdc12d50352b11adf5d613b08e06d0d0f53e404fb92ae7d92c885c8"
-status = "phase2"
-target = "crates/pi-ai/src/providers/cerebras.models.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/cloudflare-ai-gateway.js"
 sha256 = "e099b01f7df70041f7e9f5d3237f4da25eabef7e7015e77c13b465036e90ea59"
-status = "phase2"
-target = "crates/pi-ai/src/providers/cloudflare_ai_gateway.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/cloudflare-ai-gateway.models.js"
 sha256 = "da583d68cdbe2efd3db873e8d75218260b581a7f2c4264bc5fe39d66ed00ffb2"
-status = "phase2"
-target = "crates/pi-ai/src/providers/cloudflare_ai_gateway.models.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/cloudflare-auth.js"
 sha256 = "5a3aaf34dadc97773b77150be31b2327532dab92c8982c77ca8d32e1d84faa59"
-status = "phase2"
-target = "crates/pi-ai/src/providers/cloudflare_auth.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/cloudflare-stream.js"
 sha256 = "b815d17959fe76c2b916d16f74be51f6393939aaf640e865db514832e0fadbf4"
-status = "phase2"
-target = "crates/pi-ai/src/providers/cloudflare_stream.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/cloudflare-workers-ai.js"
 sha256 = "d07ebc882420d601fd54493deda1fac0a0c37c4f48a65dc7f3b93e93786969c5"
-status = "phase2"
-target = "crates/pi-ai/src/providers/cloudflare_workers_ai.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/cloudflare-workers-ai.models.js"
 sha256 = "26cc6745c56393030dac55414f0a04d6f48500c21f269dcbcc15cb7cbf13a72a"
-status = "phase2"
-target = "crates/pi-ai/src/providers/cloudflare_workers_ai.models.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1461,31 +1461,31 @@ version = "1.6.0"
 upstream = "providers/compat-schema.js"
 sha256 = "3aad400a8b4548a03be3d5be5e3aa3ec3e262f26f3773caabd26b3436add301c"
 status = "phase2"
-target = "crates/pi-ai/src/providers/compat_schema.rs"
+target = "crates/pi-ai/src/types.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/data/.manifest.json"
 sha256 = "cc46553f3f008788e667600a873d3d83a4df8fe46c67b06c65b16fd828450e8b"
-status = "phase2"
-target = "crates/pi-ai/src/providers/data/.manifest.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/data/amazon-bedrock.json"
 sha256 = "28e7726b709dcef16af6108728ced704238c3b6641089723cb453f77c6913ab1"
-status = "phase2"
-target = "crates/pi-ai/src/providers/data/amazon_bedrock.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/data/ant-ling.json"
 sha256 = "ed14c342f8142261c3d8af9749d0084a85b6b900c8c37c68759f0d2d19574a8f"
-status = "phase2"
-target = "crates/pi-ai/src/providers/data/ant_ling.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1493,47 +1493,47 @@ version = "1.6.0"
 upstream = "providers/data/anthropic.json"
 sha256 = "ebd207ed51603e2060b870bef72c86e9de02d3a14f78bd9813f2de0db27dbdef"
 status = "phase2"
-target = "crates/pi-ai/src/providers/data/anthropic.rs"
+target = "crates/pi-ai/data/anthropic.json"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/data/azure.json"
 sha256 = "e691df3cb8160d1f0a2740278b68e1abee9aee2ab1a2ea9088b28824350ff2a1"
-status = "phase2"
-target = "crates/pi-ai/src/providers/data/azure.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/data/baseten.json"
 sha256 = "35c097072e72dd429800e57ce23aa5f80bf992add147f0bb865a355442a962d7"
-status = "phase2"
-target = "crates/pi-ai/src/providers/data/baseten.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/data/cerebras.json"
 sha256 = "0936faaf112d8ded0a05c3eabfc1755cabb3ae46e6397a89f3e4e264613abde9"
-status = "phase2"
-target = "crates/pi-ai/src/providers/data/cerebras.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/data/cloudflare-ai-gateway.json"
 sha256 = "37de906c100a4c4ff457235dc44675ee90f90a306ab9b50e1d556f3cebddc503"
-status = "phase2"
-target = "crates/pi-ai/src/providers/data/cloudflare_ai_gateway.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/data/cloudflare-workers-ai.json"
 sha256 = "f59052d13ed79e39bfbe5c66f8e39254708e4ad6f8643ae26cd43de91d501835"
-status = "phase2"
-target = "crates/pi-ai/src/providers/data/cloudflare_workers_ai.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1541,15 +1541,15 @@ version = "1.6.0"
 upstream = "providers/data/deepseek.json"
 sha256 = "7396969d776ff29140ecf1b6e0038b3a97caf4ab8e0b8d5dffa845f3fd129ebc"
 status = "phase2"
-target = "crates/pi-ai/src/providers/data/deepseek.rs"
+target = "crates/pi-ai/data/deepseek.json"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/data/fireworks.json"
 sha256 = "71811ef203ad9e7284b6aa6647dedc665847a96a793cb8f364967256e3b6c647"
-status = "phase2"
-target = "crates/pi-ai/src/providers/data/fireworks.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1557,7 +1557,7 @@ version = "1.6.0"
 upstream = "providers/data/github-copilot.json"
 sha256 = "c689aaca7482ddd042651822cf7e97864059b118d18c452595360fa1daac8665"
 status = "phase2"
-target = "crates/pi-ai/src/providers/data/github_copilot.rs"
+target = "crates/pi-ai/data/github-copilot.json"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1565,7 +1565,7 @@ version = "1.6.0"
 upstream = "providers/data/google-vertex.json"
 sha256 = "3b444f3ddfa48dcea61e52a2c9da2bc57fcbdbbb4bb223b73aa5032bde035e6e"
 status = "phase2"
-target = "crates/pi-ai/src/providers/data/google_vertex.rs"
+target = "crates/pi-ai/data/google-vertex.json"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1573,87 +1573,87 @@ version = "1.6.0"
 upstream = "providers/data/google.json"
 sha256 = "69b4331aef09263c13edbf44e03c48a2b9721c663c693495bd2594028857939c"
 status = "phase2"
-target = "crates/pi-ai/src/providers/data/google.rs"
+target = "crates/pi-ai/data/google.json"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/data/groq.json"
 sha256 = "087df37206e9eed8b10f1e558e4c496289bef60074b7e8afba4f20fb102b4ec2"
-status = "phase2"
-target = "crates/pi-ai/src/providers/data/groq.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/data/huggingface.json"
 sha256 = "c03ec1c80856b805dd67253026376c8931683c014809a0e4b86e21c1a3978968"
-status = "phase2"
-target = "crates/pi-ai/src/providers/data/huggingface.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/data/kimi-coding.json"
 sha256 = "81311aa08818538e203f985d89631f0c6a49623141532fa893db8059e8f82753"
-status = "phase2"
-target = "crates/pi-ai/src/providers/data/kimi_coding.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/data/meta.json"
 sha256 = "6ccc391fc86586638b4a2f26420f0e4763fccce04d746665cbd55f477124bb3b"
-status = "phase2"
-target = "crates/pi-ai/src/providers/data/meta.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/data/minimax-cn.json"
 sha256 = "fa15d1f67a07046d38e191af9bd97ed922ba45a99a11af4ad281151cc6b762aa"
-status = "phase2"
-target = "crates/pi-ai/src/providers/data/minimax_cn.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/data/minimax.json"
 sha256 = "1e0459dda3858ea24151182106fc4179b95f43a0a8dffc1c3d2e7db4c2d9206e"
-status = "phase2"
-target = "crates/pi-ai/src/providers/data/minimax.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/data/mistral.json"
 sha256 = "8d55ee40805775b6f3cf7af58644dde3d210f5b6740d26bb92e2cf4c29c1dc8b"
-status = "phase2"
-target = "crates/pi-ai/src/providers/data/mistral.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/data/moonshotai-cn.json"
 sha256 = "88c8343ec62fb19b169f71ed1b1bc9dfb7ab54f14c77b7ed2d230f998de5ab4b"
-status = "phase2"
-target = "crates/pi-ai/src/providers/data/moonshotai_cn.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/data/moonshotai.json"
 sha256 = "5485a0e821a48f8a4a6ba88e355d438abc12284332e0f94226f0c2c1b2d1c328"
-status = "phase2"
-target = "crates/pi-ai/src/providers/data/moonshotai.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/data/nvidia.json"
 sha256 = "e1492f6f7b6ddbb4c841349c78f3cbe969ead9709a5da33a90aab1486848e004"
-status = "phase2"
-target = "crates/pi-ai/src/providers/data/nvidia.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1661,7 +1661,7 @@ version = "1.6.0"
 upstream = "providers/data/openai-codex.json"
 sha256 = "3508571266bc2f2bc325d56340102c50313e9ed6c8ec427662e8fd491fb701df"
 status = "phase2"
-target = "crates/pi-ai/src/providers/data/openai_codex.rs"
+target = "crates/pi-ai/data/openai-codex.json"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1669,23 +1669,23 @@ version = "1.6.0"
 upstream = "providers/data/openai.json"
 sha256 = "5f10dc275b50b6bcefa065281620ffc1134c2cc12388f68e7620530b7bbad021"
 status = "phase2"
-target = "crates/pi-ai/src/providers/data/openai.rs"
+target = "crates/pi-ai/data/openai.json"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/data/opencode-go.json"
 sha256 = "5e620954b0dd6a2fba6566557f2624d0f40f78fa55e5cfebb57953d944e2dc15"
-status = "phase2"
-target = "crates/pi-ai/src/providers/data/opencode_go.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/data/opencode.json"
 sha256 = "f9a51a893dee152c7db972a237b3fdc8bd328ff430b23b5bb163cb29ae3eca25"
-status = "phase2"
-target = "crates/pi-ai/src/providers/data/opencode.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1693,71 +1693,71 @@ version = "1.6.0"
 upstream = "providers/data/openrouter.json"
 sha256 = "66b7baa1b38c48e1b966a76cc035ade8a523ee082d532b32a33a8791c49768b9"
 status = "phase2"
-target = "crates/pi-ai/src/providers/data/openrouter.rs"
+target = "crates/pi-ai/data/openrouter.json"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/data/qwen-token-plan-cn.json"
 sha256 = "e0baa915644eea7b2c59c525a1660465e55bea51577ff9cc2e0863ad46b70328"
-status = "phase2"
-target = "crates/pi-ai/src/providers/data/qwen_token_plan_cn.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/data/qwen-token-plan-individual-cn.json"
 sha256 = "dd23bb588bb8a7d5c03865eb037a0f95bb47448811f820c50a4022f86867b809"
-status = "phase2"
-target = "crates/pi-ai/src/providers/data/qwen_token_plan_individual_cn.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/data/qwen-token-plan-individual.json"
 sha256 = "dbfa5f80b40db0907795d573bff41c69183480d3938fbd3dd50c9f76bcfe0c0e"
-status = "phase2"
-target = "crates/pi-ai/src/providers/data/qwen_token_plan_individual.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/data/qwen-token-plan.json"
 sha256 = "600e61f7dfad9833ea1c2c31018d2bd544297ad3158b96953c8a70f9ed6ec693"
-status = "phase2"
-target = "crates/pi-ai/src/providers/data/qwen_token_plan.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/data/radius.json"
 sha256 = "6dca243532ab8925bf028a2116e365bbfdc9ccc93674e233c9b7e0bcfa564904"
-status = "phase2"
-target = "crates/pi-ai/src/providers/data/radius.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/data/together.json"
 sha256 = "d2d3a8dfbcfdf8295ba386f32f5e10665615eb4c1a8b51978e75372a9d487339"
-status = "phase2"
-target = "crates/pi-ai/src/providers/data/together.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/data/typesafe.json"
 sha256 = "631b03f70597ad656e8f45a393ab46bd4137459b9b499708ac3d5d9d9decd3f2"
-status = "phase2"
-target = "crates/pi-ai/src/providers/data/typesafe.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/data/vercel-ai-gateway.json"
 sha256 = "8ec124d6a2b3c7b86eec0da83e35a6c154755fdc0d855114baef291905e44411"
-status = "phase2"
-target = "crates/pi-ai/src/providers/data/vercel_ai_gateway.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1765,47 +1765,47 @@ version = "1.6.0"
 upstream = "providers/data/xai.json"
 sha256 = "db408985a02980ba9d30f359b4f394a7d088cc75e26bd4bef30aecb43077771b"
 status = "phase2"
-target = "crates/pi-ai/src/providers/data/xai.rs"
+target = "crates/pi-ai/data/xai.json"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/data/xiaomi-token-plan-ams.json"
 sha256 = "34fe47b0a79fec7843a01d542cb64b736e651a3e6691cc851183e5ce3eae0118"
-status = "phase2"
-target = "crates/pi-ai/src/providers/data/xiaomi_token_plan_ams.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/data/xiaomi-token-plan-cn.json"
 sha256 = "e69f9704b450dbb34b6db61a7b224dab5e5a91a39af3e505ecca4db8bfdc04f0"
-status = "phase2"
-target = "crates/pi-ai/src/providers/data/xiaomi_token_plan_cn.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/data/xiaomi-token-plan-sgp.json"
 sha256 = "fd28cc293208617127ff888873772b7b52160538caa07ca3af641f3208d3ad20"
-status = "phase2"
-target = "crates/pi-ai/src/providers/data/xiaomi_token_plan_sgp.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/data/xiaomi.json"
 sha256 = "65bc04b2ab6c9e97594de34bcea4ef7e45befd87901b4208d1ea4142b93f0561"
-status = "phase2"
-target = "crates/pi-ai/src/providers/data/xiaomi.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/data/zai-coding-cn.json"
 sha256 = "f3e8311e1059b4d50ee7799a8f7f98c6f1d940f5dac57e864f23a90b9a3fed73"
-status = "phase2"
-target = "crates/pi-ai/src/providers/data/zai_coding_cn.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1813,7 +1813,7 @@ version = "1.6.0"
 upstream = "providers/data/zai.json"
 sha256 = "787dac21e0cedab618d353f6f22368ecd0c7aeff8153d35e3f46f27198211645"
 status = "phase2"
-target = "crates/pi-ai/src/providers/data/zai.rs"
+target = "crates/pi-ai/data/zai.json"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1821,7 +1821,7 @@ version = "1.6.0"
 upstream = "providers/deepseek.js"
 sha256 = "d0a155e9c724a36c60ebabd71c47e2f7e26799e1b8b7079a835e9ccec33378f0"
 status = "phase2"
-target = "crates/pi-ai/src/providers/deepseek.rs"
+target = "crates/pi-ai/src/catalog.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1829,7 +1829,7 @@ version = "1.6.0"
 upstream = "providers/deepseek.models.js"
 sha256 = "96d23f1156d903719d87187a11616fa7f0f9463b4ca5484c5e6e36057d870d85"
 status = "phase2"
-target = "crates/pi-ai/src/providers/deepseek.models.rs"
+target = "crates/pi-ai/src/catalog.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1837,23 +1837,23 @@ version = "1.6.0"
 upstream = "providers/faux.js"
 sha256 = "f9ec087321994cf3ffe15165a5745dc66caf1b1c29197817b82e6dba32148320"
 status = "phase2"
-target = "crates/pi-ai/src/providers/faux.rs"
+target = "crates/pi-ai/src/faux.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/fireworks.js"
 sha256 = "e5aaf35df7f54f7f1684cc18c464135f3f1bf0d4a169acff9c9e91ccaf39d0fd"
-status = "phase2"
-target = "crates/pi-ai/src/providers/fireworks.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/fireworks.models.js"
 sha256 = "9e04277934b19dcfbb3012782a7404c2007d49851fe4b9aa47532a8c1e37f527"
-status = "phase2"
-target = "crates/pi-ai/src/providers/fireworks.models.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1861,7 +1861,7 @@ version = "1.6.0"
 upstream = "providers/github-copilot.js"
 sha256 = "11dfe23fb74f3eae6f010fc341e81d28da555de5637071dfab356d29207de96e"
 status = "phase2"
-target = "crates/pi-ai/src/providers/github_copilot.rs"
+target = "crates/pi-ai/src/catalog.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1869,7 +1869,7 @@ version = "1.6.0"
 upstream = "providers/github-copilot.models.js"
 sha256 = "e858fe39d313e7a235b16493c18d7f1e0538bc9349f8945eec0386bfcb1dcb7f"
 status = "phase2"
-target = "crates/pi-ai/src/providers/github_copilot.models.rs"
+target = "crates/pi-ai/src/catalog.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1877,7 +1877,7 @@ version = "1.6.0"
 upstream = "providers/google-vertex.js"
 sha256 = "26c13449ea7b57d40878742db956210e70af0c89638cb87a1d9b4739f2bac59a"
 status = "phase2"
-target = "crates/pi-ai/src/providers/google_vertex.rs"
+target = "crates/pi-ai/src/catalog.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1885,7 +1885,7 @@ version = "1.6.0"
 upstream = "providers/google-vertex.models.js"
 sha256 = "8a84c8a4b4098399dbfa2f01bfb342cc07a7dab74a7ba9cfeed619dc153f9364"
 status = "phase2"
-target = "crates/pi-ai/src/providers/google_vertex.models.rs"
+target = "crates/pi-ai/src/catalog.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1893,7 +1893,7 @@ version = "1.6.0"
 upstream = "providers/google.js"
 sha256 = "a3593ee2fa77efa4f867e8ba2a8f3e1a947bf6e873552b92b554145e847e5df0"
 status = "phase2"
-target = "crates/pi-ai/src/providers/google.rs"
+target = "crates/pi-ai/src/catalog.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1901,127 +1901,127 @@ version = "1.6.0"
 upstream = "providers/google.models.js"
 sha256 = "cf10bc192daf6bc1727802f5099c3d12a48bcbfe7a498354dd9a040e69fc7762"
 status = "phase2"
-target = "crates/pi-ai/src/providers/google.models.rs"
+target = "crates/pi-ai/src/catalog.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/groq.js"
 sha256 = "25e580e96ab18f0eaff2791ceaa1384c2d5623b0da5e0376f5aff1ee17bc32b9"
-status = "phase2"
-target = "crates/pi-ai/src/providers/groq.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/groq.models.js"
 sha256 = "9a0e0a6cea69fa9aa927f8ed52206266a9e18a36b40dfd7ae2db94fc876833d1"
-status = "phase2"
-target = "crates/pi-ai/src/providers/groq.models.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/huggingface.js"
 sha256 = "0b98efc192c8b9bcfbfcfcd123bba32ebed01e003668f37384fbe25416b983f5"
-status = "phase2"
-target = "crates/pi-ai/src/providers/huggingface.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/huggingface.models.js"
 sha256 = "a5313c8d0ecd6b127fbaf85efb70aca8f99ce8b7b0133a8df1af84ad2037f9cd"
-status = "phase2"
-target = "crates/pi-ai/src/providers/huggingface.models.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/images/register-builtins.js"
 sha256 = "c29932ca6dd008a5421bb91e489341f14a8be7d408cbde71894cc15546d37377"
-status = "phase2"
-target = "crates/pi-ai/src/providers/images/register_builtins.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/kimi-coding.js"
 sha256 = "aa4c115c5f57750281176a6d5d7a42e19689a5bef10dcfd11f4b4ae0e3f7c8cc"
-status = "phase2"
-target = "crates/pi-ai/src/providers/kimi_coding.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/kimi-coding.models.js"
 sha256 = "1bd7e6042dbad48330e4905cc28f1a78ee9ab374582f11ad510a3da0873f871a"
-status = "phase2"
-target = "crates/pi-ai/src/providers/kimi_coding.models.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/meta.js"
 sha256 = "f0ba7b97a407336f30cfb230c4c32bece9e0fd23b0ebdbdae11503374e5ab44c"
-status = "phase2"
-target = "crates/pi-ai/src/providers/meta.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/meta.models.js"
 sha256 = "bff5a7924e04988ec78decf645d62f4731c06d4d07c217a62e1dda9ff8ff72e2"
-status = "phase2"
-target = "crates/pi-ai/src/providers/meta.models.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/minimax-cn.js"
 sha256 = "a4287d33e5dc3b91b63c18a0dae07bb3f113b11a8f748343b073b098af84113f"
-status = "phase2"
-target = "crates/pi-ai/src/providers/minimax_cn.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/minimax-cn.models.js"
 sha256 = "bc4e43d7656e111639c608745ee9721b53240bebfa5cab6bb917aadf1956fa4d"
-status = "phase2"
-target = "crates/pi-ai/src/providers/minimax_cn.models.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/minimax.js"
 sha256 = "db9842be5c86f9498355acdc12e58cc47c1c537d0bcb024d05fa2802e76f9802"
-status = "phase2"
-target = "crates/pi-ai/src/providers/minimax.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/minimax.models.js"
 sha256 = "94f9ad085578873ebf596312438284f9bcf5c8a6a123d4e07979c17610bbb6e3"
-status = "phase2"
-target = "crates/pi-ai/src/providers/minimax.models.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/mistral.js"
 sha256 = "9f7861fb15beb9a42b8c3031ec5ba751c68f0bcd8ce258b0922a9e52c225f3a6"
-status = "phase2"
-target = "crates/pi-ai/src/providers/mistral.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/mistral.models.js"
 sha256 = "d790b9d691cc6d810a8841e37d7e7a82dbf38032e80d6e455364dd2230540746"
-status = "phase2"
-target = "crates/pi-ai/src/providers/mistral.models.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -2029,55 +2029,55 @@ version = "1.6.0"
 upstream = "providers/model-schema.js"
 sha256 = "a8013ceaedd0105cbd2af886779d62f2691fbe202b16588ef2a977f35fa5270e"
 status = "phase2"
-target = "crates/pi-ai/src/providers/model_schema.rs"
+target = "crates/pi-ai/src/types.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/moonshotai-cn.js"
 sha256 = "bb34cb02d69423877c2db14736918ee879b8a789d0f247bf92ed512714d7b078"
-status = "phase2"
-target = "crates/pi-ai/src/providers/moonshotai_cn.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/moonshotai-cn.models.js"
 sha256 = "d6ca5a6bfc7dc800695ff1e9c23049fc8deb68a4debaa4e448167635d1afbb77"
-status = "phase2"
-target = "crates/pi-ai/src/providers/moonshotai_cn.models.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/moonshotai.js"
 sha256 = "e8763b3bd10b596a1ad6963904b8fe82795cf6ba5a84fc24273e12976018a41c"
-status = "phase2"
-target = "crates/pi-ai/src/providers/moonshotai.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/moonshotai.models.js"
 sha256 = "21ea92f74e495252d223b1d01d034b6c50d12304b214bd918137b9785f1755fe"
-status = "phase2"
-target = "crates/pi-ai/src/providers/moonshotai.models.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/nvidia.js"
 sha256 = "37cb9c92fd0523ddb7cb2a64d0a3549f81e2a9e7070c6d021897654d464aefb9"
-status = "phase2"
-target = "crates/pi-ai/src/providers/nvidia.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/nvidia.models.js"
 sha256 = "d02151599cc841c6301175d06ce6a7794fe362c7d248b2fc7b38c5ca8ee73e2e"
-status = "phase2"
-target = "crates/pi-ai/src/providers/nvidia.models.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -2085,7 +2085,7 @@ version = "1.6.0"
 upstream = "providers/openai-codex.js"
 sha256 = "769490a94a5bcb062c22e768cf0621c91fb1c5d6be3565e6a6fa765eeeabe674"
 status = "phase2"
-target = "crates/pi-ai/src/providers/openai_codex.rs"
+target = "crates/pi-ai/src/catalog.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -2093,7 +2093,7 @@ version = "1.6.0"
 upstream = "providers/openai-codex.models.js"
 sha256 = "7936bb7da4138b7b3598e1f2788eeea1bea7dbec3c96ee2c64a982249456db0b"
 status = "phase2"
-target = "crates/pi-ai/src/providers/openai_codex.models.rs"
+target = "crates/pi-ai/src/catalog.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -2101,7 +2101,7 @@ version = "1.6.0"
 upstream = "providers/openai.js"
 sha256 = "9dc3881e858b0280e809ec04b8b17f22580fcb1871da2edf3cfbdfa3c13747b3"
 status = "phase2"
-target = "crates/pi-ai/src/providers/openai.rs"
+target = "crates/pi-ai/src/catalog.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -2109,55 +2109,55 @@ version = "1.6.0"
 upstream = "providers/openai.models.js"
 sha256 = "5ecca7b91ac52df918ced1695c94ee247090bb5877fc211dfc8c64d09f89db9e"
 status = "phase2"
-target = "crates/pi-ai/src/providers/openai.models.rs"
+target = "crates/pi-ai/src/catalog.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/opencode-go.js"
 sha256 = "7c14ba02605949d7c937d89cad55e2e2eed81d13086728b4173c3d3640d5d6f5"
-status = "phase2"
-target = "crates/pi-ai/src/providers/opencode_go.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/opencode-go.models.js"
 sha256 = "2a6805fb41edd5e48ac401bd6a60c35b9d981a1d3630882d1f809a62929fd20a"
-status = "phase2"
-target = "crates/pi-ai/src/providers/opencode_go.models.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/opencode-headers.js"
 sha256 = "24b5878ceb19abaa3987c2526ac14afdd6fc1e796f6e187a49e71b058972a741"
-status = "phase2"
-target = "crates/pi-ai/src/providers/opencode_headers.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/opencode.js"
 sha256 = "04f3cacca930d54738fbd81b1cdbb9283b40706d74b37515d9561075a1fbb309"
-status = "phase2"
-target = "crates/pi-ai/src/providers/opencode.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/opencode.models.js"
 sha256 = "77954b67447aaf5e649b9e332c385a2751fa04e1619e50b8282baca4792258f3"
-status = "phase2"
-target = "crates/pi-ai/src/providers/opencode.models.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/openrouter-api.js"
 sha256 = "3259b64988618c8839427173408c5d642a448c7aff3a502c019a73e839192e36"
-status = "phase2"
-target = "crates/pi-ai/src/providers/openrouter_api.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -2165,7 +2165,7 @@ version = "1.6.0"
 upstream = "providers/openrouter.js"
 sha256 = "158f877d062114c8a283c2687ae4a30f8ba34ae43aea81de4b7f43a57e0f59f0"
 status = "phase2"
-target = "crates/pi-ai/src/providers/openrouter.rs"
+target = "crates/pi-ai/src/catalog.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -2173,95 +2173,95 @@ version = "1.6.0"
 upstream = "providers/openrouter.models.js"
 sha256 = "eb1097639997735d514cbe8bb7b175747b54f2847e275857fce68f79315ebf31"
 status = "phase2"
-target = "crates/pi-ai/src/providers/openrouter.models.rs"
+target = "crates/pi-ai/src/catalog.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/qwen-token-plan-cn.js"
 sha256 = "79301d2375e2aa1b47e1e8a98657f3716d2cf7729e4263aa4354465e76776fe7"
-status = "phase2"
-target = "crates/pi-ai/src/providers/qwen_token_plan_cn.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/qwen-token-plan-cn.models.js"
 sha256 = "d119dcda8d495bd00018514dfecd4d920180115056a738e1defc69eb2a9c1a42"
-status = "phase2"
-target = "crates/pi-ai/src/providers/qwen_token_plan_cn.models.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/qwen-token-plan-individual-cn.js"
 sha256 = "51d071f113d725749ff3d955291ca1b28c9b8ed3d87a76f00ea5e517b93fdde0"
-status = "phase2"
-target = "crates/pi-ai/src/providers/qwen_token_plan_individual_cn.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/qwen-token-plan-individual-cn.models.js"
 sha256 = "240b4f7a71bad40b0cde26b0894ab0ccdb86bda253de0fa785cf3e4901ec4770"
-status = "phase2"
-target = "crates/pi-ai/src/providers/qwen_token_plan_individual_cn.models.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/qwen-token-plan-individual.js"
 sha256 = "b325260a8529a05e2fe82d5e45aba4847777bd2524a4c1f53658b786ea64e12e"
-status = "phase2"
-target = "crates/pi-ai/src/providers/qwen_token_plan_individual.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/qwen-token-plan-individual.models.js"
 sha256 = "44c6838b3a56138ca66ec9541937cb7cec6f4a9f697ba50e4a0af7f5829e7972"
-status = "phase2"
-target = "crates/pi-ai/src/providers/qwen_token_plan_individual.models.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/qwen-token-plan.js"
 sha256 = "7e5b375cc62907685ee10b4f8125c3fd9e668f215d6d23f734bb4142d2b5d758"
-status = "phase2"
-target = "crates/pi-ai/src/providers/qwen_token_plan.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/qwen-token-plan.models.js"
 sha256 = "eba8420038da8787b58d254cdb906c42c5591eac27911611a73799f2c0fe0e33"
-status = "phase2"
-target = "crates/pi-ai/src/providers/qwen_token_plan.models.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/radius-config.js"
 sha256 = "304e7960b3520806d9e0d9b98915a3ffd2bf04a16a25d3dd2fbafbbc9ef946b9"
-status = "phase2"
-target = "crates/pi-ai/src/providers/radius_config.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/radius.js"
 sha256 = "9f5516e81b00b8aff7f986052eacf822d2c1dc9f78c8cbafbf4e2cf91e2b9d2b"
-status = "phase2"
-target = "crates/pi-ai/src/providers/radius.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/radius.models.js"
 sha256 = "52037865a46978a32bcbeb3c96384bbe9332686dbfb827cef455d2f077adf63a"
-status = "phase2"
-target = "crates/pi-ai/src/providers/radius.models.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -2269,55 +2269,55 @@ version = "1.6.0"
 upstream = "providers/schema-builders.js"
 sha256 = "33c299ca8a000cfdef6ac42994c45d10ed353e046037ef389a24c0baf78b7f8a"
 status = "phase2"
-target = "crates/pi-ai/src/providers/schema_builders.rs"
+target = "crates/pi-ai/src/types.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/together.js"
 sha256 = "40a43f847c9320d1f46cc3df3a785f0bb4e246d5f49877d03f5242c033dd1528"
-status = "phase2"
-target = "crates/pi-ai/src/providers/together.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/together.models.js"
 sha256 = "e6719ed1b6cc9ed2371fd2f0590b9cd7c076dc5177df2ce5f3cfab86e013161e"
-status = "phase2"
-target = "crates/pi-ai/src/providers/together.models.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/typesafe.js"
 sha256 = "83fc7cf71dc4fe705480c7494c3d624ddf3612f63818ec11434b2ad1e3e05460"
-status = "phase2"
-target = "crates/pi-ai/src/providers/typesafe.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/typesafe.models.js"
 sha256 = "d5ec8cd6a5455a4b6ad52c59d8368f85f5c44da64a0d3de9db3a0c1931c2ba80"
-status = "phase2"
-target = "crates/pi-ai/src/providers/typesafe.models.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/vercel-ai-gateway.js"
 sha256 = "ab6bdd6097782f102bbd81bac979e30199c368e76a01e2f34980404ce2ba727c"
-status = "phase2"
-target = "crates/pi-ai/src/providers/vercel_ai_gateway.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/vercel-ai-gateway.models.js"
 sha256 = "8fc9e251cdbe9fd3737c82f37cc236cc1313431b543f41496a22e757a45e2ee9"
-status = "phase2"
-target = "crates/pi-ai/src/providers/vercel_ai_gateway.models.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -2325,7 +2325,7 @@ version = "1.6.0"
 upstream = "providers/xai.js"
 sha256 = "e5d69e97c788ce044f6c225fb38c04ec5b04defa639c02abfb022b466a90b9e9"
 status = "phase2"
-target = "crates/pi-ai/src/providers/xai.rs"
+target = "crates/pi-ai/src/catalog.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -2333,87 +2333,87 @@ version = "1.6.0"
 upstream = "providers/xai.models.js"
 sha256 = "baed06118ee3d97e8969c9999f0c06a164ca0a5534c01a99fd99dbc54db444e5"
 status = "phase2"
-target = "crates/pi-ai/src/providers/xai.models.rs"
+target = "crates/pi-ai/src/catalog.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/xiaomi-token-plan-ams.js"
 sha256 = "fe4bfede6558715e94e5e8997dd51fbd176bab8e651a972fe3be667218605222"
-status = "phase2"
-target = "crates/pi-ai/src/providers/xiaomi_token_plan_ams.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/xiaomi-token-plan-ams.models.js"
 sha256 = "a15c958ab381f04cc7f7be381540483a8c816f5e954bf0ead107bb407e578ac4"
-status = "phase2"
-target = "crates/pi-ai/src/providers/xiaomi_token_plan_ams.models.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/xiaomi-token-plan-cn.js"
 sha256 = "201773161e1b98269671fd4f23b6b01d7d661fb029e2a6762e261c2a8cf0be09"
-status = "phase2"
-target = "crates/pi-ai/src/providers/xiaomi_token_plan_cn.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/xiaomi-token-plan-cn.models.js"
 sha256 = "d9c6d38961661077ae40918c379031b22d3c700add5f55bf6de847efea027ddd"
-status = "phase2"
-target = "crates/pi-ai/src/providers/xiaomi_token_plan_cn.models.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/xiaomi-token-plan-sgp.js"
 sha256 = "61019ea4bd04801c227f51b69ae7da4c3c64242124e2da0f89d9971bf50ed0cd"
-status = "phase2"
-target = "crates/pi-ai/src/providers/xiaomi_token_plan_sgp.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/xiaomi-token-plan-sgp.models.js"
 sha256 = "5d106a0560c32fb5b7aaf8551baa58e75c4711df9d332b88ed2143278445ef12"
-status = "phase2"
-target = "crates/pi-ai/src/providers/xiaomi_token_plan_sgp.models.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/xiaomi.js"
 sha256 = "e57526646b06815287d13fd320d23944e869c53e046dd4b9f4795b8240226587"
-status = "phase2"
-target = "crates/pi-ai/src/providers/xiaomi.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/xiaomi.models.js"
 sha256 = "57742ce3e38bac583db502aa654ed86475a266ae091140f9616cd9389873ff8e"
-status = "phase2"
-target = "crates/pi-ai/src/providers/xiaomi.models.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/zai-coding-cn.js"
 sha256 = "3820dea6091183bafa6b0c37e2cca684fba6d50674f190db259b2765c70efa85"
-status = "phase2"
-target = "crates/pi-ai/src/providers/zai_coding_cn.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "providers/zai-coding-cn.models.js"
 sha256 = "383554e8b492f87228c55f3dcedf4a6ce99ee226c49c8fbec045c8f20e3ffd8a"
-status = "phase2"
-target = "crates/pi-ai/src/providers/zai_coding_cn.models.rs"
+status = "dropped"
+note = "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -2421,7 +2421,7 @@ version = "1.6.0"
 upstream = "providers/zai.js"
 sha256 = "d897597f9bd9749ccc674c34e5c3bb738d9b90911b04c7f7fc7bc66150d6ff40"
 status = "phase2"
-target = "crates/pi-ai/src/providers/zai.rs"
+target = "crates/pi-ai/src/catalog.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -2429,7 +2429,7 @@ version = "1.6.0"
 upstream = "providers/zai.models.js"
 sha256 = "2f802c6cfc18ebb275f18e136bafc345d5522e8d1e72f9a41c5df501d5d645ee"
 status = "phase2"
-target = "crates/pi-ai/src/providers/zai.models.rs"
+target = "crates/pi-ai/src/catalog.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -2501,7 +2501,7 @@ version = "1.6.0"
 upstream = "utils/event-stream.js"
 sha256 = "fe0d774b75db25ff0149d4267884bc4fd34db82d53c26843758d0eda2467ce65"
 status = "phase2"
-target = "crates/pi-ai/src/utils/event_stream.rs"
+target = "crates/pi-ai/src/event_stream.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -2556,16 +2556,16 @@ package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "utils/node-http-proxy.js"
 sha256 = "9f29307b06dd11207f7f1a30cf07801c9b12741f715b8c61b90807dfa730580a"
-status = "phase2"
-target = "crates/pi-ai/src/utils/node_http_proxy.rs"
+status = "dropped"
+note = "Legacy/CLI/Cloudflare-binding/ambient-env/unused wire adapter"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "utils/oauth-page.js"
 sha256 = "82ff736f89ccd7a5a780e97eba656aa73ee2a435eb231938b340ffd9167086c1"
-status = "phase2"
-target = "crates/pi-ai/src/utils/oauth_page.rs"
+status = "dropped"
+note = "Legacy/CLI/Cloudflare-binding/ambient-env/unused wire adapter"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -2589,7 +2589,7 @@ version = "1.6.0"
 upstream = "utils/provider-env.js"
 sha256 = "e1f64c60f0fde39a3a649e541d8248a85fdeefe414ff8b4dddf5f1be962d47e6"
 status = "phase2"
-target = "crates/pi-ai/src/utils/provider_env.rs"
+target = "crates/pi-ai/src/auth/resolve.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -2597,7 +2597,7 @@ version = "1.6.0"
 upstream = "utils/provider-retry.js"
 sha256 = "46da2f14c0f5d58164a44c1b2837d8ab7674ded3ae4c732d02ae62c87b39b939"
 status = "phase2"
-target = "crates/pi-ai/src/utils/provider_retry.rs"
+target = "crates/pi-ai/src/utils/retry.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"

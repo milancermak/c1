@@ -87,13 +87,47 @@ function classifyEntry(pkg, rel) {
 	}
 
 	if (pkg === "pi-codemode") {
-		if (rel === "cloudflare.js" || rel === "portable.js" || rel === "types.js") {
-			return { status: "dropped", note: "Cloudflare Worker / JS-only shim" };
+		if (
+			rel === "cloudflare.js" ||
+			rel === "portable.js" ||
+			rel === "types.js" ||
+			rel === "runtime/remote.js" ||
+			rel === "runtime/worker.js"
+		) {
+			return { status: "dropped", note: "Cloudflare Worker / Node worker_threads JS-only shim" };
 		}
-		return { status: "phase4", target: `crates/pi-codemode/src/${rel.replace(/\.js$/, ".rs").replaceAll("-", "_")}` };
+		const codemodeMap = {
+			"index.js": "crates/pi-codemode/src/lib.rs",
+			"declarations.js": "crates/pi-codemode/src/declarations.rs",
+			"identifier.js": "crates/pi-codemode/src/identifier.rs",
+			"source.js": "crates/pi-codemode/src/source.rs",
+			"wasm.js": "crates/pi-codemode/src/qjs.rs",
+			"runtime/execution.js": "crates/pi-codemode/src/execution.rs",
+			"runtime/host.js": "crates/pi-codemode/src/sandbox.rs",
+			"runtime/inline.js": "crates/pi-codemode/src/sandbox.rs",
+			"runtime/prelude-source.js": "crates/pi-codemode/assets/prelude.js",
+			"runtime/protocol.js": "crates/pi-codemode/src/protocol.rs",
+			"runtime/vm.js": "crates/pi-codemode/src/vm.rs",
+		};
+		return {
+			status: "phase4",
+			target: codemodeMap[rel] ?? `crates/pi-codemode/src/${rel.replace(/\.js$/, ".rs").replaceAll("-", "_")}`,
+		};
 	}
 
 	if (pkg === "pi-ai") {
+		const activeProviders = new Set([
+			"anthropic",
+			"openai",
+			"openai-codex",
+			"google",
+			"google-vertex",
+			"deepseek",
+			"zai",
+			"openrouter",
+			"github-copilot",
+			"xai",
+		]);
 		if (
 			rel === "cli.js" ||
 			rel === "compat.js" ||
@@ -103,12 +137,84 @@ function classifyEntry(pkg, rel) {
 			rel.startsWith("api/cloudflare") ||
 			rel === "api/pi-messages.js" ||
 			rel === "api/llama-cpp-classify.js" ||
-			rel === "api/mistral-conversations.js"
+			rel === "api/mistral-conversations.js" ||
+			rel === "bun-oauth.js" ||
+			rel === "lazy-oauth.js" ||
+			rel === "lazy-bedrock-provider.js" ||
+			rel === "bedrock-provider.js" ||
+			rel === "env-api-keys.js" ||
+			rel === "utils/node-http-proxy.js" ||
+			rel === "utils/oauth-page.js"
 		) {
-			return { status: "dropped", note: "Legacy/CLI/Cloudflare-binding/unused wire adapter" };
+			return { status: "dropped", note: "Legacy/CLI/Cloudflare-binding/ambient-env/unused wire adapter" };
+		}
+		if (rel.startsWith("providers/data/")) {
+			const name = rel.slice("providers/data/".length).replace(/\.json$/, "");
+			if (activeProviders.has(name)) {
+				return { status: "phase2", target: `crates/pi-ai/data/${name}.json` };
+			}
+			return { status: "dropped", note: "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml" };
+		}
+		if (rel.startsWith("providers/")) {
+			if (rel === "providers/faux.js") {
+				return { status: "phase2", target: "crates/pi-ai/src/faux.rs" };
+			}
+			if (
+				rel === "providers/model-schema.js" ||
+				rel === "providers/compat-schema.js" ||
+				rel === "providers/schema-builders.js"
+			) {
+				return { status: "phase2", target: "crates/pi-ai/src/types.rs" };
+			}
+			const base = rel.slice("providers/".length).replace(/(\.models)?\.js$/, "");
+			if (base === "all" || activeProviders.has(base)) {
+				return { status: "phase2", target: "crates/pi-ai/src/catalog.rs" };
+			}
+			return { status: "dropped", note: "Inactive niche provider omitted via crates/pi-ai/catalog-filter.toml" };
+		}
+		if (rel.startsWith("auth/oauth/")) {
+			const oauthMap = {
+				"auth/oauth/pkce.js": "crates/pi-ai/src/auth/oauth/pkce.rs",
+				"auth/oauth/anthropic.js": "crates/pi-ai/src/auth/oauth/anthropic.rs",
+				"auth/oauth/openai-codex.js": "crates/pi-ai/src/auth/oauth/openai_codex.rs",
+				"auth/oauth/openai-chatgpt.js": "crates/pi-ai/src/auth/oauth/openai_codex.rs",
+				"auth/oauth/github-copilot.js": "crates/pi-ai/src/auth/oauth/github_copilot.rs",
+				"auth/oauth/google-gemini-cli.js": "crates/pi-ai/src/auth/oauth/google.rs",
+				"auth/oauth/google-antigravity.js": "crates/pi-ai/src/auth/oauth/google.rs",
+				"auth/oauth/device-code.js": "crates/pi-ai/src/auth/oauth/mod.rs",
+				"auth/oauth/trusted-url.js": "crates/pi-ai/src/auth/oauth/mod.rs",
+				"auth/oauth/index.js": "crates/pi-ai/src/auth/oauth/mod.rs",
+				"auth/oauth/meta.js": "crates/pi-ai/src/auth/oauth/mod.rs",
+			};
+			if (oauthMap[rel]) {
+				return { status: "phase2", target: oauthMap[rel] };
+			}
+			return { status: "dropped", note: "Unused vendor OAuth flow or local callback HTTP server" };
 		}
 		if (rel.startsWith("api/")) {
 			return { status: "phase3", target: `crates/pi-ai/src/${rel.replace(/\.js$/, ".rs").replaceAll("-", "_")}` };
+		}
+		const aiMap = {
+			"index.js": "crates/pi-ai/src/lib.rs",
+			"types.js": "crates/pi-ai/src/types.rs",
+			"cache-warming.js": "crates/pi-ai/src/cache_rules.rs",
+			"model-catalog.js": "crates/pi-ai/src/catalog.rs",
+			"models.generated.js": "crates/pi-ai/src/catalog.rs",
+			"models.js": "crates/pi-ai/src/models.rs",
+			"models-store.js": "crates/pi-ai/src/models_store.rs",
+			"oauth.js": "crates/pi-ai/src/auth/oauth/mod.rs",
+			"telemetry.js": "crates/pi-ai/src/telemetry.rs",
+			"auth/context.js": "crates/pi-ai/src/auth/resolve.rs",
+			"auth/helpers.js": "crates/pi-ai/src/auth/resolve.rs",
+			"auth/resolve.js": "crates/pi-ai/src/auth/resolve.rs",
+			"auth/credential-store.js": "crates/pi-ai/src/auth/credential_store.rs",
+			"auth/types.js": "crates/pi-ai/src/auth/types.rs",
+			"utils/event-stream.js": "crates/pi-ai/src/event_stream.rs",
+			"utils/provider-env.js": "crates/pi-ai/src/auth/resolve.rs",
+			"utils/provider-retry.js": "crates/pi-ai/src/utils/retry.rs",
+		};
+		if (aiMap[rel]) {
+			return { status: "phase2", target: aiMap[rel] };
 		}
 		return { status: "phase2", target: `crates/pi-ai/src/${rel.replace(/\.(js|json)$/, ".rs").replaceAll("-", "_")}` };
 	}
