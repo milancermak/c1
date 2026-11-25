@@ -1,15 +1,29 @@
 //! `pi-ai`: Model catalog, transcript, zero-trust auth, and provider runtime.
 
+pub mod api;
 pub mod auth;
 pub mod cache_rules;
 pub mod catalog;
 pub mod event_stream;
 pub mod faux;
+pub mod images;
 pub mod models;
 pub mod models_store;
+pub mod stream;
 pub mod telemetry;
 pub mod types;
 pub mod utils;
+
+pub use api::{
+    AnthropicMessagesProvider, GoogleGeminiCliProvider, GoogleGenerativeAiProvider,
+    GoogleVertexProvider, HttpBodyStream, HttpRequest, HttpResponse, HttpTransport,
+    HttpTransportError, OpenAiCodexResponsesProvider, OpenAiCompletionsProvider,
+    OpenAiDecisionsProvider, OpenAiResponsesProvider, OpenRouterImagesProvider,
+    ReqwestHttpTransport, SseEvent, SseParser, TransportSecurityPolicy, TypesafeSystemOneProvider,
+    builtin_api_providers, builtin_classifier_api_providers, builtin_image_api_providers,
+    create_builtin_api_provider, extract_codex_account_id, resolve_codex_url,
+    validate_outbound_request,
+};
 
 pub use auth::{
     AnthropicAuthorizationRequest, AnthropicOAuth, AuthContext, Credential, CredentialInfo,
@@ -45,20 +59,32 @@ pub use faux::{
     FauxRecordedRequest, FauxResponseStep, faux_assistant_message, faux_text, faux_thinking,
     faux_tool_call,
 };
+pub use images::{
+    ImageApiRegistry, generate_image, generate_image_with_transport, generate_images,
+    get_builtin_image_model, get_builtin_image_models, get_builtin_image_providers,
+    get_images_api_provider, register_images_api_provider,
+};
 pub use models::{
     Models, ModelsChangeEvent, ModelsOptions, any_models_are_equal, calculate_cost,
     clamp_reasoning, clamp_thinking_level, get_supported_thinking_levels, models_are_equal,
     resolve_tier_rates, supports_xhigh,
 };
 pub use models_store::{InMemoryModelsStore, ModelsStore, StoredProviderModels};
+pub use stream::{
+    complete, complete_simple, complete_simple_with_transport, complete_with_transport,
+    get_api_provider, register_api_provider, register_builtin_api_providers, stream, stream_simple,
+    stream_simple_with_transport, stream_with_transport,
+};
 pub use telemetry::{ModelRequestObserver, ai_telemetry_schema, observe_model_request};
 pub use types::{
     AnthropicAllowedFallbackModel, AnthropicMessagesCompat, AnyModel, Api, ApiProvider,
-    AssistantContentBlock, AssistantMessage, AssistantMessageDiagnostic, CacheRetention,
-    ClassifierAnswer, ClassifierModel, ClassifierResultMessage, ConstrainedSamplingConfig,
-    ConstrainedSamplingSetting, ConstrainedStrictness, DeferredHandle, DeferredPreference,
-    DeferredWindow, DeveloperMessage, DiagnosticErrorInfo, GrammarFormat, ImageContent,
-    ImageModel, KnownProvider, Message, Model, ModelCompat, ModelCost, ModelCostRates,
+    AssistantContentBlock, AssistantImages, AssistantMessage, AssistantMessageDiagnostic,
+    CacheRetention, ClassifierAnswer, ClassifierApiProvider, ClassifierBoolCriteria,
+    ClassifierContext, ClassifierModel, ClassifierOptions, ClassifierQuestion,
+    ClassifierResultMessage, ConstrainedSamplingConfig, ConstrainedSamplingSetting,
+    ConstrainedStrictness, DeferredHandle, DeferredPreference, DeferredWindow, DeveloperMessage,
+    DiagnosticErrorInfo, GrammarFormat, ImageApiProvider, ImageContent, ImageModel, ImagesContext,
+    ImagesOptions, KnownProvider, Message, Model, ModelCompat, ModelCost, ModelCostRates,
     ModelCostTier, ModelImageInputLimits, ModelImageResizeOptions, ModelInputLimits,
     ModelInputModality, ModelOutputModality, ModelPromptCache, ModelThinkingLevel, ModelType,
     NestedToolCallRecord, NestedToolCallStatus, NestedToolCalls, OpenAiCompletionsCompat,

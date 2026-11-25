@@ -6,15 +6,20 @@ use futures_util::StreamExt;
 use pi_foundation::{Context, NativeWatch, background_context};
 use tokio::sync::watch;
 
-use crate::auth::{AuthContext, CredentialStore, InMemoryCredentialStore, ResolvedAuth};
+use crate::api::shared::{current_unix_ms, has_non_empty_header, has_option_header};
+use crate::api::transport::HttpTransport;
+use crate::auth::{AuthContext, Credential, CredentialStore, InMemoryCredentialStore, ResolvedAuth};
 use crate::catalog::{FilteredCatalog, load_builtin_catalog};
 use crate::event_stream::{AssistantMessageEvent, AssistantMessageEventStream};
 use crate::models_store::ModelsStore;
+use crate::stream::register_builtin_api_providers;
 use crate::telemetry::observe_model_request;
 use crate::types::{
-    AnyModel, Api, ApiProvider, AssistantMessage, Model, ModelCostRates, ModelThinkingLevel,
-    ModelType, Provider, SimpleStreamOptions, StopReason, StreamContext, StreamOptions,
-    ThinkingLevel, Usage, UsageCost,
+    AnyModel, Api, ApiProvider, AssistantImages, AssistantMessage, ClassifierApiProvider,
+    ClassifierContext, ClassifierModel, ClassifierOptions, ClassifierResultMessage,
+    ImageApiProvider, ImageModel, ImagesContext, ImagesOptions, Model, ModelCostRates,
+    ModelThinkingLevel, ModelType, Provider, SimpleStreamOptions, StopReason, StreamContext,
+    StreamOptions, ThinkingLevel, Usage, UsageCost,
 };
 use crate::utils::identity::{
     ClientIdentity, get_opencode_session_headers, merge_client_identity,
@@ -152,6 +157,8 @@ struct RegistryState {
     providers: BTreeMap<String, Provider>,
     custom_models: BTreeMap<(String, String), AnyModel>,
     global_api_providers: BTreeMap<Api, Arc<dyn ApiProvider>>,
+    image_api_providers: BTreeMap<Api, Arc<dyn ImageApiProvider>>,
+    classifier_api_providers: BTreeMap<Api, Arc<dyn ClassifierApiProvider>>,
 }
 
 impl RegistryState {
@@ -288,6 +295,24 @@ impl Models {
         }
     }
 
+    /// Creates a `Models` coordinator with all built-in HTTP/SSE wire adapters, image providers,
+    /// and classifier providers pre-registered on `transport`.
+    pub fn with_builtin_providers(
+        mut options: ModelsOptions,
+        transport: Arc<dyn HttpTransport>,
+        auth_context: Option<AuthContext>,
+    ) -> Self {
+        if options.auth_context.is_none()
+            && let Some(ref auth) = auth_context
+        {
+            options.auth_context = Some(auth.clone());
+        }
+        let models = Self::new(options);
+        let effective_auth = auth_context.unwrap_or_else(|| models.auth_context().clone());
+        register_builtin_api_providers(&models, transport, Some(effective_auth));
+        models
+    }
+
     pub fn from_catalog(catalog: &FilteredCatalog, auth_context: AuthContext) -> Self {
         let mut initial = RegistryState::default();
         Self::populate_from_catalog(&mut initial, catalog);
@@ -391,6 +416,25 @@ impl Models {
         });
     }
 
+    pub fn register_image_api_provider(&self, image_provider: Arc<dyn ImageApiProvider>) {
+        self.mutate(|state| {
+            state
+                .image_api_providers
+                .insert(image_provider.api(), image_provider);
+        });
+    }
+
+    pub fn register_classifier_api_provider(
+        &self,
+        classifier_provider: Arc<dyn ClassifierApiProvider>,
+    ) {
+        self.mutate(|state| {
+            state
+                .classifier_api_providers
+                .insert(classifier_provider.api(), classifier_provider);
+        });
+    }
+
     pub fn upsert_custom_model(&self, model: Model) {
         self.upsert_custom_any_model(AnyModel::Chat(model));
     }
@@ -444,6 +488,18 @@ impl Models {
             .find(|m| m.id == model_id)
     }
 
+    pub fn get_image_model(&self, provider: &str, model_id: &str) -> Option<ImageModel> {
+        self.get_all_models(Some(provider))
+            .into_iter()
+            .find_map(|m| m.as_image().filter(|img| img.id == model_id).cloned())
+    }
+
+    pub fn get_classifier_model(&self, provider: &str, model_id: &str) -> Option<ClassifierModel> {
+        self.get_all_models(Some(provider))
+            .into_iter()
+            .find_map(|m| m.as_classifier().filter(|cls| cls.id == model_id).cloned())
+    }
+
     pub async fn get_auth(
         &self,
         provider: &str,
@@ -494,6 +550,201 @@ impl Models {
         self.stream_simple(model, context, options).result().await
     }
 
+    pub async fn generate_images(
+        &self,
+        model: &ImageModel,
+        context: &ImagesContext,
+        options: &ImagesOptions,
+    ) -> AssistantImages {
+        let provider_opt = self
+            .state_rx
+            .borrow()
+            .image_api_providers
+            .get(&model.api)
+            .cloned();
+        let Some(img_provider) = provider_opt else {
+            return AssistantImages {
+                api: model.api.clone(),
+                provider: model.provider.clone(),
+                model: model.id.clone(),
+                output: Vec::new(),
+                response_id: None,
+                usage: None,
+                stop_reason: StopReason::Error,
+                error_message: Some(format!(
+                    "No ImageApiProvider registered for {}/{} ({})",
+                    model.provider, model.id, model.api
+                )),
+                timestamp: current_unix_ms(),
+            };
+        };
+
+        let had_explicit_api_key = options.api_key.as_deref().is_some_and(|k| !k.is_empty());
+        let mut req_model = model.clone();
+        let mut req_opts = options.clone();
+        req_opts.identity = merge_client_identity(self.identity.as_ref(), req_opts.identity.as_ref());
+
+        match self
+            .auth_context
+            .resolve_auth(
+                &model.provider,
+                req_opts.api_key.as_deref(),
+                req_opts.signal.as_ref(),
+            )
+            .await
+        {
+            Ok(Some(resolved)) => {
+                if !had_explicit_api_key {
+                    req_opts.api_key = resolved
+                        .api_key
+                        .as_ref()
+                        .map(|s| s.expose_secret().to_owned());
+                }
+                if let Some(base_url) = resolved.base_url {
+                    req_model.base_url = base_url;
+                }
+                if req_opts.allowed_hosts.is_none()
+                    && (!had_explicit_api_key || resolved.credential.is_some())
+                    && !resolved.allowed_hosts.is_empty()
+                {
+                    req_opts.allowed_hosts = Some(resolved.allowed_hosts);
+                }
+                if !resolved.headers.is_empty() {
+                    let mut merged = req_opts.headers.unwrap_or_default();
+                    for (k, v) in resolved.headers {
+                        merged.entry(k).or_insert(Some(v));
+                    }
+                    req_opts.headers = Some(merged);
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                let stop = if err.code == ModelsErrorCode::Aborted
+                    || req_opts.signal.as_ref().is_some_and(|s| s.is_aborted())
+                {
+                    StopReason::Aborted
+                } else {
+                    StopReason::Error
+                };
+                return AssistantImages {
+                    api: model.api.clone(),
+                    provider: model.provider.clone(),
+                    model: model.id.clone(),
+                    output: Vec::new(),
+                    response_id: None,
+                    usage: None,
+                    stop_reason: stop,
+                    error_message: Some(err.to_string()),
+                    timestamp: current_unix_ms(),
+                };
+            }
+        }
+
+        img_provider
+            .generate_images(&req_model, context, &req_opts)
+            .await
+    }
+
+    pub async fn generate_image(
+        &self,
+        model: &ImageModel,
+        context: &ImagesContext,
+        options: &ImagesOptions,
+    ) -> AssistantImages {
+        self.generate_images(model, context, options).await
+    }
+
+    pub async fn classify(
+        &self,
+        model: &ClassifierModel,
+        context: &ClassifierContext,
+        options: &ClassifierOptions,
+    ) -> ClassifierResultMessage {
+        let provider_opt = self
+            .state_rx
+            .borrow()
+            .classifier_api_providers
+            .get(&model.api)
+            .cloned();
+        let Some(cls_provider) = provider_opt else {
+            return ClassifierResultMessage {
+                api: model.api.clone(),
+                provider: model.provider.clone(),
+                model: model.id.clone(),
+                answers: BTreeMap::new(),
+                usage: None,
+                stop_reason: StopReason::Error,
+                error_message: Some(format!(
+                    "No ClassifierApiProvider registered for {}/{} ({})",
+                    model.provider, model.id, model.api
+                )),
+                timestamp: current_unix_ms(),
+            };
+        };
+
+        let had_explicit_api_key = options.api_key.as_deref().is_some_and(|k| !k.is_empty());
+        let mut req_model = model.clone();
+        let mut req_opts = options.clone();
+        req_opts.identity = merge_client_identity(self.identity.as_ref(), req_opts.identity.as_ref());
+
+        match self
+            .auth_context
+            .resolve_auth(
+                &model.provider,
+                req_opts.api_key.as_deref(),
+                req_opts.signal.as_ref(),
+            )
+            .await
+        {
+            Ok(Some(resolved)) => {
+                if !had_explicit_api_key {
+                    req_opts.api_key = resolved
+                        .api_key
+                        .as_ref()
+                        .map(|s| s.expose_secret().to_owned());
+                }
+                if let Some(base_url) = resolved.base_url {
+                    req_model.base_url = base_url;
+                }
+                if req_opts.allowed_hosts.is_none()
+                    && (!had_explicit_api_key || resolved.credential.is_some())
+                    && !resolved.allowed_hosts.is_empty()
+                {
+                    req_opts.allowed_hosts = Some(resolved.allowed_hosts);
+                }
+                if !resolved.headers.is_empty() {
+                    let mut merged = req_opts.headers.unwrap_or_default();
+                    for (k, v) in resolved.headers {
+                        merged.entry(k).or_insert(Some(v));
+                    }
+                    req_opts.headers = Some(merged);
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                let stop = if err.code == ModelsErrorCode::Aborted
+                    || req_opts.signal.as_ref().is_some_and(|s| s.is_aborted())
+                {
+                    StopReason::Aborted
+                } else {
+                    StopReason::Error
+                };
+                return ClassifierResultMessage {
+                    api: model.api.clone(),
+                    provider: model.provider.clone(),
+                    model: model.id.clone(),
+                    answers: BTreeMap::new(),
+                    usage: None,
+                    stop_reason: stop,
+                    error_message: Some(err.to_string()),
+                    timestamp: current_unix_ms(),
+                };
+            }
+        }
+
+        cls_provider.classify(&req_model, context, &req_opts).await
+    }
+
     fn dispatch_stream(
         &self,
         model: &Model,
@@ -505,9 +756,10 @@ impl Models {
         let (writer, outer_stream) = AssistantMessageEventStream::channel();
         let models_clone = self.clone();
         let model_clone = model.clone();
+        let tel_handle = simple_options.stream.telemetry.take();
         let observer = observe_model_request(
             model,
-            simple_options.stream.telemetry.as_ref(),
+            tel_handle.as_ref(),
             simple_options.reasoning,
             false,
         );
@@ -542,9 +794,24 @@ impl Models {
                 return;
             };
 
-            // Faux providers do not require external credentials unless explicitly configured.
+            // Faux providers and explicit auth headers do not require stored credentials.
             let is_faux = model_clone.api == Api::Faux
                 || model_clone.api.as_str().starts_with("faux");
+            let has_header_auth = ["authorization", "x-api-key", "x-goog-api-key", "cf-aig-authorization"]
+                .iter()
+                .any(|hdr| {
+                    has_option_header(simple_options.stream.headers.as_ref(), hdr)
+                        || model_clone
+                            .headers
+                            .as_ref()
+                            .is_some_and(|m| has_non_empty_header(m, hdr))
+                });
+            let had_explicit_api_key = simple_options
+                .stream
+                .api_key
+                .as_deref()
+                .is_some_and(|k| !k.is_empty());
+
             let auth_res = models_clone
                 .auth_context
                 .resolve_auth(
@@ -557,7 +824,7 @@ impl Models {
             let mut request_model = model_clone.clone();
             match auth_res {
                 Ok(Some(resolved)) => {
-                    if simple_options.stream.api_key.is_none() {
+                    if !had_explicit_api_key {
                         simple_options.stream.api_key = resolved
                             .api_key
                             .as_ref()
@@ -566,6 +833,12 @@ impl Models {
                     if let Some(base_url) = resolved.base_url {
                         request_model.base_url = base_url;
                     }
+                    if simple_options.stream.allowed_hosts.is_none()
+                        && (!had_explicit_api_key || resolved.credential.is_some())
+                        && !resolved.allowed_hosts.is_empty()
+                    {
+                        simple_options.stream.allowed_hosts = Some(resolved.allowed_hosts);
+                    }
                     if !resolved.headers.is_empty() {
                         let mut merged = simple_options.stream.headers.unwrap_or_default();
                         for (k, v) in resolved.headers {
@@ -573,8 +846,13 @@ impl Models {
                         }
                         simple_options.stream.headers = Some(merged);
                     }
+                    if let Some(Credential::OAuth { project_id, .. }) = resolved.credential
+                        && simple_options.stream.project.is_none()
+                    {
+                        simple_options.stream.project = project_id;
+                    }
                 }
-                Ok(None) if is_faux => {}
+                Ok(None) if is_faux || has_header_auth => {}
                 Ok(None) => {
                     let aborted = simple_options
                         .stream

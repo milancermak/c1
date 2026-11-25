@@ -1317,6 +1317,20 @@ impl AnyModel {
             _ => None,
         }
     }
+
+    pub fn as_image(&self) -> Option<&ImageModel> {
+        match self {
+            Self::Image(m) => Some(m),
+            _ => None,
+        }
+    }
+
+    pub fn as_classifier(&self) -> Option<&ClassifierModel> {
+        match self {
+            Self::Classifier(m) => Some(m),
+            _ => None,
+        }
+    }
 }
 
 /// Request options shared by `ApiProvider::stream`.
@@ -1325,6 +1339,7 @@ pub struct StreamOptions {
     pub signal: Option<AbortSignal>,
     pub telemetry: Option<TelemetryHandle>,
     pub api_key: Option<String>,
+    pub allowed_hosts: Option<Vec<String>>,
     pub env: Option<BTreeMap<String, String>>,
     pub headers: Option<BTreeMap<String, Option<String>>>,
     pub identity: Option<ClientIdentity>,
@@ -1340,20 +1355,183 @@ pub struct StreamOptions {
     pub disable_continuation: bool,
     pub websocket_connect_timeout_ms: Option<u64>,
     pub metadata: Option<JsonObject>,
+    pub tool_choice: Option<ToolChoice>,
+    pub service_tier: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub reasoning_summary: Option<String>,
+    pub text_verbosity: Option<String>,
+    pub thinking_enabled: Option<bool>,
+    pub thinking_budget_tokens: Option<u32>,
+    pub thinking_display: Option<String>,
+    pub interleaved_thinking: Option<bool>,
+    pub thinking_budgets: Option<ThinkingBudgets>,
+    pub google_thinking_level: Option<String>,
+    pub project: Option<String>,
+    pub location: Option<String>,
 }
 
 impl fmt::Debug for StreamOptions {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StreamOptions")
             .field("has_api_key", &self.api_key.is_some())
+            .field("allowed_hosts", &self.allowed_hosts)
             .field("temperature", &self.temperature)
             .field("max_tokens", &self.max_tokens)
             .field("transport", &self.transport)
             .field("cache_retention", &self.cache_retention)
             .field("session_id", &self.session_id)
             .field("disable_continuation", &self.disable_continuation)
+            .field("tool_choice", &self.tool_choice)
             .finish()
     }
+}
+
+/// Input context for image generation (`ImagesContext` in upstream `pi-ai`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImagesContext {
+    #[serde(default)]
+    pub input: Vec<UserContentBlock>,
+}
+
+impl ImagesContext {
+    pub fn from_prompt(prompt: impl Into<String>) -> Self {
+        Self {
+            input: vec![UserContentBlock::Text(TextContent::new(prompt))],
+        }
+    }
+}
+
+/// Request options for image generation (`ImagesOptions` in upstream `pi-ai`).
+#[derive(Clone, Default)]
+pub struct ImagesOptions {
+    pub signal: Option<AbortSignal>,
+    pub telemetry: Option<TelemetryHandle>,
+    pub api_key: Option<String>,
+    pub allowed_hosts: Option<Vec<String>>,
+    pub env: Option<BTreeMap<String, String>>,
+    pub headers: Option<BTreeMap<String, Option<String>>>,
+    pub identity: Option<ClientIdentity>,
+    pub timeout_ms: Option<u64>,
+    pub max_retries: Option<u32>,
+    pub max_retry_delay_ms: Option<u64>,
+    pub metadata: Option<JsonObject>,
+}
+
+impl fmt::Debug for ImagesOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ImagesOptions")
+            .field("has_api_key", &self.api_key.is_some())
+            .field("allowed_hosts", &self.allowed_hosts)
+            .field("timeout_ms", &self.timeout_ms)
+            .finish()
+    }
+}
+
+/// Normalized image generation response (`AssistantImages` in upstream `pi-ai`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssistantImages {
+    pub api: Api,
+    pub provider: ProviderId,
+    pub model: String,
+    #[serde(default)]
+    pub output: Vec<UserContentBlock>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub usage: Option<Usage>,
+    pub stop_reason: StopReason,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
+    pub timestamp: i64,
+}
+
+/// Wire adapter trait for image generation endpoints (`ProviderImages` in upstream `pi-ai`).
+pub trait ImageApiProvider: Send + Sync {
+    fn api(&self) -> Api;
+
+    fn generate_images<'a>(
+        &'a self,
+        model: &'a ImageModel,
+        context: &'a ImagesContext,
+        options: &'a ImagesOptions,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = AssistantImages> + Send + 'a>>;
+}
+
+/// Meaning criteria for boolean/predicate classifier questions.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClassifierBoolCriteria {
+    #[serde(rename = "true", default)]
+    pub when_true: String,
+    #[serde(rename = "false", default)]
+    pub when_false: String,
+}
+
+/// Structured question definition for classifier/decisions APIs (`ClassifierQuestion` in upstream).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum ClassifierQuestion {
+    Choice {
+        instructions: String,
+        criteria: BTreeMap<String, String>,
+    },
+    Score {
+        instructions: String,
+        criteria: Vec<String>,
+    },
+    Bool {
+        instructions: String,
+        criteria: ClassifierBoolCriteria,
+    },
+}
+
+/// Input context for classifier/decisions APIs (`ClassifierContext` in upstream).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClassifierContext {
+    #[serde(default)]
+    pub state: JsonObject,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub images: Option<Vec<ImageContent>>,
+    #[serde(default)]
+    pub questions: BTreeMap<String, ClassifierQuestion>,
+}
+
+/// Request options for classifier/decisions APIs (`ClassifierOptions` in upstream).
+#[derive(Clone, Default)]
+pub struct ClassifierOptions {
+    pub signal: Option<AbortSignal>,
+    pub telemetry: Option<TelemetryHandle>,
+    pub api_key: Option<String>,
+    pub allowed_hosts: Option<Vec<String>>,
+    pub env: Option<BTreeMap<String, String>>,
+    pub headers: Option<BTreeMap<String, Option<String>>>,
+    pub identity: Option<ClientIdentity>,
+    pub timeout_ms: Option<u64>,
+    pub max_retries: Option<u32>,
+    pub max_retry_delay_ms: Option<u64>,
+    pub temperature: Option<f64>,
+}
+
+impl fmt::Debug for ClassifierOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClassifierOptions")
+            .field("has_api_key", &self.api_key.is_some())
+            .field("allowed_hosts", &self.allowed_hosts)
+            .field("temperature", &self.temperature)
+            .finish()
+    }
+}
+
+/// Wire adapter trait for classifier/decisions endpoints (`ProviderClassifier` in upstream).
+pub trait ClassifierApiProvider: Send + Sync {
+    fn api(&self) -> Api;
+
+    fn classify<'a>(
+        &'a self,
+        model: &'a ClassifierModel,
+        context: &'a ClassifierContext,
+        options: &'a ClassifierOptions,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ClassifierResultMessage> + Send + 'a>>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
