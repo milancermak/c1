@@ -5,16 +5,27 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+bytes.workspace = true
 c1-proto = { workspace = true, features = ["transport"] }
 c1-sys.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-rustls.workspace = true
+hyper-util.workspace = true
+rcgen.workspace = true
 rustix.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 uuid.workspace = true
+webpki-roots.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
