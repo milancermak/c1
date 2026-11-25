@@ -247,7 +247,7 @@ fn cliff_tier_cost_math_reasoning_clamping_and_cache_rules() {
         resolve_cache_safe_fork_reasoning(&sonnet_45, Some(ModelThinkingLevel::High), false),
         Some(ThinkingLevel::High)
     );
-    // Cold School A serialization can freely disable thinking on Sonnet 4.5.
+    // Cold serialized-transcript compaction can freely disable thinking on Sonnet 4.5.
     assert_eq!(
         resolve_cache_safe_fork_reasoning(&sonnet_45, Some(ModelThinkingLevel::High), true),
         None

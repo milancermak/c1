@@ -1,0 +1,50 @@
+[package]
+name = "c1-cored"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "c1_cored"
+path = "src/lib.rs"
+
+[[bin]]
+name = "c1-cored"
+path = "src/main.rs"
+
+[dependencies]
+base64.workspace = true
+bytes.workspace = true
+c1-proto = { workspace = true, features = ["transport"] }
+c1-sys.workspace = true
+ed25519-dalek.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+pi-ai.workspace = true
+pi-codemode.workspace = true
+pi-durable.workspace = true
+pi-foundation.workspace = true
+pi-schema.workspace = true
+pi-telemetry.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

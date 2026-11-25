@@ -63,7 +63,7 @@ pub struct CompactionCheckContext {
 
 /// Rich context passed to `CompactionStrategy::compact`, exposing the full cached prefix
 /// (`transcript.system_message`, `transcript.tools`, `transcript.messages`), `Model`, `Models`,
-/// conversation entries, cut selection, and token/cost usage for both School A and School B
+/// conversation entries, cut selection, and token/cost usage for both cold serialized and warm-prefix fork
 /// (Warm-Prefix Fork with `pi_ai::ApiCacheRules`).
 #[derive(Clone)]
 pub struct CompactionRunContext {
@@ -321,11 +321,11 @@ pub fn format_compaction_summary(summary: &str) -> String {
     format!("{SUMMARY_PREFIX}{summary}{SUMMARY_SUFFIX}")
 }
 
-/// Upstream default School A compaction strategy (dedicated summarizer prompt with `CacheRetention::None`).
+/// Upstream default cold serialized-transcript compaction strategy (dedicated summarizer prompt with `CacheRetention::None`).
 #[derive(Debug, Clone, Default)]
-pub struct DefaultSchoolACompaction;
+pub struct DefaultColdSerializedCompaction;
 
-impl CompactionStrategy for DefaultSchoolACompaction {
+impl CompactionStrategy for DefaultColdSerializedCompaction {
     fn should_compact(&self, ctx: &CompactionCheckContext) -> bool {
         if ctx.overflow_triggered {
             return true;

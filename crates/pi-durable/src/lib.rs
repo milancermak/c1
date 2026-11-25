@@ -43,7 +43,7 @@ pub use harness::{
     AGENT_DOC_KIND, AfterToolContext, AfterToolHook, AgentChange, AgentState, BeforeToolContext,
     BeforeToolDecision, BeforeToolHook, COMPACTION_TASK_NAME, CompactionCheckContext,
     CompactionOutcome, CompactionRunContext, CompactionStrategy, CompactionTaskInput, ContextView,
-    Conversation, ConversationSnapshot, DefaultSchoolACompaction, ExecutableTask, Extension,
+    Conversation, ConversationSnapshot, DefaultColdSerializedCompaction, ExecutableTask, Extension,
     GENERATION_TASK_NAME, GatewayCapabilityViolation, GatewayDecision, GenerationTaskInput,
     Harness, HarnessOptions, HarnessSettings, INBOX_DOC_KIND, InboxItem, InboxItemKind,
     LIVE_DOC_KIND, LiveGeneration, LiveRun, LiveState, LiveToolState, LiveToolStatus,

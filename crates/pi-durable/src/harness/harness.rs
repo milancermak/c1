@@ -8,7 +8,8 @@ use crate::entries::{RESET_ENTRY, USER_ENTRY};
 use crate::errors::{ConversationBusy, ConversationIdle, DurableError, SessionError};
 use crate::harness::agent::{agent_doc, configure_agent, init_conversation_agent};
 use crate::harness::compaction::{
-    CompactionStrategy, DefaultSchoolACompaction, compaction_task, run_compaction_with_strategy,
+    CompactionStrategy, DefaultColdSerializedCompaction, compaction_task,
+    run_compaction_with_strategy,
 };
 use crate::harness::gateway::{MandatoryToolGateway, ToolCallSource};
 use crate::harness::generation::{GenerationTaskInput, generation_task, generation_task_spec};
@@ -171,7 +172,7 @@ impl Harness {
             .unwrap_or_else(|| Models::new(ModelsOptions::default()));
         let compaction: Arc<dyn CompactionStrategy> = options
             .compaction
-            .unwrap_or_else(|| Arc::new(DefaultSchoolACompaction));
+            .unwrap_or_else(|| Arc::new(DefaultColdSerializedCompaction));
 
         let report_for_timers = Arc::clone(&report_fn);
         let timers = HostTimers::new(

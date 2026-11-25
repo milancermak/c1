@@ -8,7 +8,7 @@ use crate::ids::ConversationId;
 use crate::session::Session;
 
 /// Resolved transcript snapshot ready for `Models::stream_simple` or `CompactionStrategy`
-/// (including School B Warm-Prefix Fork where the exact cached prefix `system_message` + `tools` + `messages` is preserved).
+/// (including warm-prefix fork compaction where the exact cached prefix `system_message` + `tools` + `messages` is preserved).
 #[derive(Debug, Clone, Default)]
 pub struct ResolvedTranscript {
     pub system_message: Option<SystemMessage>,

@@ -29,7 +29,7 @@ pub mod view;
 pub use agent::{AGENT_DOC_KIND, add_agent_tools, agent_doc, configure_agent, resolve_agent};
 pub use compaction::{
     COMPACTION_TASK_NAME, CompactionCheckContext, CompactionOutcome, CompactionRunContext,
-    CompactionStrategy, CompactionTaskInput, DefaultSchoolACompaction, SUMMARY_PREFIX,
+    CompactionStrategy, CompactionTaskInput, DefaultColdSerializedCompaction, SUMMARY_PREFIX,
     SUMMARY_SUFFIX, commit_compaction_entry, compaction_task, estimate_active_context_tokens,
     format_compaction_summary, run_compaction_with_strategy, select_cut, serialize_conversation,
     summarized_messages,
