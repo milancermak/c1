@@ -10,6 +10,7 @@ members = [
     "crates/pi-schema",
     "crates/pi-ai",
     "crates/pi-codemode",
+    "crates/pi-durable",
 ]
 
 [workspace.package]
@@ -22,16 +23,21 @@ c1-proto = { path = "crates/c1-proto" }
 c1-sys = { path = "crates/c1-sys" }
 pi-ai = { path = "crates/pi-ai" }
 pi-codemode = { path = "crates/pi-codemode" }
+pi-durable = { path = "crates/pi-durable" }
 pi-foundation = { path = "crates/pi-foundation" }
 pi-schema = { path = "crates/pi-schema" }
 pi-telemetry = { path = "crates/pi-telemetry" }
 base64 = "0.22.1"
+bytes = "1.10.0"
 futures-util = "0.3.34"
 hex = "0.4.3"
 hmac = "0.12.1"
+http = "1.2.0"
 libc = "0.2.191"
 num-bigint = "0.4.8"
 regex = "1.13.1"
+reqwest = { version = "0.12.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rusqlite = { version = "0.38.0", features = ["bundled"] }
 rustix = { version = "1.0.7", features = ["fs", "process"] }
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.140"
