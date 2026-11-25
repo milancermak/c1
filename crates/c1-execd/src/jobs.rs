@@ -10,9 +10,12 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
-use c1_proto::exec::{JobRecord, JobState, SandboxCapabilities, SandboxTier};
+use c1_proto::exec::{
+    CapabilityDenied, JobRecord, JobState, SandboxCapabilities, SandboxTier,
+};
 
-use crate::sandbox::{SandboxContext, SandboxError, prepare_job_command};
+use crate::proxy::{EgressProxyHandle, ProxyNetworkOverrides, ViolationReporter};
+use crate::sandbox::{SandboxContext, SandboxError, prepare_job_command_with_reporter};
 
 /// Hard disk spill cap per job so runaway output cannot fill disk or RAM.
 const MAX_SPILL_BYTES: u64 = 64 * 1024 * 1024;
@@ -79,6 +82,10 @@ pub enum RegistryCmd {
         bytes_written: u64,
         truncated: bool,
     },
+    InternalCapabilityViolation {
+        job_id: String,
+        denied: CapabilityDenied,
+    },
     InternalExited {
         job_id: String,
         exit_code: Option<i32>,
@@ -118,6 +125,16 @@ impl RegistryActor {
         socket_path: PathBuf,
         generation: String,
     ) -> Result<(Self, mpsc::Sender<RegistryCmd>), String> {
+        Self::open_with_proxy_overrides(state_dir, workspace_root, socket_path, generation, None)
+    }
+
+    pub fn open_with_proxy_overrides(
+        state_dir: PathBuf,
+        workspace_root: PathBuf,
+        socket_path: PathBuf,
+        generation: String,
+        proxy_overrides: Option<ProxyNetworkOverrides>,
+    ) -> Result<(Self, mpsc::Sender<RegistryCmd>), String> {
         let logs_dir = state_dir.join("logs");
         std::fs::create_dir_all(&logs_dir)
             .map_err(|err| format!("failed to create logs dir: {err}"))?;
@@ -125,11 +142,14 @@ impl RegistryActor {
             std::fs::canonicalize(&state_dir).unwrap_or_else(|_| state_dir.clone());
         let canonical_workspace_root =
             std::fs::canonicalize(&workspace_root).unwrap_or(workspace_root);
-        let sandbox_ctx = SandboxContext::new(
+        let mut sandbox_ctx = SandboxContext::new(
             canonical_workspace_root,
             canonical_state_dir.clone(),
             socket_path,
         );
+        if let Some(overrides) = proxy_overrides {
+            sandbox_ctx = sandbox_ctx.with_proxy_overrides(overrides);
+        }
 
         let (cmd_tx, cmd_rx) = mpsc::channel(256);
         let mut jobs = HashMap::new();
@@ -256,6 +276,19 @@ impl RegistryActor {
                         });
                     }
                 }
+                RegistryCmd::InternalCapabilityViolation { job_id, denied } => {
+                    if let Some(entry) = self.jobs.get_mut(&job_id) {
+                        let exists = entry
+                            .record
+                            .capability_violations
+                            .iter()
+                            .any(|v| v.kind == denied.kind && v.target == denied.target);
+                        if !exists && entry.record.capability_violations.len() < 64 {
+                            entry.record.capability_violations.push(denied);
+                            let _ = self.persist_sync();
+                        }
+                    }
+                }
                 RegistryCmd::InternalExited {
                     job_id,
                     exit_code,
@@ -306,7 +339,7 @@ impl RegistryActor {
         })?;
 
         let job_id = format!("job_{}", Uuid::now_v7());
-        let mut prepared = prepare_job_command(
+        let mut prepared = prepare_job_command_with_reporter(
             &self.sandbox_ctx,
             &job_id,
             &command,
@@ -314,6 +347,10 @@ impl RegistryActor {
             sandbox,
             allow_sensitive,
             capabilities,
+            ViolationReporter::Registry {
+                job_id: job_id.clone(),
+                tx: self.cmd_tx.clone(),
+            },
         )?;
         c1_sys::apply_pre_exec_rlimits(prepared.command.as_std_mut(), rlimits);
 
@@ -327,6 +364,9 @@ impl RegistryActor {
         {
             Ok(f) => f,
             Err(err) => {
+                if let Some(proxy) = prepared.proxy_handle {
+                    proxy.shutdown().await;
+                }
                 if let Some(dir) = prepared.job_tmp_dir {
                     let _ = std::fs::remove_dir_all(dir);
                 }
@@ -340,6 +380,9 @@ impl RegistryActor {
         let mut child = match prepared.command.spawn() {
             Ok(child) => child,
             Err(err) => {
+                if let Some(proxy) = prepared.proxy_handle {
+                    proxy.shutdown().await;
+                }
                 if let Some(dir) = prepared.job_tmp_dir {
                     let _ = std::fs::remove_dir_all(dir);
                 }
@@ -352,6 +395,10 @@ impl RegistryActor {
         let pid = match child.id() {
             Some(pid) => pid,
             None => {
+                let _ = child.kill().await;
+                if let Some(proxy) = prepared.proxy_handle {
+                    proxy.shutdown().await;
+                }
                 if let Some(dir) = prepared.job_tmp_dir {
                     let _ = std::fs::remove_dir_all(dir);
                 }
@@ -378,6 +425,7 @@ impl RegistryActor {
             truncated: false,
             cancel_requested: false,
             timed_out: false,
+            capability_violations: Vec::new(),
             state: JobState::Running { pid },
         };
 
@@ -404,6 +452,7 @@ impl RegistryActor {
             pid,
             effective_timeout_ms,
             prepared.job_tmp_dir,
+            prepared.proxy_handle,
             child,
             stdout,
             stderr,
@@ -558,6 +607,7 @@ async fn pump_job(
     pid: u32,
     timeout_ms: u64,
     job_tmp_dir: Option<PathBuf>,
+    proxy_handle: Option<EgressProxyHandle>,
     mut child: tokio::process::Child,
     stdout: Option<tokio::process::ChildStdout>,
     stderr: Option<tokio::process::ChildStderr>,
@@ -683,6 +733,9 @@ async fn pump_job(
     }
 
     let _ = log_file.sync_data().await;
+    if let Some(proxy) = proxy_handle {
+        proxy.shutdown().await;
+    }
     if let Some(dir) = job_tmp_dir {
         let _ = tokio::fs::remove_dir_all(dir).await;
     }

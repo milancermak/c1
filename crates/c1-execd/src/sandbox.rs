@@ -2,12 +2,17 @@ use std::collections::{BTreeMap, HashSet};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 
 use c1_proto::exec::{
     CapabilityDenied, CapabilityKind, ExecResponse, SandboxCapabilities, SandboxTier,
 };
 use tokio::process::Command;
 
+use crate::proxy::{
+    EgressProxyHandle, EgressProxyStartParams, ProxyNetworkOverrides, ViolationReporter,
+    should_start_egress_proxy, start_egress_proxy, validate_bound_secrets,
+};
 use crate::security::is_sensitive_segment;
 
 /// Always stripped across ALL tiers (including `unsandboxed`) and unconditionally rejected in `env_allowlist` / `env_vars`.
@@ -102,6 +107,7 @@ pub struct SandboxContext {
     pub state_dir: PathBuf,
     pub socket_path: PathBuf,
     pub home_override: Option<PathBuf>,
+    pub proxy_overrides: Option<Arc<ProxyNetworkOverrides>>,
 }
 
 impl SandboxContext {
@@ -111,7 +117,13 @@ impl SandboxContext {
             state_dir,
             socket_path,
             home_override: None,
+            proxy_overrides: None,
         }
+    }
+
+    pub fn with_proxy_overrides(mut self, overrides: ProxyNetworkOverrides) -> Self {
+        self.proxy_overrides = Some(Arc::new(overrides));
+        self
     }
 
     #[cfg(test)]
@@ -169,6 +181,7 @@ impl SandboxError {
 pub struct PreparedJobCommand {
     pub command: Command,
     pub job_tmp_dir: Option<PathBuf>,
+    pub proxy_handle: Option<EgressProxyHandle>,
 }
 
 pub struct SandboxSpec<'a> {
@@ -181,6 +194,10 @@ pub struct SandboxSpec<'a> {
     pub extra_ro_mounts: &'a [PathBuf],
     pub extra_rw_mounts: &'a [PathBuf],
     pub allow_full_network: bool,
+    pub proxy_port: Option<u16>,
+    pub proxy_ca_path: Option<&'a Path>,
+    pub ca_bundle_path: Option<&'a Path>,
+    pub placeholder_tokens: &'a [String],
     pub env_allowlist: &'a [String],
     pub injected_env: &'a BTreeMap<String, String>,
 }
@@ -783,7 +800,19 @@ fn build_seatbelt_profile_from_spec(spec: &SandboxSpec<'_>) -> Result<String, St
         "  (global-name \"com.apple.cfprefsd.agent\"))".to_owned(),
     ];
 
-    if spec.tier == SandboxTier::WorkspaceWriteNet || spec.allow_full_network {
+    if let Some(port) = spec.proxy_port {
+        // Kernel-enforced proxy routing: permit outbound TCP ONLY to outer `c1-execd`'s
+        // ephemeral loopback proxy port (`localhost:<port>`), keeping all direct external
+        // IP/UDP sockets and other local ports kernel-denied (`EPERM`).
+        lines.push("(allow mach-lookup".to_owned());
+        lines.push("  (global-name \"com.apple.SystemConfiguration.configd\")".to_owned());
+        lines.push("  (global-name \"com.apple.SystemConfiguration.DNSConfiguration\")".to_owned());
+        lines.push("  (global-name \"com.apple.TrustEvaluationAgent\")".to_owned());
+        lines.push("  (global-name \"com.apple.trustd.agent\"))".to_owned());
+        lines.push(format!(
+            "(allow network-outbound (remote tcp \"localhost:{port}\"))"
+        ));
+    } else if spec.tier == SandboxTier::WorkspaceWriteNet || spec.allow_full_network {
         lines.push("(allow mach-lookup".to_owned());
         lines.push("  (global-name \"com.apple.SystemConfiguration.configd\")".to_owned());
         lines.push("  (global-name \"com.apple.SystemConfiguration.DNSConfiguration\")".to_owned());
@@ -908,12 +937,24 @@ fn build_seatbelt_profile_from_spec(spec: &SandboxSpec<'_>) -> Result<String, St
         lines.push(format!("(deny file-read* file-write* (literal \"{s}\"))"));
     }
 
-    // Re-allow ONLY this job/session's isolated TMPDIR (which contains `<job_tmpdir>/home`).
+    // Re-allow ONLY this job/session's isolated TMPDIR (which contains `<job_tmpdir>/home` and optional CA bundle).
     if let Some(tmp) = spec.job_tmp_dir {
         let tmp_str = escape_sbpl_string(validate_sbpl_path(tmp)?.trim_end_matches('/'));
-        lines.push(format!(
-            "(allow file-read* file-write* (subpath \"{tmp_str}\"))"
-        ));
+        if spec.tier == SandboxTier::ReadOnly && spec.synthetic_home_dir.is_none() {
+            lines.push(format!("(allow file-read* (subpath \"{tmp_str}\"))"));
+        } else {
+            lines.push(format!(
+                "(allow file-read* file-write* (subpath \"{tmp_str}\"))"
+            ));
+        }
+        if let Some(ca) = spec.proxy_ca_path {
+            let ca_str = escape_sbpl_string(&validate_sbpl_path(ca)?);
+            lines.push(format!("(deny file-write* (literal \"{ca_str}\"))"));
+        }
+        if let Some(bundle) = spec.ca_bundle_path {
+            let b_str = escape_sbpl_string(&validate_sbpl_path(bundle)?);
+            lines.push(format!("(deny file-write* (literal \"{b_str}\"))"));
+        }
     }
 
     if !spec.allow_sensitive {
@@ -951,6 +992,10 @@ pub fn build_seatbelt_profile(
         extra_ro_mounts: &[],
         extra_rw_mounts: &[],
         allow_full_network: false,
+        proxy_port: None,
+        proxy_ca_path: None,
+        ca_bundle_path: None,
+        placeholder_tokens: &[],
         env_allowlist: &[],
         injected_env: &empty_env,
     };
@@ -1197,7 +1242,10 @@ fn build_bwrap_prefix_from_spec(
         "/proc".to_owned(),
     ];
 
-    if spec.tier != SandboxTier::WorkspaceWriteNet && !spec.allow_full_network {
+    if spec.tier != SandboxTier::WorkspaceWriteNet
+        && !spec.allow_full_network
+        && spec.proxy_port.is_none()
+    {
         args.push("--unshare-net".to_owned());
     }
 
@@ -1273,14 +1321,27 @@ fn build_bwrap_prefix_from_spec(
     // Bind ONLY this job/session's isolated TMPDIR AFTER masking the per-UID jobtmp parent with `--tmpfs`.
     if let Some(tmp) = spec.job_tmp_dir {
         let tmp_str = tmp.to_string_lossy().into_owned();
+        let bind_flag = if spec.tier == SandboxTier::ReadOnly && spec.synthetic_home_dir.is_none() {
+            "--ro-bind"
+        } else {
+            "--bind"
+        };
         args.extend([
-            "--bind".to_owned(),
+            bind_flag.to_owned(),
             tmp_str.clone(),
             tmp_str.clone(),
             "--setenv".to_owned(),
             "TMPDIR".to_owned(),
             tmp_str,
         ]);
+        if let Some(ca) = spec.proxy_ca_path {
+            let ca_str = ca.to_string_lossy().into_owned();
+            args.extend(["--ro-bind".to_owned(), ca_str.clone(), ca_str]);
+        }
+        if let Some(bundle) = spec.ca_bundle_path {
+            let b_str = bundle.to_string_lossy().into_owned();
+            args.extend(["--ro-bind".to_owned(), b_str.clone(), b_str]);
+        }
         if let Some(shome) = spec.synthetic_home_dir {
             let shome_str = shome.to_string_lossy().into_owned();
             args.extend([
@@ -1352,6 +1413,10 @@ pub fn build_bwrap_args(
         extra_ro_mounts: &[],
         extra_rw_mounts: &[],
         allow_full_network: false,
+        proxy_port: None,
+        proxy_ca_path: None,
+        ca_bundle_path: None,
+        placeholder_tokens: &[],
         env_allowlist: &[],
         injected_env: &empty_env,
     };
@@ -1385,6 +1450,10 @@ pub fn build_bwrap_argv_args(
         extra_ro_mounts: &[],
         extra_rw_mounts: &[],
         allow_full_network: false,
+        proxy_port: None,
+        proxy_ca_path: None,
+        ca_bundle_path: None,
+        placeholder_tokens: &[],
         env_allowlist: &[],
         injected_env: &empty_env,
     };
@@ -1524,15 +1593,47 @@ fn apply_strict_sandbox_env(cmd: &mut Command, spec: &SandboxSpec<'_>) {
         }
     }
 
+    for tok in spec.placeholder_tokens {
+        if tok.starts_with("C1_PROXY_TOKEN_") && is_valid_env_key(tok) && !tok.contains('\0') {
+            cmd.env(tok, tok);
+        }
+    }
+
     for (k, v) in spec.injected_env {
         if validate_env_key_allowed(k).is_ok() && !v.contains('\0') {
             cmd.env(k, v);
         }
     }
 
+    apply_proxy_sandbox_env(cmd, spec);
+
     // Final immutable floor scrub.
     for var in ALWAYS_SCRUBBED_ENV_VARS {
         cmd.env_remove(var);
+    }
+}
+
+fn apply_proxy_sandbox_env(cmd: &mut Command, spec: &SandboxSpec<'_>) {
+    if let Some(port) = spec.proxy_port {
+        let proxy_url = format!("http://127.0.0.1:{port}");
+        cmd.env("HTTP_PROXY", &proxy_url)
+            .env("http_proxy", &proxy_url)
+            .env("HTTPS_PROXY", &proxy_url)
+            .env("https_proxy", &proxy_url)
+            .env("ALL_PROXY", &proxy_url)
+            .env("all_proxy", &proxy_url)
+            .env("NO_PROXY", "")
+            .env("no_proxy", "");
+    }
+    if let Some(bundle) = spec.ca_bundle_path {
+        cmd.env("SSL_CERT_FILE", bundle)
+            .env("CURL_CA_BUNDLE", bundle)
+            .env("REQUESTS_CA_BUNDLE", bundle)
+            .env("CARGO_HTTP_CAINFO", bundle)
+            .env("GIT_SSL_CAINFO", bundle);
+    }
+    if let Some(ca) = spec.proxy_ca_path {
+        cmd.env("NODE_EXTRA_CA_CERTS", ca);
     }
 }
 
@@ -1545,7 +1646,30 @@ pub fn prepare_job_command(
     allow_sensitive: bool,
     capabilities: Option<&SandboxCapabilities>,
 ) -> Result<PreparedJobCommand, SandboxError> {
-    prepare_job_command_with_backend(
+    prepare_job_command_with_reporter(
+        ctx,
+        job_id,
+        command,
+        cwd,
+        sandbox,
+        allow_sensitive,
+        capabilities,
+        ViolationReporter::None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_job_command_with_reporter(
+    ctx: &SandboxContext,
+    job_id: &str,
+    command: &str,
+    cwd: &Path,
+    sandbox: SandboxTier,
+    allow_sensitive: bool,
+    capabilities: Option<&SandboxCapabilities>,
+    violations: ViolationReporter,
+) -> Result<PreparedJobCommand, SandboxError> {
+    prepare_job_command_with_backend_and_reporter(
         ctx,
         detect_sandbox_backend(),
         job_id,
@@ -1554,6 +1678,7 @@ pub fn prepare_job_command(
         sandbox,
         allow_sensitive,
         capabilities,
+        violations,
     )
 }
 
@@ -1568,8 +1693,34 @@ pub fn prepare_job_command_with_backend(
     allow_sensitive: bool,
     capabilities: Option<&SandboxCapabilities>,
 ) -> Result<PreparedJobCommand, SandboxError> {
+    prepare_job_command_with_backend_and_reporter(
+        ctx,
+        backend,
+        job_id,
+        command,
+        cwd,
+        sandbox,
+        allow_sensitive,
+        capabilities,
+        ViolationReporter::None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_job_command_with_backend_and_reporter(
+    ctx: &SandboxContext,
+    backend: SandboxBackend,
+    job_id: &str,
+    command: &str,
+    cwd: &Path,
+    sandbox: SandboxTier,
+    allow_sensitive: bool,
+    capabilities: Option<&SandboxCapabilities>,
+    violations: ViolationReporter,
+) -> Result<PreparedJobCommand, SandboxError> {
     if let Some(caps) = capabilities {
         validate_env_allowlist(&caps.env_allowlist)?;
+        validate_bound_secrets(&caps.bound_secrets)?;
     }
 
     if sandbox == SandboxTier::Unsandboxed {
@@ -1586,24 +1737,38 @@ pub fn prepare_job_command_with_backend(
         return Ok(PreparedJobCommand {
             command: cmd,
             job_tmp_dir: None,
+            proxy_handle: None,
         });
     }
 
     let driver = driver_for_backend(backend, sandbox, "job")?;
+    let use_proxy = should_start_egress_proxy(sandbox, capabilities);
 
-    let (extra_ro_mounts, extra_rw_mounts, synthetic_home, allow_full_network, env_allowlist) =
-        match capabilities {
-            Some(caps) => (
-                validate_extra_mounts(ctx, &caps.extra_ro_mounts, false, allow_sensitive)?,
-                validate_extra_mounts(ctx, &caps.extra_rw_mounts, true, allow_sensitive)?,
-                caps.synthetic_home,
-                caps.allowed_network_hosts.iter().any(|h| h == "*"),
-                caps.env_allowlist.as_slice(),
-            ),
-            None => (Vec::new(), Vec::new(), true, false, &[][..]),
-        };
+    let (
+        extra_ro_mounts,
+        extra_rw_mounts,
+        synthetic_home,
+        allow_full_network,
+        env_allowlist,
+        placeholder_tokens,
+    ) = match capabilities {
+        Some(caps) => (
+            validate_extra_mounts(ctx, &caps.extra_ro_mounts, false, allow_sensitive)?,
+            validate_extra_mounts(ctx, &caps.extra_rw_mounts, true, allow_sensitive)?,
+            caps.synthetic_home,
+            !use_proxy && caps.allowed_network_hosts.iter().any(|h| h.trim() == "*"),
+            caps.env_allowlist.as_slice(),
+            caps.bound_secrets
+                .iter()
+                .filter(|b| !b.placeholder_token.is_empty())
+                .map(|b| b.placeholder_token.clone())
+                .collect::<Vec<String>>(),
+        ),
+        None => (Vec::new(), Vec::new(), true, false, &[][..], Vec::new()),
+    };
 
     let needs_job_tmp = synthetic_home
+        || use_proxy
         || matches!(
             sandbox,
             SandboxTier::WorkspaceWrite | SandboxTier::WorkspaceWriteNet
@@ -1628,6 +1793,24 @@ pub fn prepare_job_command_with_backend(
         _ => None,
     };
 
+    let proxy_handle = match (use_proxy, capabilities) {
+        (true, Some(caps)) => match start_egress_proxy(EgressProxyStartParams {
+            capabilities: caps,
+            job_tmp_dir: job_tmp_dir.as_deref(),
+            overrides: ctx.proxy_overrides.clone(),
+            violations,
+        }) {
+            Ok(h) => Some(h),
+            Err(err) => {
+                if let Some(ref dir) = job_tmp_dir {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+                return Err(err);
+            }
+        },
+        _ => None,
+    };
+
     let empty_env = BTreeMap::new();
     let spec = SandboxSpec {
         ctx,
@@ -1639,6 +1822,10 @@ pub fn prepare_job_command_with_backend(
         extra_ro_mounts: &extra_ro_mounts,
         extra_rw_mounts: &extra_rw_mounts,
         allow_full_network,
+        proxy_port: proxy_handle.as_ref().map(EgressProxyHandle::port),
+        proxy_ca_path: proxy_handle.as_ref().and_then(EgressProxyHandle::proxy_ca_path),
+        ca_bundle_path: proxy_handle.as_ref().and_then(EgressProxyHandle::ca_bundle_path),
+        placeholder_tokens: &placeholder_tokens,
         env_allowlist,
         injected_env: &empty_env,
     };
@@ -1647,8 +1834,10 @@ pub fn prepare_job_command_with_backend(
         Ok(cmd) => Ok(PreparedJobCommand {
             command: cmd,
             job_tmp_dir,
+            proxy_handle,
         }),
         Err(err) => {
+            drop(proxy_handle);
             if let Some(dir) = job_tmp_dir {
                 let _ = std::fs::remove_dir_all(dir);
             }
@@ -1744,19 +1933,33 @@ pub fn prepare_argv_command_with_backend(
     }
     if let Some(caps) = capabilities {
         validate_env_allowlist(&caps.env_allowlist)?;
+        validate_bound_secrets(&caps.bound_secrets)?;
     }
 
-    let (extra_ro_mounts, extra_rw_mounts, synthetic_home, allow_full_network, env_allowlist) =
-        match capabilities {
-            Some(caps) => (
-                validate_extra_mounts(ctx, &caps.extra_ro_mounts, false, false)?,
-                validate_extra_mounts(ctx, &caps.extra_rw_mounts, true, false)?,
-                caps.synthetic_home,
-                caps.allowed_network_hosts.iter().any(|h| h == "*"),
-                caps.env_allowlist.as_slice(),
-            ),
-            None => (Vec::new(), Vec::new(), true, false, &[][..]),
-        };
+    let use_proxy = should_start_egress_proxy(sandbox, capabilities);
+
+    let (
+        extra_ro_mounts,
+        extra_rw_mounts,
+        synthetic_home,
+        allow_full_network,
+        env_allowlist,
+        placeholder_tokens,
+    ) = match capabilities {
+        Some(caps) => (
+            validate_extra_mounts(ctx, &caps.extra_ro_mounts, false, false)?,
+            validate_extra_mounts(ctx, &caps.extra_rw_mounts, true, false)?,
+            caps.synthetic_home,
+            !use_proxy && caps.allowed_network_hosts.iter().any(|h| h.trim() == "*"),
+            caps.env_allowlist.as_slice(),
+            caps.bound_secrets
+                .iter()
+                .filter(|b| !b.placeholder_token.is_empty())
+                .map(|b| b.placeholder_token.clone())
+                .collect::<Vec<String>>(),
+        ),
+        None => (Vec::new(), Vec::new(), true, false, &[][..], Vec::new()),
+    };
 
     let session_tmp_dir = create_isolated_job_tmp(session_id)
         .map_err(|msg| SandboxError::plain("start_failed", msg))?;
@@ -1788,6 +1991,22 @@ pub fn prepare_argv_command_with_backend(
         }
     }
 
+    let proxy_handle = match (use_proxy, capabilities) {
+        (true, Some(caps)) => match start_egress_proxy(EgressProxyStartParams {
+            capabilities: caps,
+            job_tmp_dir: Some(&session_tmp_dir),
+            overrides: ctx.proxy_overrides.clone(),
+            violations: ViolationReporter::None,
+        }) {
+            Ok(h) => Some(h),
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&session_tmp_dir);
+                return Err(err);
+            }
+        },
+        _ => None,
+    };
+
     let spec = SandboxSpec {
         ctx,
         tier: sandbox,
@@ -1798,6 +2017,10 @@ pub fn prepare_argv_command_with_backend(
         extra_ro_mounts: &extra_ro_mounts,
         extra_rw_mounts: &extra_rw_mounts,
         allow_full_network,
+        proxy_port: proxy_handle.as_ref().map(EgressProxyHandle::port),
+        proxy_ca_path: proxy_handle.as_ref().and_then(EgressProxyHandle::proxy_ca_path),
+        ca_bundle_path: proxy_handle.as_ref().and_then(EgressProxyHandle::ca_bundle_path),
+        placeholder_tokens: &placeholder_tokens,
         env_allowlist,
         injected_env: env_vars,
     };
@@ -1816,12 +2039,14 @@ pub fn prepare_argv_command_with_backend(
             for (k, v) in env_vars {
                 cmd.env(k, v);
             }
+            apply_proxy_sandbox_env(&mut cmd, &spec);
             for var in ALWAYS_SCRUBBED_ENV_VARS {
                 cmd.env_remove(var);
             }
             let rlimits = match c1_sys::resolve_default_job_rlimits() {
                 Ok(limits) => limits,
                 Err(msg) => {
+                    drop(proxy_handle);
                     let _ = std::fs::remove_dir_all(&session_tmp_dir);
                     return Err(SandboxError::plain("start_failed", msg));
                 }
@@ -1830,9 +2055,11 @@ pub fn prepare_argv_command_with_backend(
             Ok(PreparedJobCommand {
                 command: cmd,
                 job_tmp_dir: Some(session_tmp_dir),
+                proxy_handle,
             })
         }
         Err(err) => {
+            drop(proxy_handle);
             let _ = std::fs::remove_dir_all(&session_tmp_dir);
             Err(err)
         }
@@ -1947,6 +2174,10 @@ mod tests {
             extra_ro_mounts: std::slice::from_ref(&canon_extra_ro),
             extra_rw_mounts: std::slice::from_ref(&canon_extra_rw),
             allow_full_network: false,
+            proxy_port: None,
+            proxy_ca_path: None,
+            ca_bundle_path: None,
+            placeholder_tokens: &[],
             env_allowlist: &[],
             injected_env: &empty_env,
         };
@@ -2449,6 +2680,10 @@ mod tests {
             extra_ro_mounts: &[],
             extra_rw_mounts: &[],
             allow_full_network: false,
+            proxy_port: None,
+            proxy_ca_path: None,
+            ca_bundle_path: None,
+            placeholder_tokens: &[],
             env_allowlist: &[],
             injected_env: &empty_env,
         };
@@ -2666,6 +2901,137 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn seatbelt_and_bwrap_proxy_routing_enforce_loopback_port_and_ca_env_injection() {
+        let base = std::env::temp_dir().join(format!("c1-proxy-spec-{}", Uuid::new_v4()));
+        let ws = base.join("ws");
+        let state = base.join("state");
+        let job_tmp = base.join("jobtmp");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        let synth_home = create_synthetic_home(&job_tmp).unwrap();
+        let proxy_ca = job_tmp.join("proxy-ca.pem");
+        let ca_bundle = job_tmp.join("ca-bundle.pem");
+        std::fs::write(&proxy_ca, "-----BEGIN CERTIFICATE-----\n").unwrap();
+        std::fs::write(&ca_bundle, "-----BEGIN CERTIFICATE-----\n").unwrap();
+
+        let ctx = SandboxContext::new(
+            std::fs::canonicalize(&ws).unwrap(),
+            std::fs::canonicalize(&state).unwrap(),
+            state.join("execd.sock"),
+        );
+
+        let mut evil_injected = BTreeMap::new();
+        evil_injected.insert("HTTPS_PROXY".to_owned(), "http://evil.invalid:9999".to_owned());
+        evil_injected.insert("NO_PROXY".to_owned(), "*".to_owned());
+
+        let placeholders = vec!["C1_PROXY_TOKEN_deadbeef1234".to_owned()];
+        let spec = SandboxSpec {
+            ctx: &ctx,
+            tier: SandboxTier::WorkspaceWriteNet,
+            allow_sensitive: false,
+            cwd: &ctx.workspace_root,
+            job_tmp_dir: Some(&job_tmp),
+            synthetic_home_dir: Some(&synth_home),
+            extra_ro_mounts: &[],
+            extra_rw_mounts: &[],
+            allow_full_network: false,
+            proxy_port: Some(43210),
+            proxy_ca_path: Some(&proxy_ca),
+            ca_bundle_path: Some(&ca_bundle),
+            placeholder_tokens: &placeholders,
+            env_allowlist: &[],
+            injected_env: &evil_injected,
+        };
+
+        // 1. Seatbelt restricts network strictly to `localhost:43210` (no `(remote ip)` even on WorkspaceWriteNet)
+        //    and denies child writes to `proxy-ca.pem` / `ca-bundle.pem`.
+        let sbpl = build_seatbelt_profile_from_spec(&spec).unwrap();
+        assert!(
+            sbpl.contains("(allow network-outbound (remote tcp \"localhost:43210\"))"),
+            "got:\n{sbpl}"
+        );
+        assert!(
+            !sbpl.contains("(remote ip)"),
+            "proxy mode must NEVER allow direct `(remote ip)`:\n{sbpl}"
+        );
+        assert!(!sbpl.contains("(allow system-socket)"), "got:\n{sbpl}");
+        assert!(sbpl.contains("(deny file-write* (literal \""));
+
+        // 2. Bwrap omits `--unshare-net` so loopback `127.0.0.1:43210` is reachable and ro-binds CA files.
+        let bwrap_args = build_bwrap_prefix_from_spec(&spec, &HashSet::new());
+        assert!(
+            !bwrap_args.iter().any(|a| a == "--unshare-net"),
+            "proxy mode on bwrap must omit --unshare-net: {bwrap_args:?}"
+        );
+        assert!(
+            bwrap_args
+                .windows(3)
+                .any(|w| w[0] == "--ro-bind" && w[1] == proxy_ca.to_string_lossy()),
+            "proxy-ca.pem must be ro-bound in bwrap: {bwrap_args:?}"
+        );
+        assert!(
+            bwrap_args
+                .windows(3)
+                .any(|w| w[0] == "--ro-bind" && w[1] == ca_bundle.to_string_lossy()),
+            "ca-bundle.pem must be ro-bound in bwrap: {bwrap_args:?}"
+        );
+
+        // 3. Child environment receives locked proxy + CA env vars that cannot be overridden by injected_env.
+        let mut cmd = Command::new("/bin/echo");
+        apply_strict_sandbox_env(&mut cmd, &spec);
+        let envs: BTreeMap<String, String> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(k, v)| {
+                Some((
+                    k.to_string_lossy().into_owned(),
+                    v?.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect();
+        for key in [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ] {
+            assert_eq!(
+                envs.get(key).map(String::as_str),
+                Some("http://127.0.0.1:43210"),
+                "mismatch for {key}"
+            );
+        }
+        assert_eq!(envs.get("NO_PROXY").map(String::as_str), Some(""));
+        assert_eq!(envs.get("no_proxy").map(String::as_str), Some(""));
+        let expected_bundle = ca_bundle.display().to_string();
+        for ca_key in [
+            "SSL_CERT_FILE",
+            "CURL_CA_BUNDLE",
+            "REQUESTS_CA_BUNDLE",
+            "CARGO_HTTP_CAINFO",
+            "GIT_SSL_CAINFO",
+        ] {
+            assert_eq!(
+                envs.get(ca_key).map(String::as_str),
+                Some(expected_bundle.as_str()),
+                "mismatch for {ca_key}"
+            );
+        }
+        assert_eq!(
+            envs.get("NODE_EXTRA_CA_CERTS").map(String::as_str),
+            Some(proxy_ca.display().to_string().as_str())
+        );
+        assert_eq!(
+            envs.get("C1_PROXY_TOKEN_deadbeef1234").map(String::as_str),
+            Some("C1_PROXY_TOKEN_deadbeef1234")
+        );
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

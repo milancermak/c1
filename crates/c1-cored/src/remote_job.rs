@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use c1_proto::exec::{JobRecord, JobState, SandboxTier};
+use c1_proto::exec::{CapabilityDenied, JobRecord, JobState, SandboxTier};
 use pi_ai::{TextContent, ToolResultContentBlock};
 use pi_durable::{
     DurableError, Extension, ParkStatus, ToolDiagnostic, ToolExecuteContext, ToolExecutionResult,
@@ -112,6 +112,61 @@ fn format_exec_error_result(code_fallback: &str, err: ExecClientError) -> ToolEx
         data: diag_data,
     }]);
     res
+}
+
+fn format_job_capability_violations(
+    display_out: &mut String,
+    details_map: &mut serde_json::Map<String, JsonValue>,
+    violations: &[CapabilityDenied],
+    is_err: bool,
+) -> Option<Vec<ToolDiagnostic>> {
+    if violations.is_empty() {
+        return None;
+    }
+
+    for v in violations {
+        let line = format!(
+            "[c1-execd] capability denied ({}): {} — {}",
+            v.kind.as_str(),
+            v.target,
+            v.reason
+        );
+        if !display_out.contains(&line) {
+            if !display_out.is_empty() && !display_out.ends_with('\n') {
+                display_out.push('\n');
+            }
+            display_out.push_str(&line);
+        }
+    }
+
+    if let Ok(arr_val) = serde_json::to_value(violations) {
+        details_map.insert("capabilityViolations".to_owned(), arr_val);
+    }
+    if let Some(first) = violations.first() {
+        if let Ok(cap_val) = serde_json::to_value(first) {
+            details_map.insert("capabilityDenied".to_owned(), cap_val);
+        }
+        let gw_violation = capability_denied_to_gateway_violation(first);
+        if let Ok(v_val) = serde_json::to_value(&gw_violation) {
+            details_map.insert("capabilityViolation".to_owned(), v_val);
+        }
+    }
+
+    let level = if is_err { "error" } else { "warning" };
+    let diags = violations
+        .iter()
+        .map(|v| ToolDiagnostic {
+            level: level.to_owned(),
+            message: format!(
+                "[capability_denied:{}] {} — {}",
+                v.kind.as_str(),
+                v.target,
+                v.reason
+            ),
+            data: serde_json::to_value(v).ok(),
+        })
+        .collect();
+    Some(diags)
 }
 
 async fn has_explicit_sensitive_approval(
@@ -491,6 +546,7 @@ pub async fn run_detached_exec_job(
                         truncated: false,
                         cancel_requested: false,
                         timed_out: false,
+                        capability_violations: Vec::new(),
                         state: JobState::LostOnExecutorRestart {
                             prior_generation: tracked_job.executor_generation.clone(),
                         },
@@ -607,19 +663,37 @@ pub async fn run_detached_exec_job(
 
     let status_str = if timed_out { "timed_out" } else { "exited" };
     let is_err = exit_code != Some(0) || timed_out;
+    let mut details_map = serde_json::Map::new();
+    details_map.insert(
+        "jobId".to_owned(),
+        JsonValue::String(completed_job.job_id.clone()),
+    );
+    details_map.insert(
+        "status".to_owned(),
+        JsonValue::String(status_str.to_owned()),
+    );
+    details_map.insert(
+        "exitCode".to_owned(),
+        exit_code.map_or(JsonValue::Null, JsonValue::from),
+    );
+    details_map.insert("output".to_owned(), JsonValue::String(accumulated));
+    details_map.insert("truncated".to_owned(), JsonValue::Bool(truncated));
+    details_map.insert("timedOut".to_owned(), JsonValue::Bool(timed_out));
+
+    let diagnostics = format_job_capability_violations(
+        &mut display_out,
+        &mut details_map,
+        &completed_job.capability_violations,
+        is_err,
+    );
+
     let mut res = if is_err {
         ToolExecutionResult::error_text(display_out)
     } else {
         ToolExecutionResult::text(display_out)
     };
-    res.details = Some(serde_json::json!({
-        "jobId": completed_job.job_id,
-        "status": status_str,
-        "exitCode": exit_code,
-        "output": accumulated,
-        "truncated": truncated,
-        "timedOut": timed_out,
-    }));
+    res.details = Some(JsonValue::Object(details_map));
+    res.diagnostics = diagnostics;
     Ok(res)
 }
 
@@ -1210,5 +1284,52 @@ pub fn create_exec_extension(deps: Arc<dyn ExecExtensionDeps>) -> Extension {
         docs: c1_security_doc_specs(),
         before_tool: None,
         after_tool: None,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use c1_proto::exec::CapabilityKind;
+
+    #[test]
+    fn surfaces_job_capability_violations_in_output_details_and_diagnostics() {
+        let violations = vec![
+            CapabilityDenied {
+                kind: CapabilityKind::NetworkHost,
+                target: "blocked.example.test".to_owned(),
+                reason: "outbound host 'blocked.example.test' is not in allowed_network_hosts"
+                    .to_owned(),
+                suggested_grant: Some("blocked.example.test".to_owned()),
+            },
+            CapabilityDenied {
+                kind: CapabilityKind::SecretHostMismatch,
+                target: "other.allowed.test".to_owned(),
+                reason: "blocked exfiltration of secret placeholder 'C1_PROXY_TOKEN_12345678'"
+                    .to_owned(),
+                suggested_grant: None,
+            },
+        ];
+
+        let mut display = "curl: (56) CONNECT tunnel failed, response 403".to_owned();
+        let mut details = serde_json::Map::new();
+        let diags = format_job_capability_violations(&mut display, &mut details, &violations, true)
+            .expect("must emit diagnostics");
+
+        assert!(display.contains("capability denied (network_host): blocked.example.test"));
+        assert!(display.contains("capability denied (secret_host_mismatch): other.allowed.test"));
+        assert_eq!(diags.len(), 2);
+        assert_eq!(diags[0].level, "error");
+        assert!(diags[0].message.contains("[capability_denied:network_host]"));
+        assert_eq!(
+            details["capabilityDenied"]["kind"],
+            JsonValue::String("network_host".to_owned())
+        );
+        assert_eq!(
+            details["capabilityViolation"]["target"],
+            JsonValue::String("blocked.example.test".to_owned())
+        );
+        assert_eq!(details["capabilityViolations"].as_array().unwrap().len(), 2);
     }
 }

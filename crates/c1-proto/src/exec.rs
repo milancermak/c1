@@ -391,6 +391,8 @@ pub struct JobRecord {
     pub cancel_requested: bool,
     #[serde(default)]
     pub timed_out: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capability_violations: Vec<CapabilityDenied>,
     pub state: JobState,
 }
 
@@ -586,5 +588,46 @@ mod tests {
                 ..
             }
         ));
+
+        let clean_job = JobRecord {
+            job_id: "job_1".to_owned(),
+            project_id: "proj-1".to_owned(),
+            idempotency_key: "idem-1".to_owned(),
+            generation: "gen-1".to_owned(),
+            owner_epoch: 1,
+            command: "curl https://allowed.test".to_owned(),
+            cwd: "/ws".to_owned(),
+            sandbox: SandboxTier::WorkspaceWrite,
+            started_at_ms: 100,
+            bytes_written: 0,
+            truncated: false,
+            cancel_requested: false,
+            timed_out: false,
+            capability_violations: Vec::new(),
+            state: JobState::Running { pid: 42 },
+        };
+        let clean_json = serde_json::to_string(&clean_job).unwrap();
+        assert!(
+            !clean_json.contains("capability_violations"),
+            "empty capability_violations must be omitted: {clean_json}"
+        );
+        let back_clean: JobRecord = serde_json::from_str(&clean_json).unwrap();
+        assert!(back_clean.capability_violations.is_empty());
+
+        let mut blocked_job = back_clean;
+        blocked_job.capability_violations.push(CapabilityDenied {
+            kind: CapabilityKind::SecretHostMismatch,
+            target: "evil.example.test".to_owned(),
+            reason: "blocked exfiltration of secret placeholder".to_owned(),
+            suggested_grant: None,
+        });
+        let blocked_json = serde_json::to_string(&blocked_job).unwrap();
+        assert!(blocked_json.contains(r#""kind":"secret_host_mismatch""#));
+        let back_blocked: JobRecord = serde_json::from_str(&blocked_json).unwrap();
+        assert_eq!(back_blocked.capability_violations.len(), 1);
+        assert_eq!(
+            back_blocked.capability_violations[0].kind,
+            CapabilityKind::SecretHostMismatch
+        );
     }
 }
