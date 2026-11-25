@@ -2437,7 +2437,7 @@ version = "1.6.0"
 upstream = "session-resources.js"
 sha256 = "9228618eeaebc6b5a1746d28d1859b1e23f0f65e978dc9f6e20eb29d65b17e2a"
 status = "phase2"
-target = "crates/pi-ai/src/session_resources.rs"
+target = "crates/pi-ai/src/models.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -2461,7 +2461,7 @@ version = "1.6.0"
 upstream = "utils/abort-signals.js"
 sha256 = "9f68d51e0862b3deafc21bc0349d652410a8b283688af72c937272cb7b87cdc5"
 status = "phase2"
-target = "crates/pi-ai/src/utils/abort_signals.rs"
+target = "crates/pi-ai/src/api/shared.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -2469,7 +2469,7 @@ version = "1.6.0"
 upstream = "utils/abort.js"
 sha256 = "17326034a23e443ca216f0b6ecb73db1dfd36a06698643ef77dc3ba9401f0636"
 status = "phase2"
-target = "crates/pi-ai/src/utils/abort.rs"
+target = "crates/pi-ai/src/api/shared.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -2477,7 +2477,7 @@ version = "1.6.0"
 upstream = "utils/diagnostics.js"
 sha256 = "698070e564b12f303927b0c28845a0ec51f2f3dd29434724dcdffddd31b0b469"
 status = "phase2"
-target = "crates/pi-ai/src/utils/diagnostics.rs"
+target = "crates/pi-ai/src/types.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -2509,7 +2509,7 @@ version = "1.6.0"
 upstream = "utils/hash.js"
 sha256 = "7dd6b602e479f30b32d1babeacb1fcb96bd234b13355991caa169013f7885d57"
 status = "phase2"
-target = "crates/pi-ai/src/utils/hash.rs"
+target = "crates/pi-ai/src/api/shared.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -2517,7 +2517,7 @@ version = "1.6.0"
 upstream = "utils/headers.js"
 sha256 = "69a355967b3e735a9b22d46f4cf41b901eb2ce29c2c438b20d46de67668533c7"
 status = "phase2"
-target = "crates/pi-ai/src/utils/headers.rs"
+target = "crates/pi-ai/src/api/shared.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -2541,7 +2541,7 @@ version = "1.6.0"
 upstream = "utils/model-operations.js"
 sha256 = "56264f6289f4822db8bed91a2e47aee387bfa70383b724e58f6aa6b96a0f4358"
 status = "phase2"
-target = "crates/pi-ai/src/utils/model_operations.rs"
+target = "crates/pi-ai/src/models.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -2573,7 +2573,7 @@ version = "1.6.0"
 upstream = "utils/openrouter-cost.js"
 sha256 = "b1a835e5a4f02fc4cd8e7cdf0492195123465a3c10d556385c2e5768f1bf2a58"
 status = "phase2"
-target = "crates/pi-ai/src/utils/openrouter_cost.rs"
+target = "crates/pi-ai/src/api/openai_completions.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -2621,7 +2621,7 @@ version = "1.6.0"
 upstream = "utils/sleep.js"
 sha256 = "c09f7f9033a4516bfc3ec5796d587dea958c1bc0fc5d3fe4b847ca10bddbed4f"
 status = "phase2"
-target = "crates/pi-ai/src/utils/sleep.rs"
+target = "crates/pi-ai/src/utils/retry.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -2637,7 +2637,7 @@ version = "1.6.0"
 upstream = "utils/string-enum.js"
 sha256 = "069199a4c608591902c42ffa782e47b7e4bec80a68cb85474000506b4885bd2c"
 status = "phase2"
-target = "crates/pi-ai/src/utils/string_enum.rs"
+target = "crates/pi-ai/src/types.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -2661,7 +2661,7 @@ version = "1.6.0"
 upstream = "utils/uuid.js"
 sha256 = "4e444c68e031550dfd534bf2cf2f123ba5a1053dd0953005ee720ef4e0487bf5"
 status = "phase2"
-target = "crates/pi-ai/src/utils/uuid.rs"
+target = "crates/pi-ai/src/utils/identity.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -2677,7 +2677,7 @@ version = "1.6.0"
 upstream = "utils/version.js"
 sha256 = "ae9cc4a8d71d75196f9346e3ed78c1eb9adfaa13695bca37519e7f341a2302ab"
 status = "phase2"
-target = "crates/pi-ai/src/utils/version.rs"
+target = "crates/pi-ai/src/utils/identity.rs"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -2701,7 +2701,7 @@ version = "1.6.0"
 upstream = "codemode/index.js"
 sha256 = "98c86bd9afb75bdceee8eecbff4353cf42e22f721b474cbd4a2f4124b00956f0"
 status = "phase6"
-target = "crates/pi-durable/src/codemode/index.rs"
+target = "crates/pi-durable/src/codemode/mod.rs"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -3045,7 +3045,7 @@ version = "1.6.0"
 upstream = "index.js"
 sha256 = "cf40bae41b5eba7057a8e5478a0fa18a8ecc02dc2046a9ce118659aa009face1"
 status = "phase6"
-target = "crates/pi-durable/src/index.rs"
+target = "crates/pi-durable/src/lib.rs"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -3381,7 +3381,7 @@ version = "1.6.0"
 upstream = "tool-search/index.js"
 sha256 = "e8de459d557f8518f1cc0d68dbbac57077119978c392f9c6ff3668f1ddafb75d"
 status = "phase6"
-target = "crates/pi-durable/src/tool_search/index.rs"
+target = "crates/pi-durable/src/tool_search/mod.rs"
 
 [[files]]
 package = "@earendil-works/pi-durable"

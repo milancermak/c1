@@ -32,7 +32,6 @@ bytes = "1.10.0"
 ed25519-dalek = { version = "2.2.0", default-features = false, features = ["alloc", "fast", "zeroize"] }
 futures-util = "0.3.34"
 hex = "0.4.3"
-hmac = "0.12.1"
 http = "1.2.0"
 libc = "0.2.191"
 num-bigint = "0.4.8"

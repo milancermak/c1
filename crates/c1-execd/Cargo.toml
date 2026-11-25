@@ -9,7 +9,6 @@ c1-proto = { workspace = true, features = ["transport"] }
 c1-sys.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
-hmac.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true

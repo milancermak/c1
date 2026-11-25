@@ -227,15 +227,27 @@ function classifyEntry(pkg, rel) {
 			"models.js": "crates/pi-ai/src/models.rs",
 			"models-store.js": "crates/pi-ai/src/models_store.rs",
 			"oauth.js": "crates/pi-ai/src/auth/oauth/mod.rs",
+			"session-resources.js": "crates/pi-ai/src/models.rs",
 			"telemetry.js": "crates/pi-ai/src/telemetry.rs",
 			"auth/context.js": "crates/pi-ai/src/auth/resolve.rs",
 			"auth/helpers.js": "crates/pi-ai/src/auth/resolve.rs",
 			"auth/resolve.js": "crates/pi-ai/src/auth/resolve.rs",
 			"auth/credential-store.js": "crates/pi-ai/src/auth/credential_store.rs",
 			"auth/types.js": "crates/pi-ai/src/auth/types.rs",
+			"utils/abort.js": "crates/pi-ai/src/api/shared.rs",
+			"utils/abort-signals.js": "crates/pi-ai/src/api/shared.rs",
+			"utils/diagnostics.js": "crates/pi-ai/src/types.rs",
 			"utils/event-stream.js": "crates/pi-ai/src/event_stream.rs",
+			"utils/hash.js": "crates/pi-ai/src/api/shared.rs",
+			"utils/headers.js": "crates/pi-ai/src/api/shared.rs",
+			"utils/model-operations.js": "crates/pi-ai/src/models.rs",
+			"utils/openrouter-cost.js": "crates/pi-ai/src/api/openai_completions.rs",
 			"utils/provider-env.js": "crates/pi-ai/src/auth/resolve.rs",
 			"utils/provider-retry.js": "crates/pi-ai/src/utils/retry.rs",
+			"utils/sleep.js": "crates/pi-ai/src/utils/retry.rs",
+			"utils/string-enum.js": "crates/pi-ai/src/types.rs",
+			"utils/uuid.js": "crates/pi-ai/src/utils/identity.rs",
+			"utils/version.js": "crates/pi-ai/src/utils/identity.rs",
 		};
 		if (aiMap[rel]) {
 			return { status: "phase2", target: aiMap[rel] };
@@ -280,6 +292,14 @@ function classifyEntry(pkg, rel) {
 		}
 		if (rel.startsWith("storage/") || rel.startsWith("session/")) {
 			return { status: "phase5", target: `crates/pi-durable/src/${rel.replace(/\.js$/, ".rs").replaceAll("-", "_")}` };
+		}
+		const phase6Map = {
+			"index.js": "crates/pi-durable/src/lib.rs",
+			"codemode/index.js": "crates/pi-durable/src/codemode/mod.rs",
+			"tool-search/index.js": "crates/pi-durable/src/tool_search/mod.rs",
+		};
+		if (phase6Map[rel]) {
+			return { status: "phase6", target: phase6Map[rel] };
 		}
 		return { status: "phase6", target: `crates/pi-durable/src/${rel.replace(/\.js$/, ".rs").replaceAll("-", "_")}` };
 	}
@@ -348,12 +368,23 @@ function serializeToml(records) {
 	return lines.join("\n");
 }
 
+function assertTargetsExist(records) {
+	const missing = records.filter((r) => r.target && !existsSync(join(rootDir, r.target)));
+	if (missing.length > 0) {
+		for (const m of missing) {
+			console.error(`Missing mapped Rust target: ${m.package}/${m.upstream} -> ${m.target}`);
+		}
+		process.exit(1);
+	}
+}
+
 const mode = process.argv[2] ?? "--check";
 const current = buildRecords();
 
 if (mode === "--write") {
+	assertTargetsExist(current);
 	writeFileSync(mapPath, serializeToml(current), "utf8");
-	console.log(`Wrote ${current.length} tracked entries to crates/pi-UPSTREAM_MAP.toml`);
+	console.log(`Wrote ${current.length} tracked entries to crates/pi-UPSTREAM_MAP.toml (all targets verified).`);
 	process.exit(0);
 }
 
@@ -362,10 +393,11 @@ if (!existsSync(mapPath)) {
 	process.exit(1);
 }
 
+assertTargetsExist(current);
 const expectedToml = serializeToml(current);
 const actualToml = readFileSync(mapPath, "utf8");
 if (expectedToml === actualToml) {
-	console.log(`UPSTREAM_MAP check PASS (${current.length} tracked files match @earendil-works/*@1.6.0).`);
+	console.log(`UPSTREAM_MAP check PASS (${current.length} tracked files match @earendil-works/*@1.6.0 and all Rust targets exist).`);
 } else {
 	console.log("Upstream drift detected relative to crates/pi-UPSTREAM_MAP.toml!");
 	process.exit(1);
