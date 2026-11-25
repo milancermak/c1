@@ -1,0 +1,43 @@
+# Declarative provider & deprecated model filter for `pi-ai`.
+# Upstream JSON catalogs in `crates/pi-ai/data/*.json` remain untouched for 1:1 diffing.
+
+active_providers = [
+    "anthropic",
+    "openai",
+    "openai-codex",
+    "google",
+    "google-vertex",
+    "deepseek",
+    "zai",
+    "openrouter",
+    "github-copilot",
+    "xai",
+]
+
+# Glob patterns matched against both full `model.id` and vendor-stripped suffixes
+# (e.g. `openai/gpt-4o-2024-08-06` -> `gpt-4o-2024-08-06`).
+drop_model_patterns = [
+    "gpt-4",
+    "gpt-4-*",
+    "gpt-4o-2024-*",
+    "gpt-4.1*",
+    "o1",
+    "o1-*",
+    "o3-mini*",
+    "gemini-1.5-*",
+    "gemini-2.0-*",
+    "gemini-2.5-*",
+    "gemini-3-flash-preview",
+    "gemini-3.1-*",
+    "glm-4.7*",
+    "claude-3-haiku*",
+    "claude-3-opus*",
+    "claude-3-sonnet*",
+    "claude-3-5-*",
+    "claude-3.5-*",
+    "claude-3.7-*",
+    "claude-opus-4.1*",
+]
+
+# Explicit model IDs (`provider/id` or bare `id`) always retained even if a pattern above matches.
+keep_models = []
