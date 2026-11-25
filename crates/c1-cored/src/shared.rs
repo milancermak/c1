@@ -5,10 +5,11 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::OnceLock;
 
+use c1_proto::core::{C1Request, C1Response};
 use c1_proto::exec::{SandboxCapabilities, SandboxTier};
 use pi_ai::{AssistantContentBlock, Message, ToolResultContentBlock, UserContent, UserContentBlock};
 use regex::Regex;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -157,4 +158,12 @@ pub trait StdioMcpSpawner: Send + Sync {
         &self,
         request: StdioMcpStartRequest,
     ) -> BoxFuture<'_, Result<StdioMcpSessionHandle, String>>;
+}
+
+/// Abstract daemon interface consumed by `C1WebGateway` (`web_gateway.rs`).
+pub trait WebGatewayDaemon: Send + Sync {
+    fn handle_rpc(&self, req: C1Request) -> BoxFuture<'_, C1Response>;
+    fn active_project_id(&self) -> BoxFuture<'_, String>;
+    fn is_any_slot_busy(&self) -> BoxFuture<'_, bool>;
+    fn subscribe_changes(&self) -> watch::Receiver<u64>;
 }
