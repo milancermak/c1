@@ -12,6 +12,9 @@ pub use cached_storage::{CachedStorage, CachedStorageSizes};
 pub use conversation_tails::ConversationTails;
 pub use doc_guard::DocGuard;
 pub use forks::{ConversationLineageSegment, ForkDocumentCopy, conversation_lineage, prepare_fork_document_copies};
-pub use session::{ClockFn, Session, SessionOptions, SessionStats, create_session};
+pub use session::{
+    ClockFn, ConversationCreatedHook, Session, SessionOptions, SessionStats, active_span_key,
+    active_telemetry_span, create_session, with_active_span,
+};
 pub use transaction::{Tx, TxScope};
 pub use writer::WriterStats;

@@ -26,6 +26,15 @@ impl<I, S, R> std::fmt::Debug for TaskSpec<I, S, R> {
 }
 
 impl<I, S, R> TaskSpec<I, S, R> {
+    pub fn new(name: impl Into<String>, version: u32, initial: TaskInitialFn<I>) -> Self {
+        Self {
+            name: name.into(),
+            version,
+            initial,
+            _marker: PhantomData,
+        }
+    }
+
     pub fn with_result<R2>(self) -> TaskSpec<I, S, R2> {
         TaskSpec {
             name: self.name,

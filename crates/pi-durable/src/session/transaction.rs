@@ -17,7 +17,7 @@ use crate::ids::{
 };
 use crate::session::doc_guard::{DocGuard, DocGuardFlush};
 use crate::session::forks::prepare_fork_document_copies;
-use crate::session::session::SessionHost;
+use crate::session::session::{ConversationCreatedHook, SessionHost};
 use crate::signals::{SignalResult, SignalToken, deliver_signal, is_settled, submission_settled_signal};
 use crate::tasks::TaskSpec;
 use crate::types::{
@@ -25,9 +25,9 @@ use crate::types::{
     ConversationQuery, ConversationRecord, Cursor, DocumentAddress, DocumentContent,
     DocumentCopySource, DocumentCreate, DocumentForkPolicy, DocumentPoint, DocumentRecord,
     DocumentScope, EntryDraft, EntryHeadDraft, EntryQuery, EntryRecord, EntrySearchHit,
-    EntrySearchQuery, Page, StorageWrite, SubmissionCreate, SubmissionNotify, SubmissionRecord,
-    SubmissionSettlement, SubmissionState, SubmissionStatus, TaskOptions, TaskOwnership, TaskQuery,
-    TaskRecord, TaskState, TaskStatus, TraceOption,
+    EntrySearchQuery, Page, StorageWrite, StoredEntry, SubmissionCreate, SubmissionNotify,
+    SubmissionRecord, SubmissionSettlement, SubmissionState, SubmissionStatus, TaskOptions,
+    TaskOwnership, TaskQuery, TaskRecord, TaskState, TaskStatus, TraceOption,
 };
 
 const INTERNAL_SCAN_PAGE_SIZE: usize = 256;
@@ -316,26 +316,79 @@ pub(crate) enum TxCmd {
         address: DocumentAddress,
         reply: oneshot::Sender<Result<(), SessionError>>,
     },
+    HasTableWrite {
+        reply: oneshot::Sender<bool>,
+    },
+    VisibleEntry {
+        conversation_id: ConversationId,
+        id: EntryId,
+        reply: oneshot::Sender<Result<Option<StoredEntry>, SessionError>>,
+    },
 }
 
 /// Transaction handle passed into `Session::commit` closures (`@earendil-works/pi-durable` `Tx`).
+#[derive(Clone)]
 pub struct Tx {
+    session_id: u64,
+    context: Context,
+    on_conversation_created: Option<ConversationCreatedHook>,
     cmd_tx: mpsc::UnboundedSender<TxCmd>,
     flush_tx: mpsc::UnboundedSender<DocGuardFlush>,
 }
 
 impl std::fmt::Debug for Tx {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Tx").finish()
+        f.debug_struct("Tx")
+            .field("session_id", &self.session_id)
+            .finish()
     }
 }
 
 impl Tx {
     pub(crate) fn new(
+        session_id: u64,
+        context: Context,
+        on_conversation_created: Option<ConversationCreatedHook>,
         cmd_tx: mpsc::UnboundedSender<TxCmd>,
         flush_tx: mpsc::UnboundedSender<DocGuardFlush>,
     ) -> Self {
-        Self { cmd_tx, flush_tx }
+        Self {
+            session_id,
+            context,
+            on_conversation_created,
+            cmd_tx,
+            flush_tx,
+        }
+    }
+
+    pub fn session_id(&self) -> u64 {
+        self.session_id
+    }
+
+    pub fn context(&self) -> &Context {
+        &self.context
+    }
+
+    pub async fn has_table_write(&self) -> Result<bool, SessionError> {
+        let (tx, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(TxCmd::HasTableWrite { reply: tx })
+            .map_err(|_| SessionError::Transaction("Transaction has settled".to_owned()))?;
+        rx.await
+            .map_err(|_| SessionError::Transaction("Transaction has settled".to_owned()))
+    }
+
+    pub async fn visible_entry(
+        &self,
+        conversation_id: ConversationId,
+        id: EntryId,
+    ) -> Result<Option<StoredEntry>, SessionError> {
+        self.call(|reply| TxCmd::VisibleEntry {
+            conversation_id,
+            id,
+            reply,
+        })
+        .await
     }
 
     async fn call<R>(
@@ -492,23 +545,33 @@ impl Tx {
         &self,
         ownership: ConversationOwnership,
     ) -> Result<ConversationRecord, SessionError> {
-        self.call(|reply| TxCmd::CreateConversation {
-            parent: None,
-            ownership,
-            reserved_id: None,
-            reply,
-        })
-        .await
+        let record = self
+            .call(|reply| TxCmd::CreateConversation {
+                parent: None,
+                ownership,
+                reserved_id: None,
+                reply,
+            })
+            .await?;
+        if let Some(ref hook) = self.on_conversation_created {
+            hook(self.clone(), record.clone()).await?;
+        }
+        Ok(record)
     }
 
     pub async fn create_root_conversation(&self) -> Result<ConversationRecord, SessionError> {
-        self.call(|reply| TxCmd::CreateConversation {
-            parent: None,
-            ownership: ConversationOwnership::Ownerless,
-            reserved_id: Some(ROOT_CONVERSATION_ID),
-            reply,
-        })
-        .await
+        let record = self
+            .call(|reply| TxCmd::CreateConversation {
+                parent: None,
+                ownership: ConversationOwnership::Ownerless,
+                reserved_id: Some(ROOT_CONVERSATION_ID),
+                reply,
+            })
+            .await?;
+        if let Some(ref hook) = self.on_conversation_created {
+            hook(self.clone(), record.clone()).await?;
+        }
+        Ok(record)
     }
 
     pub async fn fork_conversation(
@@ -517,16 +580,21 @@ impl Tx {
         at: EntryId,
         ownership: ConversationOwnership,
     ) -> Result<ConversationRecord, SessionError> {
-        self.call(|reply| TxCmd::CreateConversation {
-            parent: Some(ConversationParent {
-                conversation_id: parent_conversation_id,
-                at,
-            }),
-            ownership,
-            reserved_id: None,
-            reply,
-        })
-        .await
+        let record = self
+            .call(|reply| TxCmd::CreateConversation {
+                parent: Some(ConversationParent {
+                    conversation_id: parent_conversation_id,
+                    at,
+                }),
+                ownership,
+                reserved_id: None,
+                reply,
+            })
+            .await?;
+        if let Some(ref hook) = self.on_conversation_created {
+            hook(self.clone(), record.clone()).await?;
+        }
+        Ok(record)
     }
 
     pub async fn append_entry(
@@ -1208,6 +1276,25 @@ impl TransactionState {
                 reply,
             } => {
                 let res = self.retire_doc(spec, address).await;
+                let _ = reply.send(res);
+            }
+            TxCmd::HasTableWrite { reply } => {
+                let _ = reply.send(self.has_table_write);
+            }
+            TxCmd::VisibleEntry {
+                conversation_id,
+                id,
+                reply,
+            } => {
+                let res = match self.check_read_allowed("visibleEntry") {
+                    Err(e) => Err(e),
+                    Ok(()) => self
+                        .host
+                        .storage
+                        .visible_entry(conversation_id, id, &self.context)
+                        .await
+                        .map_err(SessionError::from),
+                };
                 let _ = reply.send(res);
             }
         }

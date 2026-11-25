@@ -327,3 +327,163 @@ impl SpanFailure for SessionError {
         }
     }
 }
+
+/// Unified error type returned by `Harness`, `Conversation`, `TaskScheduler`, and strategy traits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DurableError {
+    Session(SessionError),
+    Busy(ConversationBusy),
+    Idle(ConversationIdle),
+    NotFound(String),
+    InvalidArgument(String),
+    Aborted(String),
+    Closed(String),
+    Failed(String),
+}
+
+impl DurableError {
+    pub fn custom(message: impl Into<String>) -> Self {
+        Self::Failed(message.into())
+    }
+
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::NotFound(message.into())
+    }
+
+    pub fn invalid_argument(message: impl Into<String>) -> Self {
+        Self::InvalidArgument(message.into())
+    }
+
+    pub fn closed(message: impl Into<String>) -> Self {
+        Self::Closed(message.into())
+    }
+
+    pub fn is_busy(&self) -> bool {
+        matches!(self, Self::Busy(_))
+    }
+
+    pub fn is_idle(&self) -> bool {
+        matches!(self, Self::Idle(_))
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        matches!(self, Self::Session(SessionError::ReadOnly(_)))
+    }
+}
+
+impl fmt::Display for DurableError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Session(err) => Display::fmt(err, f),
+            Self::Busy(err) => Display::fmt(err, f),
+            Self::Idle(err) => Display::fmt(err, f),
+            Self::NotFound(msg)
+            | Self::InvalidArgument(msg)
+            | Self::Aborted(msg)
+            | Self::Closed(msg)
+            | Self::Failed(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for DurableError {}
+
+impl From<SessionError> for DurableError {
+    fn from(err: SessionError) -> Self {
+        match err {
+            SessionError::Aborted(msg) => Self::Aborted(msg),
+            SessionError::Closed(msg) => Self::Closed(msg),
+            other => Self::Session(other),
+        }
+    }
+}
+
+impl From<StorageError> for DurableError {
+    fn from(err: StorageError) -> Self {
+        Self::Session(SessionError::Storage(err))
+    }
+}
+
+impl From<ConversationBusy> for DurableError {
+    fn from(err: ConversationBusy) -> Self {
+        Self::Busy(err)
+    }
+}
+
+impl From<ConversationIdle> for DurableError {
+    fn from(err: ConversationIdle) -> Self {
+        Self::Idle(err)
+    }
+}
+
+impl From<ReadOnlySession> for DurableError {
+    fn from(err: ReadOnlySession) -> Self {
+        Self::Session(SessionError::ReadOnly(err))
+    }
+}
+
+impl From<ReadAfterWrite> for DurableError {
+    fn from(err: ReadAfterWrite) -> Self {
+        Self::Session(SessionError::ReadAfterWrite(err))
+    }
+}
+
+impl From<SessionFailed> for DurableError {
+    fn from(err: SessionFailed) -> Self {
+        Self::Session(SessionError::SessionFailed(err))
+    }
+}
+
+impl From<ContextAborted> for DurableError {
+    fn from(err: ContextAborted) -> Self {
+        Self::Aborted(err.reason)
+    }
+}
+
+impl From<String> for DurableError {
+    fn from(msg: String) -> Self {
+        Self::Failed(msg)
+    }
+}
+
+impl From<&str> for DurableError {
+    fn from(msg: &str) -> Self {
+        Self::Failed(msg.to_owned())
+    }
+}
+
+impl SpanFailure for DurableError {
+    fn span_error_detail(&self) -> Option<SpanErrorDetail> {
+        match self {
+            Self::Session(err) => err.span_error_detail(),
+            Self::Busy(err) => Some(SpanErrorDetail {
+                name: "ConversationBusy".to_owned(),
+                message: err.to_string(),
+            }),
+            Self::Idle(err) => Some(SpanErrorDetail {
+                name: "ConversationIdle".to_owned(),
+                message: err.to_string(),
+            }),
+            Self::NotFound(msg) => Some(SpanErrorDetail {
+                name: "NotFoundError".to_owned(),
+                message: msg.clone(),
+            }),
+            Self::InvalidArgument(msg) => Some(SpanErrorDetail {
+                name: "RangeError".to_owned(),
+                message: msg.clone(),
+            }),
+            Self::Aborted(msg) => Some(SpanErrorDetail {
+                name: "AbortError".to_owned(),
+                message: msg.clone(),
+            }),
+            Self::Closed(msg) => Some(SpanErrorDetail {
+                name: "HarnessClosed".to_owned(),
+                message: msg.clone(),
+            }),
+            Self::Failed(msg) => Some(SpanErrorDetail {
+                name: "DurableError".to_owned(),
+                message: msg.clone(),
+            }),
+        }
+    }
+}

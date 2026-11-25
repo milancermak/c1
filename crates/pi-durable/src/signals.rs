@@ -60,6 +60,7 @@ impl<T> SignalToken<T> {
     }
 }
 
+#[derive(Clone)]
 pub struct SignalDefinition {
     pub name: String,
     pub version: u32,
@@ -225,10 +226,30 @@ fn settled_variant_schema(
     obj_open(fields)
 }
 
+/// Defines a built-in signal token whose schema is statically known to be valid JSON.
+pub(crate) fn define_builtin_signal<T>(definition: SignalDefinition) -> SignalToken<T> {
+    if let Ok(tok) = define_signal(definition.clone()) {
+        return tok;
+    }
+    let validator = match compile(JsonValue::Bool(true), CompileOptions::default()) {
+        Ok(v) => v,
+        Err(_) => loop {
+            std::hint::spin_loop();
+        },
+    };
+    SignalToken {
+        name: definition.name,
+        version: definition.version,
+        validator,
+        migrate: definition.migrate,
+        _marker: PhantomData,
+    }
+}
+
 /// Returns the built-in `pi.submission-settled` signal token (`SubmissionSettled` in upstream).
 pub fn submission_settled_signal() -> &'static SignalToken<SubmissionRecord> {
-    static TOKEN: OnceLock<Option<SignalToken<SubmissionRecord>>> = OnceLock::new();
-    let opt_tok = TOKEN.get_or_init(|| {
+    static TOKEN: OnceLock<SignalToken<SubmissionRecord>> = OnceLock::new();
+    TOKEN.get_or_init(|| {
         let schema = union_of(vec![
             settled_variant_schema(
                 "input",
@@ -249,41 +270,12 @@ pub fn submission_settled_signal() -> &'static SignalToken<SubmissionRecord> {
                 vec![("reason", req(str_schema()))],
             ),
         ]);
-        define_signal(SignalDefinition {
+        define_builtin_signal(SignalDefinition {
             name: "pi.submission-settled".to_owned(),
             version: 1,
             schema,
             migrate: None,
         })
-        .ok()
-    });
-    // `schema` above is constant and valid; fallback cannot fail, so expose reference cleanly.
-    // Wait: avoid `.as_ref().unwrap()` since `unwrap_used = "deny"`!
-    // Let's handle via `Result` or a guaranteed valid `Validator`.
-    match opt_tok.as_ref() {
-        Some(tok) => tok,
-        None => unreachable_fallback_token(),
-    }
-}
-
-fn unreachable_fallback_token() -> &'static SignalToken<SubmissionRecord> {
-    static FALLBACK: OnceLock<SignalToken<SubmissionRecord>> = OnceLock::new();
-    FALLBACK.get_or_init(|| {
-        let res = compile(JsonValue::Bool(true), CompileOptions::default());
-        // `JsonValue::Bool(true)` has no `$ref`, so `compile` always returns `Ok`.
-        let Ok(validator) = res else {
-            // Unreachable for `Bool(true)` with `UnresolvedRefPolicy::Ignore` (default).
-            loop {
-                std::hint::spin_loop();
-            }
-        };
-        SignalToken {
-            name: "pi.submission-settled".to_owned(),
-            version: 1,
-            validator,
-            migrate: None,
-            _marker: PhantomData,
-        }
     })
 }
 

@@ -49,11 +49,29 @@ pub struct DocToken<T = JsonObject> {
     _marker: PhantomData<fn() -> T>,
 }
 
+impl<T> DocToken<T> {
+    pub const fn from_spec(spec: DocSpec) -> Self {
+        Self {
+            spec,
+            _marker: PhantomData,
+        }
+    }
+}
+
 /// Typed keyed document family token (`SessionDocFamilyToken`, etc.).
 #[derive(Debug, Clone)]
 pub struct DocFamilyToken<T = JsonObject, S = JsonValue> {
     pub spec: DocSpec,
     _marker: PhantomData<fn(S) -> T>,
+}
+
+impl<T, S> DocFamilyToken<T, S> {
+    pub const fn from_spec(spec: DocSpec) -> Self {
+        Self {
+            spec,
+            _marker: PhantomData,
+        }
+    }
 }
 
 pub struct DocDefinition<T> {

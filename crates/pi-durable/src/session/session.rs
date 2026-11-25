@@ -1,12 +1,13 @@
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use pi_foundation::{
-    Context, DeltaOp, JsonObject, JsonValue, JsonWatch, WatchEnd, await_with_context,
+    Context, ContextKey, DeltaOp, JsonObject, JsonValue, JsonWatch, WatchEnd, await_with_context,
 };
+use pi_telemetry::TelemetrySpan;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -23,14 +24,18 @@ use crate::session::transaction::{
     AdoptedDocAction, LoadedDocSnapshot, TransactionState, Tx, TxScope, build_commit_publication,
 };
 use crate::session::writer::{Writer, WriterPart, WriterStats};
-use crate::storage::Storage;
+use crate::storage::{BoxFuture, Storage};
 use crate::timers::SetTimerFn;
 use crate::types::{
-    CommitOptions, CommitPublication, DocumentAddress, DocumentPoint, DocumentRecord,
-    DocumentScope, EntryQuery, EntryRecord, ScanOrder, SessionEnd, StorageWrite,
+    CommitOptions, CommitPublication, ConversationRecord, DocumentAddress, DocumentPoint,
+    DocumentRecord, DocumentScope, EntryQuery, EntryRecord, ScanOrder, SessionEnd, StorageWrite,
 };
 
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
+
 pub type ClockFn = Arc<dyn Fn() -> i64 + Send + Sync>;
+pub type ConversationCreatedHook =
+    Arc<dyn Fn(Tx, ConversationRecord) -> BoxFuture<'static, Result<(), SessionError>> + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub struct SessionOptions {
@@ -39,6 +44,7 @@ pub struct SessionOptions {
     pub persist_within_ms: Option<u64>,
     pub set_timer: Option<SetTimerFn>,
     pub read_only: bool,
+    pub on_conversation_created: Option<ConversationCreatedHook>,
 }
 
 impl std::fmt::Debug for SessionOptions {
@@ -49,6 +55,21 @@ impl std::fmt::Debug for SessionOptions {
             .field("read_only", &self.read_only)
             .finish()
     }
+}
+
+pub fn active_span_key() -> &'static ContextKey<TelemetrySpan> {
+    static KEY: OnceLock<ContextKey<TelemetrySpan>> = OnceLock::new();
+    KEY.get_or_init(|| ContextKey::new("pi.durable.active_span"))
+}
+
+pub fn with_active_span(context: &Context, span: &TelemetrySpan) -> Context {
+    context
+        .with_telemetry(span.as_context())
+        .with_value(active_span_key(), span.clone())
+}
+
+pub fn active_telemetry_span(context: &Context) -> Option<TelemetrySpan> {
+    context.value(active_span_key())
 }
 
 fn system_now_ms() -> i64 {
@@ -178,12 +199,33 @@ impl SessionActorState {
             tails.apply(writes);
         }
 
+        let active_span = active_telemetry_span(context);
         let mut terminal_tasks = Vec::new();
         for w in writes {
-            if let StorageWrite::Task(t) = w
-                && t.state.status() == crate::types::TaskStatus::Terminal
-            {
-                terminal_tasks.push(t.id);
+            match w {
+                StorageWrite::Task(t) if t.state.status() == crate::types::TaskStatus::Terminal => {
+                    terminal_tasks.push(t.id);
+                }
+                StorageWrite::Entry(entry) => {
+                    if let Some(ref span) = active_span {
+                        let mut attrs = pi_telemetry::SpanAttributes::new();
+                        attrs.insert("entry.id".to_owned(), entry.id.into());
+                        attrs.insert("entry.kind".to_owned(), entry.kind.clone().into());
+                        span.add_event("pi.durable.entry", attrs);
+                    }
+                }
+                StorageWrite::Submission(sub) if sub.is_settled() => {
+                    if let Some(ref span) = active_span {
+                        let mut attrs = pi_telemetry::SpanAttributes::new();
+                        attrs.insert("submission.id".to_owned(), sub.id.into());
+                        attrs.insert("status".to_owned(), sub.status().as_str().into());
+                        if let Some(answer_id) = sub.state.answer() {
+                            attrs.insert("answer.entry_id".to_owned(), answer_id.into());
+                        }
+                        span.add_event("pi.durable.submission", attrs);
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -501,6 +543,7 @@ async fn run_session_actor(mut rx: mpsc::UnboundedReceiver<SessionActorCmd>, rea
 }
 
 pub(crate) struct SessionHost {
+    pub id: u64,
     pub storage: Arc<dyn Storage>,
     pub cached_storage: Option<CachedStorage<Arc<dyn Storage>>>,
     actor_tx: mpsc::UnboundedSender<SessionActorCmd>,
@@ -508,6 +551,7 @@ pub(crate) struct SessionHost {
     failure_rx: watch::Receiver<Option<String>>,
     failure_tx: Arc<watch::Sender<Option<String>>>,
     closing: Arc<AtomicBool>,
+    pub on_conversation_created: Option<ConversationCreatedHook>,
 }
 
 impl SessionHost {
@@ -770,6 +814,7 @@ impl Session {
         let clock: ClockFn = options.now.unwrap_or_else(|| Arc::new(system_now_ms));
 
         let host = Arc::new(SessionHost {
+            id: NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed),
             storage: effective_storage,
             cached_storage,
             actor_tx,
@@ -777,6 +822,7 @@ impl Session {
             failure_rx,
             failure_tx,
             closing,
+            on_conversation_created: options.on_conversation_created,
         });
 
         let host_for_writer = Arc::clone(&host);
@@ -796,6 +842,104 @@ impl Session {
             closed_rx,
             closed_tx: Arc::new(closed_tx),
         }
+    }
+
+    pub fn id(&self) -> u64 {
+        self.host.id
+    }
+
+    pub fn owns_transaction(&self, tx: &Tx) -> bool {
+        tx.session_id() == self.host.id
+    }
+
+    pub fn now_ms(&self) -> i64 {
+        self.host.now_ms()
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub fn is_closing(&self) -> bool {
+        self.host.closing.load(Ordering::Acquire)
+    }
+
+    pub fn failure_cause(&self) -> Option<String> {
+        self.host.failure_rx.borrow().clone()
+    }
+
+    pub fn check_usable(&self) -> Result<(), SessionError> {
+        self.host.check_usable()
+    }
+
+    pub fn fail(&self, cause: impl Into<String>) {
+        self.host.fail_session(cause.into());
+    }
+
+    pub async fn latest_entry_id(
+        &self,
+        conversation_id: ConversationId,
+        context: &Context,
+    ) -> Result<Option<EntryId>, SessionError> {
+        self.host.check_usable()?;
+        self.host.latest_entry_id(conversation_id, context).await
+    }
+
+    pub async fn latest_head_marker(
+        &self,
+        conversation_id: ConversationId,
+        at_or_before: Option<EntryId>,
+        context: &Context,
+    ) -> Result<Option<EntryRecord>, SessionError> {
+        self.host.check_usable()?;
+        self.host
+            .latest_head_marker(conversation_id, at_or_before, context)
+            .await
+    }
+
+    pub async fn drain_writer(&self) {
+        self.writer.drain().await;
+    }
+
+    /// Writes final recovery records (e.g., resetting stopped `running` tasks to `pending`) during graceful close.
+    pub async fn write_at_close(
+        &self,
+        writes: Vec<StorageWrite>,
+        context: &Context,
+    ) -> Result<(), SessionError> {
+        if writes.is_empty() || self.read_only {
+            return Ok(());
+        }
+        let writes_for_pub = writes.clone();
+        let host_for_pub = Arc::clone(&self.host);
+        let ctx_for_pub = context.without_abort_signal();
+        let (dummy_tx, _) = oneshot::channel();
+        self.writer
+            .submit(WriterPart {
+                writes,
+                context: context.without_abort_signal(),
+                publish: Box::new(move |seq| {
+                    Box::pin(async move {
+                        if let Some(ref cached) = host_for_pub.cached_storage {
+                            cached.published(writes_for_pub.clone()).await;
+                        }
+                        let (ack_tx, ack_rx) = oneshot::channel();
+                        let _ = host_for_pub.actor_tx.send(SessionActorCmd::PublishBatch {
+                            seq,
+                            writes: writes_for_pub,
+                            doc_actions: Vec::new(),
+                            context: ctx_for_pub,
+                            ack: ack_tx,
+                        });
+                        let _ = ack_rx.await;
+                        Ok(())
+                    })
+                }),
+                reply: dummy_tx,
+            })
+            .await
+            .map(|_| ())
+            .map_err(SessionError::Storage)
     }
 
     pub fn storage(&self) -> &Arc<dyn Storage> {
@@ -846,7 +990,13 @@ impl Session {
                 TransactionState::new(Arc::clone(&self.host), context.clone(), scope.clone());
             let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel();
             let (flush_tx, mut flush_rx) = mpsc::unbounded_channel();
-            let tx_handle = Tx::new(cmd_tx, flush_tx);
+            let tx_handle = Tx::new(
+                self.host.id,
+                context.clone(),
+                self.host.on_conversation_created.clone(),
+                cmd_tx,
+                flush_tx,
+            );
 
             let callback_result = {
                 let mut fut = std::pin::pin!(change(tx_handle));
@@ -1274,8 +1424,17 @@ impl Session {
         }
     }
 
-    /// Seals admission, drains in-flight group commits, closes `Storage`, and settles `closed()`.
-    pub async fn close(&self, context: &Context) -> Result<(), SessionError> {
+    /// Seals admission, runs an optional `before_storage_close` async hook (used by `Harness` to join
+    /// running invocations and write them back as `pending`), drains group commits, and closes `Storage`.
+    pub async fn close_with<F, Fut>(
+        &self,
+        before_storage_close: F,
+        context: &Context,
+    ) -> Result<(), SessionError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = ()>,
+    {
         let close_fut = async {
             if !self.host.closing.swap(true, Ordering::AcqRel) {
                 self.writer.drain().await;
@@ -1285,6 +1444,9 @@ impl Session {
                     .actor_tx
                     .send(SessionActorCmd::BeginClose { reply: reply_tx });
                 let existing_failure = reply_rx.await.ok().flatten();
+
+                before_storage_close().await;
+                self.writer.drain().await;
 
                 let cleanup_ctx = context.without_abort_signal();
                 let close_res = self.host.storage.close(&cleanup_ctx).await;
@@ -1302,6 +1464,11 @@ impl Session {
         await_with_context(close_fut, context)
             .await
             .map_err(SessionError::from)?
+    }
+
+    /// Seals admission, drains in-flight group commits, closes `Storage`, and settles `closed()`.
+    pub async fn close(&self, context: &Context) -> Result<(), SessionError> {
+        self.close_with(|| async {}, context).await
     }
 
     /// Awaits final settlement of the Session (`Closed` or `Failed`).
