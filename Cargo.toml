@@ -8,6 +8,8 @@ members = [
     "crates/pi-telemetry",
     "crates/pi-foundation",
     "crates/pi-schema",
+    "crates/pi-ai",
+    "crates/pi-codemode",
 ]
 
 [workspace.package]
@@ -18,9 +20,12 @@ rust-version = "1.99"
 [workspace.dependencies]
 c1-proto = { path = "crates/c1-proto" }
 c1-sys = { path = "crates/c1-sys" }
+pi-ai = { path = "crates/pi-ai" }
+pi-codemode = { path = "crates/pi-codemode" }
 pi-foundation = { path = "crates/pi-foundation" }
 pi-schema = { path = "crates/pi-schema" }
 pi-telemetry = { path = "crates/pi-telemetry" }
+base64 = "0.22.1"
 futures-util = "0.3.34"
 hex = "0.4.3"
 hmac = "0.12.1"
@@ -33,8 +38,11 @@ serde_json = "1.0.140"
 sha2 = "0.10.9"
 tempfile = "3.27.0"
 tokio = { version = "1.45.0", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+toml = "1.1.8"
 tracing = "0.1.44"
+url = "2.5.8"
 uuid = { version = "1.16.0", features = ["v4", "v7"] }
+wasmi = "2.0.0"
 zeroize = { version = "1.9.2", features = ["derive"] }
 
 [workspace.lints.rust]

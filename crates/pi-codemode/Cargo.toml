@@ -1,0 +1,17 @@
+[package]
+name = "pi-codemode"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+pi-foundation.workspace = true
+pi-schema.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+wasmi.workspace = true
+
+[lints]
+workspace = true
