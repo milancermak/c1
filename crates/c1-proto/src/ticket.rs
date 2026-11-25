@@ -293,7 +293,7 @@ mod tests {
             core_kp.public_key(),
             "exec-local".to_owned(),
             "gen-1".to_owned(),
-            "/Users/m/projects/c1".to_owned(),
+            "/srv/c1/workspace".to_owned(),
         );
 
         let payload_digest = digest_fields(&[
@@ -309,7 +309,7 @@ mod tests {
             epoch: 3,
             executor_id: "exec-local",
             generation: "gen-1",
-            workspace_root: "/Users/m/projects/c1",
+            workspace_root: "/srv/c1/workspace",
             action: "job.start",
             idempotency_key: "call-1",
             payload_digest: &payload_digest,
@@ -318,7 +318,7 @@ mod tests {
         assert_eq!(
             claims.canonical_string(),
             format!(
-                "c1.ticket/1|proj-1|3|exec-local|gen-1|/Users/m/projects/c1|job.start|call-1|{payload_digest}"
+                "c1.ticket/1|proj-1|3|exec-local|gen-1|/srv/c1/workspace|job.start|call-1|{payload_digest}"
             )
         );
 
@@ -337,7 +337,7 @@ mod tests {
             core_kp.public_key(),
             "exec-local".to_owned(),
             "gen-2".to_owned(),
-            "/Users/m/projects/c1".to_owned(),
+            "/srv/c1/workspace".to_owned(),
         );
         assert!(
             wrong_gen_verifier

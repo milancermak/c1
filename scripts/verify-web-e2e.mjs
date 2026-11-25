@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { generateKeyPairSync } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import http from "node:http";
 import { createConnection } from "node:net";
@@ -17,11 +18,12 @@ const EXACT_DIR =
 	);
 const WEB_DIST = resolve(REPO_ROOT, "client/dist");
 const EXECD_BIN = resolve(REPO_ROOT, "target/debug/c1-execd");
-const CORE_BIN = resolve(REPO_ROOT, "core/dist/index.js");
-const WORKER_BIN = resolve(REPO_ROOT, "core/dist/codemode-worker.js");
+const CORE_BIN = resolve(REPO_ROOT, "target/debug/c1-cored");
 const WORK_DIR = resolve(REPO_ROOT, "scratch/web-e2e-run");
 const SCREENSHOT_DIR = resolve(REPO_ROOT, "scratch/web-verify");
-const SHARED_SECRET = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const { publicKey: CORE_PUB_OBJ, privateKey: CORE_PRIV_OBJ } = generateKeyPairSync("ed25519");
+const CORE_SEED_HEX = CORE_PRIV_OBJ.export({ format: "der", type: "pkcs8" }).subarray(-32).toString("hex");
+const CORE_PUBKEY_HEX = CORE_PUB_OBJ.export({ format: "der", type: "spki" }).subarray(-32).toString("hex");
 
 function sleep(ms) {
 	return new Promise((r) => setTimeout(r, ms));
@@ -68,7 +70,7 @@ async function waitForFile(path, timeoutMs = 10_000) {
 
 function spawnCore(args) {
 	return new Promise((resolvePromise, reject) => {
-		const child = spawn(process.execPath, [CORE_BIN, ...args], {
+		const child = spawn(CORE_BIN, args, {
 			stdio: ["ignore", "pipe", "pipe"],
 		});
 		let out = "";
@@ -286,8 +288,8 @@ async function main() {
 			workspaceDir,
 			"--executor-id",
 			"web-e2e-exec",
-			"--secret",
-			SHARED_SECRET,
+			"--core-pubkey",
+			CORE_PUBKEY_HEX,
 		],
 		{ stdio: ["ignore", "pipe", "pipe"] },
 	);
@@ -314,10 +316,8 @@ async function main() {
 			workspaceDir,
 			"--execd-socket",
 			execdSock,
-			"--execd-secret",
-			SHARED_SECRET,
-			"--worker",
-			WORKER_BIN,
+			"--core-seed",
+			CORE_SEED_HEX,
 			"--faux",
 		]);
 		core2Child = started2.child;
@@ -339,10 +339,8 @@ async function main() {
 			workspaceDir,
 			"--execd-socket",
 			execdSock,
-			"--execd-secret",
-			SHARED_SECRET,
-			"--worker",
-			WORKER_BIN,
+			"--core-seed",
+			CORE_SEED_HEX,
 			"--faux",
 			"--web-listen",
 			"127.0.0.1:0",

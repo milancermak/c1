@@ -57,7 +57,6 @@ use tokio::sync::watch;
 
 fn resolve_c1_execd_binary() -> PathBuf {
     let candidates = [
-        PathBuf::from("/Users/m/projects/c1/target/debug/c1-execd"),
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/c1-execd"),
     ];
     for candidate in &candidates {

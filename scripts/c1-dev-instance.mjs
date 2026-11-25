@@ -12,7 +12,7 @@
  *   node scripts/c1-dev-instance.mjs clean <id>
  */
 
-import { randomBytes } from "node:crypto";
+import { createPrivateKey, createPublicKey, generateKeyPairSync } from "node:crypto";
 import { spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createConnection } from "node:net";
@@ -48,7 +48,8 @@ function instancePaths(id) {
 		logsDir,
 		coreSock: join(runDir, "c1-cored.sock"),
 		execdSock: join(runDir, "c1-execd.sock"),
-		secretFile: join(configDir, "execd.secret"),
+		seedFile: join(configDir, "core.seed"),
+		pubFile: join(configDir, "core.pub"),
 		metaFile: join(root, "instance.json"),
 		keychainService: `com.c1.dev.${id}`,
 		ownerId: `dev-${id}`,
@@ -115,18 +116,33 @@ function resolveBin(name) {
 	throw new Error(`Binary ${name} not found; run cargo build --workspace first`);
 }
 
-function readOrCreateSecret(secretFile) {
-	if (existsSync(secretFile)) {
-		const existing = readFileSync(secretFile, "utf8").trim();
-		if (existing.length >= 32) {
-			chmodSync(secretFile, 0o600);
-			return existing;
+const ED25519_PKCS8_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
+
+function readOrCreateCoreKeypair(seedFile, pubFile) {
+	if (existsSync(seedFile)) {
+		const existingSeed = readFileSync(seedFile, "utf8").trim();
+		if (/^[0-9a-fA-F]{64}$/.test(existingSeed)) {
+			chmodSync(seedFile, 0o600);
+			const priv = createPrivateKey({
+				key: Buffer.concat([ED25519_PKCS8_PREFIX, Buffer.from(existingSeed, "hex")]),
+				format: "der",
+				type: "pkcs8",
+			});
+			const spki = createPublicKey(priv).export({ format: "der", type: "spki" });
+			const pubHex = spki.subarray(spki.length - 32).toString("hex");
+			writeFileSync(pubFile, `${pubHex}\n`, { mode: 0o644 });
+			return { seedHex: existingSeed.toLowerCase(), pubHex };
 		}
 	}
-	const secret = randomBytes(32).toString("hex");
-	writeFileSync(secretFile, `${secret}\n`, { mode: 0o600 });
-	chmodSync(secretFile, 0o600);
-	return secret;
+	const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+	const pkcs8 = privateKey.export({ format: "der", type: "pkcs8" });
+	const spki = publicKey.export({ format: "der", type: "spki" });
+	const seedHex = pkcs8.subarray(pkcs8.length - 32).toString("hex");
+	const pubHex = spki.subarray(spki.length - 32).toString("hex");
+	writeFileSync(seedFile, `${seedHex}\n`, { mode: 0o600 });
+	chmodSync(seedFile, 0o600);
+	writeFileSync(pubFile, `${pubHex}\n`, { mode: 0o644 });
+	return { seedHex, pubHex };
 }
 
 function isPidAlive(pid) {
@@ -148,14 +164,10 @@ async function cmdStart(id, flags) {
 	const workspace = flags.workspace ? resolve(flags.workspace) : join(p.root, "workspace");
 	mkdirSync(workspace, { recursive: true });
 
-	const secret = readOrCreateSecret(p.secretFile);
+	const { pubHex } = readOrCreateCoreKeypair(p.seedFile, p.pubFile);
 	const execdBin = resolveBin("c1-execd");
 	const keychainBin = resolveBin("c1-keychain");
-	const coreEntry = join(REPO_ROOT, "core", "dist", "index.js");
-	const workerEntry = join(REPO_ROOT, "core", "dist", "codemode-worker.js");
-	if (!existsSync(coreEntry)) {
-		throw new Error("core/dist/index.js not found; run npm --prefix core run bundle:check first");
-	}
+	const coredBin = resolveBin("c1-cored");
 
 	let execdPid = null;
 	if (existsSync(p.metaFile)) {
@@ -181,7 +193,7 @@ async function cmdStart(id, flags) {
 			{
 				detached: true,
 				stdio: ["ignore", execdLog, execdLog],
-				env: { ...process.env, C1_EXECD_SECRET: secret },
+				env: { ...process.env, C1_CORE_PUBKEY: pubHex },
 			},
 		);
 		proc.unref();
@@ -198,7 +210,6 @@ async function cmdStart(id, flags) {
 	if (corePid === null) {
 		const coreLog = openSync(join(p.logsDir, "c1-cored.log"), "a");
 		const coreArgs = [
-			coreEntry,
 			"--socket",
 			p.coreSock,
 			"--data-dir",
@@ -215,8 +226,6 @@ async function cmdStart(id, flags) {
 			workspace,
 			"--execd-socket",
 			p.execdSock,
-			"--worker",
-			workerEntry,
 			"--keychain-bin",
 			keychainBin,
 			"--keychain-service",
@@ -225,10 +234,9 @@ async function cmdStart(id, flags) {
 			"active",
 		];
 		if (flags.faux) coreArgs.push("--faux");
-		const proc = spawn(process.execPath, coreArgs, {
+		const proc = spawn(coredBin, coreArgs, {
 			detached: true,
 			stdio: ["ignore", coreLog, coreLog],
-			env: { ...process.env, C1_EXECD_SECRET: secret },
 		});
 		proc.unref();
 		corePid = proc.pid;

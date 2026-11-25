@@ -691,10 +691,17 @@ struct CompatFileDoc {
     lines: u64,
 }
 
+fn resolve_upstream_pkg_dir() -> std::path::PathBuf {
+    if let Ok(dir) = std::env::var("PI_UPSTREAM_PKG_DIR") {
+        return std::path::PathBuf::from(dir);
+    }
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scratch/pi-upstream")
+}
+
 fn run_node_script(script: &str, db_path: &Path) -> String {
-    let core_dir = Path::new("/Users/m/projects/c1/core");
+    let upstream_dir = resolve_upstream_pkg_dir();
     let output = Command::new("node")
-        .current_dir(core_dir)
+        .current_dir(&upstream_dir)
         .arg("--input-type=module")
         .arg("-e")
         .arg(script)
@@ -714,6 +721,12 @@ fn run_node_script(script: &str, db_path: &Path) -> String {
 
 #[tokio::test]
 async fn live_bidirectional_node_and_rust_project_sqlite_parity() {
+    if !resolve_upstream_pkg_dir()
+        .join("node_modules/@earendil-works/pi-durable/dist/index.js")
+        .exists()
+    {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("project.sqlite");
 

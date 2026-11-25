@@ -32,7 +32,7 @@ fn find_execd_binary() -> PathBuf {
     {
         return PathBuf::from(env_bin);
     }
-    let shared_debug = PathBuf::from("/Users/m/projects/c1/target/debug/c1-execd");
+    let shared_debug = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/debug/c1-execd");
     if shared_debug.is_file() {
         return shared_debug;
     }

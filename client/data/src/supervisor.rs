@@ -8,6 +8,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use c1_proto::core::{C1Request, C1Response};
+use c1_proto::identity::ComponentKeypair;
 
 use crate::rpc;
 
@@ -15,9 +16,7 @@ use crate::rpc;
 pub struct LocalAssets {
     pub execd_bin: PathBuf,
     pub keychain_bin: PathBuf,
-    pub node_bin: PathBuf,
-    pub core_entry: PathBuf,
-    pub worker_entry: PathBuf,
+    pub cored_bin: PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -40,57 +39,62 @@ fn ensure_private_dir(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn read_or_create_secret(config_dir: &Path) -> Result<String, String> {
-    if let Ok(env_secret) = std::env::var("C1_EXECD_SECRET") {
-        let trimmed = env_secret.trim();
-        if trimmed.len() >= 32 {
-            return Ok(trimmed.to_owned());
+fn read_or_create_core_keypair(config_dir: &Path) -> Result<ComponentKeypair, String> {
+    if let Ok(env_seed) = std::env::var("C1_CORE_SEED") {
+        let trimmed = env_seed.trim();
+        if !trimmed.is_empty() {
+            return ComponentKeypair::from_seed_hex(trimmed);
         }
     }
 
     ensure_private_dir(config_dir)?;
-    let secret_path = config_dir.join("execd.secret");
-    if let Ok(existing) = std::fs::read_to_string(&secret_path) {
+    let seed_path = config_dir.join("core.seed");
+    let pub_path = config_dir.join("core.pub");
+    if let Ok(existing) = std::fs::read_to_string(&seed_path) {
         let trimmed = existing.trim();
-        if trimmed.len() >= 32 {
-            let _ = std::fs::set_permissions(&secret_path, Permissions::from_mode(0o600));
-            return Ok(trimmed.to_owned());
+        if let Ok(kp) = ComponentKeypair::from_seed_hex(trimmed) {
+            let _ = std::fs::set_permissions(&seed_path, Permissions::from_mode(0o600));
+            return Ok(kp);
         }
     }
 
     let mut random_bytes = [0u8; 32];
     let mut urandom = File::open("/dev/urandom")
-        .map_err(|err| format!("failed to open /dev/urandom for execd secret: {err}"))?;
+        .map_err(|err| format!("failed to open /dev/urandom for core Ed25519 seed: {err}"))?;
     urandom
         .read_exact(&mut random_bytes)
-        .map_err(|err| format!("failed to read /dev/urandom for execd secret: {err}"))?;
+        .map_err(|err| format!("failed to read /dev/urandom for core Ed25519 seed: {err}"))?;
 
-    let mut hex = String::with_capacity(64);
-    for b in random_bytes {
-        let hi = b >> 4;
-        let lo = b & 0x0f;
-        let to_hex = |n: u8| -> char {
-            match n {
-                0..=9 => (b'0' + n) as char,
-                _ => (b'a' + (n - 10)) as char,
-            }
-        };
-        hex.push(to_hex(hi));
-        hex.push(to_hex(lo));
-    }
+    let kp = ComponentKeypair::from_seed(random_bytes);
+    let seed_hex = kp.seed_hex();
+    let pub_hex = kp.public_key().to_hex();
 
-    let mut file = OpenOptions::new()
+    let mut seed_file = OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(true)
         .mode(0o600)
-        .open(&secret_path)
-        .map_err(|err| format!("failed to write {}: {err}", secret_path.display()))?;
-    file.write_all(hex.as_bytes())
-        .and_then(|()| file.write_all(b"\n"))
-        .map_err(|err| format!("failed to flush {}: {err}", secret_path.display()))?;
-    let _ = std::fs::set_permissions(&secret_path, Permissions::from_mode(0o600));
-    Ok(hex)
+        .open(&seed_path)
+        .map_err(|err| format!("failed to write {}: {err}", seed_path.display()))?;
+    seed_file
+        .write_all(seed_hex.as_bytes())
+        .and_then(|()| seed_file.write_all(b"\n"))
+        .map_err(|err| format!("failed to flush {}: {err}", seed_path.display()))?;
+    let _ = std::fs::set_permissions(&seed_path, Permissions::from_mode(0o600));
+
+    if let Ok(mut pub_file) = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .mode(0o644)
+        .open(&pub_path)
+    {
+        let _ = pub_file
+            .write_all(pub_hex.as_bytes())
+            .and_then(|()| pub_file.write_all(b"\n"));
+    }
+
+    Ok(kp)
 }
 
 fn resolve_local_paths(core_socket_str: &str) -> Result<LocalPaths, String> {
@@ -190,29 +194,6 @@ fn first_existing(candidates: &[PathBuf]) -> Option<PathBuf> {
     candidates.iter().find(|p| p.is_file()).cloned()
 }
 
-fn resolve_node_bin() -> Option<PathBuf> {
-    if let Ok(explicit) = std::env::var("C1_NODE_BIN") {
-        let p = PathBuf::from(explicit.trim());
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join("node");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    let fallbacks = [
-        PathBuf::from("/opt/homebrew/bin/node"),
-        PathBuf::from("/usr/local/bin/node"),
-        PathBuf::from("/usr/bin/node"),
-    ];
-    first_existing(&fallbacks)
-}
-
 pub fn discover_local_assets() -> Result<LocalAssets, String> {
     let roots = candidate_roots();
 
@@ -246,41 +227,25 @@ pub fn discover_local_assets() -> Result<LocalAssets, String> {
         })
         .ok_or_else(|| "could not locate c1-keychain binary for local autostart".to_owned())?;
 
-    let core_entry = std::env::var("C1_CORE_ENTRY")
+    let cored_bin = std::env::var("C1_CORED_BIN")
         .ok()
         .map(PathBuf::from)
         .filter(|p| p.is_file())
         .or_else(|| {
             let mut list = Vec::new();
             for r in &roots {
-                list.push(r.join("core").join("index.js"));
-                list.push(r.join("core").join("dist").join("index.js"));
+                list.push(r.join("bin").join("c1-cored"));
+                list.push(r.join("target").join("release").join("c1-cored"));
+                list.push(r.join("target").join("debug").join("c1-cored"));
             }
             first_existing(&list)
         })
-        .ok_or_else(|| "could not locate c1-cored bundle (core/dist/index.js)".to_owned())?;
-
-    let worker_entry = std::env::var("C1_WORKER_ENTRY")
-        .ok()
-        .map(PathBuf::from)
-        .filter(|p| p.is_file())
-        .or_else(|| {
-            core_entry
-                .parent()
-                .map(|dir| dir.join("codemode-worker.js"))
-                .filter(|p| p.is_file())
-        })
-        .ok_or_else(|| "could not locate codemode-worker.js alongside c1-cored".to_owned())?;
-
-    let node_bin = resolve_node_bin()
-        .ok_or_else(|| "could not locate node runtime for c1-cored autostart".to_owned())?;
+        .ok_or_else(|| "could not locate c1-cored binary for local autostart".to_owned())?;
 
     Ok(LocalAssets {
         execd_bin,
         keychain_bin,
-        node_bin,
-        core_entry,
-        worker_entry,
+        cored_bin,
     })
 }
 
@@ -406,11 +371,12 @@ pub fn ensure_local_daemons_for_paths(
     let logs_dir = paths.data_dir.join("logs");
     ensure_private_dir(&logs_dir)?;
 
-    let secret = read_or_create_secret(&paths.config_dir)?;
+    let core_keypair = read_or_create_core_keypair(&paths.config_dir)?;
+    let core_pubkey_hex = core_keypair.public_key().to_hex();
     let owner_id = resolve_owner_id();
     let mut started_any = false;
 
-    // 1. Ensure detached local c1-execd is listening.
+    // 1. Ensure detached local c1-execd is listening (receives ONLY Core's Ed25519 public key).
     if UnixStream::connect(&paths.execd_socket).is_err() {
         let execd_state = paths.data_dir.join("execd-state");
         ensure_private_dir(&execd_state)?;
@@ -424,7 +390,7 @@ pub fn ensure_local_daemons_for_paths(
             .arg(&paths.workspace)
             .arg("--executor-id")
             .arg(format!("exec-{owner_id}"))
-            .env("C1_EXECD_SECRET", &secret)
+            .env("C1_CORE_PUBKEY", &core_pubkey_hex)
             .stdin(Stdio::null())
             .stdout(stdout)
             .stderr(stderr)
@@ -448,12 +414,11 @@ pub fn ensure_local_daemons_for_paths(
         }
     }
 
-    // 2. Ensure detached local c1-cored is listening.
+    // 2. Ensure detached local Rust c1-cored is listening.
     if !core_is_responding(endpoint) {
         let (stdout, stderr) = open_log_pair(&logs_dir.join("c1-cored.log"));
-        let mut cmd = Command::new(&assets.node_bin);
-        cmd.arg(&assets.core_entry)
-            .arg("--socket")
+        let mut cmd = Command::new(&assets.cored_bin);
+        cmd.arg("--socket")
             .arg(&paths.core_socket)
             .arg("--data-dir")
             .arg(&paths.data_dir)
@@ -465,13 +430,10 @@ pub fn ensure_local_daemons_for_paths(
             .arg(&paths.workspace)
             .arg("--execd-socket")
             .arg(&paths.execd_socket)
-            .arg("--worker")
-            .arg(&assets.worker_entry)
             .arg("--keychain-bin")
             .arg(&assets.keychain_bin)
             .arg("--mode")
             .arg("active")
-            .env("C1_EXECD_SECRET", &secret)
             .stdin(Stdio::null())
             .stdout(stdout)
             .stderr(stderr)
@@ -626,9 +588,10 @@ mod tests {
         let started = ensure_local_daemons_for_paths(&endpoint, Some(paths.clone())).unwrap();
         assert!(started, "first launch should start local daemons");
 
-        // Secret file must be 0600 and non-empty.
-        let secret_meta = std::fs::metadata(config_dir.join("execd.secret")).unwrap();
-        assert_eq!(secret_meta.permissions().mode() & 0o777, 0o600);
+        // Ed25519 seed file must be 0600 and public key file must exist.
+        let seed_meta = std::fs::metadata(config_dir.join("core.seed")).unwrap();
+        assert_eq!(seed_meta.permissions().mode() & 0o777, 0o600);
+        assert!(config_dir.join("core.pub").is_file());
 
         // Second call must re-attach without respawning.
         let started_again = ensure_local_daemons_for_paths(&endpoint, Some(paths)).unwrap();

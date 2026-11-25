@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const rootDir = resolve(__dirname, "..");
-const nmBase = join(rootDir, "core/node_modules/@earendil-works");
+const nmBase = process.env.PI_UPSTREAM_DIR ?? join(rootDir, "scratch/pi-upstream/node_modules/@earendil-works");
 const mapPath = join(rootDir, "crates/pi-UPSTREAM_MAP.toml");
 
 const PACKAGES = [
@@ -379,6 +379,23 @@ function assertTargetsExist(records) {
 }
 
 const mode = process.argv[2] ?? "--check";
+
+if (mode === "--check" && !existsSync(nmBase)) {
+	if (!existsSync(mapPath)) {
+		console.error("Missing crates/pi-UPSTREAM_MAP.toml; run with --write first.");
+		process.exit(1);
+	}
+	const raw = readFileSync(mapPath, "utf8");
+	const targets = [...raw.matchAll(/^target = "([^"]+)"$/gm)].map((m) => ({
+		package: "mapped",
+		upstream: "mapped",
+		target: m[1],
+	}));
+	assertTargetsExist(targets);
+	console.log(`UPSTREAM_MAP target check PASS (${targets.length} mapped Rust targets exist on disk).`);
+	process.exit(0);
+}
+
 const current = buildRecords();
 
 if (mode === "--write") {

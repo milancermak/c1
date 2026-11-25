@@ -20,8 +20,13 @@ use pi_codemode::{
 use pi_foundation::background_context;
 use serde_json::{Value, json};
 
-const UPSTREAM_INDEX_JS: &str =
-    "/Users/m/projects/c1/core/node_modules/@earendil-works/pi-codemode/dist/index.js";
+fn resolve_upstream_index_js() -> std::path::PathBuf {
+    if let Ok(dir) = std::env::var("PI_UPSTREAM_DIR") {
+        return Path::new(&dir).join("pi-codemode/dist/index.js");
+    }
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scratch/pi-upstream/node_modules/@earendil-works/pi-codemode/dist/index.js")
+}
 
 #[tokio::test]
 async fn prelude_hash_and_fingerprint_match_node_upstream() {
@@ -94,11 +99,13 @@ async fn prelude_hash_and_fingerprint_match_node_upstream() {
     );
     let _ = inline_exec.wait().await;
 
-    if Path::new(UPSTREAM_INDEX_JS).exists() {
+    let upstream_index_js = resolve_upstream_index_js();
+    if upstream_index_js.exists() {
+        let upstream_str = upstream_index_js.to_string_lossy().into_owned();
         let script = format!(
             r#"
             (async () => {{
-              const {{ CodemodeSandbox }} = await import({UPSTREAM_INDEX_JS:?});
+              const {{ CodemodeSandbox }} = await import({upstream_str:?});
               const sb = new CodemodeSandbox({{ memoryLimitBytes: 64 * 1024 * 1024 }});
               let fp = "";
               const run = sb.start(
@@ -787,7 +794,9 @@ fn declarations_identifier_and_source_parser_parity() {
         ],
     });
 
-    if Path::new(UPSTREAM_INDEX_JS).exists() {
+    let upstream_index_js = resolve_upstream_index_js();
+    if upstream_index_js.exists() {
+        let upstream_str = upstream_index_js.to_string_lossy().into_owned();
         let payload = json!({
             "tool": tool,
             "globals": [
@@ -807,7 +816,7 @@ fn declarations_identifier_and_source_parser_parity() {
         let script = format!(
             r#"
             (async () => {{
-              const {{ renderDeclarations, renderToolSample }} = await import({UPSTREAM_INDEX_JS:?});
+              const {{ renderDeclarations, renderToolSample }} = await import({upstream_str:?});
               const data = JSON.parse(process.argv[1]);
               const sample = renderToolSample(data.tool);
               const decls = renderDeclarations({{ tools: [data.tool], globals: data.globals }});
