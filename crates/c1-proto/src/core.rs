@@ -2,6 +2,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+pub use crate::exec::{CapabilityDenied, CapabilityKind};
+
 pub const PROTOCOL_VERSION: &str = "c1.proto/1";
 
 fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -207,6 +209,8 @@ pub struct PendingApprovalView {
     pub mcp_server_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_tool_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability_denied: Option<CapabilityDenied>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -257,6 +261,8 @@ pub struct RunFailureView {
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability_denied: Option<CapabilityDenied>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

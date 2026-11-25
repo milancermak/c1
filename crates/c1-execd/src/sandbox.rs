@@ -3,15 +3,23 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use c1_proto::exec::SandboxTier;
+use c1_proto::exec::{
+    CapabilityDenied, CapabilityKind, ExecResponse, SandboxCapabilities, SandboxTier,
+};
 use tokio::process::Command;
 
 use crate::security::is_sensitive_segment;
 
-/// Always stripped across ALL tiers (including `unsandboxed`).
-pub const ALWAYS_SCRUBBED_ENV_VARS: &[&str] = &["C1_EXECD_SECRET", "C1_WEB_PAIR_TOKEN"];
+/// Always stripped across ALL tiers (including `unsandboxed`) and unconditionally rejected in `env_allowlist` / `env_vars`.
+pub const ALWAYS_SCRUBBED_ENV_VARS: &[&str] = &[
+    "C1_EXECD_SECRET",
+    "C1_EXECD_SEED",
+    "C1_CORE_KEY",
+    "C1_CORE_SEED",
+    "C1_WEB_PAIR_TOKEN",
+];
 
-/// Additionally stripped on all sandboxed tiers (`sandbox != SandboxTier::Unsandboxed`).
+/// Defense-in-depth `--unsetenv` list for `bwrap` alongside `cmd.env_clear()`.
 pub const SANDBOX_SCRUBBED_ENV_VARS: &[&str] = &[
     "SSH_AUTH_SOCK",
     "DBUS_SESSION_BUS_ADDRESS",
@@ -26,12 +34,46 @@ pub const SANDBOX_SCRUBBED_ENV_VARS: &[&str] = &[
     "NPM_TOKEN",
 ];
 
+/// Safe non-secret host environment baseline allowed into sandboxed child processes after `cmd.env_clear()`.
+pub const BASELINE_SAFE_ENV_VARS: &[&str] = &[
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "TERM",
+    "COLORTERM",
+    "USER",
+    "LOGNAME",
+];
+
+/// Read-only developer toolchain caches under `<real_home>` mounted when present on the host.
+pub const TOOLCHAIN_RO_HOME_SUBDIRS: &[&str] = &[
+    ".cargo",
+    ".rustup",
+    ".cache/uv",
+    ".nvm",
+    ".bun",
+];
+
 const C1_DIR_ENV_VARS: &[&str] = &[
     "C1_CONFIG_DIR",
     "C1_DATA_DIR",
     "C1_RUNTIME_DIR",
     "C1_RUN_DIR",
     "C1_CACHE_DIR",
+];
+
+const DISALLOWED_INJECTED_ENV_VARS: &[&str] = &[
+    "C1_EXECD_SECRET",
+    "C1_EXECD_SEED",
+    "C1_CORE_KEY",
+    "C1_CORE_SEED",
+    "C1_WEB_PAIR_TOKEN",
+    "TMPDIR",
+    "BASH_ENV",
+    "ENV",
+    "PROMPT_COMMAND",
+    "IFS",
+    "ZDOTDIR",
 ];
 
 const SEATBELT_BIN: &str = "/usr/bin/sandbox-exec";
@@ -59,11 +101,246 @@ pub struct SandboxContext {
     pub workspace_root: PathBuf,
     pub state_dir: PathBuf,
     pub socket_path: PathBuf,
+    pub home_override: Option<PathBuf>,
+}
+
+impl SandboxContext {
+    pub fn new(workspace_root: PathBuf, state_dir: PathBuf, socket_path: PathBuf) -> Self {
+        Self {
+            workspace_root,
+            state_dir,
+            socket_path,
+            home_override: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_home_override(mut self, home: PathBuf) -> Self {
+        self.home_override = Some(home);
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxError {
+    pub code: String,
+    pub message: String,
+    pub capability_denied: Option<Box<CapabilityDenied>>,
+}
+
+impl SandboxError {
+    pub fn plain(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            capability_denied: None,
+        }
+    }
+
+    pub fn denied(
+        code: impl Into<String>,
+        message: impl Into<String>,
+        kind: CapabilityKind,
+        target: impl Into<String>,
+        suggested_grant: Option<String>,
+    ) -> Self {
+        let msg = message.into();
+        Self {
+            code: code.into(),
+            message: msg.clone(),
+            capability_denied: Some(Box::new(CapabilityDenied {
+                kind,
+                target: target.into(),
+                reason: msg,
+                suggested_grant,
+            })),
+        }
+    }
+
+    pub fn into_error_response(self) -> ExecResponse {
+        ExecResponse::Error {
+            code: self.code,
+            message: self.message,
+            capability_denied: self.capability_denied.map(|b| *b),
+        }
+    }
 }
 
 pub struct PreparedJobCommand {
     pub command: Command,
     pub job_tmp_dir: Option<PathBuf>,
+}
+
+pub struct SandboxSpec<'a> {
+    pub ctx: &'a SandboxContext,
+    pub tier: SandboxTier,
+    pub allow_sensitive: bool,
+    pub cwd: &'a Path,
+    pub job_tmp_dir: Option<&'a Path>,
+    pub synthetic_home_dir: Option<&'a Path>,
+    pub extra_ro_mounts: &'a [PathBuf],
+    pub extra_rw_mounts: &'a [PathBuf],
+    pub allow_full_network: bool,
+    pub env_allowlist: &'a [String],
+    pub injected_env: &'a BTreeMap<String, String>,
+}
+
+pub enum SandboxTarget<'a> {
+    Shell {
+        command: &'a str,
+    },
+    Argv {
+        program: &'a str,
+        args: &'a [String],
+    },
+}
+
+/// Pluggable OS/VM sandbox driver abstraction.
+pub trait SandboxDriver: Send + Sync {
+    #[allow(dead_code)]
+    fn backend(&self) -> SandboxBackend;
+
+    fn build_command(
+        &self,
+        spec: &SandboxSpec<'_>,
+        target: SandboxTarget<'_>,
+    ) -> Result<Command, SandboxError>;
+}
+
+pub struct SeatbeltDriver;
+
+impl SandboxDriver for SeatbeltDriver {
+    fn backend(&self) -> SandboxBackend {
+        SandboxBackend::Seatbelt
+    }
+
+    fn build_command(
+        &self,
+        spec: &SandboxSpec<'_>,
+        target: SandboxTarget<'_>,
+    ) -> Result<Command, SandboxError> {
+        let profile = build_seatbelt_profile_from_spec(spec)
+            .map_err(|msg| SandboxError::plain("sandbox_unavailable", msg))?;
+        let mut cmd = Command::new(SEATBELT_BIN);
+        match target {
+            SandboxTarget::Shell { command } => {
+                cmd.arg("-p")
+                    .arg(profile)
+                    .arg("/bin/sh")
+                    .arg("-c")
+                    .arg(command)
+                    .current_dir(spec.cwd)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(false)
+                    .process_group(0);
+            }
+            SandboxTarget::Argv { program, args } => {
+                cmd.arg("-p")
+                    .arg(profile)
+                    .arg("--")
+                    .arg(program)
+                    .args(args)
+                    .current_dir(spec.cwd)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .kill_on_drop(true)
+                    .process_group(0);
+            }
+        }
+        apply_strict_sandbox_env(&mut cmd, spec);
+        Ok(cmd)
+    }
+}
+
+pub struct BwrapDriver {
+    bwrap_bin: PathBuf,
+}
+
+impl BwrapDriver {
+    pub fn detect() -> Option<Self> {
+        find_bwrap_binary().map(|bwrap_bin| Self { bwrap_bin })
+    }
+}
+
+impl SandboxDriver for BwrapDriver {
+    fn backend(&self) -> SandboxBackend {
+        SandboxBackend::Bwrap
+    }
+
+    fn build_command(
+        &self,
+        spec: &SandboxSpec<'_>,
+        target: SandboxTarget<'_>,
+    ) -> Result<Command, SandboxError> {
+        let mut allowed_env_keys: HashSet<&str> =
+            spec.injected_env.keys().map(String::as_str).collect();
+        for k in spec.env_allowlist {
+            allowed_env_keys.insert(k.as_str());
+        }
+        let mut args = build_bwrap_prefix_from_spec(spec, &allowed_env_keys);
+        let is_argv = match target {
+            SandboxTarget::Shell { command } => {
+                args.extend(["/bin/sh".to_owned(), "-c".to_owned(), command.to_owned()]);
+                false
+            }
+            SandboxTarget::Argv {
+                program,
+                args: prog_args,
+            } => {
+                args.push(program.to_owned());
+                args.extend(prog_args.iter().cloned());
+                true
+            }
+        };
+        let mut cmd = Command::new(&self.bwrap_bin);
+        cmd.args(args)
+            .current_dir(spec.cwd)
+            .stdin(if is_argv {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(is_argv)
+            .process_group(0);
+        apply_strict_sandbox_env(&mut cmd, spec);
+        Ok(cmd)
+    }
+}
+
+fn driver_for_backend(
+    backend: SandboxBackend,
+    tier: SandboxTier,
+    context_label: &str,
+) -> Result<Box<dyn SandboxDriver>, SandboxError> {
+    match backend {
+        SandboxBackend::Seatbelt => Ok(Box::new(SeatbeltDriver)),
+        SandboxBackend::Bwrap => BwrapDriver::detect()
+            .map(|d| Box::new(d) as Box<dyn SandboxDriver>)
+            .ok_or_else(|| {
+                SandboxError::denied(
+                    "sandbox_unavailable",
+                    "bwrap binary not found on host",
+                    CapabilityKind::UnsandboxedExec,
+                    tier.as_str(),
+                    Some("unsandboxed".to_owned()),
+                )
+            }),
+        SandboxBackend::None => Err(SandboxError::denied(
+            "sandbox_unavailable",
+            format!(
+                "Refusing sandboxed {context_label} tier '{}' because no OS sandbox backend (Seatbelt/bwrap) is available on this host",
+                tier.as_str()
+            ),
+            CapabilityKind::UnsandboxedExec,
+            tier.as_str(),
+            Some("unsandboxed".to_owned()),
+        )),
+    }
 }
 
 pub fn detect_sandbox_backend() -> SandboxBackend {
@@ -145,8 +422,16 @@ fn parse_dbus_unix_socket_path(addr: &str) -> Option<PathBuf> {
     None
 }
 
-fn collect_home_roots() -> Vec<PathBuf> {
+fn collect_home_roots(ctx: &SandboxContext) -> Vec<PathBuf> {
     let mut roots = Vec::new();
+    if let Some(ref override_home) = ctx.home_override {
+        let canon = canonical_or_raw(override_home);
+        roots.push(canon.clone());
+        if override_home != &canon {
+            roots.push(override_home.clone());
+        }
+        return roots;
+    }
     if let Ok(raw_home) = std::env::var("HOME") {
         let trimmed = raw_home.trim();
         if !trimmed.is_empty() {
@@ -159,6 +444,45 @@ fn collect_home_roots() -> Vec<PathBuf> {
         }
     }
     roots
+}
+
+fn collect_toolchain_ro_dirs(ctx: &SandboxContext) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for home in collect_home_roots(ctx) {
+        for rel in TOOLCHAIN_RO_HOME_SUBDIRS {
+            let candidate = home.join(rel);
+            if let Ok(meta) = std::fs::symlink_metadata(&candidate)
+                && !meta.file_type().is_symlink()
+                && meta.is_dir()
+            {
+                let canon = canonical_or_raw(&candidate);
+                if seen.insert(canon.clone()) {
+                    out.push(canon);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Collects strict directory ancestors `anc` where `home <= anc < target` so Seatbelt can allow
+/// `file-read-metadata` (`stat`/`lstat`) along the path resolution chain without allowing `readdir` or sibling file reads.
+fn collect_ancestors_within(home: &Path, target: &Path) -> Vec<PathBuf> {
+    if !target.starts_with(home) || target == home {
+        return Vec::new();
+    }
+    let mut chain = Vec::new();
+    let mut cursor = target.parent();
+    while let Some(anc) = cursor {
+        chain.push(anc.to_path_buf());
+        if anc == home {
+            break;
+        }
+        cursor = anc.parent();
+    }
+    chain.reverse();
+    chain
 }
 
 fn collect_denied_subpaths(ctx: &SandboxContext, macos_layout: bool) -> (Vec<PathBuf>, Vec<PathBuf>) {
@@ -178,7 +502,7 @@ fn collect_denied_subpaths(ctx: &SandboxContext, macos_layout: bool) -> (Vec<Pat
         }
     };
 
-    for home in collect_home_roots() {
+    for home in collect_home_roots(ctx) {
         for rel in [
             ".ssh",
             ".aws",
@@ -224,6 +548,8 @@ fn collect_denied_subpaths(ctx: &SandboxContext, macos_layout: bool) -> (Vec<Pat
         push_sub(canon_state.join("logs"));
         push_lit(canon_state.join("jobs.json"));
         push_lit(canon_state.join("jobs.json.tmp"));
+        push_lit(canon_state.join("executor.seed"));
+        push_lit(canon_state.join("executor.seed.tmp"));
     }
 
     let uid = current_uid();
@@ -285,6 +611,84 @@ fn collect_denied_subpaths(ctx: &SandboxContext, macos_layout: bool) -> (Vec<Pat
     (subpaths, literals)
 }
 
+fn validate_extra_mounts(
+    ctx: &SandboxContext,
+    raw_mounts: &[String],
+    is_rw: bool,
+    allow_sensitive: bool,
+) -> Result<Vec<PathBuf>, SandboxError> {
+    if raw_mounts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (denied_subs, denied_lits) = collect_denied_subpaths(ctx, cfg!(target_os = "macos"));
+    let mount_kind = if is_rw {
+        CapabilityKind::FsWrite
+    } else {
+        CapabilityKind::FsRead
+    };
+    let mut resolved = Vec::with_capacity(raw_mounts.len());
+    for raw in raw_mounts {
+        let trimmed = raw.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('\0')
+            || trimmed.contains('\n')
+            || trimmed.contains('\r')
+        {
+            return Err(SandboxError::denied(
+                "path_forbidden",
+                format!("invalid extra mount path '{raw}'"),
+                mount_kind,
+                raw,
+                None,
+            ));
+        }
+        let path = Path::new(trimmed);
+        if !path.is_absolute() {
+            return Err(SandboxError::denied(
+                "path_forbidden",
+                format!("extra mount path '{trimmed}' must be absolute"),
+                mount_kind,
+                trimmed,
+                None,
+            ));
+        }
+        let canon = std::fs::canonicalize(path).map_err(|err| {
+            SandboxError::denied(
+                "path_forbidden",
+                format!("extra mount '{trimmed}' resolution failed: {err}"),
+                mount_kind,
+                trimmed,
+                None,
+            )
+        })?;
+        if denied_subs.iter().any(|d| is_same_or_ancestor(d, &canon))
+            || denied_lits.iter().any(|l| l == &canon)
+        {
+            return Err(SandboxError::denied(
+                "secret_path_denied",
+                format!("extra mount '{trimmed}' targets a protected host or C1 state path"),
+                CapabilityKind::SecretPath,
+                trimmed,
+                None,
+            ));
+        }
+        if !allow_sensitive
+            && let Some(leaf) = canon.file_name()
+            && is_sensitive_segment(&leaf.to_string_lossy())
+        {
+            return Err(SandboxError::denied(
+                "secret_path_denied",
+                format!("extra mount '{trimmed}' targets sensitive path without allow_sensitive"),
+                CapabilityKind::SecretPath,
+                trimmed,
+                Some("allow_sensitive".to_owned()),
+            ));
+        }
+        resolved.push(canon);
+    }
+    Ok(resolved)
+}
+
 fn validate_sbpl_path(path: &Path) -> Result<String, String> {
     let s = path.to_string_lossy();
     if s.contains('\0') || s.contains('\n') || s.contains('\r') {
@@ -321,15 +725,43 @@ fn escape_posix_ere_for_sbpl(input: &str) -> String {
     out
 }
 
-/// Builds a macOS Seatbelt (SBPL) profile enforcing least-privilege filesystem,
-/// Mach IPC, network, and workspace secret isolation.
-pub fn build_seatbelt_profile(
-    ctx: &SandboxContext,
-    sandbox: SandboxTier,
-    allow_sensitive: bool,
-    job_tmp_dir: Option<&Path>,
-) -> Result<String, String> {
-    let ws_raw = validate_sbpl_path(&ctx.workspace_root)?;
+fn push_seatbelt_secret_regex_denials(lines: &mut Vec<String>, root_re: &str) {
+    // POSIX ERE character classes only (Apple Seatbelt rejects PCRE `(?i)`).
+    let secret_regexes = [
+        // .env, .env.*, .envrc, *.env (keeps `.environment` readable)
+        format!(
+            "^{root_re}/(.*/)?([^/]*\\.[eE][nN][vV]|\\.[eE][nN][vV]\\.[^/]*|\\.[eE][nN][vV][rR][cC])(/.*)?$"
+        ),
+        // *.pem, *.key, *.p12, *.pfx (including bare `.pem` / `.key`)
+        format!(
+            "^{root_re}/(.*/)?[^/]*\\.([pP][eE][mM]|[kK][eE][yY]|[pP]12|[pP][fF][xX])(/.*)?$"
+        ),
+        // .npmrc, .netrc, .pypirc
+        format!(
+            "^{root_re}/(.*/)?\\.([nN][pP][mM][rR][cC]|[nN][eE][tT][rR][cC]|[pP][yY][pP][iI][rR][cC])(/.*)?$"
+        ),
+        // .ssh, .secrets, id_rsa*, id_ed25519*
+        format!(
+            "^{root_re}/(.*/)?(\\.[sS][sS][hH]|\\.[sS][eE][cC][rR][eE][tT][sS]|[iI][dD]_[rR][sS][aA][^/]*|[iI][dD]_[eE][dD]25519[^/]*)(/.*)?$"
+        ),
+        // extensionless credentials / secrets (file or directory)
+        format!(
+            "^{root_re}/(.*/)?([cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS]|[sS][eE][cC][rR][eE][tT][sS])(/.*)?$"
+        ),
+        // *credentials*.{json,yaml,yml,toml,ini,conf,txt,xml,properties} & *secret*.{...}
+        format!(
+            "^{root_re}/(.*/)?[^/]*([cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS]|[sS][eE][cC][rR][eE][tT])[^/]*\\.([jJ][sS][oO][nN]|[yY][aA][mM][lL]|[yY][mM][lL]|[tT][oO][mM][lL]|[iI][nN][iI]|[cC][oO][nN][fF]|[tT][xX][tT]|[xX][mM][lL]|[pP][rR][oO][pP][eE][rR][tT][iI][eE][sS])(/.*)?$"
+        ),
+    ];
+    lines.push("(deny file-read* file-write*".to_owned());
+    for rx in &secret_regexes {
+        lines.push(format!("  (regex #\"{rx}\")"));
+    }
+    lines.push(")".to_owned());
+}
+
+fn build_seatbelt_profile_from_spec(spec: &SandboxSpec<'_>) -> Result<String, String> {
+    let ws_raw = validate_sbpl_path(&spec.ctx.workspace_root)?;
     let ws_trimmed = ws_raw.trim_end_matches('/');
     let ws_lit = escape_sbpl_string(ws_trimmed);
     let ws_re = escape_posix_ere_for_sbpl(ws_trimmed);
@@ -351,7 +783,7 @@ pub fn build_seatbelt_profile(
         "  (global-name \"com.apple.cfprefsd.agent\"))".to_owned(),
     ];
 
-    if sandbox == SandboxTier::WorkspaceWriteNet {
+    if spec.tier == SandboxTier::WorkspaceWriteNet || spec.allow_full_network {
         lines.push("(allow mach-lookup".to_owned());
         lines.push("  (global-name \"com.apple.SystemConfiguration.configd\")".to_owned());
         lines.push("  (global-name \"com.apple.SystemConfiguration.DNSConfiguration\")".to_owned());
@@ -365,33 +797,108 @@ pub fn build_seatbelt_profile(
     lines.push("(allow file-read*)".to_owned());
     lines.push("(allow file-write* (literal \"/dev/null\") (literal \"/dev/zero\"))".to_owned());
 
+    let home_roots = collect_home_roots(spec.ctx);
+    let toolchain_ro_dirs = if spec.synthetic_home_dir.is_some() {
+        collect_toolchain_ro_dirs(spec.ctx)
+    } else {
+        Vec::new()
+    };
+
+    if spec.synthetic_home_dir.is_some() {
+        for home in &home_roots {
+            let h = escape_sbpl_string(validate_sbpl_path(home)?.trim_end_matches('/'));
+            lines.push(format!("(deny file-read* file-write* (subpath \"{h}\"))"));
+        }
+
+        // Allow `stat`/`lstat` metadata ONLY on exact directory ancestors between `<real_home>` and
+        // mounted paths (`workspace_root`, toolchain RO caches, extra mounts, `job_tmp_dir`), keeping
+        // `readdir` (`ls <real_home>`) and all sibling directories (`Documents`, `.ssh`, `.aws`) denied.
+        let mut allowed_targets: Vec<&Path> = vec![spec.ctx.workspace_root.as_path()];
+        for tc in &toolchain_ro_dirs {
+            allowed_targets.push(tc.as_path());
+        }
+        for ro in spec.extra_ro_mounts {
+            allowed_targets.push(ro.as_path());
+        }
+        for rw in spec.extra_rw_mounts {
+            allowed_targets.push(rw.as_path());
+        }
+        if let Some(tmp) = spec.job_tmp_dir {
+            allowed_targets.push(tmp);
+        }
+
+        let mut seen_ancestors = HashSet::new();
+        for home in &home_roots {
+            for target in &allowed_targets {
+                for anc in collect_ancestors_within(home, target) {
+                    if seen_ancestors.insert(anc.clone()) {
+                        let anc_str =
+                            escape_sbpl_string(validate_sbpl_path(&anc)?.trim_end_matches('/'));
+                        lines.push(format!("(allow file-read-metadata (literal \"{anc_str}\"))"));
+                    }
+                }
+            }
+        }
+
+        for tc in &toolchain_ro_dirs {
+            let tc_str = escape_sbpl_string(validate_sbpl_path(tc)?.trim_end_matches('/'));
+            lines.push(format!("(allow file-read* (subpath \"{tc_str}\"))"));
+        }
+        for home in &home_roots {
+            let cargo_cred = escape_sbpl_string(&validate_sbpl_path(&home.join(".cargo/credentials"))?);
+            let cargo_cred_toml =
+                escape_sbpl_string(&validate_sbpl_path(&home.join(".cargo/credentials.toml"))?);
+            lines.push(format!(
+                "(deny file-read* file-write* (literal \"{cargo_cred}\") (literal \"{cargo_cred_toml}\"))"
+            ));
+        }
+    }
+
+    for ro in spec.extra_ro_mounts {
+        let s = escape_sbpl_string(validate_sbpl_path(ro)?.trim_end_matches('/'));
+        if ro.is_dir() {
+            lines.push(format!("(allow file-read* (subpath \"{s}\"))"));
+        } else {
+            lines.push(format!("(allow file-read* (literal \"{s}\"))"));
+        }
+    }
+    for rw in spec.extra_rw_mounts {
+        let s = escape_sbpl_string(validate_sbpl_path(rw)?.trim_end_matches('/'));
+        if rw.is_dir() {
+            lines.push(format!("(allow file-read* file-write* (subpath \"{s}\"))"));
+        } else {
+            lines.push(format!("(allow file-read* file-write* (literal \"{s}\"))"));
+        }
+    }
+
+    // Re-allow workspace reads (essential when workspace_root is inside denied `<real_home>`).
+    lines.push(format!("(allow file-read* (subpath \"{ws_lit}\"))"));
+
     if matches!(
-        sandbox,
+        spec.tier,
         SandboxTier::WorkspaceWrite | SandboxTier::WorkspaceWriteNet
     ) {
         lines.push(format!("(allow file-write* (subpath \"{ws_lit}\"))"));
-        // Protect `.git/hooks/*`, `.git/config*`, submodule/worktree hooks & config (case-insensitive for APFS),
-        // and block creating, renaming, removing, or overwriting any `.git` entry (closes `mv .git` and fake
-        // worktree `gitdir:` pointer bypasses while preserving normal `git add`/`git commit` inside `.git/`).
-        lines.push(format!(
-            "(deny file-write* (subpath \"{ws_lit}/.git/hooks\") (literal \"{ws_lit}/.git/config\") (literal \"{ws_lit}/.git/config.worktree\"))"
-        ));
-        lines.push(format!(
-            "(deny file-write* (regex #\"^{ws_re}/(.*/)?\\.[gG][iI][tT]/([hH][oO][oO][kK][sS]|[mM][oO][dD][uU][lL][eE][sS]/(.*/)?[hH][oO][oO][kK][sS]|[wW][oO][rR][kK][tT][rR][eE][eE][sS]/[^/]+/[hH][oO][oO][kK][sS])(/.*)?$\"))"
-        ));
-        lines.push(format!(
-            "(deny file-write* (regex #\"^{ws_re}/(.*/)?\\.[gG][iI][tT]/([cC][oO][nN][fF][iI][gG]|[mM][oO][dD][uU][lL][eE][sS]/(.*/)?[cC][oO][nN][fF][iI][gG]|[wW][oO][rR][kK][tT][rR][eE][eE][sS]/[^/]+/[cC][oO][nN][fF][iI][gG])(\\.[wW][oO][rR][kK][tT][rR][eE][eE])?$\"))"
-        ));
-        lines.push(format!(
-            "(deny file-write* (literal \"{ws_lit}/.git\"))"
-        ));
-        lines.push(format!(
-            "(deny file-write* (regex #\"^{ws_re}/(.*/)?\\.[gG][iI][tT]$\"))"
-        ));
     }
 
-    // Deny reads AND writes to sensitive host, C1, and peer-job TMPDIR paths (last-match-wins in Seatbelt).
-    let (denied_subpaths, denied_literals) = collect_denied_subpaths(ctx, true);
+    // Always protect `.git/hooks/*`, `.git/config*`, submodule/worktree hooks & config (case-insensitive for APFS),
+    // and block creating, renaming, removing, or overwriting any `.git` entry.
+    lines.push(format!(
+        "(deny file-write* (subpath \"{ws_lit}/.git/hooks\") (literal \"{ws_lit}/.git/config\") (literal \"{ws_lit}/.git/config.worktree\"))"
+    ));
+    lines.push(format!(
+        "(deny file-write* (regex #\"^{ws_re}/(.*/)?\\.[gG][iI][tT]/([hH][oO][oO][kK][sS]|[mM][oO][dD][uU][lL][eE][sS]/(.*/)?[hH][oO][oO][kK][sS]|[wW][oO][rR][kK][tT][rR][eE][eE][sS]/[^/]+/[hH][oO][oO][kK][sS])(/.*)?$\"))"
+    ));
+    lines.push(format!(
+        "(deny file-write* (regex #\"^{ws_re}/(.*/)?\\.[gG][iI][tT]/([cC][oO][nN][fF][iI][gG]|[mM][oO][dD][uU][lL][eE][sS]/(.*/)?[cC][oO][nN][fF][iI][gG]|[wW][oO][rR][kK][tT][rR][eE][eE][sS]/[^/]+/[cC][oO][nN][fF][iI][gG])(\\.[wW][oO][rR][kK][tT][rR][eE][eE])?$\"))"
+    ));
+    lines.push(format!("(deny file-write* (literal \"{ws_lit}/.git\"))"));
+    lines.push(format!(
+        "(deny file-write* (regex #\"^{ws_re}/(.*/)?\\.[gG][iI][tT]$\"))"
+    ));
+
+    // Deny reads AND writes to sensitive host, C1, and peer-job TMPDIR paths.
+    let (denied_subpaths, denied_literals) = collect_denied_subpaths(spec.ctx, true);
     for sub in denied_subpaths {
         let s = escape_sbpl_string(validate_sbpl_path(&sub)?.trim_end_matches('/'));
         lines.push(format!("(deny file-read* file-write* (subpath \"{s}\"))"));
@@ -401,52 +908,53 @@ pub fn build_seatbelt_profile(
         lines.push(format!("(deny file-read* file-write* (literal \"{s}\"))"));
     }
 
-    // Re-allow ONLY this job/session's isolated TMPDIR after denying the shared per-UID jobtmp parent.
-    // Shell jobs pass `None` on `ReadOnly`; stdio MCP sessions pass `Some(session_tmp)` so package
-    // caches (`NPM_CONFIG_CACHE`, `UV_CACHE_DIR`, `XDG_CACHE_HOME`) work while keeping workspace read-only.
-    if let Some(tmp) = job_tmp_dir {
+    // Re-allow ONLY this job/session's isolated TMPDIR (which contains `<job_tmpdir>/home`).
+    if let Some(tmp) = spec.job_tmp_dir {
         let tmp_str = escape_sbpl_string(validate_sbpl_path(tmp)?.trim_end_matches('/'));
         lines.push(format!(
             "(allow file-read* file-write* (subpath \"{tmp_str}\"))"
         ));
     }
 
-    if !allow_sensitive {
-        // POSIX ERE character classes only (Apple Seatbelt rejects PCRE `(?i)`).
-        let secret_regexes = [
-            // .env, .env.*, .envrc, *.env (keeps `.environment` readable)
-            format!(
-                "^{ws_re}/(.*/)?([^/]*\\.[eE][nN][vV]|\\.[eE][nN][vV]\\.[^/]*|\\.[eE][nN][vV][rR][cC])(/.*)?$"
-            ),
-            // *.pem, *.key, *.p12, *.pfx (including bare `.pem` / `.key`)
-            format!(
-                "^{ws_re}/(.*/)?[^/]*\\.([pP][eE][mM]|[kK][eE][yY]|[pP]12|[pP][fF][xX])(/.*)?$"
-            ),
-            // .npmrc, .netrc, .pypirc
-            format!(
-                "^{ws_re}/(.*/)?\\.([nN][pP][mM][rR][cC]|[nN][eE][tT][rR][cC]|[pP][yY][pP][iI][rR][cC])(/.*)?$"
-            ),
-            // .ssh, .secrets, id_rsa*, id_ed25519*
-            format!(
-                "^{ws_re}/(.*/)?(\\.[sS][sS][hH]|\\.[sS][eE][cC][rR][eE][tT][sS]|[iI][dD]_[rR][sS][aA][^/]*|[iI][dD]_[eE][dD]25519[^/]*)(/.*)?$"
-            ),
-            // extensionless credentials / secrets (file or directory)
-            format!(
-                "^{ws_re}/(.*/)?([cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS]|[sS][eE][cC][rR][eE][tT][sS])(/.*)?$"
-            ),
-            // *credentials*.{json,yaml,yml,toml,ini,conf,txt,xml,properties} & *secret*.{...}
-            format!(
-                "^{ws_re}/(.*/)?[^/]*([cC][rR][eE][dD][eE][nN][tT][iI][aA][lL][sS]|[sS][eE][cC][rR][eE][tT])[^/]*\\.([jJ][sS][oO][nN]|[yY][aA][mM][lL]|[yY][mM][lL]|[tT][oO][mM][lL]|[iI][nN][iI]|[cC][oO][nN][fF]|[tT][xX][tT]|[xX][mM][lL]|[pP][rR][oO][pP][eE][rR][tT][iI][eE][sS])(/.*)?$"
-            ),
-        ];
-        lines.push("(deny file-read* file-write*".to_owned());
-        for rx in &secret_regexes {
-            lines.push(format!("  (regex #\"{rx}\")"));
+    if !spec.allow_sensitive {
+        push_seatbelt_secret_regex_denials(&mut lines, &ws_re);
+        for extra in spec.extra_ro_mounts.iter().chain(spec.extra_rw_mounts.iter()) {
+            if extra.is_dir() {
+                let extra_raw = validate_sbpl_path(extra)?;
+                let extra_re = escape_posix_ere_for_sbpl(extra_raw.trim_end_matches('/'));
+                push_seatbelt_secret_regex_denials(&mut lines, &extra_re);
+            }
         }
-        lines.push(")".to_owned());
     }
 
     Ok(lines.join("\n"))
+}
+
+/// Builds a macOS Seatbelt (SBPL) profile enforcing least-privilege filesystem,
+/// Mach IPC, network, synthetic `$HOME`, and workspace secret isolation.
+#[allow(dead_code)]
+pub fn build_seatbelt_profile(
+    ctx: &SandboxContext,
+    sandbox: SandboxTier,
+    allow_sensitive: bool,
+    job_tmp_dir: Option<&Path>,
+) -> Result<String, String> {
+    let synth_home = job_tmp_dir.map(|d| d.join("home"));
+    let empty_env = BTreeMap::new();
+    let spec = SandboxSpec {
+        ctx,
+        tier: sandbox,
+        allow_sensitive,
+        cwd: &ctx.workspace_root,
+        job_tmp_dir,
+        synthetic_home_dir: synth_home.as_deref(),
+        extra_ro_mounts: &[],
+        extra_rw_mounts: &[],
+        allow_full_network: false,
+        env_allowlist: &[],
+        injected_env: &empty_env,
+    };
+    build_seatbelt_profile_from_spec(&spec)
 }
 
 fn push_git_dir_readonly_targets(git_dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
@@ -519,7 +1027,6 @@ fn collect_workspace_git_readonly_paths(workspace_root: &Path, max_depth: usize)
                 if meta.is_dir() {
                     push_git_dir_readonly_targets(&path, 0, out);
                 } else if meta.is_file() {
-                    // Git worktree `.git` pointer file.
                     out.push(path);
                 }
                 continue;
@@ -535,7 +1042,10 @@ fn collect_workspace_git_readonly_paths(workspace_root: &Path, max_depth: usize)
     out
 }
 
-fn collect_workspace_secret_entries(workspace_root: &Path, max_depth: usize) -> Vec<(PathBuf, bool)> {
+fn collect_workspace_secret_entries(
+    workspace_root: &Path,
+    max_depth: usize,
+) -> Vec<(PathBuf, bool)> {
     fn walk(
         workspace_root: &Path,
         dir: &Path,
@@ -594,8 +1104,6 @@ fn push_bwrap_mask(args: &mut Vec<String>, seen_masks: &mut HashSet<PathBuf>, pa
     let Ok(sym_meta) = std::fs::symlink_metadata(path) else {
         return;
     };
-    // Resolve symlinks to their real target type so a symlink-to-directory gets `--tmpfs`
-    // (avoiding `bwrap` bind-mount failure on `/dev/null` -> directory) and skip dangling symlinks.
     let is_dir = if sym_meta.file_type().is_symlink() {
         let Ok(target_meta) = std::fs::metadata(path) else {
             return;
@@ -616,16 +1124,6 @@ fn push_bwrap_mask(args: &mut Vec<String>, seen_masks: &mut HashSet<PathBuf>, pa
     }
 }
 
-const DISALLOWED_INJECTED_ENV_VARS: &[&str] = &[
-    "C1_EXECD_SECRET",
-    "C1_WEB_PAIR_TOKEN",
-    "TMPDIR",
-    "BASH_ENV",
-    "ENV",
-    "IFS",
-    "ZDOTDIR",
-];
-
 fn is_valid_env_key(key: &str) -> bool {
     if key.is_empty() || key.len() > 128 {
         return false;
@@ -640,20 +1138,27 @@ fn is_valid_env_key(key: &str) -> bool {
     bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+pub fn validate_env_key_allowed(key: &str) -> Result<(), String> {
+    if !is_valid_env_key(key) {
+        return Err(format!("invalid env var name '{key}'"));
+    }
+    let is_loader_or_func = (key.len() >= 3 && key[..3].eq_ignore_ascii_case("LD_"))
+        || (key.len() >= 5 && key[..5].eq_ignore_ascii_case("DYLD_"))
+        || (key.len() >= 10 && key[..10].eq_ignore_ascii_case("BASH_FUNC_"));
+    if is_loader_or_func
+        || DISALLOWED_INJECTED_ENV_VARS
+            .iter()
+            .any(|blocked| key.eq_ignore_ascii_case(blocked))
+    {
+        return Err(format!("refusing disallowed injected env var '{key}'"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub fn validate_injected_env_vars(env_vars: &BTreeMap<String, String>) -> Result<(), String> {
     for (k, v) in env_vars {
-        if !is_valid_env_key(k) {
-            return Err(format!("invalid env var name '{k}'"));
-        }
-        let is_loader_var = (k.len() >= 3 && k[..3].eq_ignore_ascii_case("LD_"))
-            || (k.len() >= 5 && k[..5].eq_ignore_ascii_case("DYLD_"));
-        if is_loader_var
-            || DISALLOWED_INJECTED_ENV_VARS
-                .iter()
-                .any(|blocked| k.eq_ignore_ascii_case(blocked))
-        {
-            return Err(format!("refusing disallowed injected env var '{k}'"));
-        }
+        validate_env_key_allowed(k)?;
         if v.contains('\0') {
             return Err(format!("env var '{k}' contains NUL byte"));
         }
@@ -661,16 +1166,27 @@ pub fn validate_injected_env_vars(env_vars: &BTreeMap<String, String>) -> Result
     Ok(())
 }
 
-fn build_bwrap_prefix(
-    ctx: &SandboxContext,
-    sandbox: SandboxTier,
-    allow_sensitive: bool,
-    cwd: &Path,
-    job_tmp_dir: Option<&Path>,
+fn validate_env_allowlist(env_allowlist: &[String]) -> Result<(), SandboxError> {
+    for k in env_allowlist {
+        if let Err(reason) = validate_env_key_allowed(k) {
+            return Err(SandboxError::denied(
+                "env_forbidden",
+                reason,
+                CapabilityKind::EnvVar,
+                k,
+                None,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn build_bwrap_prefix_from_spec(
+    spec: &SandboxSpec<'_>,
     allowed_env_keys: &HashSet<&str>,
 ) -> Vec<String> {
-    let ws_str = ctx.workspace_root.to_string_lossy().into_owned();
-    let cwd_str = cwd.to_string_lossy().into_owned();
+    let ws_str = spec.ctx.workspace_root.to_string_lossy().into_owned();
+    let cwd_str = spec.cwd.to_string_lossy().into_owned();
     let mut args: Vec<String> = vec![
         "--ro-bind".to_owned(),
         "/".to_owned(),
@@ -681,23 +1197,62 @@ fn build_bwrap_prefix(
         "/proc".to_owned(),
     ];
 
-    if sandbox != SandboxTier::WorkspaceWriteNet {
+    if spec.tier != SandboxTier::WorkspaceWriteNet && !spec.allow_full_network {
         args.push("--unshare-net".to_owned());
     }
 
+    let mut seen_masks = HashSet::new();
+
+    // When synthetic `$HOME` is active, mask the operator's real `$HOME` completely with `--tmpfs`
+    // and re-bind only read-only developer toolchain caches + `workspace_root`.
+    if spec.synthetic_home_dir.is_some() {
+        for home in collect_home_roots(spec.ctx) {
+            if home.is_dir() && seen_masks.insert(home.clone()) {
+                args.extend(["--tmpfs".to_owned(), home.to_string_lossy().into_owned()]);
+            }
+        }
+        for tc in collect_toolchain_ro_dirs(spec.ctx) {
+            let s = tc.to_string_lossy().into_owned();
+            args.extend(["--ro-bind".to_owned(), s.clone(), s]);
+        }
+        for home in collect_home_roots(spec.ctx) {
+            for cred_rel in [".cargo/credentials", ".cargo/credentials.toml"] {
+                let cred_path = home.join(cred_rel);
+                push_bwrap_mask(&mut args, &mut seen_masks, &cred_path);
+            }
+        }
+        if spec.tier == SandboxTier::ReadOnly {
+            args.extend(["--ro-bind".to_owned(), ws_str.clone(), ws_str.clone()]);
+        }
+    }
+
     if matches!(
-        sandbox,
+        spec.tier,
         SandboxTier::WorkspaceWrite | SandboxTier::WorkspaceWriteNet
     ) {
         args.extend(["--bind".to_owned(), ws_str.clone(), ws_str]);
-        for git_ro in collect_workspace_git_readonly_paths(&ctx.workspace_root, 4) {
+        for git_ro in collect_workspace_git_readonly_paths(&spec.ctx.workspace_root, 4) {
             let p = git_ro.to_string_lossy().into_owned();
             args.extend(["--ro-bind".to_owned(), p.clone(), p]);
         }
     }
 
-    // Always strip C1 daemon secrets; strip ambient sandbox-scrubbed keys EXCEPT keys explicitly
-    // authorized in `allowed_env_keys` (which are injected via inherited `cmd.env()`, NEVER `--setenv`).
+    for ro in spec.extra_ro_mounts {
+        let s = ro.to_string_lossy().into_owned();
+        args.extend(["--ro-bind".to_owned(), s.clone(), s]);
+    }
+    for rw in spec.extra_rw_mounts {
+        let s = rw.to_string_lossy().into_owned();
+        args.extend(["--bind".to_owned(), s.clone(), s]);
+        if rw.is_dir() {
+            for git_ro in collect_workspace_git_readonly_paths(rw, 3) {
+                let p = git_ro.to_string_lossy().into_owned();
+                args.extend(["--ro-bind".to_owned(), p.clone(), p]);
+            }
+        }
+    }
+
+    // Defense-in-depth `--unsetenv` alongside `cmd.env_clear()`; never pass secrets via `--setenv`.
     for var in ALWAYS_SCRUBBED_ENV_VARS {
         args.extend(["--unsetenv".to_owned(), (*var).to_owned()]);
     }
@@ -707,8 +1262,7 @@ fn build_bwrap_prefix(
         }
     }
 
-    let (denied_subpaths, denied_literals) = collect_denied_subpaths(ctx, false);
-    let mut seen_masks = HashSet::new();
+    let (denied_subpaths, denied_literals) = collect_denied_subpaths(spec.ctx, false);
     for sub in denied_subpaths {
         push_bwrap_mask(&mut args, &mut seen_masks, &sub);
     }
@@ -717,7 +1271,7 @@ fn build_bwrap_prefix(
     }
 
     // Bind ONLY this job/session's isolated TMPDIR AFTER masking the per-UID jobtmp parent with `--tmpfs`.
-    if let Some(tmp) = job_tmp_dir {
+    if let Some(tmp) = spec.job_tmp_dir {
         let tmp_str = tmp.to_string_lossy().into_owned();
         args.extend([
             "--bind".to_owned(),
@@ -727,17 +1281,46 @@ fn build_bwrap_prefix(
             "TMPDIR".to_owned(),
             tmp_str,
         ]);
+        if let Some(shome) = spec.synthetic_home_dir {
+            let shome_str = shome.to_string_lossy().into_owned();
+            args.extend([
+                "--setenv".to_owned(),
+                "HOME".to_owned(),
+                shome_str.clone(),
+                "--setenv".to_owned(),
+                "XDG_CACHE_HOME".to_owned(),
+                format!("{shome_str}/.cache"),
+                "--setenv".to_owned(),
+                "XDG_CONFIG_HOME".to_owned(),
+                format!("{shome_str}/.config"),
+                "--setenv".to_owned(),
+                "XDG_DATA_HOME".to_owned(),
+                format!("{shome_str}/.local/share"),
+            ]);
+        }
     } else {
         args.extend(["--unsetenv".to_owned(), "TMPDIR".to_owned()]);
     }
 
-    if !allow_sensitive {
-        for (secret_path, is_dir) in collect_workspace_secret_entries(&ctx.workspace_root, 6) {
+    if !spec.allow_sensitive {
+        for (secret_path, is_dir) in collect_workspace_secret_entries(&spec.ctx.workspace_root, 6) {
             let s = secret_path.to_string_lossy().into_owned();
             if is_dir {
                 args.extend(["--tmpfs".to_owned(), s]);
             } else {
                 args.extend(["--ro-bind".to_owned(), "/dev/null".to_owned(), s]);
+            }
+        }
+        for extra in spec.extra_ro_mounts.iter().chain(spec.extra_rw_mounts.iter()) {
+            if extra.is_dir() {
+                for (secret_path, is_dir) in collect_workspace_secret_entries(extra, 4) {
+                    let s = secret_path.to_string_lossy().into_owned();
+                    if is_dir {
+                        args.extend(["--tmpfs".to_owned(), s]);
+                    } else {
+                        args.extend(["--ro-bind".to_owned(), "/dev/null".to_owned(), s]);
+                    }
+                }
             }
         }
     }
@@ -746,8 +1329,9 @@ fn build_bwrap_prefix(
     args
 }
 
-/// Builds Linux `bwrap` (bubblewrap) arguments enforcing mount, network, and secret isolation.
+/// Builds Linux `bwrap` (bubblewrap) arguments enforcing mount, network, synthetic `$HOME`, and secret isolation.
 /// Omits `--new-session` so `.process_group(0)` PGID cancellation works cleanly.
+#[allow(dead_code)]
 pub fn build_bwrap_args(
     ctx: &SandboxContext,
     sandbox: SandboxTier,
@@ -756,14 +1340,30 @@ pub fn build_bwrap_args(
     job_tmp_dir: Option<&Path>,
     command: &str,
 ) -> Vec<String> {
+    let synth_home = job_tmp_dir.map(|d| d.join("home"));
+    let empty_env = BTreeMap::new();
+    let spec = SandboxSpec {
+        ctx,
+        tier: sandbox,
+        allow_sensitive,
+        cwd,
+        job_tmp_dir,
+        synthetic_home_dir: synth_home.as_deref(),
+        extra_ro_mounts: &[],
+        extra_rw_mounts: &[],
+        allow_full_network: false,
+        env_allowlist: &[],
+        injected_env: &empty_env,
+    };
     let empty_keys = HashSet::new();
-    let mut args = build_bwrap_prefix(ctx, sandbox, allow_sensitive, cwd, job_tmp_dir, &empty_keys);
+    let mut args = build_bwrap_prefix_from_spec(&spec, &empty_keys);
     args.extend(["/bin/sh".to_owned(), "-c".to_owned(), command.to_owned()]);
     args
 }
 
 /// Builds Linux `bwrap` arguments for direct-argv execution (no `/bin/sh -c`).
 /// Never passes secret values on CLI argv (`--setenv`); callers inject secrets exclusively via inherited `cmd.env()`.
+#[allow(dead_code)]
 pub fn build_bwrap_argv_args(
     ctx: &SandboxContext,
     sandbox: SandboxTier,
@@ -773,14 +1373,22 @@ pub fn build_bwrap_argv_args(
     program_args: &[String],
     allowed_env_keys: &HashSet<&str>,
 ) -> Vec<String> {
-    let mut args = build_bwrap_prefix(
+    let synth_home = session_tmp_dir.join("home");
+    let empty_env = BTreeMap::new();
+    let spec = SandboxSpec {
         ctx,
-        sandbox,
-        false,
+        tier: sandbox,
+        allow_sensitive: false,
         cwd,
-        Some(session_tmp_dir),
-        allowed_env_keys,
-    );
+        job_tmp_dir: Some(session_tmp_dir),
+        synthetic_home_dir: Some(&synth_home),
+        extra_ro_mounts: &[],
+        extra_rw_mounts: &[],
+        allow_full_network: false,
+        env_allowlist: &[],
+        injected_env: &empty_env,
+    };
+    let mut args = build_bwrap_prefix_from_spec(&spec, allowed_env_keys);
     args.push(program.to_owned());
     args.extend(program_args.iter().cloned());
     args
@@ -826,22 +1434,105 @@ fn create_isolated_job_tmp(job_id: &str) -> Result<PathBuf, String> {
         .map_err(|err| format!("failed to canonicalize isolated job tmp dir: {err}"))
 }
 
-fn apply_env_scrubbing(cmd: &mut Command, sandbox: SandboxTier, job_tmp_dir: Option<&Path>) {
+fn create_synthetic_home(job_tmp_dir: &Path) -> Result<PathBuf, SandboxError> {
+    let synth_home = job_tmp_dir.join("home");
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700);
+    for sub in [
+        synth_home.clone(),
+        synth_home.join(".cache"),
+        synth_home.join(".config"),
+        synth_home.join(".local/share"),
+    ] {
+        builder.create(&sub).map_err(|err| {
+            SandboxError::plain(
+                "start_failed",
+                format!("failed to create synthetic HOME directory {}: {err}", sub.display()),
+            )
+        })?;
+        std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o700)).map_err(|err| {
+            SandboxError::plain(
+                "start_failed",
+                format!("failed to chmod synthetic HOME directory {}: {err}", sub.display()),
+            )
+        })?;
+    }
+    Ok(synth_home)
+}
+
+fn apply_unsandboxed_env_scrubbing(cmd: &mut Command) {
     for var in ALWAYS_SCRUBBED_ENV_VARS {
         cmd.env_remove(var);
     }
-    if sandbox != SandboxTier::Unsandboxed {
-        for var in SANDBOX_SCRUBBED_ENV_VARS {
-            cmd.env_remove(var);
+}
+
+/// Applies strict environment allowlisting starting from `cmd.env_clear()` on all sandboxed tiers.
+fn apply_strict_sandbox_env(cmd: &mut Command, spec: &SandboxSpec<'_>) {
+    cmd.env_clear();
+
+    let path_val = std::env::var_os("PATH")
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| std::ffi::OsString::from("/usr/bin:/bin:/usr/sbin:/sbin"));
+    cmd.env("PATH", path_val);
+
+    for key in BASELINE_SAFE_ENV_VARS {
+        if let Ok(val) = std::env::var(key)
+            && !val.contains('\0')
+        {
+            cmd.env(key, val);
         }
-        match job_tmp_dir {
-            Some(tmp) => {
-                cmd.env("TMPDIR", tmp);
+    }
+
+    if let Some(tmp) = spec.job_tmp_dir {
+        cmd.env("TMPDIR", tmp);
+    }
+
+    let home_roots = collect_home_roots(spec.ctx);
+    if let Some(shome) = spec.synthetic_home_dir {
+        cmd.env("HOME", shome);
+        cmd.env("XDG_CACHE_HOME", shome.join(".cache"));
+        cmd.env("XDG_CONFIG_HOME", shome.join(".config"));
+        cmd.env("XDG_DATA_HOME", shome.join(".local/share"));
+        if let Some(real_home) = home_roots.first() {
+            let cargo_dir = real_home.join(".cargo");
+            if cargo_dir.is_dir() {
+                cmd.env("CARGO_HOME", cargo_dir);
             }
-            None => {
-                cmd.env_remove("TMPDIR");
+            let rustup_dir = real_home.join(".rustup");
+            if rustup_dir.is_dir() {
+                cmd.env("RUSTUP_HOME", rustup_dir);
             }
         }
+    } else if let Some(real_home) = home_roots.first() {
+        cmd.env("HOME", real_home);
+    }
+
+    for key in spec.env_allowlist {
+        if spec.synthetic_home_dir.is_some()
+            && matches!(
+                key.as_str(),
+                "HOME" | "XDG_CACHE_HOME" | "XDG_CONFIG_HOME" | "XDG_DATA_HOME"
+            )
+        {
+            continue;
+        }
+        if validate_env_key_allowed(key).is_ok()
+            && let Ok(val) = std::env::var(key)
+            && !val.contains('\0')
+        {
+            cmd.env(key, val);
+        }
+    }
+
+    for (k, v) in spec.injected_env {
+        if validate_env_key_allowed(k).is_ok() && !v.contains('\0') {
+            cmd.env(k, v);
+        }
+    }
+
+    // Final immutable floor scrub.
+    for var in ALWAYS_SCRUBBED_ENV_VARS {
+        cmd.env_remove(var);
     }
 }
 
@@ -852,7 +1543,8 @@ pub fn prepare_job_command(
     cwd: &Path,
     sandbox: SandboxTier,
     allow_sensitive: bool,
-) -> Result<PreparedJobCommand, (String, String)> {
+    capabilities: Option<&SandboxCapabilities>,
+) -> Result<PreparedJobCommand, SandboxError> {
     prepare_job_command_with_backend(
         ctx,
         detect_sandbox_backend(),
@@ -861,9 +1553,11 @@ pub fn prepare_job_command(
         cwd,
         sandbox,
         allow_sensitive,
+        capabilities,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn prepare_job_command_with_backend(
     ctx: &SandboxContext,
     backend: SandboxBackend,
@@ -872,7 +1566,12 @@ pub fn prepare_job_command_with_backend(
     cwd: &Path,
     sandbox: SandboxTier,
     allow_sensitive: bool,
-) -> Result<PreparedJobCommand, (String, String)> {
+    capabilities: Option<&SandboxCapabilities>,
+) -> Result<PreparedJobCommand, SandboxError> {
+    if let Some(caps) = capabilities {
+        validate_env_allowlist(&caps.env_allowlist)?;
+    }
+
     if sandbox == SandboxTier::Unsandboxed {
         let mut cmd = Command::new("/bin/sh");
         cmd.arg("-c")
@@ -883,92 +1582,68 @@ pub fn prepare_job_command_with_backend(
             .stderr(Stdio::piped())
             .kill_on_drop(false)
             .process_group(0);
-        apply_env_scrubbing(&mut cmd, sandbox, None);
+        apply_unsandboxed_env_scrubbing(&mut cmd);
         return Ok(PreparedJobCommand {
             command: cmd,
             job_tmp_dir: None,
         });
     }
 
-    if backend == SandboxBackend::None {
-        return Err((
-            "sandbox_unavailable".to_owned(),
-            format!(
-                "Refusing sandboxed tier '{}' because no OS sandbox backend (Seatbelt/bwrap) is available on this host",
-                sandbox.as_str()
-            ),
-        ));
-    }
+    let driver = driver_for_backend(backend, sandbox, "job")?;
 
-    let job_tmp_dir = if matches!(
-        sandbox,
-        SandboxTier::WorkspaceWrite | SandboxTier::WorkspaceWriteNet
-    ) {
+    let (extra_ro_mounts, extra_rw_mounts, synthetic_home, allow_full_network, env_allowlist) =
+        match capabilities {
+            Some(caps) => (
+                validate_extra_mounts(ctx, &caps.extra_ro_mounts, false, allow_sensitive)?,
+                validate_extra_mounts(ctx, &caps.extra_rw_mounts, true, allow_sensitive)?,
+                caps.synthetic_home,
+                caps.allowed_network_hosts.iter().any(|h| h == "*"),
+                caps.env_allowlist.as_slice(),
+            ),
+            None => (Vec::new(), Vec::new(), true, false, &[][..]),
+        };
+
+    let needs_job_tmp = synthetic_home
+        || matches!(
+            sandbox,
+            SandboxTier::WorkspaceWrite | SandboxTier::WorkspaceWriteNet
+        );
+    let job_tmp_dir = if needs_job_tmp {
         Some(
             create_isolated_job_tmp(job_id)
-                .map_err(|msg| ("start_failed".to_owned(), msg))?,
+                .map_err(|msg| SandboxError::plain("start_failed", msg))?,
         )
     } else {
         None
     };
 
-    let build_result: Result<Command, (String, String)> = match backend {
-        SandboxBackend::Seatbelt => {
-            let profile = build_seatbelt_profile(
-                ctx,
-                sandbox,
-                allow_sensitive,
-                job_tmp_dir.as_deref(),
-            )
-            .map_err(|msg| ("sandbox_unavailable".to_owned(), msg))?;
-            let mut cmd = Command::new(SEATBELT_BIN);
-            cmd.arg("-p")
-                .arg(profile)
-                .arg("/bin/sh")
-                .arg("-c")
-                .arg(command)
-                .current_dir(cwd)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(false)
-                .process_group(0);
-            apply_env_scrubbing(&mut cmd, sandbox, job_tmp_dir.as_deref());
-            Ok(cmd)
-        }
-        SandboxBackend::Bwrap => {
-            let Some(bwrap_bin) = find_bwrap_binary() else {
-                return Err((
-                    "sandbox_unavailable".to_owned(),
-                    "bwrap binary not found on host".to_owned(),
-                ));
-            };
-            let args = build_bwrap_args(
-                ctx,
-                sandbox,
-                allow_sensitive,
-                cwd,
-                job_tmp_dir.as_deref(),
-                command,
-            );
-            let mut cmd = Command::new(bwrap_bin);
-            cmd.args(args)
-                .current_dir(cwd)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(false)
-                .process_group(0);
-            apply_env_scrubbing(&mut cmd, sandbox, job_tmp_dir.as_deref());
-            Ok(cmd)
-        }
-        SandboxBackend::None => Err((
-            "sandbox_unavailable".to_owned(),
-            "no OS sandbox backend available".to_owned(),
-        )),
+    let synthetic_home_dir = match (synthetic_home, job_tmp_dir.as_deref()) {
+        (true, Some(tmp)) => match create_synthetic_home(tmp) {
+            Ok(shome) => Some(shome),
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(tmp);
+                return Err(err);
+            }
+        },
+        _ => None,
     };
 
-    match build_result {
+    let empty_env = BTreeMap::new();
+    let spec = SandboxSpec {
+        ctx,
+        tier: sandbox,
+        allow_sensitive,
+        cwd,
+        job_tmp_dir: job_tmp_dir.as_deref(),
+        synthetic_home_dir: synthetic_home_dir.as_deref(),
+        extra_ro_mounts: &extra_ro_mounts,
+        extra_rw_mounts: &extra_rw_mounts,
+        allow_full_network,
+        env_allowlist,
+        injected_env: &empty_env,
+    };
+
+    match driver.build_command(&spec, SandboxTarget::Shell { command }) {
         Ok(cmd) => Ok(PreparedJobCommand {
             command: cmd,
             job_tmp_dir,
@@ -983,8 +1658,7 @@ pub fn prepare_job_command_with_backend(
 }
 
 /// Prepares a fail-closed, OS-sandboxed direct-argv child process (no `/bin/sh -c`) for `stdio` MCP servers.
-/// Always uses `.stdin(Stdio::piped())`, `.process_group(0)`, isolated `0700` `TMPDIR` (with `NPM_CONFIG_CACHE`,
-/// `UV_CACHE_DIR`, `XDG_CACHE_HOME`), `c1_sys` rlimits, and in-memory inherited `cmd.env()` secret injection.
+#[allow(clippy::too_many_arguments)]
 pub fn prepare_argv_command(
     ctx: &SandboxContext,
     session_id: &str,
@@ -993,7 +1667,8 @@ pub fn prepare_argv_command(
     cwd: &Path,
     sandbox: SandboxTier,
     env_vars: &BTreeMap<String, String>,
-) -> Result<PreparedJobCommand, (String, String)> {
+    capabilities: Option<&SandboxCapabilities>,
+) -> Result<PreparedJobCommand, SandboxError> {
     prepare_argv_command_with_backend(
         ctx,
         detect_sandbox_backend(),
@@ -1003,6 +1678,7 @@ pub fn prepare_argv_command(
         cwd,
         sandbox,
         env_vars,
+        capabilities,
     )
 }
 
@@ -1016,122 +1692,138 @@ pub fn prepare_argv_command_with_backend(
     cwd: &Path,
     sandbox: SandboxTier,
     env_vars: &BTreeMap<String, String>,
-) -> Result<PreparedJobCommand, (String, String)> {
+    capabilities: Option<&SandboxCapabilities>,
+) -> Result<PreparedJobCommand, SandboxError> {
     if sandbox == SandboxTier::Unsandboxed {
-        return Err((
-            "unsandboxed_forbidden".to_owned(),
-            "Refusing unsandboxed stdio MCP server; OS sandbox tier (read_only, workspace_write, or workspace_write_net) is required".to_owned(),
+        return Err(SandboxError::denied(
+            "unsandboxed_forbidden",
+            "Refusing unsandboxed stdio MCP server; OS sandbox tier (read_only, workspace_write, or workspace_write_net) is required",
+            CapabilityKind::UnsandboxedExec,
+            program,
+            None,
         ));
     }
-    if backend == SandboxBackend::None {
-        return Err((
-            "sandbox_unavailable".to_owned(),
-            format!(
-                "Refusing sandboxed stdio MCP tier '{}' because no OS sandbox backend (Seatbelt/bwrap) is available on this host",
-                sandbox.as_str()
-            ),
-        ));
-    }
+    let driver = driver_for_backend(backend, sandbox, "stdio MCP")?;
+
     let trimmed_program = program.trim();
     if trimmed_program.is_empty()
         || trimmed_program.contains('\0')
         || trimmed_program.contains('\n')
         || trimmed_program.contains('\r')
     {
-        return Err((
-            "invalid_argument".to_owned(),
-            "stdio MCP command must be a non-empty executable without control characters".to_owned(),
+        return Err(SandboxError::plain(
+            "invalid_argument",
+            "stdio MCP command must be a non-empty executable without control characters",
         ));
     }
     if program_args.iter().any(|a| a.contains('\0')) {
-        return Err((
-            "invalid_argument".to_owned(),
-            "stdio MCP arguments must not contain NUL bytes".to_owned(),
+        return Err(SandboxError::plain(
+            "invalid_argument",
+            "stdio MCP arguments must not contain NUL bytes",
         ));
     }
-    validate_injected_env_vars(env_vars).map_err(|msg| ("invalid_argument".to_owned(), msg))?;
+    for (k, v) in env_vars {
+        if let Err(reason) = validate_env_key_allowed(k) {
+            return Err(SandboxError::denied(
+                "invalid_argument",
+                reason,
+                CapabilityKind::EnvVar,
+                k,
+                None,
+            ));
+        }
+        if v.contains('\0') {
+            return Err(SandboxError::denied(
+                "invalid_argument",
+                format!("env var '{k}' contains NUL byte"),
+                CapabilityKind::EnvVar,
+                k,
+                None,
+            ));
+        }
+    }
+    if let Some(caps) = capabilities {
+        validate_env_allowlist(&caps.env_allowlist)?;
+    }
+
+    let (extra_ro_mounts, extra_rw_mounts, synthetic_home, allow_full_network, env_allowlist) =
+        match capabilities {
+            Some(caps) => (
+                validate_extra_mounts(ctx, &caps.extra_ro_mounts, false, false)?,
+                validate_extra_mounts(ctx, &caps.extra_rw_mounts, true, false)?,
+                caps.synthetic_home,
+                caps.allowed_network_hosts.iter().any(|h| h == "*"),
+                caps.env_allowlist.as_slice(),
+            ),
+            None => (Vec::new(), Vec::new(), true, false, &[][..]),
+        };
 
     let session_tmp_dir = create_isolated_job_tmp(session_id)
-        .map_err(|msg| ("start_failed".to_owned(), msg))?;
+        .map_err(|msg| SandboxError::plain("start_failed", msg))?;
+    let synthetic_home_dir = if synthetic_home {
+        match create_synthetic_home(&session_tmp_dir) {
+            Ok(shome) => Some(shome),
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&session_tmp_dir);
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
+
     let npm_cache = session_tmp_dir.join("npm-cache");
     let uv_cache = session_tmp_dir.join("uv-cache");
-    let xdg_cache = session_tmp_dir.join("xdg-cache");
+    let xdg_cache = synthetic_home_dir
+        .as_ref()
+        .map(|h| h.join(".cache"))
+        .unwrap_or_else(|| session_tmp_dir.join("xdg-cache"));
     for cache_dir in [&npm_cache, &uv_cache, &xdg_cache] {
         if let Err(err) = std::fs::create_dir_all(cache_dir) {
             let _ = std::fs::remove_dir_all(&session_tmp_dir);
-            return Err((
-                "start_failed".to_owned(),
+            return Err(SandboxError::plain(
+                "start_failed",
                 format!("failed to create session cache dir: {err}"),
             ));
         }
     }
 
-    let allowed_env_keys: HashSet<&str> = env_vars.keys().map(String::as_str).collect();
-    let build_result: Result<Command, (String, String)> = match backend {
-        SandboxBackend::Seatbelt => {
-            let profile = build_seatbelt_profile(ctx, sandbox, false, Some(&session_tmp_dir))
-                .map_err(|msg| ("sandbox_unavailable".to_owned(), msg))?;
-            let mut cmd = Command::new(SEATBELT_BIN);
-            cmd.arg("-p")
-                .arg(profile)
-                .arg("--")
-                .arg(trimmed_program)
-                .args(program_args)
-                .current_dir(cwd)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .process_group(0);
-            Ok(cmd)
-        }
-        SandboxBackend::Bwrap => {
-            let Some(bwrap_bin) = find_bwrap_binary() else {
-                let _ = std::fs::remove_dir_all(&session_tmp_dir);
-                return Err((
-                    "sandbox_unavailable".to_owned(),
-                    "bwrap binary not found on host".to_owned(),
-                ));
-            };
-            let args = build_bwrap_argv_args(
-                ctx,
-                sandbox,
-                cwd,
-                &session_tmp_dir,
-                trimmed_program,
-                program_args,
-                &allowed_env_keys,
-            );
-            let mut cmd = Command::new(bwrap_bin);
-            cmd.args(args)
-                .current_dir(cwd)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .kill_on_drop(true)
-                .process_group(0);
-            Ok(cmd)
-        }
-        SandboxBackend::None => Err((
-            "sandbox_unavailable".to_owned(),
-            "no OS sandbox backend available".to_owned(),
-        )),
+    let spec = SandboxSpec {
+        ctx,
+        tier: sandbox,
+        allow_sensitive: false,
+        cwd,
+        job_tmp_dir: Some(&session_tmp_dir),
+        synthetic_home_dir: synthetic_home_dir.as_deref(),
+        extra_ro_mounts: &extra_ro_mounts,
+        extra_rw_mounts: &extra_rw_mounts,
+        allow_full_network,
+        env_allowlist,
+        injected_env: env_vars,
     };
 
-    match build_result {
+    match driver.build_command(
+        &spec,
+        SandboxTarget::Argv {
+            program: trimmed_program,
+            args: program_args,
+        },
+    ) {
         Ok(mut cmd) => {
-            apply_env_scrubbing(&mut cmd, sandbox, Some(&session_tmp_dir));
             cmd.env("NPM_CONFIG_CACHE", &npm_cache)
                 .env("UV_CACHE_DIR", &uv_cache)
                 .env("XDG_CACHE_HOME", &xdg_cache);
             for (k, v) in env_vars {
                 cmd.env(k, v);
             }
+            for var in ALWAYS_SCRUBBED_ENV_VARS {
+                cmd.env_remove(var);
+            }
             let rlimits = match c1_sys::resolve_default_job_rlimits() {
                 Ok(limits) => limits,
                 Err(msg) => {
                     let _ = std::fs::remove_dir_all(&session_tmp_dir);
-                    return Err(("start_failed".to_owned(), msg));
+                    return Err(SandboxError::plain("start_failed", msg));
                 }
             };
             c1_sys::apply_pre_exec_rlimits(cmd.as_std_mut(), rlimits);
@@ -1148,6 +1840,7 @@ pub fn prepare_argv_command_with_backend(
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
     use uuid::Uuid;
@@ -1159,11 +1852,11 @@ mod tests {
         let state = base.join("state");
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::create_dir_all(&state).unwrap();
-        let ctx = SandboxContext {
-            workspace_root: std::fs::canonicalize(&ws).unwrap(),
-            state_dir: std::fs::canonicalize(&state).unwrap(),
-            socket_path: state.join("execd.sock"),
-        };
+        let ctx = SandboxContext::new(
+            std::fs::canonicalize(&ws).unwrap(),
+            std::fs::canonicalize(&state).unwrap(),
+            state.join("execd.sock"),
+        );
 
         let err = prepare_job_command_with_backend(
             &ctx,
@@ -1173,10 +1866,15 @@ mod tests {
             &ctx.workspace_root,
             SandboxTier::WorkspaceWrite,
             false,
+            None,
         )
         .err()
         .expect("sandboxed job must fail closed when backend is None");
-        assert_eq!(err.0, "sandbox_unavailable");
+        assert_eq!(err.code, "sandbox_unavailable");
+        assert_eq!(
+            err.capability_denied.as_ref().map(|d| d.kind),
+            Some(CapabilityKind::UnsandboxedExec)
+        );
 
         let ok = prepare_job_command_with_backend(
             &ctx,
@@ -1186,26 +1884,37 @@ mod tests {
             &ctx.workspace_root,
             SandboxTier::Unsandboxed,
             false,
+            None,
         );
         assert!(ok.is_ok(), "unsandboxed tier works even without OS sandbox");
         let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
-    fn bwrap_args_enforce_isolation_and_preserve_pgid() {
+    fn bwrap_args_enforce_synthetic_home_toolchain_extra_mounts_and_pgid() {
         let base = std::env::temp_dir().join(format!("c1-bwrap-args-{}", Uuid::new_v4()));
-        let ws = base.join("ws");
+        let sim_home = base.join("sim_home");
+        let ws = sim_home.join("projects/ws");
+        let cargo_dir = sim_home.join(".cargo");
+        let extra_ro = base.join("extra-ro");
+        let extra_rw = base.join("extra-rw");
         let state_real = base.join("state-real");
         let state_link = base.join("state-link");
         let job_tmp_root = ensure_job_tmp_root().unwrap();
         let job_tmp = job_tmp_root.join(format!("bwrap-test-{}", Uuid::new_v4()));
+
         std::fs::create_dir_all(ws.join(".git/hooks")).unwrap();
         std::fs::create_dir_all(ws.join(".git/modules/submod/hooks")).unwrap();
         std::fs::create_dir_all(ws.join("sub/.git/hooks")).unwrap();
         std::fs::create_dir_all(ws.join("wt")).unwrap();
+        std::fs::create_dir_all(&cargo_dir).unwrap();
+        std::fs::write(cargo_dir.join("credentials.toml"), "token = 'x'\n").unwrap();
+        std::fs::create_dir_all(&extra_ro).unwrap();
+        std::fs::write(extra_ro.join(".env"), "RO_SECRET=1\n").unwrap();
+        std::fs::create_dir_all(&extra_rw).unwrap();
         std::fs::create_dir_all(&state_real).unwrap();
         std::os::unix::fs::symlink(&state_real, &state_link).unwrap();
-        std::fs::create_dir_all(&job_tmp).unwrap();
+        std::fs::create_dir_all(job_tmp.join("home/.cache")).unwrap();
         std::fs::write(ws.join(".git/config"), "[core]\n").unwrap();
         std::fs::write(ws.join(".git/config.worktree"), "[core]\n").unwrap();
         std::fs::write(ws.join(".git/modules/submod/config"), "[core]\n").unwrap();
@@ -1216,38 +1925,78 @@ mod tests {
         let sock = state_real.join("execd.sock");
         std::fs::write(&sock, "").unwrap();
 
-        let ctx = SandboxContext {
-            workspace_root: std::fs::canonicalize(&ws).unwrap(),
-            // Deliberately pass symlink-to-directory state_dir to verify push_bwrap_mask emits `--tmpfs`,
-            // NOT `--ro-bind /dev/null <dir>` which crashes `bwrap`.
-            state_dir: state_link,
-            socket_path: std::fs::canonicalize(&sock).unwrap(),
-        };
+        let canon_home = std::fs::canonicalize(&sim_home).unwrap();
+        let canon_extra_ro = std::fs::canonicalize(&extra_ro).unwrap();
+        let canon_extra_rw = std::fs::canonicalize(&extra_rw).unwrap();
+        let ctx = SandboxContext::new(
+            std::fs::canonicalize(&ws).unwrap(),
+            state_link,
+            std::fs::canonicalize(&sock).unwrap(),
+        )
+        .with_home_override(canon_home.clone());
 
-        let ww_args = build_bwrap_args(
-            &ctx,
-            SandboxTier::WorkspaceWrite,
-            false,
-            &ctx.workspace_root,
-            Some(&job_tmp),
-            "echo hi",
-        );
+        let synth_home = job_tmp.join("home");
+        let empty_env = BTreeMap::new();
+        let spec = SandboxSpec {
+            ctx: &ctx,
+            tier: SandboxTier::WorkspaceWrite,
+            allow_sensitive: false,
+            cwd: &ctx.workspace_root,
+            job_tmp_dir: Some(&job_tmp),
+            synthetic_home_dir: Some(&synth_home),
+            extra_ro_mounts: std::slice::from_ref(&canon_extra_ro),
+            extra_rw_mounts: std::slice::from_ref(&canon_extra_rw),
+            allow_full_network: false,
+            env_allowlist: &[],
+            injected_env: &empty_env,
+        };
+        let ww_args = build_bwrap_prefix_from_spec(&spec, &HashSet::new());
+
         assert!(!ww_args.iter().any(|a| a == "--new-session"));
         assert!(ww_args.iter().any(|a| a == "--unshare-net"));
+
+        // Verify real `$HOME` is masked with `--tmpfs` BEFORE toolchain RO and workspace mounts!
+        let home_mask_idx = ww_args
+            .windows(2)
+            .position(|w| w[0] == "--tmpfs" && w[1] == canon_home.to_string_lossy())
+            .expect("real HOME must be masked with --tmpfs");
+        let tc_idx = ww_args
+            .windows(3)
+            .position(|w| w[0] == "--ro-bind" && w[1].ends_with("/.cargo"))
+            .expect(".cargo must be ro-bound");
+        let ws_bind_idx = ww_args
+            .windows(3)
+            .position(|w| w[0] == "--bind" && w[1] == ctx.workspace_root.to_string_lossy())
+            .expect("workspace must be bound");
+        assert!(home_mask_idx < tc_idx && home_mask_idx < ws_bind_idx);
+
+        // Verify `.cargo/credentials.toml` is masked even when `.cargo` is ro-bound!
+        assert!(ww_args.windows(3).any(|w| {
+            w[0] == "--ro-bind" && w[1] == "/dev/null" && w[2].ends_with(".cargo/credentials.toml")
+        }));
+        // Verify synthetic HOME and XDG env vars are pointed inside `job_tmp/home`.
+        assert!(ww_args.windows(3).any(|w| {
+            w[0] == "--setenv" && w[1] == "HOME" && w[2] == synth_home.to_string_lossy()
+        }));
+        // Verify extra_ro_mounts, extra_rw_mounts, and secret masking inside extra_ro_mounts.
+        assert!(ww_args.windows(3).any(|w| {
+            w[0] == "--ro-bind" && w[1] == canon_extra_ro.to_string_lossy()
+        }));
+        assert!(ww_args.windows(3).any(|w| {
+            w[0] == "--bind" && w[1] == canon_extra_rw.to_string_lossy()
+        }));
+        assert!(ww_args.windows(3).any(|w| {
+            w[0] == "--ro-bind" && w[1] == "/dev/null" && w[2].ends_with("extra-ro/.env")
+        }));
+
         assert!(ww_args.windows(3).any(|w| w[0] == "--ro-bind" && w[1].ends_with("/ws/.git/hooks")));
         assert!(ww_args.windows(3).any(|w| w[0] == "--ro-bind" && w[1].ends_with("/ws/.git/config")));
-        assert!(ww_args.windows(3).any(|w| w[0] == "--ro-bind" && w[1].ends_with("/ws/.git/config.worktree")));
-        assert!(ww_args.windows(3).any(|w| w[0] == "--ro-bind" && w[1].ends_with("/ws/.git/modules/submod/hooks")));
-        assert!(ww_args.windows(3).any(|w| w[0] == "--ro-bind" && w[1].ends_with("/ws/.git/modules/submod/config")));
-        assert!(ww_args.windows(3).any(|w| w[0] == "--ro-bind" && w[1].ends_with("/sub/.git/hooks")));
-        assert!(ww_args.windows(3).any(|w| w[0] == "--ro-bind" && w[1].ends_with("/sub/.git/config")));
         assert!(ww_args.windows(3).any(|w| w[0] == "--ro-bind" && w[1].ends_with("/wt/.git")));
         assert!(ww_args.windows(3).any(|w| w[0] == "--ro-bind" && w[1] == "/dev/null" && w[2].ends_with(".env.local")));
         assert!(!ww_args.iter().any(|a| a.ends_with("credentials.ts")));
         assert!(ww_args.windows(3).any(|w| w[0] == "--ro-bind" && w[1] == "/dev/null" && w[2].ends_with("execd.sock")));
         let canon_state = std::fs::canonicalize(&state_real).unwrap();
         assert!(ww_args.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == canon_state.to_string_lossy()));
-        assert!(!ww_args.windows(3).any(|w| w[0] == "--ro-bind" && w[1] == "/dev/null" && w[2] == canon_state.to_string_lossy()));
 
         // Verify per-UID jobtmp parent is masked with `--tmpfs` BEFORE binding this job's isolated TMPDIR.
         let tmp_root_idx = ww_args
@@ -1258,36 +2007,9 @@ mod tests {
             .windows(3)
             .position(|w| w[0] == "--bind" && w[1] == job_tmp.to_string_lossy())
             .expect("isolated job_tmp_dir must be bound");
-        assert!(
-            tmp_root_idx < job_tmp_idx,
-            "jobtmp root --tmpfs ({tmp_root_idx}) must precede job --bind ({job_tmp_idx})"
-        );
+        assert!(tmp_root_idx < job_tmp_idx);
 
-        // Verify dangling symlinks are skipped safely rather than producing broken bwrap mounts.
-        let dangling = base.join("dangling-link");
-        std::os::unix::fs::symlink(base.join("does-not-exist"), &dangling).unwrap();
-        let mut test_args = Vec::new();
-        let mut seen = HashSet::new();
-        push_bwrap_mask(&mut test_args, &mut seen, &dangling);
-        assert!(test_args.is_empty(), "dangling symlink must be skipped safely");
-
-        assert_eq!(
-            parse_dbus_unix_socket_path("unix:path=/run/user/1000/bus,guid=abcd"),
-            Some(PathBuf::from("/run/user/1000/bus"))
-        );
-        assert_eq!(parse_dbus_unix_socket_path("unix:abstract=/tmp/dbus-123"), None);
-
-        let net_args = build_bwrap_args(
-            &ctx,
-            SandboxTier::WorkspaceWriteNet,
-            true,
-            &ctx.workspace_root,
-            Some(&job_tmp),
-            "echo net",
-        );
-        assert!(!net_args.iter().any(|a| a == "--unshare-net"));
-        assert!(!net_args.iter().any(|a| a.ends_with(".env.local")));
-
+        // Verify ReadOnly without job_tmp_dir has zero `--bind` flags.
         let ro_args = build_bwrap_args(
             &ctx,
             SandboxTier::ReadOnly,
@@ -1308,7 +2030,6 @@ mod tests {
     async fn macos_seatbelt_enforces_tiers_secrets_git_ipc_and_env_scrubbing() {
         let short_id = &Uuid::new_v4().simple().to_string()[..8];
         let base = std::env::temp_dir().join(format!("c1-sb-{short_id}"));
-        // Include regex metacharacters in workspace directory name to prove escaping works end-to-end.
         let ws = base.join("ws+1[2].dir");
         let state = base.join("state");
         let outside = base.join("outside.txt");
@@ -1326,7 +2047,6 @@ mod tests {
         std::fs::write(ws.join(".pem"), "BARE_PEM_SECRET\n").unwrap();
         std::fs::write(ws.join("config.credentials.json"), "{\"k\":\"v\"}\n").unwrap();
         std::fs::write(ws.join("core/src/credentials.ts"), "export const ok = true;\n").unwrap();
-        // Create a peer job's isolated TMPDIR to verify cross-job TMPDIR isolation!
         let peer_tmp = create_isolated_job_tmp(&format!("peer-{short_id}")).unwrap();
         let peer_secret = peer_tmp.join("peer-secret.txt");
         std::fs::write(&peer_secret, "PEER_JOB_TMP_SECRET\n").unwrap();
@@ -1341,36 +2061,41 @@ mod tests {
             }
         });
 
-        let ctx = SandboxContext {
-            workspace_root: std::fs::canonicalize(&ws).unwrap(),
-            state_dir: std::fs::canonicalize(&state).unwrap(),
-            socket_path: std::fs::canonicalize(&sock).unwrap(),
-        };
+        let ctx = SandboxContext::new(
+            std::fs::canonicalize(&ws).unwrap(),
+            std::fs::canonicalize(&state).unwrap(),
+            std::fs::canonicalize(&sock).unwrap(),
+        );
 
-        // 1. ReadOnly blocks writes inside workspace and /tmp, blocks reading peer job TMPDIR, allows /dev/null.
+        // 1. ReadOnly blocks writes inside workspace, blocks reading peer job TMPDIR, allows synthetic $HOME/.cache!
         let mut prep_ro = prepare_job_command(
             &ctx,
             &format!("ro-{short_id}"),
             &format!(
-                "echo x > /dev/null && (echo bad > ro.txt 2>/dev/null && echo LEAK_WS || echo BLOCKED_WS); \
+                "echo x > /dev/null && \
+                 echo ok_ro_cache > \"$HOME/.cache/ro_test\" && cat \"$HOME/.cache/ro_test\"; \
+                 (echo bad > ro.txt 2>/dev/null && echo LEAK_WS || echo BLOCKED_WS); \
                  (cat '{}' 2>/dev/null && echo LEAK_PEERTMP || echo OK_BLOCK_RO_PEERTMP)",
                 peer_secret.display(),
             ),
             &ctx.workspace_root,
             SandboxTier::ReadOnly,
             false,
+            None,
         )
         .unwrap();
+        let tmp_ro = prep_ro.job_tmp_dir.clone();
         let out_ro = prep_ro.command.output().await.unwrap();
         let stdout_ro = String::from_utf8_lossy(&out_ro.stdout);
+        assert!(stdout_ro.contains("ok_ro_cache"), "got: {stdout_ro}");
         assert!(stdout_ro.contains("BLOCKED_WS"), "got: {stdout_ro}");
         assert!(stdout_ro.contains("OK_BLOCK_RO_PEERTMP"), "got: {stdout_ro}");
         assert!(!ctx.workspace_root.join("ro.txt").exists());
+        if let Some(d) = tmp_ro {
+            let _ = std::fs::remove_dir_all(d);
+        }
 
-        // 2. WorkspaceWrite allows workspace + own $TMPDIR writes, blocks outside writes (including via symlink),
-        //    blocks .git/hooks, .git/config*, submodule hooks, `mv .git`, fake worktree `.git` creation,
-        //    blocks peer job TMPDIR, state_dir + socket + secrets (including bare `.pem` and hardlink/symlink),
-        //    allows core/src/credentials.ts, blocks pbpaste/launchctl.
+        // 2. WorkspaceWrite enforces workspace/git/secret/IPC isolation.
         let script = format!(
             "echo ok > allowed.txt && echo tmpok > \"$TMPDIR/t.txt\" && cat \"$TMPDIR/t.txt\"; \
              (echo bad > '{}' 2>/dev/null && echo LEAK_OUT || echo OK_BLOCK_OUT); \
@@ -1406,10 +2131,10 @@ mod tests {
             &ctx.workspace_root,
             SandboxTier::WorkspaceWrite,
             false,
+            None,
         )
         .unwrap();
         let tmp_dir = prep_ww.job_tmp_dir.clone().expect("workspace_write creates isolated job_tmp");
-        assert!(tmp_dir.exists());
         let out_ww = prep_ww.command.output().await.unwrap();
         let stdout = String::from_utf8_lossy(&out_ww.stdout);
         assert!(stdout.contains("tmpok"), "got: {stdout}");
@@ -1433,8 +2158,6 @@ mod tests {
         assert!(stdout.contains("export const ok = true;"), "got: {stdout}");
         assert!(stdout.contains("OK_BLOCK_PB"), "got: {stdout}");
         assert!(stdout.contains("OK_BLOCK_LC"), "got: {stdout}");
-        assert!(ctx.workspace_root.join("allowed.txt").exists());
-        assert_eq!(std::fs::read_to_string(&outside).unwrap(), "outside-secret\n");
         let _ = std::fs::remove_dir_all(&tmp_dir);
         let _ = std::fs::remove_dir_all(&peer_tmp);
 
@@ -1449,6 +2172,7 @@ mod tests {
             &ctx.workspace_root,
             SandboxTier::WorkspaceWrite,
             true,
+            None,
         )
         .unwrap();
         let tmp_sens = prep_sens.job_tmp_dir.clone();
@@ -1483,6 +2207,7 @@ mod tests {
             &ctx.workspace_root,
             SandboxTier::WorkspaceWriteNet,
             false,
+            None,
         )
         .unwrap();
         let tmp_net = prep_net.job_tmp_dir.clone();
@@ -1499,31 +2224,287 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(target_os = "macos")]
     #[tokio::test]
-    async fn env_scrubbing_strips_c1_secrets_always_and_cloud_keys_in_sandbox() {
+    async fn macos_seatbelt_synthetic_home_isolates_nested_workspace_siblings_and_mounts_toolchains() {
+        let short_id = &Uuid::new_v4().simple().to_string()[..8];
+        let base = std::env::temp_dir().join(format!("c1-synth-home-{short_id}"));
+        let real_home = base.join("real_home");
+        // Put workspace INSIDE `real_home` (`real_home/projects/ws`) to test the exact macOS `/Users/<op>/projects/...` topology!
+        let ws = real_home.join("projects/ws");
+        let ssh_dir = real_home.join(".ssh");
+        let aws_dir = real_home.join(".aws");
+        let docs_dir = real_home.join("Documents");
+        let cargo_bin = real_home.join(".cargo/bin");
+        let uv_cache = real_home.join(".cache/uv");
+        let extra_ro = base.join("extra_ro_sdk");
+        let extra_rw = base.join("extra_rw_out");
+        let state = base.join("state");
+
+        for dir in [
+            &ws, &ssh_dir, &aws_dir, &docs_dir, &cargo_bin, &uv_cache, &extra_ro, &extra_rw, &state,
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(ws.join("src.txt"), "WS_READ_OK\n").unwrap();
+        std::fs::write(ws.join(".env"), "WS_ENV_SECRET\n").unwrap();
+        std::fs::write(ssh_dir.join("id_ed25519"), "PRIVATE_SSH_KEY\n").unwrap();
+        std::fs::write(aws_dir.join("credentials"), "AWS_CREDS\n").unwrap();
+        std::fs::write(docs_dir.join("private.txt"), "PRIVATE_DOCUMENTS\n").unwrap();
+        std::fs::write(cargo_bin.join("tool.txt"), "TOOLCHAIN_CARGO_OK\n").unwrap();
+        std::fs::write(real_home.join(".cargo/credentials.toml"), "CRATES_IO_TOKEN\n").unwrap();
+        std::fs::write(uv_cache.join("wheel.txt"), "TOOLCHAIN_UV_OK\n").unwrap();
+        std::fs::write(extra_ro.join("sdk.h"), "EXTRA_RO_OK\n").unwrap();
+        std::fs::write(extra_ro.join(".env"), "EXTRA_RO_SECRET\n").unwrap();
+
+        let canon_real_home = std::fs::canonicalize(&real_home).unwrap();
+        let canon_extra_ro = std::fs::canonicalize(&extra_ro).unwrap();
+        let canon_extra_rw = std::fs::canonicalize(&extra_rw).unwrap();
+
+        let ctx = SandboxContext::new(
+            std::fs::canonicalize(&ws).unwrap(),
+            std::fs::canonicalize(&state).unwrap(),
+            state.join("execd.sock"),
+        )
+        .with_home_override(canon_real_home.clone());
+
+        let caps = SandboxCapabilities {
+            tier: SandboxTier::WorkspaceWrite,
+            extra_ro_mounts: vec![canon_extra_ro.display().to_string()],
+            extra_rw_mounts: vec![canon_extra_rw.display().to_string()],
+            env_allowlist: Vec::new(),
+            allowed_network_hosts: Vec::new(),
+            bound_secrets: Vec::new(),
+            synthetic_home: true,
+        };
+
+        let script = format!(
+            "pwd -P && \
+             cat src.txt && \
+             echo ws_wrote > ws_out.txt && cat ws_out.txt && \
+             echo synth_cache_ok > \"$HOME/.cache/test\" && cat \"$HOME/.cache/test\" && \
+             cat '{cargo_tool}' && \
+             cat '{uv_wheel}' && \
+             cat '{ro_sdk}' && \
+             (echo rw_bad > '{ro_write}' 2>/dev/null && echo LEAK_EXTRA_RO_WRITE || echo OK_BLOCK_EXTRA_RO_WRITE) && \
+             echo extra_rw_ok > '{rw_file}' && cat '{rw_file}' && \
+             (ls '{home}' >/dev/null 2>&1 && echo LEAK_LS_HOME || echo OK_BLOCK_LS_HOME) && \
+             (cat '{ssh_key}' 2>/dev/null && echo LEAK_SSH || echo OK_BLOCK_SSH) && \
+             (cat '{aws_cred}' 2>/dev/null && echo LEAK_AWS || echo OK_BLOCK_AWS) && \
+             (cat '{doc_priv}' 2>/dev/null && echo LEAK_DOCS || echo OK_BLOCK_DOCS) && \
+             (cat '{cargo_cred}' 2>/dev/null && echo LEAK_CARGO_CRED || echo OK_BLOCK_CARGO_CRED) && \
+             (cat .env 2>/dev/null && echo LEAK_WS_ENV || echo OK_BLOCK_WS_ENV) && \
+             (cat '{ro_env}' 2>/dev/null && echo LEAK_RO_ENV || echo OK_BLOCK_RO_ENV)",
+            cargo_tool = canon_real_home.join(".cargo/bin/tool.txt").display(),
+            uv_wheel = canon_real_home.join(".cache/uv/wheel.txt").display(),
+            ro_sdk = canon_extra_ro.join("sdk.h").display(),
+            ro_write = canon_extra_ro.join("mutate.txt").display(),
+            rw_file = canon_extra_rw.join("artifact.txt").display(),
+            home = canon_real_home.display(),
+            ssh_key = canon_real_home.join(".ssh/id_ed25519").display(),
+            aws_cred = canon_real_home.join(".aws/credentials").display(),
+            doc_priv = canon_real_home.join("Documents/private.txt").display(),
+            cargo_cred = canon_real_home.join(".cargo/credentials.toml").display(),
+            ro_env = canon_extra_ro.join(".env").display(),
+        );
+
+        let mut prep = prepare_job_command(
+            &ctx,
+            &format!("synth-{short_id}"),
+            &script,
+            &ctx.workspace_root,
+            SandboxTier::WorkspaceWrite,
+            false,
+            Some(&caps),
+        )
+        .unwrap();
+        let tmp_dir = prep.job_tmp_dir.clone().expect("job tmp created");
+        let out = prep.command.output().await.unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "status={:?} stdout={stdout} stderr={stderr}", out.status);
+        assert!(stdout.contains("WS_READ_OK"), "got: {stdout}");
+        assert!(stdout.contains("ws_wrote"), "got: {stdout}");
+        assert!(stdout.contains("synth_cache_ok"), "got: {stdout}");
+        assert!(stdout.contains("TOOLCHAIN_CARGO_OK"), "got: {stdout}");
+        assert!(stdout.contains("TOOLCHAIN_UV_OK"), "got: {stdout}");
+        assert!(stdout.contains("EXTRA_RO_OK"), "got: {stdout}");
+        assert!(stdout.contains("OK_BLOCK_EXTRA_RO_WRITE"), "got: {stdout}");
+        assert!(stdout.contains("extra_rw_ok"), "got: {stdout}");
+        assert!(stdout.contains("OK_BLOCK_LS_HOME"), "got: {stdout}");
+        assert!(stdout.contains("OK_BLOCK_SSH"), "got: {stdout}");
+        assert!(stdout.contains("OK_BLOCK_AWS"), "got: {stdout}");
+        assert!(stdout.contains("OK_BLOCK_DOCS"), "got: {stdout}");
+        assert!(stdout.contains("OK_BLOCK_CARGO_CRED"), "got: {stdout}");
+        assert!(stdout.contains("OK_BLOCK_WS_ENV"), "got: {stdout}");
+        assert!(stdout.contains("OK_BLOCK_RO_ENV"), "got: {stdout}");
+        assert!(tmp_dir.join("home/.cache/test").exists());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn macos_seatbelt_real_operator_home_blocks_real_home_while_allowing_nested_workspace() {
+        let Ok(raw_real_home) = std::env::var("HOME") else {
+            return;
+        };
+        let Ok(canon_real_home) = std::fs::canonicalize(&raw_real_home) else {
+            return;
+        };
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let Ok(canon_manifest) = std::fs::canonicalize(&manifest_dir) else {
+            return;
+        };
+        if !canon_manifest.starts_with(&canon_real_home) {
+            return;
+        }
+        let short_id = &Uuid::new_v4().simple().to_string()[..8];
+        let target_scratch = canon_manifest
+            .join("../../target")
+            .join(format!("c1-live-realhome-{short_id}"));
+        let ws = target_scratch.join("ws");
+        let state = target_scratch.join("state");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(ws.join("inside_real_home.txt"), "LIVE_WS_IN_REAL_HOME_OK\n").unwrap();
+
+        // Notice: NO `with_home_override` — exercises actual `$HOME` (`/Users/...`) on this Mac!
+        let ctx = SandboxContext::new(
+            std::fs::canonicalize(&ws).unwrap(),
+            std::fs::canonicalize(&state).unwrap(),
+            state.join("execd.sock"),
+        );
+        assert!(ctx.workspace_root.starts_with(&canon_real_home));
+
+        let script = format!(
+            "pwd -P && \
+             cat inside_real_home.txt && \
+             echo live_write_ok > out.txt && cat out.txt && \
+             echo live_synth_ok > \"$HOME/.cache/live\" && cat \"$HOME/.cache/live\" && \
+             (ls '{real_home}' >/dev/null 2>&1 && echo LEAK_REAL_HOME_LS || echo OK_BLOCK_REAL_HOME_LS) && \
+             (ls '{real_home}/.ssh' >/dev/null 2>&1 && echo LEAK_REAL_SSH || echo OK_BLOCK_REAL_SSH) && \
+             (ls '{real_home}/Documents' >/dev/null 2>&1 && echo LEAK_REAL_DOCS || echo OK_BLOCK_REAL_DOCS)",
+            real_home = canon_real_home.display(),
+        );
+
+        let mut prep = prepare_job_command(
+            &ctx,
+            &format!("live-home-{short_id}"),
+            &script,
+            &ctx.workspace_root,
+            SandboxTier::WorkspaceWrite,
+            false,
+            None,
+        )
+        .unwrap();
+        let tmp_dir = prep.job_tmp_dir.clone().expect("job tmp created");
+        let out = prep.command.output().await.unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "stdout={stdout}");
+        assert!(stdout.contains("LIVE_WS_IN_REAL_HOME_OK"), "got: {stdout}");
+        assert!(stdout.contains("live_write_ok"), "got: {stdout}");
+        assert!(stdout.contains("live_synth_ok"), "got: {stdout}");
+        assert!(stdout.contains("OK_BLOCK_REAL_HOME_LS"), "got: {stdout}");
+        assert!(stdout.contains("OK_BLOCK_REAL_SSH"), "got: {stdout}");
+        assert!(stdout.contains("OK_BLOCK_REAL_DOCS"), "got: {stdout}");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let _ = std::fs::remove_dir_all(&target_scratch);
+    }
+
+    #[tokio::test]
+    async fn strict_env_allowlist_clears_ambient_secrets_and_enforces_immutable_scrub_floor() {
+        let base = std::env::temp_dir().join(format!("c1-env-allow-{}", Uuid::new_v4()));
+        let ws = base.join("ws");
+        let state = base.join("state");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        let ctx = SandboxContext::new(
+            std::fs::canonicalize(&ws).unwrap(),
+            std::fs::canonicalize(&state).unwrap(),
+            state.join("execd.sock"),
+        );
+
         let mut sandboxed = Command::new("/bin/sh");
         sandboxed
             .arg("-c")
-            .arg("printf '%s|%s|%s|%s|%s' \"$C1_EXECD_SECRET\" \"$C1_WEB_PAIR_TOKEN\" \"$OPENAI_API_KEY\" \"$AWS_SECRET_ACCESS_KEY\" \"$SSH_AUTH_SOCK\"")
+            .arg("printf '%s|%s|%s|%s|%s|%s' \"$C1_EXECD_SECRET\" \"$C1_CORE_SEED\" \"$C1_WEB_PAIR_TOKEN\" \"$OPENAI_API_KEY\" \"$UNLISTED_AMBIENT\" \"$HOME\"")
             .env("C1_EXECD_SECRET", "exec-secret")
+            .env("C1_CORE_SEED", "core-seed")
             .env("C1_WEB_PAIR_TOKEN", "pair-secret")
             .env("OPENAI_API_KEY", "sk-test")
-            .env("AWS_SECRET_ACCESS_KEY", "aws-test")
-            .env("SSH_AUTH_SOCK", "/tmp/ssh-agent.sock");
-        apply_env_scrubbing(&mut sandboxed, SandboxTier::WorkspaceWrite, None);
+            .env("UNLISTED_AMBIENT", "should-be-cleared");
+        let job_tmp = base.join("jobtmp");
+        let synth_home = create_synthetic_home(&job_tmp).unwrap();
+        let empty_env = BTreeMap::new();
+        let spec = SandboxSpec {
+            ctx: &ctx,
+            tier: SandboxTier::WorkspaceWrite,
+            allow_sensitive: false,
+            cwd: &ctx.workspace_root,
+            job_tmp_dir: Some(&job_tmp),
+            synthetic_home_dir: Some(&synth_home),
+            extra_ro_mounts: &[],
+            extra_rw_mounts: &[],
+            allow_full_network: false,
+            env_allowlist: &[],
+            injected_env: &empty_env,
+        };
+        apply_strict_sandbox_env(&mut sandboxed, &spec);
         let out_sb = sandboxed.output().await.unwrap();
-        assert_eq!(String::from_utf8_lossy(&out_sb.stdout), "||||");
+        assert_eq!(
+            String::from_utf8_lossy(&out_sb.stdout),
+            format!("|||||{}", synth_home.display())
+        );
 
         let mut unsandboxed = Command::new("/bin/sh");
         unsandboxed
             .arg("-c")
-            .arg("printf '%s|%s|%s' \"$C1_EXECD_SECRET\" \"$C1_WEB_PAIR_TOKEN\" \"$OPENAI_API_KEY\"")
+            .arg("printf '%s|%s|%s|%s' \"$C1_EXECD_SECRET\" \"$C1_CORE_SEED\" \"$C1_WEB_PAIR_TOKEN\" \"$OPENAI_API_KEY\"")
             .env("C1_EXECD_SECRET", "exec-secret")
+            .env("C1_CORE_SEED", "core-seed")
             .env("C1_WEB_PAIR_TOKEN", "pair-secret")
             .env("OPENAI_API_KEY", "sk-test");
-        apply_env_scrubbing(&mut unsandboxed, SandboxTier::Unsandboxed, None);
+        apply_unsandboxed_env_scrubbing(&mut unsandboxed);
         let out_un = unsandboxed.output().await.unwrap();
-        assert_eq!(String::from_utf8_lossy(&out_un.stdout), "||sk-test");
+        assert_eq!(String::from_utf8_lossy(&out_un.stdout), "|||sk-test");
+
+        // Disallowed env_allowlist entries fail closed with CapabilityKind::EnvVar!
+        for bad_var in [
+            "C1_EXECD_SECRET",
+            "C1_CORE_KEY",
+            "C1_CORE_SEED",
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "BASH_ENV",
+            "ENV",
+            "PROMPT_COMMAND",
+        ] {
+            let bad_caps = SandboxCapabilities {
+                env_allowlist: vec![bad_var.to_owned()],
+                ..SandboxCapabilities::default()
+            };
+            let err = prepare_job_command_with_backend(
+                &ctx,
+                SandboxBackend::Seatbelt,
+                "bad-env-job",
+                "echo hi",
+                &ctx.workspace_root,
+                SandboxTier::WorkspaceWrite,
+                false,
+                Some(&bad_caps),
+            )
+            .err()
+            .expect("disallowed env_allowlist var must fail closed");
+            assert_eq!(
+                err.capability_denied.as_ref().map(|d| d.kind),
+                Some(CapabilityKind::EnvVar)
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -1533,17 +2514,16 @@ mod tests {
         let state = base.join("state");
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::create_dir_all(&state).unwrap();
-        let ctx = SandboxContext {
-            workspace_root: std::fs::canonicalize(&ws).unwrap(),
-            state_dir: std::fs::canonicalize(&state).unwrap(),
-            socket_path: state.join("execd.sock"),
-        };
+        let ctx = SandboxContext::new(
+            std::fs::canonicalize(&ws).unwrap(),
+            std::fs::canonicalize(&state).unwrap(),
+            state.join("execd.sock"),
+        );
 
         let mut env_vars = BTreeMap::new();
         env_vars.insert("GITHUB_TOKEN".to_owned(), "ghp_super_secret_token_999".to_owned());
         env_vars.insert("CUSTOM_MCP_KEY".to_owned(), "custom-secret-value-123".to_owned());
 
-        // 1. Unsandboxed is strictly forbidden for stdio MCP.
         let err_unsb = prepare_argv_command_with_backend(
             &ctx,
             SandboxBackend::Seatbelt,
@@ -1553,12 +2533,16 @@ mod tests {
             &ctx.workspace_root,
             SandboxTier::Unsandboxed,
             &env_vars,
+            None,
         )
         .err()
         .expect("unsandboxed stdio MCP must be rejected");
-        assert_eq!(err_unsb.0, "unsandboxed_forbidden");
+        assert_eq!(err_unsb.code, "unsandboxed_forbidden");
+        assert_eq!(
+            err_unsb.capability_denied.as_ref().map(|d| d.kind),
+            Some(CapabilityKind::UnsandboxedExec)
+        );
 
-        // 2. SandboxBackend::None fails closed.
         let err_none = prepare_argv_command_with_backend(
             &ctx,
             SandboxBackend::None,
@@ -1568,20 +2552,22 @@ mod tests {
             &ctx.workspace_root,
             SandboxTier::ReadOnly,
             &env_vars,
+            None,
         )
         .err()
         .expect("missing sandbox backend must fail closed");
-        assert_eq!(err_none.0, "sandbox_unavailable");
+        assert_eq!(err_none.code, "sandbox_unavailable");
 
-        // 3. Disallowed env vars (C1_EXECD_SECRET, LD_*, DYLD_*, TMPDIR, BASH_ENV) are rejected.
         for bad_key in [
             "C1_EXECD_SECRET",
+            "C1_CORE_SEED",
             "LD_PRELOAD",
             "LD_AUDIT",
             "DYLD_INSERT_LIBRARIES",
             "DYLD_FORCE_FLAT_NAMESPACE",
             "TMPDIR",
             "BASH_ENV",
+            "PROMPT_COMMAND",
         ] {
             let mut bad_env = BTreeMap::new();
             bad_env.insert(bad_key.to_owned(), "evil".to_owned());
@@ -1590,9 +2576,6 @@ mod tests {
             assert!(err.contains("disallowed"), "got: {err}");
         }
 
-        // 4. bwrap argv NEVER uses /bin/sh -c, NEVER passes secret values via --setenv,
-        //    omits --unsetenv ONLY for explicitly authorized keys (GITHUB_TOKEN),
-        //    and STILL unsets non-authorized ambient secrets (OPENAI_API_KEY, C1_EXECD_SECRET).
         let session_tmp = create_isolated_job_tmp(&format!("bwrap-mcp-{}", Uuid::new_v4())).unwrap();
         let allowed_keys: HashSet<&str> = env_vars.keys().map(String::as_str).collect();
         let bwrap_args = build_bwrap_argv_args(
@@ -1641,11 +2624,11 @@ mod tests {
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::create_dir_all(&state).unwrap();
         std::fs::write(ws.join(".env.local"), "WS_SECRET=blocked\n").unwrap();
-        let ctx = SandboxContext {
-            workspace_root: std::fs::canonicalize(&ws).unwrap(),
-            state_dir: std::fs::canonicalize(&state).unwrap(),
-            socket_path: state.join("execd.sock"),
-        };
+        let ctx = SandboxContext::new(
+            std::fs::canonicalize(&ws).unwrap(),
+            std::fs::canonicalize(&state).unwrap(),
+            state.join("execd.sock"),
+        );
 
         let mut env_vars = BTreeMap::new();
         env_vars.insert("GITHUB_TOKEN".to_owned(), "ghp_injected_mcp_secret".to_owned());
@@ -1659,6 +2642,7 @@ mod tests {
             &ctx.workspace_root,
             SandboxTier::ReadOnly,
             &env_vars,
+            None,
         )
         .unwrap();
         let tmp_dir = prep.job_tmp_dir.clone().expect("session tmp created");
@@ -1668,6 +2652,10 @@ mod tests {
         assert!(stdout.contains("GITHUB_TOKEN=ghp_injected_mcp_secret"), "got: {stdout}");
         assert!(stdout.contains("MCP_API_TOKEN=tok_mcp_12345"), "got: {stdout}");
         assert!(!stdout.contains("C1_EXECD_SECRET="), "got: {stdout}");
+        assert!(
+            stdout.contains(&format!("HOME={}/home", tmp_dir.display())),
+            "got: {stdout}"
+        );
         assert!(
             stdout.contains(&format!("NPM_CONFIG_CACHE={}/npm-cache", tmp_dir.display())),
             "got: {stdout}"

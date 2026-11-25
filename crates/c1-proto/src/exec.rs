@@ -1,7 +1,82 @@
-use serde::{Deserialize, Serialize};
+use core::fmt;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
+use zeroize::{Zeroize, ZeroizeOnDrop};
+
+use crate::ticket::{bool_field, digest_fields, sha256_hex};
 
 pub const PROTOCOL_VERSION: &str = "c1.exec/1";
+
+fn default_true() -> bool {
+    true
+}
+
+/// Zeroize-on-drop secret string transmitted exclusively in-memory over authenticated IPC
+/// (never logged in `Debug` and never persisted to disk).
+#[derive(Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+pub struct SecretValue(String);
+
+impl SecretValue {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Debug for SecretValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("\"[REDACTED]\"")
+    }
+}
+
+impl Serialize for SecretValue {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for SecretValue {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Self(raw))
+    }
+}
+
+/// Host-bound proxy secret injection binding delivered in-memory to outer `c1-execd`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxySecretBinding {
+    pub placeholder_token: String,
+    pub header_name: String,
+    pub secret_material: SecretValue,
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
+}
+
+impl ProxySecretBinding {
+    pub fn digest(&self) -> String {
+        let secret_hash = sha256_hex(self.secret_material.expose());
+        let host_refs: Vec<&str> = self.allowed_hosts.iter().map(String::as_str).collect();
+        let hosts_digest = digest_fields(&host_refs);
+        digest_fields(&[
+            "proxy_secret_binding/1",
+            &self.placeholder_token,
+            &self.header_name,
+            &secret_hash,
+            &hosts_digest,
+        ])
+    }
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -24,6 +99,118 @@ impl SandboxTier {
     }
 }
 
+/// Fine-grained additive sandbox capabilities cryptographically bound into `c1.ticket/1`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxCapabilities {
+    #[serde(default)]
+    pub tier: SandboxTier,
+    #[serde(default)]
+    pub extra_ro_mounts: Vec<String>,
+    #[serde(default)]
+    pub extra_rw_mounts: Vec<String>,
+    #[serde(default)]
+    pub env_allowlist: Vec<String>,
+    #[serde(default)]
+    pub allowed_network_hosts: Vec<String>,
+    #[serde(default)]
+    pub bound_secrets: Vec<ProxySecretBinding>,
+    #[serde(default = "default_true")]
+    pub synthetic_home: bool,
+}
+
+impl Default for SandboxCapabilities {
+    fn default() -> Self {
+        Self {
+            tier: SandboxTier::default(),
+            extra_ro_mounts: Vec::new(),
+            extra_rw_mounts: Vec::new(),
+            env_allowlist: Vec::new(),
+            allowed_network_hosts: Vec::new(),
+            bound_secrets: Vec::new(),
+            synthetic_home: true,
+        }
+    }
+}
+
+impl SandboxCapabilities {
+    pub fn digest(&self) -> String {
+        let ro_refs: Vec<&str> = self.extra_ro_mounts.iter().map(String::as_str).collect();
+        let rw_refs: Vec<&str> = self.extra_rw_mounts.iter().map(String::as_str).collect();
+        let env_refs: Vec<&str> = self.env_allowlist.iter().map(String::as_str).collect();
+        let net_refs: Vec<&str> = self
+            .allowed_network_hosts
+            .iter()
+            .map(String::as_str)
+            .collect();
+        let secret_digests: Vec<String> = self
+            .bound_secrets
+            .iter()
+            .map(ProxySecretBinding::digest)
+            .collect();
+        let secret_refs: Vec<&str> = secret_digests.iter().map(String::as_str).collect();
+
+        let ro_digest = digest_fields(&ro_refs);
+        let rw_digest = digest_fields(&rw_refs);
+        let env_digest = digest_fields(&env_refs);
+        let net_digest = digest_fields(&net_refs);
+        let secrets_digest = digest_fields(&secret_refs);
+
+        digest_fields(&[
+            "sandbox_capabilities/1",
+            self.tier.as_str(),
+            &ro_digest,
+            &rw_digest,
+            &env_digest,
+            &net_digest,
+            &secrets_digest,
+            bool_field(self.synthetic_home),
+        ])
+    }
+
+    pub fn capabilities_digest(&self) -> String {
+        self.digest()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityKind {
+    FsRead,
+    FsWrite,
+    SecretPath,
+    NetworkHost,
+    SecretHostMismatch,
+    EnvVar,
+    UnsandboxedExec,
+}
+
+impl CapabilityKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::FsRead => "fs_read",
+            Self::FsWrite => "fs_write",
+            Self::SecretPath => "secret_path",
+            Self::NetworkHost => "network_host",
+            Self::SecretHostMismatch => "secret_host_mismatch",
+            Self::EnvVar => "env_var",
+            Self::UnsandboxedExec => "unsandboxed_exec",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityDenied {
+    pub kind: CapabilityKind,
+    pub target: String,
+    pub reason: String,
+    #[serde(
+        default,
+        alias = "suggestedGrant",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub suggested_grant: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ExecRequest {
@@ -42,6 +229,8 @@ pub enum ExecRequest {
         timeout_ms: Option<u64>,
         #[serde(default)]
         allow_sensitive: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capabilities: Option<SandboxCapabilities>,
     },
     JobAttach {
         job_id: String,
@@ -145,6 +334,8 @@ pub enum ExecRequest {
         sandbox: SandboxTier,
         #[serde(default)]
         env_vars: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capabilities: Option<SandboxCapabilities>,
     },
     McpStdioInput {
         data: String,
@@ -213,6 +404,8 @@ pub enum ExecResponse {
         workspace_root: String,
         #[serde(default)]
         sandbox_backend: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        executor_pubkey: Option<String>,
     },
     JobStarted {
         job: JobRecord,
@@ -283,10 +476,13 @@ pub enum ExecResponse {
     Error {
         code: String,
         message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capability_denied: Option<CapabilityDenied>,
     },
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -304,6 +500,7 @@ mod tests {
             cwd: Some(".".to_owned()),
             sandbox: SandboxTier::ReadOnly,
             env_vars,
+            capabilities: None,
         };
         let raw = serde_json::to_string(&start).unwrap();
         assert!(raw.contains(r#""op":"mcp_stdio_start""#), "got {raw}");
@@ -313,6 +510,7 @@ mod tests {
             ExecRequest::McpStdioStart {
                 ref server_id,
                 sandbox: SandboxTier::ReadOnly,
+                capabilities: None,
                 ..
             } if server_id == "local-mcp"
         ));
@@ -324,5 +522,69 @@ mod tests {
         assert!(out_raw.contains(r#""type":"mcp_stdio_output""#), "got {out_raw}");
         let out_back: ExecResponse = serde_json::from_str(&out_raw).unwrap();
         assert!(matches!(out_back, ExecResponse::McpStdioOutput { .. }));
+    }
+
+    #[test]
+    fn sandbox_capabilities_digest_secret_redaction_and_capability_denied_roundtrip() {
+        let secret = SecretValue::new("sk-live-top-secret-999");
+        let dbg = format!("{secret:?}");
+        assert_eq!(dbg, "\"[REDACTED]\"");
+        assert!(!dbg.contains("sk-live"));
+
+        let caps_a = SandboxCapabilities {
+            tier: SandboxTier::WorkspaceWrite,
+            extra_ro_mounts: vec!["/opt/sdk".to_owned()],
+            extra_rw_mounts: vec!["/tmp/build-cache".to_owned()],
+            env_allowlist: vec!["RUST_LOG".to_owned()],
+            allowed_network_hosts: vec!["crates.io".to_owned(), "static.crates.io".to_owned()],
+            bound_secrets: vec![ProxySecretBinding {
+                placeholder_token: "C1_PROXY_TOKEN_1".to_owned(),
+                header_name: "Authorization".to_owned(),
+                secret_material: secret,
+                allowed_hosts: vec!["api.github.com".to_owned()],
+            }],
+            synthetic_home: true,
+        };
+        let binding_dbg = format!("{caps_a:?}");
+        assert!(!binding_dbg.contains("sk-live-top-secret-999"));
+
+        // Changing any field (synthetic_home, extra mount, allowed_hosts, secret_material) changes digest.
+        let mut caps_no_synth = caps_a.clone();
+        caps_no_synth.synthetic_home = false;
+        assert_ne!(caps_a.digest(), caps_no_synth.digest());
+
+        let mut caps_diff_secret = caps_a.clone();
+        caps_diff_secret.bound_secrets[0].secret_material = SecretValue::new("sk-live-different");
+        assert_ne!(caps_a.digest(), caps_diff_secret.digest());
+
+        let mut caps_diff_host = caps_a.clone();
+        caps_diff_host.bound_secrets[0]
+            .allowed_hosts
+            .push("uploads.github.com".to_owned());
+        assert_ne!(caps_a.digest(), caps_diff_host.digest());
+
+        let err_resp = ExecResponse::Error {
+            code: "secret_path_denied".to_owned(),
+            message: "sensitive workspace file .env denied".to_owned(),
+            capability_denied: Some(CapabilityDenied {
+                kind: CapabilityKind::SecretPath,
+                target: ".env".to_owned(),
+                reason: "sensitive workspace file .env denied".to_owned(),
+                suggested_grant: Some("allow_sensitive".to_owned()),
+            }),
+        };
+        let encoded = serde_json::to_string(&err_resp).unwrap();
+        assert!(encoded.contains(r#""kind":"secret_path""#), "got {encoded}");
+        let decoded: ExecResponse = serde_json::from_str(&encoded).unwrap();
+        assert!(matches!(
+            decoded,
+            ExecResponse::Error {
+                capability_denied: Some(CapabilityDenied {
+                    kind: CapabilityKind::SecretPath,
+                    ..
+                }),
+                ..
+            }
+        ));
     }
 }

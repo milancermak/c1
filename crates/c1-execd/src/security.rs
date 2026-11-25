@@ -2,8 +2,11 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-use c1_proto::exec::{FsListEntry, FsSearchMatch};
-use hmac::{Hmac, Mac};
+use c1_proto::exec::{CapabilityDenied, CapabilityKind, ExecResponse, FsListEntry, FsSearchMatch};
+pub use c1_proto::ticket::{
+    TicketVerifier, bool_field, digest_fields, opt_bool_field, opt_str_field, opt_u32_field,
+    opt_u64_field,
+};
 use rustix::fd::OwnedFd;
 use rustix::fs::{
     AtFlags, Dir, FileType, Mode, OFlags, mkdirat, openat, renameat, statat, unlinkat,
@@ -11,114 +14,8 @@ use rustix::fs::{
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-type HmacSha256 = Hmac<Sha256>;
-
 const MAX_READ_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_WRITE_BYTES: usize = 2 * 1024 * 1024;
-
-#[derive(Debug, Clone)]
-pub struct TicketVerifier {
-    secret: Vec<u8>,
-    executor_id: String,
-    generation: String,
-    workspace_root: String,
-}
-
-impl TicketVerifier {
-    pub fn new(
-        secret: Vec<u8>,
-        executor_id: String,
-        generation: String,
-        workspace_root: String,
-    ) -> Self {
-        Self {
-            secret,
-            executor_id,
-            generation,
-            workspace_root,
-        }
-    }
-
-    pub fn verify(
-        &self,
-        ticket_hex: &str,
-        project_id: &str,
-        epoch: u64,
-        action: &str,
-        idempotency_key: &str,
-        payload_digest: &str,
-    ) -> Result<(), String> {
-        let provided = hex::decode(ticket_hex).map_err(|_| "malformed capability ticket".to_owned())?;
-        let mut mac = HmacSha256::new_from_slice(&self.secret)
-            .map_err(|_| "invalid verifier secret".to_owned())?;
-        let canonical = format!(
-            "c1.ticket/1|{}|{}|{}|{}|{}|{}|{}|{}",
-            project_id,
-            epoch,
-            self.executor_id,
-            self.generation,
-            self.workspace_root,
-            action,
-            idempotency_key,
-            payload_digest,
-        );
-        mac.update(canonical.as_bytes());
-        mac.verify_slice(&provided)
-            .map_err(|_| "capability ticket verification failed".to_owned())
-    }
-}
-
-pub fn sha256_hex(input: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(input.as_bytes());
-    hex::encode(hasher.finalize())
-}
-
-/// Collision-free nested SHA-256 framing: hashes each field individually (64 hex chars,
-/// never containing `|`), joins with `|`, then hashes the framed sequence.
-pub fn digest_fields(fields: &[&str]) -> String {
-    let mut framed = String::with_capacity(fields.len().saturating_mul(65));
-    for (idx, field) in fields.iter().enumerate() {
-        if idx > 0 {
-            framed.push('|');
-        }
-        framed.push_str(&sha256_hex(field));
-    }
-    sha256_hex(&framed)
-}
-
-pub fn bool_field(value: bool) -> &'static str {
-    if value { "1" } else { "0" }
-}
-
-pub fn opt_str_field(value: Option<&str>) -> String {
-    match value {
-        Some(v) => format!("1:{v}"),
-        None => "0".to_owned(),
-    }
-}
-
-pub fn opt_u64_field(value: Option<u64>) -> String {
-    match value {
-        Some(v) => format!("1:{v}"),
-        None => "0".to_owned(),
-    }
-}
-
-pub fn opt_u32_field(value: Option<u32>) -> String {
-    match value {
-        Some(v) => format!("1:{v}"),
-        None => "0".to_owned(),
-    }
-}
-
-pub fn opt_bool_field(value: Option<bool>) -> &'static str {
-    match value {
-        Some(true) => "1:1",
-        Some(false) => "1:0",
-        None => "0",
-    }
-}
 
 /// Computes a deterministic 2-character lowercase hex content hash for a single line
 /// (ignoring any trailing `\r`).
@@ -321,6 +218,46 @@ impl FsError {
             | Self::PathForbidden(m)
             | Self::EditFailed(m)
             | Self::SearchFailed(m) => m,
+        }
+    }
+
+    pub fn capability_denied(&self, target: &str, is_write: bool) -> Option<CapabilityDenied> {
+        match self {
+            Self::SecretPathDenied(reason) => Some(CapabilityDenied {
+                kind: CapabilityKind::SecretPath,
+                target: target.to_owned(),
+                reason: reason.clone(),
+                suggested_grant: Some("allow_sensitive".to_owned()),
+            }),
+            Self::PathForbidden(reason) => Some(CapabilityDenied {
+                kind: if is_write {
+                    CapabilityKind::FsWrite
+                } else {
+                    CapabilityKind::FsRead
+                },
+                target: target.to_owned(),
+                reason: reason.clone(),
+                suggested_grant: Some(format!(
+                    "{}:{target}",
+                    if is_write {
+                        "extra_rw_mount"
+                    } else {
+                        "extra_ro_mount"
+                    }
+                )),
+            }),
+            Self::EditFailed(_) | Self::SearchFailed(_) => None,
+        }
+    }
+
+    pub fn into_error_response(self, target: &str, is_write: bool) -> ExecResponse {
+        let code = self.code().to_owned();
+        let capability_denied = self.capability_denied(target, is_write);
+        let message = self.message();
+        ExecResponse::Error {
+            code,
+            message,
+            capability_denied,
         }
     }
 }
@@ -1364,6 +1301,7 @@ pub fn search_contained_files(
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
     use std::os::unix::fs::symlink;

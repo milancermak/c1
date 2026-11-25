@@ -10,9 +10,9 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
-use c1_proto::exec::{JobRecord, JobState, SandboxTier};
+use c1_proto::exec::{JobRecord, JobState, SandboxCapabilities, SandboxTier};
 
-use crate::sandbox::{SandboxContext, prepare_job_command};
+use crate::sandbox::{SandboxContext, SandboxError, prepare_job_command};
 
 /// Hard disk spill cap per job so runaway output cannot fill disk or RAM.
 const MAX_SPILL_BYTES: u64 = 64 * 1024 * 1024;
@@ -22,11 +22,11 @@ pub const DEFAULT_JOB_TIMEOUT_MS: u64 = 300_000;
 pub const MIN_JOB_TIMEOUT_MS: u64 = 1_000;
 pub const MAX_JOB_TIMEOUT_MS: u64 = 3_600_000;
 
-pub fn validate_timeout_ms(timeout_ms: Option<u64>) -> Result<u64, (String, String)> {
+pub fn validate_timeout_ms(timeout_ms: Option<u64>) -> Result<u64, SandboxError> {
     let effective = timeout_ms.unwrap_or(DEFAULT_JOB_TIMEOUT_MS);
     if !(MIN_JOB_TIMEOUT_MS..=MAX_JOB_TIMEOUT_MS).contains(&effective) {
-        return Err((
-            "invalid_request".to_owned(),
+        return Err(SandboxError::plain(
+            "invalid_request",
             format!(
                 "timeout_ms {effective} out of allowed range {MIN_JOB_TIMEOUT_MS}..={MAX_JOB_TIMEOUT_MS}"
             ),
@@ -57,7 +57,8 @@ pub enum RegistryCmd {
         sandbox: SandboxTier,
         timeout_ms: Option<u64>,
         allow_sensitive: bool,
-        reply: oneshot::Sender<Result<(JobRecord, bool), (String, String)>>,
+        capabilities: Option<Box<SandboxCapabilities>>,
+        reply: oneshot::Sender<Result<(JobRecord, bool), SandboxError>>,
     },
     AttachJob {
         job_id: String,
@@ -124,11 +125,11 @@ impl RegistryActor {
             std::fs::canonicalize(&state_dir).unwrap_or_else(|_| state_dir.clone());
         let canonical_workspace_root =
             std::fs::canonicalize(&workspace_root).unwrap_or(workspace_root);
-        let sandbox_ctx = SandboxContext {
-            workspace_root: canonical_workspace_root,
-            state_dir: canonical_state_dir.clone(),
+        let sandbox_ctx = SandboxContext::new(
+            canonical_workspace_root,
+            canonical_state_dir.clone(),
             socket_path,
-        };
+        );
 
         let (cmd_tx, cmd_rx) = mpsc::channel(256);
         let mut jobs = HashMap::new();
@@ -198,6 +199,7 @@ impl RegistryActor {
                     sandbox,
                     timeout_ms,
                     allow_sensitive,
+                    capabilities,
                     reply,
                 } => {
                     let result = self
@@ -210,6 +212,7 @@ impl RegistryActor {
                             sandbox,
                             timeout_ms,
                             allow_sensitive,
+                            capabilities.as_deref(),
                         )
                         .await;
                     let _ = reply.send(result);
@@ -288,7 +291,8 @@ impl RegistryActor {
         sandbox: SandboxTier,
         timeout_ms: Option<u64>,
         allow_sensitive: bool,
-    ) -> Result<(JobRecord, bool), (String, String)> {
+        capabilities: Option<&SandboxCapabilities>,
+    ) -> Result<(JobRecord, bool), SandboxError> {
         let key = (project_id.clone(), idempotency_key.clone());
         if let Some(existing_id) = self.idempotency.get(&key)
             && let Some(existing) = self.jobs.get(existing_id)
@@ -297,8 +301,9 @@ impl RegistryActor {
         }
 
         let effective_timeout_ms = validate_timeout_ms(timeout_ms)?;
-        let rlimits = c1_sys::resolve_default_job_rlimits()
-            .map_err(|err| ("start_failed".to_owned(), format!("failed to resolve rlimits: {err}")))?;
+        let rlimits = c1_sys::resolve_default_job_rlimits().map_err(|err| {
+            SandboxError::plain("start_failed", format!("failed to resolve rlimits: {err}"))
+        })?;
 
         let job_id = format!("job_{}", Uuid::now_v7());
         let mut prepared = prepare_job_command(
@@ -308,6 +313,7 @@ impl RegistryActor {
             &cwd,
             sandbox,
             allow_sensitive,
+            capabilities,
         )?;
         c1_sys::apply_pre_exec_rlimits(prepared.command.as_std_mut(), rlimits);
 
@@ -324,8 +330,8 @@ impl RegistryActor {
                 if let Some(dir) = prepared.job_tmp_dir {
                     let _ = std::fs::remove_dir_all(dir);
                 }
-                return Err((
-                    "start_failed".to_owned(),
+                return Err(SandboxError::plain(
+                    "start_failed",
                     format!("failed to open job log file: {err}"),
                 ));
             }
@@ -337,8 +343,8 @@ impl RegistryActor {
                 if let Some(dir) = prepared.job_tmp_dir {
                     let _ = std::fs::remove_dir_all(dir);
                 }
-                return Err((
-                    "start_failed".to_owned(),
+                return Err(SandboxError::plain(
+                    "start_failed",
                     format!("failed to spawn process: {err}"),
                 ));
             }
@@ -349,7 +355,10 @@ impl RegistryActor {
                 if let Some(dir) = prepared.job_tmp_dir {
                     let _ = std::fs::remove_dir_all(dir);
                 }
-                return Err(("start_failed".to_owned(), "spawned process had no pid".to_owned()));
+                return Err(SandboxError::plain(
+                    "start_failed",
+                    "spawned process had no pid",
+                ));
             }
         };
         let stdout = child.stdout.take();
@@ -387,7 +396,7 @@ impl RegistryActor {
             },
         );
         self.persist_sync()
-            .map_err(|err| ("start_failed".to_owned(), err))?;
+            .map_err(|err| SandboxError::plain("start_failed", err))?;
 
         let notify_tx = self.cmd_tx.clone();
         tokio::spawn(pump_job(
@@ -717,6 +726,7 @@ pub async fn read_log_range(log_path: &Path, start: u64, end: u64) -> Result<Vec
 pub type SharedVerifier = Arc<crate::security::TicketVerifier>;
 
 #[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -747,6 +757,7 @@ mod tests {
             sandbox: SandboxTier::WorkspaceWrite,
             timeout_ms: None,
             allow_sensitive: false,
+            capabilities: None,
             reply: rtx,
         })
         .await
@@ -821,6 +832,7 @@ mod tests {
             sandbox: SandboxTier::WorkspaceWrite,
             timeout_ms: None,
             allow_sensitive: false,
+            capabilities: None,
             reply: rtx,
         })
         .await
@@ -913,6 +925,7 @@ mod tests {
             sandbox: SandboxTier::WorkspaceWrite,
             timeout_ms: None,
             allow_sensitive: false,
+            capabilities: None,
             reply: rtx,
         })
         .await
@@ -982,12 +995,13 @@ mod tests {
             sandbox: SandboxTier::WorkspaceWrite,
             timeout_ms: Some(100),
             allow_sensitive: false,
+            capabilities: None,
             reply: bad_tx,
         })
         .await
         .unwrap();
         let bad_err = bad_rx.await.unwrap().unwrap_err();
-        assert_eq!(bad_err.0, "invalid_request");
+        assert_eq!(bad_err.code, "invalid_request");
 
         // Start a job that records its $TMPDIR and sleeps past 1000ms timeout (even with stdout closed!).
         let cmd = format!(
@@ -1004,6 +1018,7 @@ mod tests {
             sandbox: SandboxTier::WorkspaceWrite,
             timeout_ms: Some(1_000),
             allow_sensitive: false,
+            capabilities: None,
             reply: rtx,
         })
         .await
@@ -1096,6 +1111,7 @@ mod tests {
             sandbox: SandboxTier::WorkspaceWrite,
             timeout_ms: Some(1_000),
             allow_sensitive: false,
+            capabilities: None,
             reply: rtx,
         })
         .await

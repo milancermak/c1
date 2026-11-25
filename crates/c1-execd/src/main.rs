@@ -3,18 +3,27 @@ mod sandbox;
 mod security;
 
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::ExitStatusExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use c1_proto::exec::{ExecRequest, ExecResponse, JobState, PROTOCOL_VERSION, SandboxTier};
+use c1_proto::exec::{
+    ExecRequest, ExecResponse, JobState, PROTOCOL_VERSION, SandboxCapabilities, SandboxTier,
+};
+use c1_proto::identity::{ComponentKeypair, ComponentPublicKey};
+use c1_proto::transport::{
+    BoundedJsonReader, BoundedLine, DEFAULT_MAX_FRAME_BYTES, JsonLineWriter, RpcConnection,
+    RpcConnector, RpcFrameError, RpcListener, StdioRpcConnection, UnixRpcConnector,
+    UnixRpcListener, bridge_streams, read_bounded_line,
+};
 use rustix::process::{Pid, Signal, kill_process_group};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::jobs::{RegistryActor, RegistryCmd, SharedVerifier, read_log_range};
 use crate::sandbox::{SandboxContext, prepare_argv_command};
@@ -30,7 +39,7 @@ const MAX_MCP_STDERR_LINE_BYTES: usize = 16 * 1024;
 const MCP_STDIO_IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 
 enum Mode {
-    Serve(Config),
+    Serve(Box<Config>),
     Attach { socket: PathBuf },
 }
 
@@ -39,11 +48,21 @@ struct Config {
     state_dir: PathBuf,
     workspace: PathBuf,
     executor_id: String,
-    secret: Vec<u8>,
+    core_pubkey: ComponentPublicKey,
 }
 
 fn parse_args() -> Result<Mode, String> {
-    let mut args = std::env::args().skip(1).peekable();
+    parse_args_from(
+        std::env::args().skip(1),
+        std::env::var("C1_CORE_PUBKEY").ok(),
+    )
+}
+
+fn parse_args_from<I: Iterator<Item = String>>(
+    args: I,
+    env_core_pubkey: Option<String>,
+) -> Result<Mode, String> {
+    let mut args = args.peekable();
     if args.peek().map(String::as_str) == Some("attach") {
         let _ = args.next();
         let mut socket = None;
@@ -65,7 +84,7 @@ fn parse_args() -> Result<Mode, String> {
     let mut state_dir = None;
     let mut workspace = None;
     let mut executor_id = None;
-    let mut secret_hex = std::env::var("C1_EXECD_SECRET").ok();
+    let mut core_pubkey_hex = env_core_pubkey;
 
     while let Some(flag) = args.next() {
         let value = args
@@ -76,132 +95,78 @@ fn parse_args() -> Result<Mode, String> {
             "--state-dir" => state_dir = Some(PathBuf::from(value)),
             "--workspace" => workspace = Some(PathBuf::from(value)),
             "--executor-id" => executor_id = Some(value),
-            "--secret" => secret_hex = Some(value),
+            "--core-pubkey" => core_pubkey_hex = Some(value),
             other => return Err(format!("unknown argument {other}")),
         }
     }
 
-    let secret = hex::decode(
-        secret_hex.ok_or_else(|| "missing --secret (or C1_EXECD_SECRET)".to_owned())?,
-    )
-    .map_err(|_| "--secret must be valid hex".to_owned())?;
+    let raw_pubkey =
+        core_pubkey_hex.ok_or_else(|| "missing --core-pubkey (or C1_CORE_PUBKEY)".to_owned())?;
+    let core_pubkey = ComponentPublicKey::from_hex(&raw_pubkey)
+        .map_err(|err| format!("invalid --core-pubkey: {err}"))?;
 
-    Ok(Mode::Serve(Config {
+    Ok(Mode::Serve(Box::new(Config {
         socket: socket.ok_or_else(|| "missing --socket".to_owned())?,
         state_dir: state_dir.ok_or_else(|| "missing --state-dir".to_owned())?,
         workspace: workspace.ok_or_else(|| "missing --workspace".to_owned())?,
         executor_id: executor_id.ok_or_else(|| "missing --executor-id".to_owned())?,
-        secret,
-    }))
+        core_pubkey,
+    })))
 }
 
-async fn bridge_streams<RI, WO, RS, WS>(
-    mut local_in: RI,
-    mut local_out: WO,
-    mut remote_in: RS,
-    mut remote_out: WS,
-) -> std::io::Result<()>
-where
-    RI: AsyncRead + Unpin,
-    WO: AsyncWrite + Unpin,
-    RS: AsyncRead + Unpin,
-    WS: AsyncWrite + Unpin,
-{
-    let to_remote = async {
-        let res = tokio::io::copy(&mut local_in, &mut remote_out).await;
-        let _ = remote_out.shutdown().await;
-        res
-    };
-    let to_local = async {
-        let res = tokio::io::copy(&mut remote_in, &mut local_out).await;
-        let _ = local_out.flush().await;
-        res
-    };
-    let (r1, r2) = tokio::join!(to_remote, to_local);
-    r1?;
-    r2?;
-    Ok(())
+fn load_or_create_executor_keypair(state_dir: &Path) -> Result<ComponentKeypair, String> {
+    let seed_path = state_dir.join("executor.seed");
+    match std::fs::symlink_metadata(&seed_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err("refusing symlink or non-regular executor.seed".to_owned());
+            }
+            std::fs::set_permissions(&seed_path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|err| format!("failed to chmod executor.seed: {err}"))?;
+            let raw = Zeroizing::new(
+                std::fs::read_to_string(&seed_path)
+                    .map_err(|err| format!("failed to read executor.seed: {err}"))?,
+            );
+            ComponentKeypair::from_seed_hex(&raw)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let kp = ComponentKeypair::generate()?;
+            let tmp_path = state_dir.join("executor.seed.tmp");
+            if tmp_path.exists() {
+                let _ = std::fs::remove_file(&tmp_path);
+            }
+            let hex_seed = Zeroizing::new(kp.seed_hex());
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_path)
+                .map_err(|e| format!("failed to create executor.seed.tmp: {e}"))?;
+            file.write_all(hex_seed.as_bytes())
+                .and_then(|()| file.sync_all())
+                .map_err(|e| format!("failed to write executor.seed.tmp: {e}"))?;
+            drop(file);
+            std::fs::rename(&tmp_path, &seed_path)
+                .map_err(|e| format!("failed to rename executor.seed: {e}"))?;
+            Ok(kp)
+        }
+        Err(err) => Err(format!("failed to stat executor.seed: {err}")),
+    }
 }
 
-async fn send_response(
-    writer: &mut tokio::net::unix::OwnedWriteHalf,
+fn plain_error(code: impl Into<String>, message: impl Into<String>) -> ExecResponse {
+    ExecResponse::Error {
+        code: code.into(),
+        message: message.into(),
+        capability_denied: None,
+    }
+}
+
+async fn send_response<W: AsyncWrite + Unpin>(
+    writer: &mut JsonLineWriter<W>,
     resp: &ExecResponse,
 ) -> Result<(), String> {
-    let mut line = serde_json::to_string(resp).map_err(|e| format!("encode error: {e}"))?;
-    line.push('\n');
-    writer
-        .write_all(line.as_bytes())
-        .await
-        .map_err(|e| format!("write error: {e}"))?;
-    writer
-        .flush()
-        .await
-        .map_err(|e| format!("flush error: {e}"))?;
-    Ok(())
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum BoundedLine {
-    Line(String),
-    Eof,
-    TooLarge,
-}
-
-/// Reads one newline-delimited UTF-8 line without buffering more than `max_bytes` in RAM.
-/// Cancel-safe across `tokio::select!`; when an oversized line lacks `\n`, sets `*discarding = true`
-/// so subsequent calls drain the remainder of that line until `\n` without duplicate `TooLarge` frames.
-async fn read_bounded_line<R: AsyncBufRead + Unpin>(
-    reader: &mut R,
-    buf: &mut Vec<u8>,
-    max_bytes: usize,
-    discarding: &mut bool,
-) -> std::io::Result<BoundedLine> {
-    loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            *discarding = false;
-            if buf.is_empty() {
-                return Ok(BoundedLine::Eof);
-            }
-            let text = String::from_utf8_lossy(buf).into_owned();
-            buf.clear();
-            return Ok(BoundedLine::Line(text));
-        }
-        if *discarding {
-            if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
-                reader.consume(nl_pos + 1);
-                *discarding = false;
-            } else {
-                let len = available.len();
-                reader.consume(len);
-            }
-            continue;
-        }
-        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
-            if buf.len().saturating_add(nl_pos) > max_bytes {
-                reader.consume(nl_pos + 1);
-                buf.clear();
-                return Ok(BoundedLine::TooLarge);
-            }
-            buf.extend_from_slice(&available[..nl_pos]);
-            reader.consume(nl_pos + 1);
-            if buf.last() == Some(&b'\r') {
-                let _ = buf.pop();
-            }
-            let text = String::from_utf8_lossy(buf).into_owned();
-            buf.clear();
-            return Ok(BoundedLine::Line(text));
-        }
-        let avail_len = available.len();
-        if buf.len().saturating_add(avail_len) > max_bytes {
-            reader.consume(avail_len);
-            buf.clear();
-            *discarding = true;
-            return Ok(BoundedLine::TooLarge);
-        }
-        buf.extend_from_slice(available);
-        reader.consume(avail_len);
-    }
+    writer.send_json(resp).await.map_err(|e| e.to_string())
 }
 
 async fn terminate_mcp_child_and_cleanup(
@@ -247,9 +212,9 @@ async fn terminate_mcp_child_and_cleanup(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_mcp_stdio_session(
-    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
-    write_half: &mut tokio::net::unix::OwnedWriteHalf,
+async fn handle_mcp_stdio_session<R, W>(
+    reader: &mut BoundedJsonReader<R>,
+    write_half: &mut JsonLineWriter<W>,
     sandbox_ctx: &SandboxContext,
     verifier: &TicketVerifier,
     project_id: String,
@@ -261,7 +226,11 @@ async fn handle_mcp_stdio_session(
     cwd: Option<String>,
     sandbox: SandboxTier,
     env_vars: BTreeMap<String, String>,
-) {
+    capabilities: Option<SandboxCapabilities>,
+) where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let args_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let args_digest = digest_fields(&args_refs);
     let env_pairs: Vec<String> = env_vars.iter().map(|(k, v)| format!("{k}={v}")).collect();
@@ -277,36 +246,40 @@ async fn handle_mcp_stdio_session(
         sandbox.as_str(),
         &env_digest,
     ]);
-    if let Err(message) = verifier.verify(
+    let cap_digest = capabilities.as_ref().map(SandboxCapabilities::digest);
+    if let Err(message) = verifier.verify_with_capabilities(
         &ticket,
         &project_id,
         epoch,
         "mcp.stdio.start",
         &server_id,
         &payload_digest,
+        cap_digest.as_deref(),
     ) {
+        let _ = send_response(write_half, &plain_error("unauthorized", message)).await;
+        return;
+    }
+
+    if let Some(ref caps) = capabilities
+        && caps.tier != sandbox
+    {
         let _ = send_response(
             write_half,
-            &ExecResponse::Error {
-                code: "unauthorized".to_owned(),
-                message,
-            },
+            &plain_error(
+                "invalid_request",
+                "capabilities.tier must match request sandbox tier",
+            ),
         )
         .await;
         return;
     }
 
-    let resolved_cwd = match resolve_contained_dir(&sandbox_ctx.workspace_root, cwd.as_deref(), false) {
+    let resolved_cwd = match resolve_contained_dir(&sandbox_ctx.workspace_root, cwd.as_deref(), false)
+    {
         Ok(dir) => dir,
         Err(err) => {
-            let _ = send_response(
-                write_half,
-                &ExecResponse::Error {
-                    code: err.code().to_owned(),
-                    message: err.message(),
-                },
-            )
-            .await;
+            let target = cwd.as_deref().unwrap_or(".");
+            let _ = send_response(write_half, &err.into_error_response(target, false)).await;
             return;
         }
     };
@@ -320,10 +293,11 @@ async fn handle_mcp_stdio_session(
         &resolved_cwd,
         sandbox,
         &env_vars,
+        capabilities.as_ref(),
     ) {
         Ok(prep) => prep,
-        Err((code, message)) => {
-            let _ = send_response(write_half, &ExecResponse::Error { code, message }).await;
+        Err(err) => {
+            let _ = send_response(write_half, &err.into_error_response()).await;
             return;
         }
     };
@@ -336,10 +310,10 @@ async fn handle_mcp_stdio_session(
             }
             let _ = send_response(
                 write_half,
-                &ExecResponse::Error {
-                    code: "start_failed".to_owned(),
-                    message: format!("failed to spawn stdio MCP server: {err}"),
-                },
+                &plain_error(
+                    "start_failed",
+                    format!("failed to spawn stdio MCP server: {err}"),
+                ),
             )
             .await;
             return;
@@ -350,10 +324,7 @@ async fn handle_mcp_stdio_session(
         let _ = terminate_mcp_child_and_cleanup(child, 0, prepared.job_tmp_dir).await;
         let _ = send_response(
             write_half,
-            &ExecResponse::Error {
-                code: "start_failed".to_owned(),
-                message: "spawned stdio MCP server had no pid".to_owned(),
-            },
+            &plain_error("start_failed", "spawned stdio MCP server had no pid"),
         )
         .await;
         return;
@@ -365,10 +336,7 @@ async fn handle_mcp_stdio_session(
         let _ = terminate_mcp_child_and_cleanup(child, pid, prepared.job_tmp_dir).await;
         let _ = send_response(
             write_half,
-            &ExecResponse::Error {
-                code: "start_failed".to_owned(),
-                message: "failed to attach stdio pipes for MCP server".to_owned(),
-            },
+            &plain_error("start_failed", "failed to attach stdio pipes for MCP server"),
         )
         .await;
         return;
@@ -397,10 +365,8 @@ async fn handle_mcp_stdio_session(
 
     let mut stdout_reader = BufReader::new(child_stdout);
     let mut stderr_reader = BufReader::new(child_stderr);
-    let mut client_buf: Vec<u8> = Vec::new();
     let mut stdout_buf: Vec<u8> = Vec::new();
     let mut stderr_buf: Vec<u8> = Vec::new();
-    let mut client_discarding = false;
     let mut stdout_discarding = false;
     let mut stderr_discarding = false;
     let mut pending_stdin: Option<String> = None;
@@ -414,10 +380,7 @@ async fn handle_mcp_stdio_session(
             _ = &mut idle_deadline => {
                 let _ = send_response(
                     write_half,
-                    &ExecResponse::Error {
-                        code: "idle_timeout".to_owned(),
-                        message: "stdio MCP session exceeded idle timeout".to_owned(),
-                    },
+                    &plain_error("idle_timeout", "stdio MCP session exceeded idle timeout"),
                 ).await;
                 break;
             }
@@ -434,7 +397,7 @@ async fn handle_mcp_stdio_session(
                     }
                 }
             }
-            client_res = read_bounded_line(reader, &mut client_buf, MAX_MCP_FRAME_BYTES + 65_536, &mut client_discarding), if pending_stdin.is_none() => {
+            client_res = reader.next_line_with_cap(MAX_MCP_FRAME_BYTES + 65_536), if pending_stdin.is_none() => {
                 match client_res {
                     Ok(BoundedLine::Line(raw_line)) => {
                         let trimmed = raw_line.trim();
@@ -446,13 +409,13 @@ async fn handle_mcp_stdio_session(
                                 if data.len() > MAX_MCP_FRAME_BYTES {
                                     let _ = send_response(
                                         write_half,
-                                        &ExecResponse::Error {
-                                            code: "frame_too_large".to_owned(),
-                                            message: format!(
+                                        &plain_error(
+                                            "frame_too_large",
+                                            format!(
                                                 "MCP stdio input exceeds {} byte frame cap",
                                                 MAX_MCP_FRAME_BYTES
                                             ),
-                                        },
+                                        ),
                                     ).await;
                                     break;
                                 }
@@ -474,20 +437,20 @@ async fn handle_mcp_stdio_session(
                             Ok(_) => {
                                 let _ = send_response(
                                     write_half,
-                                    &ExecResponse::Error {
-                                        code: "invalid_request".to_owned(),
-                                        message: "unexpected op during active mcp_stdio session".to_owned(),
-                                    },
+                                    &plain_error(
+                                        "invalid_request",
+                                        "unexpected op during active mcp_stdio session",
+                                    ),
                                 ).await;
                                 break;
                             }
                             Err(err) => {
                                 let _ = send_response(
                                     write_half,
-                                    &ExecResponse::Error {
-                                        code: "invalid_request".to_owned(),
-                                        message: format!("malformed mcp_stdio frame: {err}"),
-                                    },
+                                    &plain_error(
+                                        "invalid_request",
+                                        format!("malformed mcp_stdio frame: {err}"),
+                                    ),
                                 ).await;
                                 break;
                             }
@@ -496,13 +459,10 @@ async fn handle_mcp_stdio_session(
                     Ok(BoundedLine::TooLarge) => {
                         let _ = send_response(
                             write_half,
-                            &ExecResponse::Error {
-                                code: "frame_too_large".to_owned(),
-                                message: format!(
-                                    "client frame exceeded {} byte cap",
-                                    MAX_MCP_FRAME_BYTES
-                                ),
-                            },
+                            &plain_error(
+                                "frame_too_large",
+                                format!("client frame exceeded {} byte cap", MAX_MCP_FRAME_BYTES),
+                            ),
                         ).await;
                         break;
                     }
@@ -525,13 +485,13 @@ async fn handle_mcp_stdio_session(
                     Ok(BoundedLine::TooLarge) => {
                         let _ = send_response(
                             write_half,
-                            &ExecResponse::Error {
-                                code: "frame_too_large".to_owned(),
-                                message: format!(
+                            &plain_error(
+                                "frame_too_large",
+                                format!(
                                     "stdio MCP server output exceeded {} byte frame cap; terminating process group",
                                     MAX_MCP_FRAME_BYTES
                                 ),
-                            },
+                            ),
                         ).await;
                         break;
                     }
@@ -577,8 +537,8 @@ async fn handle_mcp_stdio_session(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_client(
-    stream: UnixStream,
+async fn handle_client<C: RpcConnection>(
+    conn: C,
     registry: mpsc::Sender<RegistryCmd>,
     verifier: SharedVerifier,
     sandbox_ctx: Arc<SandboxContext>,
@@ -586,29 +546,30 @@ async fn handle_client(
     generation: Arc<str>,
     workspace_root: Arc<PathBuf>,
     sandbox_backend: Arc<str>,
+    executor_pubkey: Arc<str>,
 ) {
-    let (read_half, mut write_half) = stream.into_split();
-    let mut reader = BufReader::new(read_half);
-    let mut line = String::new();
+    let (_peer, mut reader, mut write_half) =
+        conn.into_json_stream(DEFAULT_MAX_FRAME_BYTES).into_parts();
 
     loop {
-        line.clear();
-        let read = match reader.read_line(&mut line).await {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
-        };
-        if read == 0 {
-            break;
-        }
-        let req: ExecRequest = match serde_json::from_str(line.trim()) {
-            Ok(req) => req,
-            Err(err) => {
+        let req: ExecRequest = match reader.recv_json().await {
+            Ok(Some(req)) => req,
+            Ok(None) | Err(RpcFrameError::Io(_)) => break,
+            Err(RpcFrameError::FrameTooLarge { max_bytes }) => {
                 let _ = send_response(
                     &mut write_half,
-                    &ExecResponse::Error {
-                        code: "invalid_request".to_owned(),
-                        message: format!("malformed JSON request: {err}"),
-                    },
+                    &plain_error(
+                        "frame_too_large",
+                        format!("request frame exceeded {max_bytes} byte cap"),
+                    ),
+                )
+                .await;
+                break;
+            }
+            Err(RpcFrameError::Json(err)) => {
+                let _ = send_response(
+                    &mut write_half,
+                    &plain_error("invalid_request", format!("malformed JSON request: {err}")),
                 )
                 .await;
                 continue;
@@ -625,6 +586,7 @@ async fn handle_client(
                         generation: generation.to_string(),
                         workspace_root: workspace_root.display().to_string(),
                         sandbox_backend: sandbox_backend.to_string(),
+                        executor_pubkey: Some(executor_pubkey.to_string()),
                     },
                 )
                 .await;
@@ -639,6 +601,7 @@ async fn handle_client(
                 sandbox,
                 timeout_ms,
                 allow_sensitive,
+                capabilities,
             } => {
                 let cwd_field = opt_str_field(cwd.as_deref());
                 let timeout_field = opt_u64_field(timeout_ms);
@@ -650,20 +613,29 @@ async fn handle_client(
                     &timeout_field,
                     bool_field(allow_sensitive),
                 ]);
-                if let Err(message) = verifier.verify(
+                let cap_digest = capabilities.as_ref().map(SandboxCapabilities::digest);
+                if let Err(message) = verifier.verify_with_capabilities(
                     &ticket,
                     &project_id,
                     epoch,
                     "job.start",
                     &idempotency_key,
                     &digest,
+                    cap_digest.as_deref(),
                 ) {
+                    let _ = send_response(&mut write_half, &plain_error("unauthorized", message))
+                        .await;
+                    continue;
+                }
+                if let Some(ref caps) = capabilities
+                    && caps.tier != sandbox
+                {
                     let _ = send_response(
                         &mut write_half,
-                        &ExecResponse::Error {
-                            code: "unauthorized".to_owned(),
-                            message,
-                        },
+                        &plain_error(
+                            "invalid_request",
+                            "capabilities.tier must match request sandbox tier",
+                        ),
                     )
                     .await;
                     continue;
@@ -675,14 +647,10 @@ async fn handle_client(
                 ) {
                     Ok(dir) => dir,
                     Err(err) => {
-                        let _ = send_response(
-                            &mut write_half,
-                            &ExecResponse::Error {
-                                code: err.code().to_owned(),
-                                message: err.message(),
-                            },
-                        )
-                        .await;
+                        let target = cwd.as_deref().unwrap_or(".");
+                        let _ =
+                            send_response(&mut write_half, &err.into_error_response(target, false))
+                                .await;
                         continue;
                     }
                 };
@@ -697,6 +665,7 @@ async fn handle_client(
                         sandbox,
                         timeout_ms,
                         allow_sensitive,
+                        capabilities: capabilities.map(Box::new),
                         reply: tx,
                     })
                     .await
@@ -706,11 +675,8 @@ async fn handle_client(
                 }
                 let resp = match rx.await {
                     Ok(Ok((job, deduplicated))) => ExecResponse::JobStarted { job, deduplicated },
-                    Ok(Err((code, message))) => ExecResponse::Error { code, message },
-                    Err(_) => ExecResponse::Error {
-                        code: "internal".to_owned(),
-                        message: "registry dropped reply".to_owned(),
-                    },
+                    Ok(Err(err)) => err.into_error_response(),
+                    Err(_) => plain_error("internal", "registry dropped reply"),
                 };
                 let _ = send_response(&mut write_half, &resp).await;
             }
@@ -725,14 +691,8 @@ async fn handle_client(
                 }
                 let resp = match rx.await {
                     Ok(Ok(job)) => ExecResponse::JobStatusOk { job },
-                    Ok(Err(message)) => ExecResponse::Error {
-                        code: "not_found".to_owned(),
-                        message,
-                    },
-                    Err(_) => ExecResponse::Error {
-                        code: "internal".to_owned(),
-                        message: "registry dropped reply".to_owned(),
-                    },
+                    Ok(Err(message)) => plain_error("not_found", message),
+                    Err(_) => plain_error("internal", "registry dropped reply"),
                 };
                 let _ = send_response(&mut write_half, &resp).await;
             }
@@ -755,10 +715,7 @@ async fn handle_client(
                 let Ok(Ok(job)) = status_rx.await else {
                     let _ = send_response(
                         &mut write_half,
-                        &ExecResponse::Error {
-                            code: "not_found".to_owned(),
-                            message: format!("unknown job_id {job_id}"),
-                        },
+                        &plain_error("not_found", format!("unknown job_id {job_id}")),
                     )
                     .await;
                     continue;
@@ -772,14 +729,8 @@ async fn handle_client(
                     &job.idempotency_key,
                     &digest,
                 ) {
-                    let _ = send_response(
-                        &mut write_half,
-                        &ExecResponse::Error {
-                            code: "unauthorized".to_owned(),
-                            message,
-                        },
-                    )
-                    .await;
+                    let _ = send_response(&mut write_half, &plain_error("unauthorized", message))
+                        .await;
                     continue;
                 }
                 let (tx, rx) = oneshot::channel();
@@ -800,14 +751,8 @@ async fn handle_client(
                         state,
                         cancel_requested,
                     },
-                    Ok(Err(message)) => ExecResponse::Error {
-                        code: "cancel_failed".to_owned(),
-                        message,
-                    },
-                    Err(_) => ExecResponse::Error {
-                        code: "internal".to_owned(),
-                        message: "registry dropped reply".to_owned(),
-                    },
+                    Ok(Err(message)) => plain_error("cancel_failed", message),
+                    Err(_) => plain_error("internal", "registry dropped reply"),
                 };
                 let _ = send_response(&mut write_half, &resp).await;
             }
@@ -831,20 +776,14 @@ async fn handle_client(
                 let mut sub = match rx.await {
                     Ok(Ok(sub)) => sub,
                     Ok(Err(message)) => {
-                        let _ = send_response(
-                            &mut write_half,
-                            &ExecResponse::Error {
-                                code: "attach_failed".to_owned(),
-                                message,
-                            },
-                        )
-                        .await;
+                        let _ =
+                            send_response(&mut write_half, &plain_error("attach_failed", message))
+                                .await;
                         continue;
                     }
                     Err(_) => break,
                 };
 
-                // Stream all bytes from `cursor` to completion in bounded 64 KiB frames.
                 loop {
                     let snapshot = sub.progress_rx.borrow_and_update().clone();
                     while cursor < snapshot.bytes_written {
@@ -868,7 +807,9 @@ async fn handle_client(
                                 cursor = next_end;
                             }
                             Err(err) => {
-                                eprintln!("c1-execd read_log_range error for {job_id} ({cursor}..{next_end}): {err}");
+                                eprintln!(
+                                    "c1-execd read_log_range error for {job_id} ({cursor}..{next_end}): {err}"
+                                );
                                 break;
                             }
                         }
@@ -922,14 +863,8 @@ async fn handle_client(
                 if let Err(message) =
                     verifier.verify(&ticket, &project_id, epoch, "fs.read", &path, &digest)
                 {
-                    let _ = send_response(
-                        &mut write_half,
-                        &ExecResponse::Error {
-                            code: "unauthorized".to_owned(),
-                            message,
-                        },
-                    )
-                    .await;
+                    let _ = send_response(&mut write_half, &plain_error("unauthorized", message))
+                        .await;
                     continue;
                 }
                 let resp = match read_contained_file(&workspace_root, &path, allow_sensitive) {
@@ -949,10 +884,7 @@ async fn handle_client(
                             truncated: slice.truncated,
                         }
                     }
-                    Err(err) => ExecResponse::Error {
-                        code: err.code().to_owned(),
-                        message: err.message(),
-                    },
+                    Err(err) => err.into_error_response(&path, false),
                 };
                 let _ = send_response(&mut write_half, &resp).await;
             }
@@ -973,31 +905,18 @@ async fn handle_client(
                 if let Err(message) =
                     verifier.verify(&ticket, &project_id, epoch, "fs.write", &path, &digest)
                 {
-                    let _ = send_response(
-                        &mut write_half,
-                        &ExecResponse::Error {
-                            code: "unauthorized".to_owned(),
-                            message,
-                        },
-                    )
-                    .await;
+                    let _ = send_response(&mut write_half, &plain_error("unauthorized", message))
+                        .await;
                     continue;
                 }
-                let resp = match write_contained_file(
-                    &workspace_root,
-                    &path,
-                    &content,
-                    allow_sensitive,
-                ) {
-                    Ok(bytes_written) => ExecResponse::FsWriteOk {
-                        path,
-                        bytes_written,
-                    },
-                    Err(err) => ExecResponse::Error {
-                        code: err.code().to_owned(),
-                        message: err.message(),
-                    },
-                };
+                let resp =
+                    match write_contained_file(&workspace_root, &path, &content, allow_sensitive) {
+                        Ok(bytes_written) => ExecResponse::FsWriteOk {
+                            path,
+                            bytes_written,
+                        },
+                        Err(err) => err.into_error_response(&path, true),
+                    };
                 let _ = send_response(&mut write_half, &resp).await;
             }
             ExecRequest::FsEdit {
@@ -1034,14 +953,8 @@ async fn handle_client(
                 if let Err(message) =
                     verifier.verify(&ticket, &project_id, epoch, "fs.edit", &path, &digest)
                 {
-                    let _ = send_response(
-                        &mut write_half,
-                        &ExecResponse::Error {
-                            code: "unauthorized".to_owned(),
-                            message,
-                        },
-                    )
-                    .await;
+                    let _ = send_response(&mut write_half, &plain_error("unauthorized", message))
+                        .await;
                     continue;
                 }
                 let resp = match edit_contained_file(
@@ -1065,10 +978,7 @@ async fn handle_client(
                         bytes_written: outcome.bytes_written,
                         diff_preview: outcome.diff_preview,
                     },
-                    Err(err) => ExecResponse::Error {
-                        code: err.code().to_owned(),
-                        message: err.message(),
-                    },
+                    Err(err) => err.into_error_response(&path, true),
                 };
                 let _ = send_response(&mut write_half, &resp).await;
             }
@@ -1096,14 +1006,8 @@ async fn handle_client(
                 if let Err(message) =
                     verifier.verify(&ticket, &project_id, epoch, "fs.list", rel_key, &digest)
                 {
-                    let _ = send_response(
-                        &mut write_half,
-                        &ExecResponse::Error {
-                            code: "unauthorized".to_owned(),
-                            message,
-                        },
-                    )
-                    .await;
+                    let _ = send_response(&mut write_half, &plain_error("unauthorized", message))
+                        .await;
                     continue;
                 }
                 let resp = match list_contained_dir(
@@ -1119,10 +1023,7 @@ async fn handle_client(
                         entries,
                         truncated,
                     },
-                    Err(err) => ExecResponse::Error {
-                        code: err.code().to_owned(),
-                        message: err.message(),
-                    },
+                    Err(err) => err.into_error_response(rel_key, false),
                 };
                 let _ = send_response(&mut write_half, &resp).await;
             }
@@ -1152,14 +1053,8 @@ async fn handle_client(
                 if let Err(message) =
                     verifier.verify(&ticket, &project_id, epoch, "fs.search", rel_key, &digest)
                 {
-                    let _ = send_response(
-                        &mut write_half,
-                        &ExecResponse::Error {
-                            code: "unauthorized".to_owned(),
-                            message,
-                        },
-                    )
-                    .await;
+                    let _ = send_response(&mut write_half, &plain_error("unauthorized", message))
+                        .await;
                     continue;
                 }
                 let resp = match search_contained_files(
@@ -1176,10 +1071,7 @@ async fn handle_client(
                         matches,
                         truncated,
                     },
-                    Err(err) => ExecResponse::Error {
-                        code: err.code().to_owned(),
-                        message: err.message(),
-                    },
+                    Err(err) => err.into_error_response(file_pattern.as_deref().unwrap_or(rel_key), false),
                 };
                 let _ = send_response(&mut write_half, &resp).await;
             }
@@ -1193,6 +1085,7 @@ async fn handle_client(
                 cwd,
                 sandbox,
                 env_vars,
+                capabilities,
             } => {
                 handle_mcp_stdio_session(
                     &mut reader,
@@ -1208,6 +1101,7 @@ async fn handle_client(
                     cwd,
                     sandbox,
                     env_vars,
+                    capabilities,
                 )
                 .await;
                 break;
@@ -1215,11 +1109,10 @@ async fn handle_client(
             ExecRequest::McpStdioInput { .. } | ExecRequest::McpStdioClose => {
                 let _ = send_response(
                     &mut write_half,
-                    &ExecResponse::Error {
-                        code: "no_active_session".to_owned(),
-                        message: "mcp_stdio_input/close received without an active mcp_stdio_start session"
-                            .to_owned(),
-                    },
+                    &plain_error(
+                        "no_active_session",
+                        "mcp_stdio_input/close received without an active mcp_stdio_start session",
+                    ),
                 )
                 .await;
             }
@@ -1229,18 +1122,26 @@ async fn handle_client(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let uid = rustix::process::getuid().as_raw();
     let config = match parse_args()? {
         Mode::Attach { socket } => {
-            let stream = UnixStream::connect(&socket).await?;
-            let (remote_in, remote_out) = stream.into_split();
-            bridge_streams(tokio::io::stdin(), tokio::io::stdout(), remote_in, remote_out).await?;
+            let remote = UnixRpcConnector::new(&socket)
+                .with_expected_uid(uid)
+                .connect()
+                .await?;
+            let (_peer, remote_in, remote_out) = remote.into_split();
+            let (_stdio_peer, local_in, local_out) = StdioRpcConnection::stdio().into_split();
+            bridge_streams(local_in, local_out, remote_in, remote_out).await?;
             return Ok(());
         }
-        Mode::Serve(cfg) => cfg,
+        Mode::Serve(cfg) => *cfg,
     };
     let workspace_root = Arc::new(std::fs::canonicalize(&config.workspace)?);
     std::fs::create_dir_all(&config.state_dir)?;
     let canonical_state_dir = std::fs::canonicalize(&config.state_dir)?;
+    let executor_kp = load_or_create_executor_keypair(&canonical_state_dir)?;
+    let executor_pubkey: Arc<str> = Arc::from(executor_kp.public_key().to_hex());
+
     let canonical_socket_path = {
         let parent = config
             .socket
@@ -1267,24 +1168,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     tokio::spawn(actor.run());
 
-    let sandbox_ctx = Arc::new(SandboxContext {
-        workspace_root: (*workspace_root).clone(),
-        state_dir: canonical_state_dir,
-        socket_path: canonical_socket_path.clone(),
-    });
+    let sandbox_ctx = Arc::new(SandboxContext::new(
+        (*workspace_root).clone(),
+        canonical_state_dir,
+        canonical_socket_path.clone(),
+    ));
 
-    if canonical_socket_path.exists() {
-        let _ = std::fs::remove_file(&canonical_socket_path);
-    }
-
-    let listener = UnixListener::bind(&canonical_socket_path)?;
-    std::fs::set_permissions(
-        &canonical_socket_path,
-        std::fs::Permissions::from_mode(0o600),
-    )?;
+    let mut listener = UnixRpcListener::bind_with_uid(&canonical_socket_path, uid)?;
 
     let verifier = Arc::new(TicketVerifier::new(
-        config.secret,
+        config.core_pubkey,
         executor_id.to_string(),
         generation.to_string(),
         workspace_root.display().to_string(),
@@ -1294,6 +1187,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ready = serde_json::json!({
         "ready": true,
         "executor_id": executor_id.as_ref(),
+        "executor_pubkey": executor_pubkey.as_ref(),
         "generation": generation.as_ref(),
         "socket": canonical_socket_path.display().to_string(),
         "workspace_root": workspace_root.display().to_string(),
@@ -1304,9 +1198,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         tokio::select! {
             accepted = listener.accept() => {
-                if let Ok((stream, _)) = accepted {
+                if let Ok(conn) = accepted {
                     tokio::spawn(handle_client(
-                        stream,
+                        conn,
                         registry_tx.clone(),
                         Arc::clone(&verifier),
                         Arc::clone(&sandbox_ctx),
@@ -1314,6 +1208,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         Arc::clone(&generation),
                         Arc::clone(&workspace_root),
                         Arc::clone(&sandbox_backend),
+                        Arc::clone(&executor_pubkey),
                     ));
                 }
             }
@@ -1328,71 +1223,324 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
-    use super::{BoundedLine, bridge_streams, read_bounded_line};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+    use super::*;
+    use c1_proto::exec::{CapabilityDenied, CapabilityKind};
+    use c1_proto::ticket::{TicketClaims, TicketSigner};
+    use c1_proto::transport::{PeerIdentity, StreamRpcConnection};
 
-    #[tokio::test]
-    async fn attach_bridge_forwards_bidirectionally_and_exits_on_eof() {
-        let (mut client_w, local_in) = tokio::io::duplex(256);
-        let (local_out, mut client_r) = tokio::io::duplex(256);
-        let (mut daemon_w, remote_in) = tokio::io::duplex(256);
-        let (remote_out, mut daemon_r) = tokio::io::duplex(256);
+    #[test]
+    fn cli_requires_core_pubkey_and_rejects_legacy_symmetric_secret() {
+        let core_kp = ComponentKeypair::from_seed([0x55; 32]);
+        let pub_hex = core_kp.public_key().to_hex();
 
-        let bridge = tokio::spawn(bridge_streams(local_in, local_out, remote_in, remote_out));
+        // Rejects legacy `--secret` flag cleanly.
+        let legacy = parse_args_from(
+            [
+                "--socket",
+                "/tmp/a.sock",
+                "--state-dir",
+                "/tmp/st",
+                "--workspace",
+                "/tmp/ws",
+                "--executor-id",
+                "exec-1",
+                "--secret",
+                &pub_hex,
+            ]
+            .into_iter()
+            .map(str::to_owned),
+            None,
+        );
+        assert!(legacy.is_err());
 
-        client_w.write_all(b"{\"type\":\"hello\"}\n").await.unwrap();
-        client_w.shutdown().await.unwrap();
-
-        let mut got_req = String::new();
-        daemon_r.read_to_string(&mut got_req).await.unwrap();
-        assert_eq!(got_req, "{\"type\":\"hello\"}\n");
-
-        daemon_w.write_all(b"{\"type\":\"hello.ok\"}\n").await.unwrap();
-        daemon_w.shutdown().await.unwrap();
-
-        let mut got_resp = String::new();
-        client_r.read_to_string(&mut got_resp).await.unwrap();
-        assert_eq!(got_resp, "{\"type\":\"hello.ok\"}\n");
-
-        bridge.await.unwrap().unwrap();
+        // Accepts `--core-pubkey` or `C1_CORE_PUBKEY`.
+        let parsed = parse_args_from(
+            [
+                "--socket",
+                "/tmp/a.sock",
+                "--state-dir",
+                "/tmp/st",
+                "--workspace",
+                "/tmp/ws",
+                "--executor-id",
+                "exec-1",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+            Some(pub_hex),
+        )
+        .unwrap();
+        assert!(matches!(parsed, Mode::Serve(_)));
     }
 
     #[tokio::test]
-    async fn read_bounded_line_is_cancel_safe_and_enforces_cap() {
-        let (mut w, r) = tokio::io::duplex(256);
-        let mut reader = BufReader::new(r);
-        let mut buf = Vec::new();
-        let mut discarding = false;
+    async fn e2e_rpc_enforces_ed25519_tickets_and_structured_capability_denied_errors() {
+        let base = std::env::temp_dir().join(format!("c1-execd-rpc-{}", Uuid::now_v7()));
+        let state_dir = base.join("state");
+        let ws = base.join("ws");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("readme.txt"), "hello zero trust\n").unwrap();
+        std::fs::write(ws.join(".env"), "API_SECRET=blocked\n").unwrap();
 
-        w.write_all(b"{\"part1\":").await.unwrap();
-        let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
-        let _ = tx.send(());
+        let canon_ws = std::fs::canonicalize(&ws).unwrap();
+        let canon_state = std::fs::canonicalize(&state_dir).unwrap();
+        let sock_path = canon_state.join("execd.sock");
 
-        // First poll consumes the partial chunk, then cancels via select! when rx resolves.
-        let interrupted = tokio::select! {
-            biased;
-            res = read_bounded_line(&mut reader, &mut buf, 64, &mut discarding) => {
-                assert!(res.is_err(), "should not finish without newline: {res:?}");
-                false
-            }
-            _ = &mut rx => true,
+        let core_kp = ComponentKeypair::from_seed([0x11; 32]);
+        let exec_kp = load_or_create_executor_keypair(&canon_state).unwrap();
+        let exec_pubkey_hex = exec_kp.public_key().to_hex();
+
+        let signer = TicketSigner::new(core_kp.clone());
+        let forged_signer = TicketSigner::new(exec_kp);
+
+        let generation = "gen-rpc-1".to_owned();
+        let executor_id = "exec-local".to_owned();
+        let ws_str = canon_ws.display().to_string();
+
+        let (actor, registry_tx) = RegistryActor::open(
+            canon_state.clone(),
+            canon_ws.clone(),
+            sock_path.clone(),
+            generation.clone(),
+        )
+        .unwrap();
+        tokio::spawn(actor.run());
+
+        let verifier = Arc::new(TicketVerifier::new(
+            core_kp.public_key(),
+            executor_id.clone(),
+            generation.clone(),
+            ws_str.clone(),
+        ));
+        let sandbox_ctx = Arc::new(SandboxContext::new(
+            canon_ws.clone(),
+            canon_state.clone(),
+            sock_path,
+        ));
+
+        let (client_in, server_out) = tokio::io::duplex(64 * 1024);
+        let (server_in, client_out) = tokio::io::duplex(64 * 1024);
+        let srv_conn = StreamRpcConnection::new(
+            PeerIdentity::UnixPeer {
+                uid: rustix::process::getuid().as_raw(),
+                pid: None,
+            },
+            server_in,
+            server_out,
+        );
+        let srv_task = tokio::spawn(handle_client(
+            srv_conn,
+            registry_tx,
+            verifier,
+            sandbox_ctx,
+            Arc::from(executor_id.as_str()),
+            Arc::from(generation.as_str()),
+            Arc::new(canon_ws.clone()),
+            Arc::from(sandbox::detect_sandbox_backend().as_str()),
+            Arc::from(exec_pubkey_hex.as_str()),
+        ));
+
+        let mut client = StreamRpcConnection::new(PeerIdentity::StdioBridge, client_in, client_out)
+            .into_json_stream(64 * 1024);
+
+        // 1. Hello returns executor_pubkey.
+        client.send_json(&ExecRequest::Hello).await.unwrap();
+        let hello: ExecResponse = client.recv_json().await.unwrap().unwrap();
+        assert!(matches!(
+            hello,
+            ExecResponse::HelloOk {
+                executor_pubkey: Some(ref pk),
+                ..
+            } if pk == &exec_pubkey_hex
+        ));
+
+        // 2. Forged ticket signed by Executor's own keypair is rejected (`unauthorized`).
+        let read_digest = digest_fields(&[
+            "fs.read",
+            "readme.txt",
+            &opt_u64_field(None),
+            &opt_u64_field(None),
+            opt_bool_field(None),
+            bool_field(false),
+        ]);
+        let read_claims = TicketClaims {
+            project_id: "p1",
+            epoch: 1,
+            executor_id: &executor_id,
+            generation: &generation,
+            workspace_root: &ws_str,
+            action: "fs.read",
+            idempotency_key: "readme.txt",
+            payload_digest: &read_digest,
+            capabilities_digest: None,
         };
-        assert!(interrupted);
-        assert_eq!(buf, b"{\"part1\":");
+        client
+            .send_json(&ExecRequest::FsRead {
+                project_id: "p1".to_owned(),
+                epoch: 1,
+                ticket: forged_signer.sign(&read_claims),
+                path: "readme.txt".to_owned(),
+                offset: None,
+                limit: None,
+                hashline: None,
+                allow_sensitive: false,
+            })
+            .await
+            .unwrap();
+        let forged_resp: ExecResponse = client.recv_json().await.unwrap().unwrap();
+        assert!(matches!(
+            forged_resp,
+            ExecResponse::Error { ref code, .. } if code == "unauthorized"
+        ));
 
-        w.write_all(b"\"part2\"}\n").await.unwrap();
-        let got = read_bounded_line(&mut reader, &mut buf, 64, &mut discarding).await.unwrap();
-        assert_eq!(got, BoundedLine::Line("{\"part1\":\"part2\"}".to_owned()));
+        // 3. Valid Core-signed Ed25519 ticket reads `readme.txt`.
+        client
+            .send_json(&ExecRequest::FsRead {
+                project_id: "p1".to_owned(),
+                epoch: 1,
+                ticket: signer.sign(&read_claims),
+                path: "readme.txt".to_owned(),
+                offset: None,
+                limit: None,
+                hashline: None,
+                allow_sensitive: false,
+            })
+            .await
+            .unwrap();
+        let ok_read: ExecResponse = client.recv_json().await.unwrap().unwrap();
+        assert!(matches!(
+            ok_read,
+            ExecResponse::FsReadOk { ref content, .. } if content.contains("hello zero trust")
+        ));
 
-        // Oversized line drains silently until newline without duplicate TooLarge frames or tail leak.
-        w.write_all(&[b'x'; 100]).await.unwrap();
-        let got_oversized = read_bounded_line(&mut reader, &mut buf, 32, &mut discarding).await.unwrap();
-        assert_eq!(got_oversized, BoundedLine::TooLarge);
-        assert!(discarding);
-        w.write_all(b"TAIL_LEAK\nafter_ok\n").await.unwrap();
-        let got_next = read_bounded_line(&mut reader, &mut buf, 32, &mut discarding).await.unwrap();
-        assert_eq!(got_next, BoundedLine::Line("after_ok".to_owned()));
-        assert!(!discarding);
+        // 4. Sensitive file `.env` returns structured `CapabilityDenied { kind: SecretPath }`.
+        let env_digest = digest_fields(&[
+            "fs.read",
+            ".env",
+            &opt_u64_field(None),
+            &opt_u64_field(None),
+            opt_bool_field(None),
+            bool_field(false),
+        ]);
+        let env_claims = TicketClaims {
+            idempotency_key: ".env",
+            payload_digest: &env_digest,
+            ..read_claims
+        };
+        client
+            .send_json(&ExecRequest::FsRead {
+                project_id: "p1".to_owned(),
+                epoch: 1,
+                ticket: signer.sign(&env_claims),
+                path: ".env".to_owned(),
+                offset: None,
+                limit: None,
+                hashline: None,
+                allow_sensitive: false,
+            })
+            .await
+            .unwrap();
+        let sec_resp: ExecResponse = client.recv_json().await.unwrap().unwrap();
+        assert!(matches!(
+            sec_resp,
+            ExecResponse::Error {
+                ref code,
+                capability_denied: Some(CapabilityDenied {
+                    kind: CapabilityKind::SecretPath,
+                    ref target,
+                    ..
+                }),
+                ..
+            } if code == "secret_path_denied" && target == ".env"
+        ));
+
+        // 5. Escaping write (`../outside.txt`) returns structured `CapabilityDenied { kind: FsWrite }`.
+        let write_digest = digest_fields(&["fs.write", "../outside.txt", "bad", bool_field(false)]);
+        let write_claims = TicketClaims {
+            action: "fs.write",
+            idempotency_key: "../outside.txt",
+            payload_digest: &write_digest,
+            ..read_claims
+        };
+        client
+            .send_json(&ExecRequest::FsWrite {
+                project_id: "p1".to_owned(),
+                epoch: 1,
+                ticket: signer.sign(&write_claims),
+                path: "../outside.txt".to_owned(),
+                content: "bad".to_owned(),
+                allow_sensitive: false,
+            })
+            .await
+            .unwrap();
+        let escape_resp: ExecResponse = client.recv_json().await.unwrap().unwrap();
+        assert!(matches!(
+            escape_resp,
+            ExecResponse::Error {
+                ref code,
+                capability_denied: Some(CapabilityDenied {
+                    kind: CapabilityKind::FsWrite,
+                    ..
+                }),
+                ..
+            } if code == "path_forbidden"
+        ));
+
+        // 6. Disallowed env_allowlist in `JobStart` returns structured `CapabilityDenied { kind: EnvVar }`.
+        let bad_caps = SandboxCapabilities {
+            tier: SandboxTier::WorkspaceWrite,
+            env_allowlist: vec!["LD_PRELOAD".to_owned()],
+            ..SandboxCapabilities::default()
+        };
+        let cap_digest = bad_caps.digest();
+        let job_digest = digest_fields(&[
+            "job.start",
+            "echo hi",
+            &opt_str_field(None),
+            "workspace_write",
+            &opt_u64_field(None),
+            bool_field(false),
+        ]);
+        let job_claims = TicketClaims {
+            action: "job.start",
+            idempotency_key: "job-bad-env",
+            payload_digest: &job_digest,
+            capabilities_digest: Some(&cap_digest),
+            ..read_claims
+        };
+        client
+            .send_json(&ExecRequest::JobStart {
+                project_id: "p1".to_owned(),
+                epoch: 1,
+                idempotency_key: "job-bad-env".to_owned(),
+                ticket: signer.sign(&job_claims),
+                command: "echo hi".to_owned(),
+                cwd: None,
+                sandbox: SandboxTier::WorkspaceWrite,
+                timeout_ms: None,
+                allow_sensitive: false,
+                capabilities: Some(bad_caps),
+            })
+            .await
+            .unwrap();
+        let env_err_resp: ExecResponse = client.recv_json().await.unwrap().unwrap();
+        assert!(matches!(
+            env_err_resp,
+            ExecResponse::Error {
+                capability_denied: Some(CapabilityDenied {
+                    kind: CapabilityKind::EnvVar,
+                    ref target,
+                    ..
+                }),
+                ..
+            } if target == "LD_PRELOAD"
+        ));
+
+        drop(client);
+        srv_task.await.unwrap();
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
