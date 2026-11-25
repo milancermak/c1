@@ -192,7 +192,31 @@ function classifyEntry(pkg, rel) {
 			return { status: "dropped", note: "Unused vendor OAuth flow or local callback HTTP server" };
 		}
 		if (rel.startsWith("api/")) {
-			return { status: "phase3", target: `crates/pi-ai/src/${rel.replace(/\.js$/, ".rs").replaceAll("-", "_")}` };
+			if (
+				rel.startsWith("api/azure-openai") ||
+				rel === "api/bedrock-converse-stream.js" ||
+				rel === "api/lazy.js"
+			) {
+				return { status: "dropped", note: "Inactive vendor SDK / lazy loader omitted in Rust wire layer" };
+			}
+			const apiMap = {
+				"api/github-copilot-headers.js": "crates/pi-ai/src/api/copilot_headers.rs",
+				"api/transform-messages.js": "crates/pi-ai/src/utils/transcript.rs",
+				"api/typesafe-system-one.js": "crates/pi-ai/src/api/openai_decisions.rs",
+			};
+			return {
+				status: "phase3",
+				target: apiMap[rel] ?? `crates/pi-ai/src/${rel.replace(/\.js$/, ".rs").replaceAll("-", "_")}`,
+			};
+		}
+		if (rel === "stream.js" || rel === "images.js" || rel === "images-api-registry.js" || rel === "image-models.js") {
+			const phase3Top = {
+				"stream.js": "crates/pi-ai/src/stream.rs",
+				"images.js": "crates/pi-ai/src/images.rs",
+				"images-api-registry.js": "crates/pi-ai/src/images.rs",
+				"image-models.js": "crates/pi-ai/src/catalog.rs",
+			};
+			return { status: "phase3", target: phase3Top[rel] };
 		}
 		const aiMap = {
 			"index.js": "crates/pi-ai/src/lib.rs",
@@ -226,13 +250,35 @@ function classifyEntry(pkg, rel) {
 			rel.startsWith("images/") ||
 			rel.startsWith("storage/store/") ||
 			rel === "storage/indexeddb.js" ||
+			rel === "storage/sqlite/cloudflare.js" ||
 			rel.startsWith("storage/jsonl/") ||
 			rel.startsWith("testing/env-") ||
 			rel === "testing/storage-benchmark.js"
 		) {
-			return { status: "dropped", note: "Replaced by c1-execd Rust ACI tools or unused non-SQLite storage backend" };
+			return { status: "dropped", note: "Replaced by c1-execd Rust ACI tools or unused non-SQLite/Cloudflare storage backend" };
 		}
-		if (rel.startsWith("storage/") || rel.startsWith("session/") || rel.startsWith("testing/")) {
+		if (rel.startsWith("testing/")) {
+			return { status: "phase5", target: "crates/pi-durable/tests/storage_conformance.rs" };
+		}
+		const phase5Map = {
+			"documents.js": "crates/pi-durable/src/documents.rs",
+			"entries.js": "crates/pi-durable/src/entries.rs",
+			"errors.js": "crates/pi-durable/src/errors.rs",
+			"ids.js": "crates/pi-durable/src/ids.rs",
+			"search.js": "crates/pi-durable/src/search.rs",
+			"signals.js": "crates/pi-durable/src/signals.rs",
+			"tasks.js": "crates/pi-durable/src/tasks.rs",
+			"timers.js": "crates/pi-durable/src/timers.rs",
+			"truncate.js": "crates/pi-durable/src/truncate.rs",
+			"types.js": "crates/pi-durable/src/types.rs",
+			"storage/sqlite/index.js": "crates/pi-durable/src/storage/sqlite/mod.rs",
+			"storage/sqlite/database.js": "crates/pi-durable/src/storage/sqlite/storage.rs",
+			"storage/sqlite/node.js": "crates/pi-durable/src/storage/sqlite/storage.rs",
+		};
+		if (phase5Map[rel]) {
+			return { status: "phase5", target: phase5Map[rel] };
+		}
+		if (rel.startsWith("storage/") || rel.startsWith("session/")) {
 			return { status: "phase5", target: `crates/pi-durable/src/${rel.replace(/\.js$/, ".rs").replaceAll("-", "_")}` };
 		}
 		return { status: "phase6", target: `crates/pi-durable/src/${rel.replace(/\.js$/, ".rs").replaceAll("-", "_")}` };

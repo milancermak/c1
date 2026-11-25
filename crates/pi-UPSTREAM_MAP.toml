@@ -668,16 +668,16 @@ package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "api/azure-openai-config.js"
 sha256 = "8a55ebc297d4def398a2e27c15d2a9f3f04ce52cd47f039f645f46e2eb74abc8"
-status = "phase3"
-target = "crates/pi-ai/src/api/azure_openai_config.rs"
+status = "dropped"
+note = "Inactive vendor SDK / lazy loader omitted in Rust wire layer"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "api/azure-openai-responses.js"
 sha256 = "465b43563caceac531c36b712f72788066b23eb26ab11393b428306b1f23b636"
-status = "phase3"
-target = "crates/pi-ai/src/api/azure_openai_responses.rs"
+status = "dropped"
+note = "Inactive vendor SDK / lazy loader omitted in Rust wire layer"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -692,8 +692,8 @@ package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "api/bedrock-converse-stream.js"
 sha256 = "c71b8b3e960702a13a380c5d33c260b346c584a97290ab498498371c2d2ab433"
-status = "phase3"
-target = "crates/pi-ai/src/api/bedrock_converse_stream.rs"
+status = "dropped"
+note = "Inactive vendor SDK / lazy loader omitted in Rust wire layer"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -757,7 +757,7 @@ version = "1.6.0"
 upstream = "api/github-copilot-headers.js"
 sha256 = "cd09a447ea282f5df02aab057f372d48ab95d72adb1d9d74510a2b5e1c7d78b3"
 status = "phase3"
-target = "crates/pi-ai/src/api/github_copilot_headers.rs"
+target = "crates/pi-ai/src/api/copilot_headers.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -804,8 +804,8 @@ package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "api/lazy.js"
 sha256 = "8b8cdd13fdc49ff6e1785ecbdc8e20e86206892a18079a4349ca2910afb4d4b4"
-status = "phase3"
-target = "crates/pi-ai/src/api/lazy.rs"
+status = "dropped"
+note = "Inactive vendor SDK / lazy loader omitted in Rust wire layer"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -981,7 +981,7 @@ version = "1.6.0"
 upstream = "api/transform-messages.js"
 sha256 = "5654d81fdacdf3f3e9ca9eb89c4dfa71b742b852163ecd49ba38307f876db63e"
 status = "phase3"
-target = "crates/pi-ai/src/api/transform_messages.rs"
+target = "crates/pi-ai/src/utils/transcript.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -989,7 +989,7 @@ version = "1.6.0"
 upstream = "api/typesafe-system-one.js"
 sha256 = "0c708b9b8a80a4401d38b131f5d9f359d5e8c1b0d38753a6a808d2d624dc2c2a"
 status = "phase3"
-target = "crates/pi-ai/src/api/typesafe_system_one.rs"
+target = "crates/pi-ai/src/api/openai_decisions.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
@@ -1212,23 +1212,23 @@ package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "image-models.js"
 sha256 = "281e5aeaaa5464a2a2761ced19c1ed4f9e486d9f5396fa7ce8f709e08e8135f8"
-status = "phase2"
-target = "crates/pi-ai/src/image_models.rs"
+status = "phase3"
+target = "crates/pi-ai/src/catalog.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "images-api-registry.js"
 sha256 = "f0c1987d73ba7e84ee398e70755e309d9ec813d724f2a3116f2376b1cd1b0ab7"
-status = "phase2"
-target = "crates/pi-ai/src/images_api_registry.rs"
+status = "phase3"
+target = "crates/pi-ai/src/images.rs"
 
 [[files]]
 package = "@earendil-works/pi-ai"
 version = "1.6.0"
 upstream = "images.js"
 sha256 = "ba363450c047ac2573f1f65c60898b02b606c9258b9dd113755af5c1968a9915"
-status = "phase2"
+status = "phase3"
 target = "crates/pi-ai/src/images.rs"
 
 [[files]]
@@ -2724,7 +2724,7 @@ package = "@earendil-works/pi-durable"
 version = "1.6.0"
 upstream = "documents.js"
 sha256 = "8d9f43b6ddd10914bb2324d69e2c2a7143725cb8dfa610a778b51c8ea5f3de09"
-status = "phase6"
+status = "phase5"
 target = "crates/pi-durable/src/documents.rs"
 
 [[files]]
@@ -2732,7 +2732,7 @@ package = "@earendil-works/pi-durable"
 version = "1.6.0"
 upstream = "entries.js"
 sha256 = "a7cde8863338492a298b6a7aa4df0c51cfcef372a27fd9504fa4b839e869a415"
-status = "phase6"
+status = "phase5"
 target = "crates/pi-durable/src/entries.rs"
 
 [[files]]
@@ -2741,7 +2741,7 @@ version = "1.6.0"
 upstream = "env/decode.js"
 sha256 = "7a64062da07da645497bc73edddfcb001d09effd90107f2c83b3247adf5b617e"
 status = "dropped"
-note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite storage backend"
+note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite/Cloudflare storage backend"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -2749,7 +2749,7 @@ version = "1.6.0"
 upstream = "env/index.js"
 sha256 = "853e43c6c08112d41af65a2802114d694e5843de908e9d63f561af17b12276f4"
 status = "dropped"
-note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite storage backend"
+note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite/Cloudflare storage backend"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -2757,7 +2757,7 @@ version = "1.6.0"
 upstream = "env/line-scan.js"
 sha256 = "0ed1fdc7a51894105ca124f72069e773403391e91cad9b3f3c7a7268abf5ce90"
 status = "dropped"
-note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite storage backend"
+note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite/Cloudflare storage backend"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -2765,7 +2765,7 @@ version = "1.6.0"
 upstream = "env/node-watch.js"
 sha256 = "4c97625217c6edf098981a9310ded1a0e38801949c6456639029d75d09c0b72c"
 status = "dropped"
-note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite storage backend"
+note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite/Cloudflare storage backend"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -2773,14 +2773,14 @@ version = "1.6.0"
 upstream = "env/node.js"
 sha256 = "644f6fe702b031cccb45bffe0982b208d56d1ac441cf733b29960efbab01ba74"
 status = "dropped"
-note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite storage backend"
+note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite/Cloudflare storage backend"
 
 [[files]]
 package = "@earendil-works/pi-durable"
 version = "1.6.0"
 upstream = "errors.js"
 sha256 = "3ec25a1dbf4eda3d7cd773de2fe3f131934a77a8a4a1e70caf33c2ceac781270"
-status = "phase6"
+status = "phase5"
 target = "crates/pi-durable/src/errors.rs"
 
 [[files]]
@@ -2988,7 +2988,7 @@ package = "@earendil-works/pi-durable"
 version = "1.6.0"
 upstream = "ids.js"
 sha256 = "61c5549de97608fe6fe18fe5895fd78905e4431d810770417de61f2679cc2452"
-status = "phase6"
+status = "phase5"
 target = "crates/pi-durable/src/ids.rs"
 
 [[files]]
@@ -2997,7 +2997,7 @@ version = "1.6.0"
 upstream = "images/cloudflare.js"
 sha256 = "a148e68d607356c72a909f35ac88ef00eab4d0217c50b406ffb6944158752da3"
 status = "dropped"
-note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite storage backend"
+note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite/Cloudflare storage backend"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -3005,7 +3005,7 @@ version = "1.6.0"
 upstream = "images/exif.js"
 sha256 = "dbe99b60324060324b12db0094641acd370f5085163743a1b473f35753f9d125"
 status = "dropped"
-note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite storage backend"
+note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite/Cloudflare storage backend"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -3013,7 +3013,7 @@ version = "1.6.0"
 upstream = "images/fit.js"
 sha256 = "471bf6c0b2d3ecda9ac08caafe0631cbfbc0124c70b20ae1191c7ecc14c66d6c"
 status = "dropped"
-note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite storage backend"
+note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite/Cloudflare storage backend"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -3021,7 +3021,7 @@ version = "1.6.0"
 upstream = "images/index.js"
 sha256 = "02e77c6ff643f09ab5aa4b68af25c16f05835d0652da7bf085c7914374c226b8"
 status = "dropped"
-note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite storage backend"
+note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite/Cloudflare storage backend"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -3029,7 +3029,7 @@ version = "1.6.0"
 upstream = "images/node-worker.js"
 sha256 = "dd2e1df8f362a195928cac1feae51af0e320232e70f871911381e99541a60f6a"
 status = "dropped"
-note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite storage backend"
+note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite/Cloudflare storage backend"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -3037,7 +3037,7 @@ version = "1.6.0"
 upstream = "images/node.js"
 sha256 = "45b8ad1ca583f13eb541ffc4e90d6df732b82d6b3be7487872ba17f83f10cb5c"
 status = "dropped"
-note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite storage backend"
+note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite/Cloudflare storage backend"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -3052,7 +3052,7 @@ package = "@earendil-works/pi-durable"
 version = "1.6.0"
 upstream = "search.js"
 sha256 = "a928cb63629fed427f096a0f2c89374caa4f5456c2654efa813708af8781f9ad"
-status = "phase6"
+status = "phase5"
 target = "crates/pi-durable/src/search.rs"
 
 [[files]]
@@ -3116,7 +3116,7 @@ package = "@earendil-works/pi-durable"
 version = "1.6.0"
 upstream = "signals.js"
 sha256 = "692e8a546315c500eef793e1f1a9cbd2bec94e73ba38f6e34db0f4c775f0be03"
-status = "phase6"
+status = "phase5"
 target = "crates/pi-durable/src/signals.rs"
 
 [[files]]
@@ -3125,7 +3125,7 @@ version = "1.6.0"
 upstream = "storage/indexeddb.js"
 sha256 = "f497db223c28c4b45d2828e629d55bb8d7d226476921d448dc5c84783e887744"
 status = "dropped"
-note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite storage backend"
+note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite/Cloudflare storage backend"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -3133,7 +3133,7 @@ version = "1.6.0"
 upstream = "storage/jsonl/index.js"
 sha256 = "969b84b826949e44f0d488a9744a05fbb50b03a69366fa88959e321665a2b737"
 status = "dropped"
-note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite storage backend"
+note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite/Cloudflare storage backend"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -3141,7 +3141,7 @@ version = "1.6.0"
 upstream = "storage/jsonl/node.js"
 sha256 = "5a8243c8eca8ab1e0c504b0fc3556d0497053a56d7b923fc096a3c5047db9581"
 status = "dropped"
-note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite storage backend"
+note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite/Cloudflare storage backend"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -3149,7 +3149,7 @@ version = "1.6.0"
 upstream = "storage/jsonl/storage.js"
 sha256 = "dc34a17db52eb81bb24bf3da3c2d479e1f3fba9c8a141eee3bf4287f688e3809"
 status = "dropped"
-note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite storage backend"
+note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite/Cloudflare storage backend"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -3172,8 +3172,8 @@ package = "@earendil-works/pi-durable"
 version = "1.6.0"
 upstream = "storage/sqlite/cloudflare.js"
 sha256 = "12e636362c0a5f5c14841c207d37cf3b12310e94946bf4833a4753c3a7983ce9"
-status = "phase5"
-target = "crates/pi-durable/src/storage/sqlite/cloudflare.rs"
+status = "dropped"
+note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite/Cloudflare storage backend"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -3189,7 +3189,7 @@ version = "1.6.0"
 upstream = "storage/sqlite/database.js"
 sha256 = "9c403a470e010465d94f745aedad4cde3b19058623fe85149c438ae8903703d8"
 status = "phase5"
-target = "crates/pi-durable/src/storage/sqlite/database.rs"
+target = "crates/pi-durable/src/storage/sqlite/storage.rs"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -3197,7 +3197,7 @@ version = "1.6.0"
 upstream = "storage/sqlite/index.js"
 sha256 = "0b17069e43b64e570040ef979e0834c90d71104aa89080bcea26be760b7c8d27"
 status = "phase5"
-target = "crates/pi-durable/src/storage/sqlite/index.rs"
+target = "crates/pi-durable/src/storage/sqlite/mod.rs"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -3213,7 +3213,7 @@ version = "1.6.0"
 upstream = "storage/sqlite/node.js"
 sha256 = "87b0ce1020ff2af7ebcca231fba81778311a2dfd13734abb3e814c31d516ad3c"
 status = "phase5"
-target = "crates/pi-durable/src/storage/sqlite/node.rs"
+target = "crates/pi-durable/src/storage/sqlite/storage.rs"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -3253,7 +3253,7 @@ version = "1.6.0"
 upstream = "storage/store/commit.js"
 sha256 = "55051a107f15089412b598707180a667b53f063fcd5d55a46de3a45355d72524"
 status = "dropped"
-note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite storage backend"
+note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite/Cloudflare storage backend"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -3261,7 +3261,7 @@ version = "1.6.0"
 upstream = "storage/store/documents.js"
 sha256 = "eb11d8e33bde97c6fbea348a525c519bdfb4161e45c082453b052a66f6c36d47"
 status = "dropped"
-note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite storage backend"
+note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite/Cloudflare storage backend"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -3269,7 +3269,7 @@ version = "1.6.0"
 upstream = "storage/store/index.js"
 sha256 = "3c3c123f6396124ed63d5e7db5133022559f3d845eb29ef8d96ad0cc04452512"
 status = "dropped"
-note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite storage backend"
+note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite/Cloudflare storage backend"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -3277,7 +3277,7 @@ version = "1.6.0"
 upstream = "storage/store/queries.js"
 sha256 = "4e44f16a6b9cab8fae007e738c72fbf1f46b03e4c8af87ef9366b409a8fbae39"
 status = "dropped"
-note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite storage backend"
+note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite/Cloudflare storage backend"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -3285,7 +3285,7 @@ version = "1.6.0"
 upstream = "storage/store/storage.js"
 sha256 = "8481cc4a6ce8c8901aacc88d22021eab815b9e578a912e53bd531a17b956f128"
 status = "dropped"
-note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite storage backend"
+note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite/Cloudflare storage backend"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -3293,14 +3293,14 @@ version = "1.6.0"
 upstream = "storage/store/tables.js"
 sha256 = "b1a376b1f20784458e332d72945b58a3fa8d68e2f4625c90c62fe1d05820cb83"
 status = "dropped"
-note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite storage backend"
+note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite/Cloudflare storage backend"
 
 [[files]]
 package = "@earendil-works/pi-durable"
 version = "1.6.0"
 upstream = "tasks.js"
 sha256 = "63dbc040f59e505944dddb63df341e1e1b3a34835f34c806fd50b77728fb0a4b"
-status = "phase6"
+status = "phase5"
 target = "crates/pi-durable/src/tasks.rs"
 
 [[files]]
@@ -3309,7 +3309,7 @@ version = "1.6.0"
 upstream = "testing/assertions.js"
 sha256 = "401992f8dfff5892b3b3687d07cda2ff99339c7d129c12af92de0f6604182271"
 status = "phase5"
-target = "crates/pi-durable/src/testing/assertions.rs"
+target = "crates/pi-durable/tests/storage_conformance.rs"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -3317,7 +3317,7 @@ version = "1.6.0"
 upstream = "testing/commit-writes.js"
 sha256 = "716dd0b3cc0d8c4b61f99eb4f12162d05c28ad5c4540daed736058bdaf5cdca0"
 status = "phase5"
-target = "crates/pi-durable/src/testing/commit_writes.rs"
+target = "crates/pi-durable/tests/storage_conformance.rs"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -3325,7 +3325,7 @@ version = "1.6.0"
 upstream = "testing/env-conformance.js"
 sha256 = "91b42de4acc2a17a4d696e739237d722d8dfca143a958460d4c65d4e89a5a580"
 status = "dropped"
-note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite storage backend"
+note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite/Cloudflare storage backend"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -3333,7 +3333,7 @@ version = "1.6.0"
 upstream = "testing/index.js"
 sha256 = "07b20a455cecbb4ab20483cba7d54f48f31f34be448c6bacc5a6479f8bb28460"
 status = "phase5"
-target = "crates/pi-durable/src/testing/index.rs"
+target = "crates/pi-durable/tests/storage_conformance.rs"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -3341,7 +3341,7 @@ version = "1.6.0"
 upstream = "testing/runner.js"
 sha256 = "64f7bdfb443b5cd8992bcfebcf732ad133069560545189596d5d81133187b0c9"
 status = "phase5"
-target = "crates/pi-durable/src/testing/runner.rs"
+target = "crates/pi-durable/tests/storage_conformance.rs"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -3349,7 +3349,7 @@ version = "1.6.0"
 upstream = "testing/storage-benchmark.js"
 sha256 = "8ee610861ad50d7da5be3ffaef36b779947e156e84e3d28dbff3fa6fe0c1d223"
 status = "dropped"
-note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite storage backend"
+note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite/Cloudflare storage backend"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -3357,7 +3357,7 @@ version = "1.6.0"
 upstream = "testing/storage-conformance.js"
 sha256 = "8b955a37b58090ca2b080c17288c1e3bd754158fc6e441756ff7de053c6aa898"
 status = "phase5"
-target = "crates/pi-durable/src/testing/storage_conformance.rs"
+target = "crates/pi-durable/tests/storage_conformance.rs"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -3365,14 +3365,14 @@ version = "1.6.0"
 upstream = "testing/types.js"
 sha256 = "01ae2a5b120382f9a648ced7ee8507493a134f216d100fc61600c6c9738235d2"
 status = "phase5"
-target = "crates/pi-durable/src/testing/types.rs"
+target = "crates/pi-durable/tests/storage_conformance.rs"
 
 [[files]]
 package = "@earendil-works/pi-durable"
 version = "1.6.0"
 upstream = "timers.js"
 sha256 = "623641a4fadde950d6253ee30a4e2778b85ed92439b328dfc44fc30ae0e946b7"
-status = "phase6"
+status = "phase5"
 target = "crates/pi-durable/src/timers.rs"
 
 [[files]]
@@ -3397,7 +3397,7 @@ version = "1.6.0"
 upstream = "tools/bash.js"
 sha256 = "f5f792e17089416fb74e3ed5499c36b767db07989e84aa3e3bdf957390790659"
 status = "dropped"
-note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite storage backend"
+note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite/Cloudflare storage backend"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -3405,7 +3405,7 @@ version = "1.6.0"
 upstream = "tools/edit-diff.js"
 sha256 = "ba1be494ace9e21a181a939efe8a59bcdbb00386fed7cc66166b108fd8d96636"
 status = "dropped"
-note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite storage backend"
+note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite/Cloudflare storage backend"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -3413,7 +3413,7 @@ version = "1.6.0"
 upstream = "tools/edit.js"
 sha256 = "6cea5bf500c66bb093f7efd89f10327dd76c9d5ba052efc9c7ca28ce2f1925b8"
 status = "dropped"
-note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite storage backend"
+note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite/Cloudflare storage backend"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -3421,7 +3421,7 @@ version = "1.6.0"
 upstream = "tools/env.js"
 sha256 = "745b17118bb3c8b6d255a8ad1906da986dce1ead8062854ede10459fe90e610f"
 status = "dropped"
-note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite storage backend"
+note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite/Cloudflare storage backend"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -3429,7 +3429,7 @@ version = "1.6.0"
 upstream = "tools/file-mutation-queue.js"
 sha256 = "e0cdfbd456032e95ba7fee5890244abaa1ae725821a5d9d6ca984e235efbdd6c"
 status = "dropped"
-note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite storage backend"
+note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite/Cloudflare storage backend"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -3437,7 +3437,7 @@ version = "1.6.0"
 upstream = "tools/image-processor.js"
 sha256 = "0c86a30870e2e1cc3a686f473d4e5d2d865301a103ac30623e9c03f94de68c2c"
 status = "dropped"
-note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite storage backend"
+note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite/Cloudflare storage backend"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -3445,7 +3445,7 @@ version = "1.6.0"
 upstream = "tools/image.js"
 sha256 = "8dd664652ec2cf0473736a8356843c39741f991b0de407a7c8d614d7fee2e858"
 status = "dropped"
-note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite storage backend"
+note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite/Cloudflare storage backend"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -3453,7 +3453,7 @@ version = "1.6.0"
 upstream = "tools/index.js"
 sha256 = "5e4dd4247f22518a37983a9fc74ef1664d6cc4bedb0406cc8e4162a9267788b5"
 status = "dropped"
-note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite storage backend"
+note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite/Cloudflare storage backend"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -3461,7 +3461,7 @@ version = "1.6.0"
 upstream = "tools/path-utils.js"
 sha256 = "cd3b6bb204f658ec0b2f167ef954c42a880d8edfa903e90ecf180af987a4edd8"
 status = "dropped"
-note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite storage backend"
+note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite/Cloudflare storage backend"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -3469,7 +3469,7 @@ version = "1.6.0"
 upstream = "tools/read.js"
 sha256 = "9bcd06dd245da1f64fd57eaa6ba4891dd617bb897fe4b371c5d8fe03e427bf6f"
 status = "dropped"
-note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite storage backend"
+note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite/Cloudflare storage backend"
 
 [[files]]
 package = "@earendil-works/pi-durable"
@@ -3477,14 +3477,14 @@ version = "1.6.0"
 upstream = "tools/write.js"
 sha256 = "e22ebd04f4c06125e3d528cde8b13c151cbde2f6de1b20057485b742c4a93264"
 status = "dropped"
-note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite storage backend"
+note = "Replaced by c1-execd Rust ACI tools or unused non-SQLite/Cloudflare storage backend"
 
 [[files]]
 package = "@earendil-works/pi-durable"
 version = "1.6.0"
 upstream = "truncate.js"
 sha256 = "86e342addd9e20c081058833972b70784e29fa0f531f187d03b49e42ec1a19c1"
-status = "phase6"
+status = "phase5"
 target = "crates/pi-durable/src/truncate.rs"
 
 [[files]]
@@ -3492,5 +3492,5 @@ package = "@earendil-works/pi-durable"
 version = "1.6.0"
 upstream = "types.js"
 sha256 = "97f31b47280808b727891f6b472b63a35f54830f617f3a86d433fd455bea5be5"
-status = "phase6"
+status = "phase5"
 target = "crates/pi-durable/src/types.rs"
