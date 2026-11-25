@@ -29,6 +29,7 @@ pi-schema = { path = "crates/pi-schema" }
 pi-telemetry = { path = "crates/pi-telemetry" }
 base64 = "0.22.1"
 bytes = "1.10.0"
+ed25519-dalek = { version = "2.2.0", default-features = false, features = ["alloc", "fast", "zeroize"] }
 futures-util = "0.3.34"
 hex = "0.4.3"
 hmac = "0.12.1"
