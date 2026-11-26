@@ -18,7 +18,8 @@ use rpi_durable::{
 };
 use rpi_foundation::JsonValue;
 use rpi_schema::{
-    NumberOptions, StringOptions, arr, bool_desc, int_with, obj, opt, req, str_desc, str_schema,
+    ArrayOptions, NumberOptions, StringOptions, arr_with, bool_desc, int_with, obj, opt, req,
+    str_desc, str_schema,
 };
 use serde::Deserialize;
 use uuid::Uuid;
@@ -29,7 +30,9 @@ use crate::exec_client::{
     parse_sandbox_tier,
 };
 use crate::malleability::{StoredTimelineEvent, c1_timeline_doc, push_timeline_event};
-use crate::mcp_secrets::McpSecretStore;
+use crate::mcp_secrets::{
+    McpSecretStore, is_forbidden_mcp_header_name, is_valid_mcp_header_name,
+};
 use crate::security::{
     ApprovalGrantSource, RecordBlockedEgressInput, StoredJobRecord, approvals_doc,
     c1_blocked_egress_doc, c1_jobs_doc, c1_policy_rules_doc, c1_security_doc_specs,
@@ -414,10 +417,11 @@ fn format_job_capability_violations(
     Some(diags)
 }
 
-async fn has_explicit_sensitive_approval(
+async fn has_explicit_call_approval(
     ctx: &ToolExecuteContext,
     epoch: u64,
     hello: &ExecHelloInfo,
+    require_sensitive: bool,
 ) -> Result<bool, DurableError> {
     let approvals = ctx
         .session
@@ -428,7 +432,7 @@ async fn has_explicit_sensitive_approval(
     };
 
     if entry.grant_source != ApprovalGrantSource::Explicit
-        || !entry.allow_sensitive
+        || (require_sensitive && !entry.allow_sensitive)
         || entry.epoch != epoch
         || entry.executor_id != hello.executor_id
         || entry.executor_generation != hello.generation
@@ -461,6 +465,14 @@ async fn has_explicit_sensitive_approval(
     Ok(false)
 }
 
+async fn has_explicit_sensitive_approval(
+    ctx: &ToolExecuteContext,
+    epoch: u64,
+    hello: &ExecHelloInfo,
+) -> Result<bool, DurableError> {
+    has_explicit_call_approval(ctx, epoch, hello, true).await
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DetachedExecJobParams {
@@ -481,9 +493,12 @@ pub struct DetachedExecJobParams {
     pub trim_output: bool,
 }
 
-fn sanitize_proxy_token_segment(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+fn sanitize_proxy_token_segment(raw: &str, max_len: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_len));
     for ch in raw.chars() {
+        if out.len() >= max_len {
+            break;
+        }
         if ch.is_ascii_alphanumeric() {
             out.push(ch.to_ascii_uppercase());
         } else if !out.ends_with('_') {
@@ -503,17 +518,25 @@ fn allocate_exec_placeholder_token(
     preferred_suffix: &str,
     server_slug: &str,
 ) -> String {
-    let primary = format!("C1_PROXY_TOKEN_{preferred_suffix}");
+    const PREFIX: &str = "C1_PROXY_TOKEN_";
+    const MAX_SUFFIX: usize = 96; // keeps full env var name well under 128-byte limit
+    let trim_seg = |s: &str, max: usize| -> String {
+        s.chars().take(max).collect::<String>().trim_matches('_').to_owned()
+    };
+    let pref = trim_seg(preferred_suffix, MAX_SUFFIX);
+    let srv = trim_seg(server_slug, 32);
+    let primary = format!("{PREFIX}{pref}");
     if used.insert(primary.clone()) {
         return primary;
     }
-    let scoped = format!("C1_PROXY_TOKEN_{server_slug}_{preferred_suffix}");
+    let scoped = format!("{PREFIX}{srv}_{}", trim_seg(&pref, MAX_SUFFIX.saturating_sub(srv.len() + 1)));
     if used.insert(scoped.clone()) {
         return scoped;
     }
+    let base_scoped = trim_seg(&format!("{srv}_{pref}"), MAX_SUFFIX.saturating_sub(8));
     let mut n = 2u32;
     loop {
-        let candidate = format!("C1_PROXY_TOKEN_{server_slug}_{preferred_suffix}_{n}");
+        let candidate = format!("{PREFIX}{base_scoped}_{n}");
         if used.insert(candidate.clone()) {
             return candidate;
         }
@@ -609,7 +632,7 @@ async fn resolve_exec_job_capabilities(
                     "Refusing to bind credential '{sid}' into exec_job because no valid allowedHosts remain after validation"
                 ));
             }
-            let srv_slug = sanitize_proxy_token_segment(&sid);
+            let srv_slug = sanitize_proxy_token_segment(&sid, 32);
 
             if let Some(ref bearer) = bundle.bearer_token {
                 let placeholder = allocate_exec_placeholder_token(
@@ -625,7 +648,14 @@ async fn resolve_exec_job_capabilities(
                 });
             }
             for (hdr, val) in &bundle.headers {
-                let hdr_slug = sanitize_proxy_token_segment(hdr);
+                let hdr_trimmed = hdr.trim();
+                if hdr_trimmed.is_empty()
+                    || !is_valid_mcp_header_name(hdr_trimmed)
+                    || is_forbidden_mcp_header_name(hdr_trimmed)
+                {
+                    continue;
+                }
+                let hdr_slug = sanitize_proxy_token_segment(hdr_trimmed, 48);
                 let placeholder = allocate_exec_placeholder_token(
                     &mut used_tokens,
                     &format!("{srv_slug}_{hdr_slug}"),
@@ -633,13 +663,13 @@ async fn resolve_exec_job_capabilities(
                 );
                 bound_secrets.push(ProxySecretBinding {
                     placeholder_token: placeholder,
-                    header_name: hdr.clone(),
+                    header_name: hdr_trimmed.to_owned(),
                     secret_material: SecretValue::new(val.clone()),
                     allowed_hosts: clean_secret_hosts.clone(),
                 });
             }
             for (env_k, val) in &bundle.env {
-                let key_slug = sanitize_proxy_token_segment(env_k);
+                let key_slug = sanitize_proxy_token_segment(env_k, 48);
                 let placeholder =
                     allocate_exec_placeholder_token(&mut used_tokens, &key_slug, &srv_slug);
                 bound_secrets.push(ProxySecretBinding {
@@ -844,6 +874,12 @@ pub async fn run_detached_exec_job(
                     return Ok(ToolExecutionResult::error_text(msg));
                 }
                 allow_sensitive = true;
+            }
+            if !params.credentials.is_empty()
+                && !has_explicit_call_approval(ctx, epoch, &hello, false).await?
+            {
+                let msg = "Refusing exec_job with zero-secret proxy credentials without an explicit Tier-3 approval for this call";
+                return Ok(ToolExecutionResult::error_text(msg));
             }
 
             let capabilities = match resolve_exec_job_capabilities(
@@ -1466,7 +1502,16 @@ pub fn create_exec_extension(deps: Arc<dyn ExecExtensionDeps>) -> Extension {
         ),
         (
             "credentials",
-            opt(arr(str_schema())),
+            opt(arr_with(
+                str_schema(),
+                ArrayOptions {
+                    description: Some(
+                        "Optional list of configured MCP serverIds whose host-bound credentials should be injected strictly by the outer egress proxy via C1_PROXY_TOKEN_* env placeholders (child never sees raw secrets; always requires explicit Tier-3 approval)."
+                            .to_owned(),
+                    ),
+                    ..ArrayOptions::default()
+                },
+            )),
         ),
     ]);
 

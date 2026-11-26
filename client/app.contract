@@ -57,6 +57,7 @@ shape BlockedEgressItem
   violationId: string
   kind: string
   target: string
+  suggestedGrant: string
   headline: string
   reason: string
   source: string
@@ -623,6 +624,7 @@ component C1App
     draftSeeded = false
     draft = ""
     memSearchInput = ""
+    egressHostInput = ""
     resetMcpUiState()
     send projectSelected = selectProject(projectId, ownerSocket)
 
@@ -647,6 +649,7 @@ component C1App
       actionError = ""
       draftSeeded = false
       draft = ""
+      egressHostInput = ""
       resetMcpUiState()
       send coreSwitched = switchCore(workspace.movedToSocket, workspace.projectId)
 
@@ -1920,8 +1923,8 @@ component C1App
                               button press=allowEgressPack(b.suggestedPack, b.violationId) disabled=pending(egressGranted) buttonStyle="bordered" testId=`allow-pack-${b.violationId}`
                                 text `Allow ${b.suggestedPackName}`
                             if b.canAllow and not workspace.readOnly
-                              button press=allowBlockedEgress(b.target, b.violationId) disabled=pending(egressGranted) appearance="none" padding="6px 14px" border-radius=8 background-color="accent.fill" color="text.on-accent" opacity=(pending(egressGranted) ? 0.35 : 1) testId=`allow-egress-${b.violationId}`
-                                text `Allow ${b.target}` font="-exact-subheadline" color="text.on-accent"
+                              button press=allowBlockedEgress(b.suggestedGrant, b.violationId) disabled=pending(egressGranted) appearance="none" padding="6px 14px" border-radius=8 background-color="accent.fill" color="text.on-accent" opacity=(pending(egressGranted) ? 0.35 : 1) testId=`allow-egress-${b.violationId}`
+                                text `Allow ${b.suggestedGrant}` font="-exact-subheadline" color="text.on-accent"
 
                   if workspace.policyRules.length > 0
                     column align-items="center" padding="6px 24px" gap=6 testId="policy-rules-bar"
@@ -2541,22 +2544,21 @@ component C1App
                           text (mcpSecretAuthRequired ? `Missing on this host: ${mcpSecretCurrentSummary}` : `Keychain: ${mcpSecretCurrentSummary}`) font="-exact-footnote" color=(mcpSecretAuthRequired ? "text.danger" : "text.success") flex=1 min-width=0
                           button press=askDeleteMcpSecret(mcpSecretServerId) disabled=pending(mcpSecretRemoved) buttonStyle="bordered" destructive=true testId="mcp-secret-delete-btn"
                             text "Clear Secret"
-                      if mcpSecretTransport == "streamable_http"
-                        row gap=8 align-items="center"
-                          text "Bearer" width="6rem"
-                          input type="password" value=mcpSecretBearerInput input=editMcpSecretBearer submit=saveMcpSecretAction placeholder="Bearer token" aria-label="Bearer token" testId="mcp-secret-bearer-input" flex=1 min-width=0
-                        row
-                          column flex=1 min-width=0 gap=4 padding="2px 0"
-                            text "Secret Headers" font="-exact-footnote" color="text.secondary"
-                            textarea value=mcpSecretHeadersInput input=editMcpSecretHeaders rows=2 placeholder="X-Api-Key: secret" aria-label="Secret headers" testId="mcp-secret-headers-input" width="100%" appearance="none" outline="none" border="none" background-color="transparent"
-                      else
+                      if mcpSecretTransport == "stdio"
                         row
                           column flex=1 min-width=0 gap=4 padding="2px 0"
                             text "Secret Env" font="-exact-footnote" color="text.secondary"
                             textarea value=mcpSecretEnvInput input=editMcpSecretEnv rows=3 placeholder="API_TOKEN=secret" aria-label="Secret environment variables" testId="mcp-secret-env-input" width="100%" appearance="none" outline="none" border="none" background-color="transparent"
-                        row gap=8 align-items="center"
-                          text "Allowed Hosts" width="6rem"
-                          input value=mcpSecretAllowedHostsInput input=editMcpSecretAllowedHosts submit=saveMcpSecretAction placeholder="api.github.com, api.openai.com" aria-label="Zero-secret credential allowed hosts" testId="mcp-secret-allowed-hosts-input" flex=1 min-width=0
+                      row gap=8 align-items="center"
+                        text "Bearer" width="6rem"
+                        input type="password" value=mcpSecretBearerInput input=editMcpSecretBearer submit=saveMcpSecretAction placeholder="Bearer token" aria-label="Bearer token" testId="mcp-secret-bearer-input" flex=1 min-width=0
+                      row
+                        column flex=1 min-width=0 gap=4 padding="2px 0"
+                          text "Secret Headers" font="-exact-footnote" color="text.secondary"
+                          textarea value=mcpSecretHeadersInput input=editMcpSecretHeaders rows=2 placeholder="X-Api-Key: secret" aria-label="Secret headers" testId="mcp-secret-headers-input" width="100%" appearance="none" outline="none" border="none" background-color="transparent"
+                      row gap=8 align-items="center"
+                        text "Allowed Hosts" width="6rem"
+                        input value=mcpSecretAllowedHostsInput input=editMcpSecretAllowedHosts submit=saveMcpSecretAction placeholder="api.github.com, api.openai.com" aria-label="Zero-secret credential allowed hosts" testId="mcp-secret-allowed-hosts-input" flex=1 min-width=0
                       row justify-content="flex-end" gap=8 testId="mcp-secret-section"
                         button press=closeMcpSecretEditor buttonStyle="bordered" testId="mcp-secret-cancel-btn"
                           text "Cancel"
@@ -2670,8 +2672,8 @@ component C1App
                                 button press=allowEgressPack(b.suggestedPack, b.violationId) disabled=pending(egressGranted) buttonStyle="bordered" testId=`os-allow-pack-${b.violationId}`
                                   text `Allow ${b.suggestedPackName}`
                               if b.canAllow and not workspace.readOnly
-                                button press=allowBlockedEgress(b.target, b.violationId) disabled=pending(egressGranted) appearance="none" padding="6px 12px" border-radius=8 background-color="accent.fill" opacity=(pending(egressGranted) ? 0.35 : 1) testId=`os-allow-egress-${b.violationId}`
-                                  text `Allow ${b.target}` font="-exact-subheadline" color="text.on-accent"
+                                button press=allowBlockedEgress(b.suggestedGrant, b.violationId) disabled=pending(egressGranted) appearance="none" padding="6px 12px" border-radius=8 background-color="accent.fill" opacity=(pending(egressGranted) ? 0.35 : 1) testId=`os-allow-egress-${b.violationId}`
+                                  text `Allow ${b.suggestedGrant}` font="-exact-subheadline" color="text.on-accent"
 
                   section
                     header

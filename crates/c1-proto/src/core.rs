@@ -330,13 +330,120 @@ pub fn find_curated_egress_pack(pack_id: &str) -> Option<&'static CuratedEgressP
     CURATED_EGRESS_PACKS.iter().find(|p| p.pack_id == norm)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EgressIpClass {
+    PublicGlobal,
+    PrivateOrLoopback,
+    AlwaysBlockedMetadataOrSpecial,
+}
+
+fn classify_egress_ipv4(v4: std::net::Ipv4Addr) -> EgressIpClass {
+    let [a, b, c, d] = v4.octets();
+    // Cloud metadata (AWS/GCP/Azure 169.254.0.0/16, Alibaba 100.100.100.200),
+    // unspecified (0.0.0.0/8), IETF/TEST-NET (192.0.0.0/24, 192.0.2.0/24, 198.51.100.0/24,
+    // 203.0.113.0/24), benchmarking (198.18.0.0/15), multicast/reserved/broadcast (224.0.0.0/4+).
+    if a == 0
+        || (a == 169 && b == 254)
+        || (a == 100 && b == 100 && c == 100 && d == 200)
+        || (a == 192 && b == 0 && (c == 0 || c == 2))
+        || (a == 198 && b == 51 && c == 100)
+        || (a == 203 && b == 0 && c == 113)
+        || (a == 198 && (b == 18 || b == 19))
+        || a >= 224
+    {
+        return EgressIpClass::AlwaysBlockedMetadataOrSpecial;
+    }
+    // Loopback (127.0.0.0/8), RFC1918 (10/8, 172.16/12, 192.168/16), CGNAT (100.64.0.0/10).
+    if v4.is_loopback()
+        || v4.is_private()
+        || (a == 100 && (b & 0b1100_0000) == 64)
+    {
+        return EgressIpClass::PrivateOrLoopback;
+    }
+    EgressIpClass::PublicGlobal
+}
+
+pub fn classify_egress_ip(ip: std::net::IpAddr) -> EgressIpClass {
+    match ip {
+        std::net::IpAddr::V4(v4) => classify_egress_ipv4(v4),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return classify_egress_ipv4(mapped_v4);
+            }
+            let seg = v6.segments();
+            // AWS EC2 IPv6 IMDS (`fd00:ec2::254`), unspecified (`::`), multicast (`ff00::/8`),
+            // link-local (`fe80::/10`), deprecated site-local (`fec0::/10`),
+            // NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), SIIT (`::ffff:0:0:0/96`),
+            // 6to4 (`2002::/16`), Teredo (`2001::/32`), benchmarking (`2001:2::/48`),
+            // documentation (`2001:db8::/32`), discard-only (`100::/64`),
+            // deprecated IPv4-compatible (`::/96` other than `::` / `::1`).
+            let is_aws_imds = seg[0] == 0xfd00
+                && seg[1] == 0x0ec2
+                && seg[2] == 0
+                && seg[3] == 0
+                && seg[4] == 0
+                && seg[5] == 0
+                && seg[6] == 0
+                && seg[7] == 0x0254;
+            let is_ipv4_compat = !v6.is_loopback()
+                && !v6.is_unspecified()
+                && seg[0..6] == [0, 0, 0, 0, 0, 0];
+            let is_siit = seg[0..4] == [0, 0, 0, 0] && seg[4] == 0xffff && seg[5] == 0;
+            if is_aws_imds
+                || is_ipv4_compat
+                || is_siit
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg[0] & 0xffc0) == 0xfe80
+                || (seg[0] & 0xffc0) == 0xfec0
+                || (seg[0] == 0x0064 && seg[1] == 0xff9b)
+                || seg[0] == 0x2002
+                || (seg[0] == 0x2001 && seg[1] == 0x0000)
+                || (seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0)
+                || (seg[0] == 0x2001 && seg[1] == 0x0db8)
+                || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0)
+            {
+                return EgressIpClass::AlwaysBlockedMetadataOrSpecial;
+            }
+            if v6.is_loopback() || (seg[0] & 0xfe00) == 0xfc00 {
+                return EgressIpClass::PrivateOrLoopback;
+            }
+            EgressIpClass::PublicGlobal
+        }
+    }
+}
+
+pub fn is_forbidden_metadata_hostname(host: &str) -> bool {
+    let clean = host
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host.trim())
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    matches!(
+        clean.as_str(),
+        "metadata.google.internal"
+            | "metadata.goog"
+            | "metadata"
+            | "instance-data"
+            | "instance-data.ec2.internal"
+            | "internal.cloudapp.net"
+    ) || clean.ends_with(".metadata.google.internal")
+        || clean.ends_with(".metadata.goog")
+        || clean.ends_with(".internal.cloudapp.net")
+}
+
 pub fn normalize_egress_host_pattern(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("Egress host pattern must not be empty".to_owned());
     }
     if trimmed == "*" {
-        return Err("Bare '*' wildcard is forbidden in egress allowlists; grant specific domains or a pack".to_owned());
+        return Err(
+            "Bare '*' wildcard is forbidden in egress allowlists; grant specific domains or a pack"
+                .to_owned(),
+        );
     }
     let (prefix, host_part) = if let Some(rest) = trimmed.strip_prefix("*.") {
         ("*.", rest)
@@ -355,38 +462,46 @@ pub fn normalize_egress_host_pattern(raw: &str) -> Result<String, String> {
     if unbracketed.chars().any(|c| {
         c.is_control()
             || c.is_whitespace()
-            || matches!(c, '/' | '\\' | '?' | '#' | '@' | '[' | ']' | '*')
+            || matches!(c, '/' | '\\' | '?' | '#' | '@' | '[' | ']' | '*' | '%')
     }) {
         return Err(format!("Invalid characters in egress host pattern: {raw:?}"));
     }
-    let parsed_ip = unbracketed.parse::<std::net::IpAddr>().ok();
-    if unbracketed.contains(':') && parsed_ip.is_none() {
+    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+        if !prefix.is_empty() {
+            return Err(format!("Wildcard IP patterns are not allowed: {raw:?}"));
+        }
+        if classify_egress_ip(ip) == EgressIpClass::AlwaysBlockedMetadataOrSpecial {
+            return Err(format!(
+                "Metadata or non-routable IP '{ip}' is unconditionally blocked"
+            ));
+        }
+        return Ok(ip.to_string());
+    }
+    if unbracketed.contains(':') {
         return Err(format!(
             "Egress host pattern must not include a port or scheme: {raw:?}"
         ));
     }
-    if !prefix.is_empty() && parsed_ip.is_some() {
-        return Err(format!("Wildcard IP patterns are not allowed: {raw:?}"));
+    if unbracketed.starts_with('.') || unbracketed.contains("..") {
+        return Err(format!(
+            "Egress host pattern contains empty DNS labels: {raw:?}"
+        ));
     }
-    if unbracketed == "metadata.google.internal"
-        || unbracketed.ends_with(".metadata.google.internal")
-        || unbracketed == "metadata"
-        || unbracketed == "instance-data"
-        || unbracketed.ends_with(".internal.cloudapp.net")
-        || unbracketed == "169.254.169.254"
-        || unbracketed == "fd00:ec2::254"
+    if !unbracketed
+        .split('.')
+        .all(|label| !label.is_empty() && label.len() <= 63)
     {
+        return Err(format!("Invalid DNS label in egress host pattern: {raw:?}"));
+    }
+    if !prefix.is_empty() && !unbracketed.contains('.') {
+        return Err(format!(
+            "Single-label wildcard pattern '{raw}' is too broad; specify at least two labels (e.g. '*.example.com')"
+        ));
+    }
+    if is_forbidden_metadata_hostname(&unbracketed) {
         return Err(format!(
             "Cloud metadata host '{unbracketed}' is unconditionally blocked"
         ));
-    }
-    if let Some(std::net::IpAddr::V4(v4)) = parsed_ip {
-        let oct = v4.octets();
-        if oct[0] == 169 && oct[1] == 254 {
-            return Err(format!(
-                "Link-local/metadata IP '{v4}' is unconditionally blocked"
-            ));
-        }
     }
     Ok(format!("{prefix}{unbracketed}"))
 }
@@ -1887,11 +2002,35 @@ mod tests {
             "*.vendor.test"
         );
         assert!(normalize_egress_host_pattern("*").is_err());
+        assert!(normalize_egress_host_pattern("*.com").is_err());
+        assert!(normalize_egress_host_pattern("*.internal").is_err());
+        assert!(normalize_egress_host_pattern(".example.com").is_err());
+        assert!(normalize_egress_host_pattern("*..example.com").is_err());
+        assert!(normalize_egress_host_pattern("a..b.com").is_err());
         assert!(normalize_egress_host_pattern("https://crates.io").is_err());
         assert!(normalize_egress_host_pattern("crates.io:443").is_err());
         assert!(normalize_egress_host_pattern("169.254.169.254").is_err());
+        assert!(normalize_egress_host_pattern("100.100.100.200").is_err());
+        assert!(normalize_egress_host_pattern("0.0.0.0").is_err());
+        assert!(normalize_egress_host_pattern("fd00:ec2::254").is_err());
+        assert!(normalize_egress_host_pattern("fd00:0ec2::254").is_err());
+        assert!(normalize_egress_host_pattern("[fd00:ec2:0:0:0:0:0:254]").is_err());
+        assert!(normalize_egress_host_pattern("::ffff:169.254.169.254").is_err());
+        assert!(normalize_egress_host_pattern("::ffff:a9fe:a9fe").is_err());
+        assert!(normalize_egress_host_pattern("fe80::1").is_err());
+        assert!(normalize_egress_host_pattern("::").is_err());
+        assert!(normalize_egress_host_pattern("64:ff9b::169.254.169.254").is_err());
+        assert!(normalize_egress_host_pattern("::ffff:0:169.254.169.254").is_err());
         assert!(normalize_egress_host_pattern("metadata.google.internal").is_err());
+        assert!(normalize_egress_host_pattern("metadata.goog").is_err());
+        assert!(normalize_egress_host_pattern("internal.cloudapp.net").is_err());
+        assert!(normalize_egress_host_pattern("*.internal.cloudapp.net").is_err());
         assert!(normalize_egress_host_pattern("*.127.0.0.1").is_err());
+        assert_eq!(
+            normalize_egress_host_pattern("[0:0:0:0:0:0:0:1]").unwrap(),
+            "::1"
+        );
+        assert!(egress_host_matches_pattern("[0:0:0:0:0:0:0:1]", "::1"));
 
         assert!(egress_host_matches_pattern("api.vendor.test", "*.vendor.test"));
         assert!(!egress_host_matches_pattern("vendor.test", "*.vendor.test"));

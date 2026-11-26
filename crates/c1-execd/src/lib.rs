@@ -410,7 +410,25 @@ async fn handle_mcp_stdio_session<R, W>(
                     }
                 }
             }
+            Some(denied) = violation_rx.recv() => {
+                let _ = send_response(
+                    write_half,
+                    &ExecResponse::McpStdioCapabilityDenied { denied },
+                )
+                .await;
+            }
             stdout_res = read_bounded_line(&mut stdout_reader, &mut stdout_buf, MAX_MCP_FRAME_BYTES, &mut stdout_discarding) => {
+                while let Ok(denied) = violation_rx.try_recv() {
+                    if send_response(
+                        write_half,
+                        &ExecResponse::McpStdioCapabilityDenied { denied },
+                    )
+                    .await
+                    .is_err()
+                    {
+                        break;
+                    }
+                }
                 match stdout_res {
                     Ok(BoundedLine::Line(data)) => {
                         idle_deadline.as_mut().reset(tokio::time::Instant::now() + MCP_STDIO_IDLE_TIMEOUT);
@@ -439,13 +457,6 @@ async fn handle_mcp_stdio_session<R, W>(
                         break;
                     }
                 }
-            }
-            Some(denied) = violation_rx.recv() => {
-                let _ = send_response(
-                    write_half,
-                    &ExecResponse::McpStdioCapabilityDenied { denied },
-                )
-                .await;
             }
             stderr_res = read_bounded_line(&mut stderr_reader, &mut stderr_buf, MAX_MCP_STDERR_LINE_BYTES, &mut stderr_discarding), if stderr_open => {
                 match stderr_res {

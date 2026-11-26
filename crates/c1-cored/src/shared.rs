@@ -122,6 +122,9 @@ pub enum StdioMcpEvent {
 /// Handle to an active sandboxed `c1-execd` `stdio` MCP subprocess.
 pub struct StdioMcpSessionHandle {
     pub pid: u32,
+    pub executor_id: String,
+    pub executor_generation: String,
+    pub workspace_root: String,
     pub input_tx: mpsc::UnboundedSender<String>,
     pub events_rx: mpsc::UnboundedReceiver<StdioMcpEvent>,
 }

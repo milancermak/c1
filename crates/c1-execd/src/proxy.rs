@@ -1,12 +1,13 @@
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
+use c1_proto::core::{EgressIpClass, classify_egress_ip, is_forbidden_metadata_hostname};
 use c1_proto::exec::{
     CapabilityDenied, CapabilityKind, ProxySecretBinding, SandboxCapabilities, SandboxTier,
 };
@@ -126,6 +127,28 @@ pub fn should_start_egress_proxy(
     sandbox: SandboxTier,
     capabilities: Option<&SandboxCapabilities>,
 ) -> bool {
+    should_start_egress_proxy_for_backend(
+        crate::sandbox::SandboxBackend::Seatbelt,
+        sandbox,
+        capabilities,
+    )
+}
+
+/// Backend-aware proxy activation decision:
+/// - `Unsandboxed` never starts the proxy.
+/// - Whenever `bound_secrets` is non-empty, ALWAYS start the proxy (even if `allowed_network_hosts`
+///   contains `"*"`), so credentials are injected on matching hosts and blocked from exfiltration
+///   to non-matching hosts or cleartext HTTP.
+/// - When `bound_secrets` is empty and `allowed_network_hosts` contains `"*"`, uses direct full
+///   network without proxy.
+/// - On Linux `bwrap`, starting the loopback proxy lifts `--unshare-net` (since bubblewrap has no
+///   per-port loopback firewall). Never lift `--unshare-net` for offline tiers (`read_only` /
+///   `workspace_write`) when both `allowed_network_hosts` and `bound_secrets` are empty.
+pub fn should_start_egress_proxy_for_backend(
+    backend: crate::sandbox::SandboxBackend,
+    sandbox: SandboxTier,
+    capabilities: Option<&SandboxCapabilities>,
+) -> bool {
     if sandbox == SandboxTier::Unsandboxed {
         return false;
     }
@@ -138,7 +161,15 @@ pub fn should_start_egress_proxy(
     if caps.allowed_network_hosts.iter().any(|h| h.trim() == "*") {
         return false;
     }
-    caps.enforce_egress_proxy || !caps.allowed_network_hosts.is_empty()
+    if !caps.allowed_network_hosts.is_empty() {
+        return true;
+    }
+    if backend == crate::sandbox::SandboxBackend::Bwrap
+        && sandbox != SandboxTier::WorkspaceWriteNet
+    {
+        return false;
+    }
+    caps.enforce_egress_proxy
 }
 
 /// Validates `bound_secrets` syntax and framing safety before starting a job/session.
@@ -484,6 +515,21 @@ async fn handle_connect_request(
         return text_response(StatusCode::FORBIDDEN, format!("{reason}\n"));
     }
 
+    // Always block cloud metadata hostnames and special/non-routable IP literals BEFORE allowlist
+    // checks so they never produce a grantable `suggested_grant`.
+    if let Some(ssrf_reason) = check_unconditionally_blocked_target(&host) {
+        state
+            .violations
+            .record(CapabilityDenied {
+                kind: CapabilityKind::NetworkHost,
+                target: host,
+                reason: ssrf_reason.clone(),
+                suggested_grant: None,
+            })
+            .await;
+        return text_response(StatusCode::FORBIDDEN, format!("{ssrf_reason}\n"));
+    }
+
     if !host_matches_network_allowlist(&host, &state.allowed_network_hosts) {
         let reason = format!(
             "outbound HTTPS to '{host}' blocked: host is not in allowed_network_hosts"
@@ -662,7 +708,15 @@ async fn handle_mitm_inner_request(
             );
         }
     }
-    if let Some(raw_host_hdr) = req.headers().get(http::header::HOST) {
+    let mut host_hdr_count = 0usize;
+    for raw_host_hdr in req.headers().get_all(http::header::HOST) {
+        host_hdr_count += 1;
+        if host_hdr_count > 1 {
+            return text_response(
+                StatusCode::BAD_REQUEST,
+                "multiple Host headers are not permitted\n",
+            );
+        }
         let Ok(host_str) = raw_host_hdr.to_str() else {
             return text_response(StatusCode::BAD_REQUEST, "invalid Host header encoding\n");
         };
@@ -766,6 +820,29 @@ async fn handle_plain_http_request(
         );
     };
 
+    let mut host_hdr_count = 0usize;
+    for raw_host_hdr in req.headers().get_all(http::header::HOST) {
+        host_hdr_count += 1;
+        if host_hdr_count > 1 {
+            return text_response(
+                StatusCode::BAD_REQUEST,
+                "multiple Host headers are not permitted\n",
+            );
+        }
+        let Ok(host_str) = raw_host_hdr.to_str() else {
+            return text_response(StatusCode::BAD_REQUEST, "invalid Host header encoding\n");
+        };
+        let Some((norm_hdr_host, _)) = parse_authority_host_port(host_str, port) else {
+            return text_response(StatusCode::BAD_REQUEST, "malformed Host header\n");
+        };
+        if norm_hdr_host != host {
+            return text_response(
+                StatusCode::BAD_REQUEST,
+                "Host header does not match HTTP proxy target host\n",
+            );
+        }
+    }
+
     let (parts, incoming_body) = req.into_parts();
     let collected = match Limited::new(incoming_body, MAX_PROXY_REQUEST_BODY_BYTES)
         .collect()
@@ -813,6 +890,19 @@ async fn handle_plain_http_request(
                 .await;
             return text_response(StatusCode::FORBIDDEN, format!("{reason}\n"));
         }
+    }
+
+    if let Some(ssrf_reason) = check_unconditionally_blocked_target(&host) {
+        state
+            .violations
+            .record(CapabilityDenied {
+                kind: CapabilityKind::NetworkHost,
+                target: host,
+                reason: ssrf_reason.clone(),
+                suggested_grant: None,
+            })
+            .await;
+        return text_response(StatusCode::FORBIDDEN, format!("{ssrf_reason}\n"));
     }
 
     if !host_matches_network_allowlist(&host, &state.allowed_network_hosts) {
@@ -884,6 +974,8 @@ fn sanitize_outbound_headers(src: &HeaderMap) -> HeaderMap {
             || n.eq_ignore_ascii_case("keep-alive")
             || n.eq_ignore_ascii_case("te")
             || n.eq_ignore_ascii_case("trailer")
+            || n.eq_ignore_ascii_case("transfer-encoding")
+            || n.eq_ignore_ascii_case("content-length")
         {
             continue;
         }
@@ -1241,12 +1333,18 @@ pub fn normalize_host(raw: &str) -> Option<String> {
     if stripped.chars().any(|c| {
         c.is_control()
             || c.is_whitespace()
-            || matches!(c, '/' | '\\' | '?' | '#' | '@' | '[' | ']')
+            || matches!(c, '/' | '\\' | '?' | '#' | '@' | '[' | ']' | '*' | '%')
     }) {
         return None;
     }
     let lowered = stripped.to_ascii_lowercase();
-    if lowered.contains(':') && lowered.parse::<IpAddr>().is_err() {
+    if let Ok(ip) = lowered.parse::<IpAddr>() {
+        return Some(ip.to_string());
+    }
+    if lowered.contains(':') || lowered.starts_with('.') || lowered.contains("..") {
+        return None;
+    }
+    if !lowered.split('.').all(|l| !l.is_empty() && l.len() <= 63) {
         return None;
     }
     Some(lowered)
@@ -1259,7 +1357,7 @@ fn normalize_pattern(raw: &str) -> Option<String> {
     }
     if let Some(rest) = trimmed.strip_prefix("*.") {
         let base = normalize_host(rest)?;
-        if base.parse::<IpAddr>().is_ok() {
+        if base.parse::<IpAddr>().is_ok() || !base.contains('.') {
             return None;
         }
         return Some(format!("*.{base}"));
@@ -1381,86 +1479,16 @@ enum UpstreamResolveError {
     DnsFailed(String),
 }
 
-fn is_forbidden_metadata_hostname(host: &str) -> bool {
-    host == "metadata.google.internal"
-        || host.ends_with(".metadata.google.internal")
-        || host == "metadata"
-        || host == "instance-data"
-        || host.ends_with(".internal.cloudapp.net")
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum IpClass {
-    PublicGlobal,
-    PrivateOrLoopback,
-    AlwaysBlockedMetadataOrSpecial,
-}
-
-fn classify_ipv4(v4: Ipv4Addr) -> IpClass {
-    let oct = v4.octets();
-    // Cloud metadata & link-local (169.254.0.0/16), unspecified (0.0.0.0/8 "this network"),
-    // multicast (224.0.0.0/4), broadcast & reserved (240.0.0.0/4), benchmarking (198.18.0.0/15),
-    // TEST-NET documentation ranges.
-    if oct[0] == 0
-        || (oct[0] == 169 && oct[1] == 254)
-        || v4.is_multicast()
-        || v4.is_broadcast()
-        || oct[0] >= 240
-        || (oct[0] == 198 && (oct[1] == 18 || oct[1] == 19))
+fn check_unconditionally_blocked_target(host: &str) -> Option<String> {
+    if is_forbidden_metadata_hostname(host) {
+        return Some(format!("blocked cloud metadata hostname '{host}'"));
+    }
+    if let Ok(ip) = host.parse::<IpAddr>()
+        && classify_egress_ip(ip) == EgressIpClass::AlwaysBlockedMetadataOrSpecial
     {
-        return IpClass::AlwaysBlockedMetadataOrSpecial;
+        return Some(format!("blocked metadata/non-routable IP '{ip}'"));
     }
-    // Loopback (127.0.0.0/8), RFC1918 (10/8, 172.16/12, 192.168/16), CGNAT (100.64.0.0/10)
-    if v4.is_loopback()
-        || v4.is_private()
-        || (oct[0] == 100 && (oct[1] & 0b1100_0000) == 64)
-    {
-        return IpClass::PrivateOrLoopback;
-    }
-    IpClass::PublicGlobal
-}
-
-fn classify_ip(ip: IpAddr) -> IpClass {
-    match ip {
-        IpAddr::V4(v4) => classify_ipv4(v4),
-        IpAddr::V6(v6) => {
-            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
-                return classify_ipv4(mapped_v4);
-            }
-            let seg = v6.segments();
-            // AWS EC2 IPv6 IMDS (`fd00:ec2::254`), unspecified (`::`), multicast (`ff00::/8`),
-            // link-local (`fe80::/10`), deprecated site-local (`fec0::/10`),
-            // NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), 6to4 (`2002::/16`), Teredo (`2001:0000::/32`),
-            // IPv4-compatible (`::w.x.y.z` other than `::1`).
-            let is_aws_imds = seg[0] == 0xfd00
-                && seg[1] == 0x0ec2
-                && seg[2] == 0
-                && seg[3] == 0
-                && seg[4] == 0
-                && seg[5] == 0
-                && seg[6] == 0
-                && seg[7] == 0x0254;
-            let is_ipv4_compat = !v6.is_loopback()
-                && !v6.is_unspecified()
-                && seg[0..6] == [0, 0, 0, 0, 0, 0];
-            if is_aws_imds
-                || is_ipv4_compat
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (seg[0] & 0xffc0) == 0xfe80
-                || (seg[0] & 0xffc0) == 0xfec0
-                || (seg[0] == 0x0064 && seg[1] == 0xff9b)
-                || seg[0] == 0x2002
-                || (seg[0] == 0x2001 && seg[1] == 0x0000)
-            {
-                return IpClass::AlwaysBlockedMetadataOrSpecial;
-            }
-            if v6.is_loopback() || (seg[0] & 0xfe00) == 0xfc00 {
-                return IpClass::PrivateOrLoopback;
-            }
-            IpClass::PublicGlobal
-        }
-    }
+    None
 }
 
 async fn resolve_verified_upstream_addrs(
@@ -1469,10 +1497,8 @@ async fn resolve_verified_upstream_addrs(
     normalized_allowed_hosts: &[String],
     overrides: Option<&ProxyNetworkOverrides>,
 ) -> Result<Vec<SocketAddr>, UpstreamResolveError> {
-    if is_forbidden_metadata_hostname(host) {
-        return Err(UpstreamResolveError::SsrfBlocked(format!(
-            "blocked cloud metadata hostname '{host}'"
-        )));
+    if let Some(reason) = check_unconditionally_blocked_target(host) {
+        return Err(UpstreamResolveError::SsrfBlocked(reason));
     }
 
     if let Some(ov) = overrides
@@ -1485,19 +1511,21 @@ async fn resolve_verified_upstream_addrs(
         && (host == "localhost"
             || host
                 .parse::<IpAddr>()
-                .is_ok_and(|ip| classify_ip(ip) == IpClass::PrivateOrLoopback));
+                .is_ok_and(|ip| classify_egress_ip(ip) == EgressIpClass::PrivateOrLoopback));
 
     if let Ok(ip) = host.parse::<IpAddr>() {
-        return match classify_ip(ip) {
-            IpClass::AlwaysBlockedMetadataOrSpecial => Err(UpstreamResolveError::SsrfBlocked(
+        return match classify_egress_ip(ip) {
+            EgressIpClass::AlwaysBlockedMetadataOrSpecial => Err(UpstreamResolveError::SsrfBlocked(
                 format!("blocked metadata/non-routable IP '{ip}'"),
             )),
-            IpClass::PrivateOrLoopback if !explicit_local_grant => {
+            EgressIpClass::PrivateOrLoopback if !explicit_local_grant => {
                 Err(UpstreamResolveError::SsrfBlocked(format!(
                     "blocked private/loopback IP '{ip}' without explicit IP grant"
                 )))
             }
-            IpClass::PrivateOrLoopback | IpClass::PublicGlobal => Ok(vec![SocketAddr::new(ip, port)]),
+            EgressIpClass::PrivateOrLoopback | EgressIpClass::PublicGlobal => {
+                Ok(vec![SocketAddr::new(ip, port)])
+            }
         };
     }
 
@@ -1515,20 +1543,20 @@ async fn resolve_verified_upstream_addrs(
 
     let mut verified = Vec::with_capacity(resolved.len());
     for addr in resolved {
-        match classify_ip(addr.ip()) {
-            IpClass::AlwaysBlockedMetadataOrSpecial => {
+        match classify_egress_ip(addr.ip()) {
+            EgressIpClass::AlwaysBlockedMetadataOrSpecial => {
                 return Err(UpstreamResolveError::SsrfBlocked(format!(
                     "blocked host '{host}' resolving to metadata/special IP {}",
                     addr.ip()
                 )));
             }
-            IpClass::PrivateOrLoopback if !explicit_local_grant => {
+            EgressIpClass::PrivateOrLoopback if !explicit_local_grant => {
                 return Err(UpstreamResolveError::SsrfBlocked(format!(
                     "blocked host '{host}' resolving to private/loopback IP {}",
                     addr.ip()
                 )));
             }
-            IpClass::PrivateOrLoopback | IpClass::PublicGlobal => {
+            EgressIpClass::PrivateOrLoopback | EgressIpClass::PublicGlobal => {
                 verified.push(addr);
             }
         }
@@ -1791,7 +1819,9 @@ mod tests {
             &["*.vendor.test".to_owned()]
         ));
 
-        // Deny-by-default proxy mode starts even with empty allowed_network_hosts on sandboxed tiers.
+        // Deny-by-default proxy mode starts on Seatbelt even with empty allowed_network_hosts,
+        // while Linux bwrap preserves `--unshare-net` on offline tiers (`read_only`/`workspace_write`)
+        // until an explicit host or bound secret is configured.
         let enforce_empty = SandboxCapabilities {
             enforce_egress_proxy: true,
             ..SandboxCapabilities::default()
@@ -1808,6 +1838,30 @@ mod tests {
             SandboxTier::Unsandboxed,
             Some(&enforce_empty)
         ));
+        assert!(!should_start_egress_proxy_for_backend(
+            crate::sandbox::SandboxBackend::Bwrap,
+            SandboxTier::ReadOnly,
+            Some(&enforce_empty)
+        ));
+        assert!(!should_start_egress_proxy_for_backend(
+            crate::sandbox::SandboxBackend::Bwrap,
+            SandboxTier::WorkspaceWrite,
+            Some(&enforce_empty)
+        ));
+        assert!(should_start_egress_proxy_for_backend(
+            crate::sandbox::SandboxBackend::Bwrap,
+            SandboxTier::WorkspaceWriteNet,
+            Some(&enforce_empty)
+        ));
+        assert!(should_start_egress_proxy_for_backend(
+            crate::sandbox::SandboxBackend::Bwrap,
+            SandboxTier::WorkspaceWrite,
+            Some(&allowlist_only)
+        ));
+        assert!(normalize_pattern("*.com").is_none());
+        assert!(normalize_host(".example.com").is_none());
+        assert!(normalize_host("a..b.com").is_none());
+        assert_eq!(normalize_host("[0:0:0:0:0:0:0:1]").as_deref(), Some("::1"));
 
         // Wildcard header_name '*' requires non-empty placeholder_token and substitutes safely on allowed hosts.
         let bad_wildcard = ProxySecretBinding {
@@ -1847,17 +1901,20 @@ mod tests {
         for blocked in [
             "169.254.169.254",
             "169.254.170.2",
+            "100.100.100.200",
             "0.0.0.0",
             "255.255.255.255",
             "fd00:ec2::254",
+            "fd00:0ec2::254",
             "fe80::1",
             "::ffff:169.254.169.254",
+            "::ffff:0:169.254.169.254",
             "64:ff9b::169.254.169.254",
         ] {
             let ip: IpAddr = blocked.parse().unwrap();
             assert_eq!(
-                classify_ip(ip),
-                IpClass::AlwaysBlockedMetadataOrSpecial,
+                classify_egress_ip(ip),
+                EgressIpClass::AlwaysBlockedMetadataOrSpecial,
                 "must unconditionally block {blocked}"
             );
         }
@@ -1888,5 +1945,87 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn connect_metadata_emits_no_suggested_grant_and_sanitize_strips_framing_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Outbound header sanitizer strips `transfer-encoding` and `content-length` so chunked
+        //    requests forwarded as `Full<Bytes>` never corrupt HTTP/1.1 framing.
+        let mut raw_hdrs = HeaderMap::new();
+        raw_hdrs.insert(
+            HeaderName::from_static("transfer-encoding"),
+            HeaderValue::from_static("chunked"),
+        );
+        raw_hdrs.insert(
+            HeaderName::from_static("content-length"),
+            HeaderValue::from_static("999"),
+        );
+        raw_hdrs.insert(
+            HeaderName::from_static("x-keep"),
+            HeaderValue::from_static("ok"),
+        );
+        let cleaned = sanitize_outbound_headers(&raw_hdrs);
+        assert!(!cleaned.contains_key("transfer-encoding"));
+        assert!(!cleaned.contains_key("content-length"));
+        assert_eq!(
+            cleaned.get("x-keep").and_then(|v| v.to_str().ok()),
+            Some("ok")
+        );
+
+        // 2. CONNECT to metadata/special targets with EMPTY allowlist MUST record `suggested_grant: None`.
+        let (vtx, mut vrx) = mpsc::channel(8);
+        let caps = SandboxCapabilities {
+            tier: SandboxTier::WorkspaceWrite,
+            enforce_egress_proxy: true,
+            ..SandboxCapabilities::default()
+        };
+        let handle = start_egress_proxy(EgressProxyStartParams {
+            capabilities: &caps,
+            job_tmp_dir: None,
+            overrides: None,
+            violations: ViolationReporter::Channel(vtx),
+        })
+        .unwrap();
+
+        for target in [
+            "169.254.169.254:80",
+            "[fd00:0ec2::254]:80",
+            "metadata.google.internal:80",
+            "100.100.100.200:80",
+        ] {
+            let mut stream = TcpStream::connect(handle.listen_addr()).await.unwrap();
+            let req = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n");
+            stream.write_all(req.as_bytes()).await.unwrap();
+            let mut buf = vec![0u8; 1024];
+            let n = stream.read(&mut buf).await.unwrap();
+            let resp = String::from_utf8_lossy(&buf[..n]);
+            assert!(resp.starts_with("HTTP/1.1 403"), "target={target} got: {resp}");
+            let denied = vrx.recv().await.expect("expected violation");
+            assert_eq!(denied.kind, CapabilityKind::NetworkHost);
+            assert_eq!(
+                denied.suggested_grant, None,
+                "metadata target {target} must NEVER emit suggested_grant"
+            );
+        }
+
+        // 3. Plain HTTP request with duplicate Host headers is rejected with 400 Bad Request.
+        let mut stream = TcpStream::connect(handle.listen_addr()).await.unwrap();
+        stream
+            .write_all(
+                b"GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\nHost: evil.test\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut buf = vec![0u8; 1024];
+        let n = stream.read(&mut buf).await.unwrap();
+        let resp = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            resp.starts_with("HTTP/1.1 400"),
+            "duplicate Host header must return 400, got: {resp}"
+        );
+
+        handle.shutdown().await;
     }
 }

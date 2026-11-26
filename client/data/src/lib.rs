@@ -254,15 +254,30 @@ pub(crate) fn parse_allowed_hosts_input(raw: &str) -> Vec<String> {
 
 fn summarize_args(args: &serde_json::Value) -> String {
     if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
+        let mut tags: Vec<String> = Vec::new();
         if let Some(cwd) = args
             .get("cwd")
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            return format!("[cwd: {cwd}] {cmd}");
+            tags.push(format!("[cwd: {cwd}]"));
         }
-        return cmd.to_owned();
+        if let Some(creds) = args.get("credentials").and_then(serde_json::Value::as_array) {
+            let names: Vec<&str> = creds
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !names.is_empty() {
+                tags.push(format!("[credentials: {}]", names.join(", ")));
+            }
+        }
+        if tags.is_empty() {
+            return cmd.to_owned();
+        }
+        return format!("{} {cmd}", tags.join(" "));
     }
     if args.get("server").and_then(|v| v.as_str()).is_some()
         && args.get("tool").and_then(|v| v.as_str()).is_some()
@@ -1031,20 +1046,23 @@ pub(crate) fn assemble_workspace_from_responses(
                     }
                     _ => format!("Blocked capability access to {}", b.target),
                 };
+                let suggested_grant = b.suggested_grant.unwrap_or_default();
                 let suggested_pack = b.suggested_pack.unwrap_or_default();
                 let suggested_pack_name = find_curated_egress_pack(&suggested_pack)
                     .map(|p| p.name.to_owned())
                     .unwrap_or_else(|| suggested_pack.clone());
+                let can_allow = b.can_allow && !is_danger && !suggested_grant.is_empty();
                 BlockedEgressItem {
                     violation_id: b.violation_id,
                     kind: b.kind.as_str().to_owned(),
                     target: b.target,
+                    suggested_grant,
                     headline,
                     reason: b.reason,
                     source: b.source,
                     suggested_pack,
                     suggested_pack_name,
-                    can_allow: b.can_allow && !is_danger,
+                    can_allow,
                     is_danger,
                     epoch: b.epoch as f64,
                 }
@@ -4705,10 +4723,22 @@ mod tests {
             snap.blocked_egress[0].headline,
             "Blocked outbound HTTPS to crates.io"
         );
+        assert_eq!(snap.blocked_egress[0].suggested_grant, "crates.io");
         assert_eq!(snap.blocked_egress[0].suggested_pack, "rust");
         assert_eq!(snap.blocked_egress[0].suggested_pack_name, "Rust / Cargo");
         assert!(snap.blocked_egress[0].can_allow);
         assert!(!snap.blocked_egress[0].is_danger);
+
+        let cred_summary = summarize_args(&serde_json::json!({
+            "command": "curl https://api.stripe.com/v1/charges",
+            "cwd": "scripts",
+            "credentials": ["prod-stripe", "github"]
+        }));
+        assert!(
+            cred_summary.contains("[cwd: scripts]")
+                && cred_summary.contains("[credentials: prod-stripe, github]"),
+            "got: {cred_summary}"
+        );
 
         assert_eq!(
             snap.blocked_egress[1].headline,

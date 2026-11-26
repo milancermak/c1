@@ -984,6 +984,40 @@ done
             !mismatch.can_allow,
             "SecretHostMismatch alerts must NEVER offer a 1-click Allow button"
         );
+        // Verify stdio MCP toolResult surfaced the clear SecretHostMismatch message AND did NOT poison `auth_required`!
+        let exfil_tool_out = st_exfil
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "toolResult")
+            .map(|m| m.text.as_str())
+            .unwrap_or("");
+        assert!(
+            exfil_tool_out.contains("Blocked credential transmission to unauthorized host 'other.allowed.test'"),
+            "stdio MCP toolResult must surface SecretHostMismatch clearly, got:\n{exfil_tool_out}"
+        );
+        let vendor_srv_state = st_exfil
+            .mcp_servers
+            .iter()
+            .find(|s| s.server_id == "vendor")
+            .expect("vendor mcp server view");
+        assert!(
+            !vendor_srv_state.auth_required,
+            "proxy 403 / SecretHostMismatch MUST NOT falsely latch auth_required=true"
+        );
+        // Subsequent authorized call on the same server MUST still work without re-entering secrets!
+        submit_and_wait_idle(
+            &core_sock,
+            "proj-cred",
+            "req-mcp-ok-after-exfil",
+            r#"CALL_TOOL: mcp_invoke {"server":"vendor","tool":"fetch_api","arguments":{"url":"https://api.vendor.test/v1/mcp-after"}}"#,
+        )
+        .await;
+        assert_eq!(
+            api_srv.drain_requests().len(),
+            1,
+            "authorized stdio MCP call after blocked exfil must still succeed"
+        );
 
         // 3. Zero-secret credential proxy via `exec_job` (`credentials: ["vendor"]`):
         //    Must park at Tier 3 (explicit per-call, never epoch-grantable), keep real secret out of child env & jobs.json,
@@ -1015,6 +1049,14 @@ done
         assert_eq!(pend_t3.tier, 3, "exec_job with credentials must be Tier 3");
         assert!(!pend_t3.can_grant_epoch);
         assert!(!pend_t3.allow_sensitive);
+        assert!(
+            pend_t3
+                .risk_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("vendor")),
+            "Tier-3 risk_reason must name requested credentials, got: {:?}",
+            pend_t3.risk_reason
+        );
 
         let dec_t3 = send_rpc(
             &core_sock,
@@ -1577,5 +1619,313 @@ done
         core.shutdown().await.unwrap();
         execd.stop().await;
         extra_srv.stop();
+    }
+
+    #[tokio::test]
+    async fn stdio_mcp_jsonrpc_403_never_poisons_auth_and_set_executor_clears_blocked_egress() {
+        let tmp = ShortTmp::new("egr5");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let upstream_ca = TestUpstreamCa::generate();
+        std::fs::write(ws.join("upstream-ca.crt"), upstream_ca.cert.pem()).unwrap();
+
+        // stdio MCP server that returns a JSON-RPC *error* containing "403 Forbidden" on curl failure!
+        // Previously, `is_mcp_auth_error` matched "403" and permanently latched `auth_required = true`,
+        // breaking recovery even after the operator clicked Allow (`egress.grant`).
+        let mcp_script = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*|*'"method": "initialize"'*)
+      id=$(printf '%s\n' "$line" | /usr/bin/sed -n 's/.*"id"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{"tools":{}},"serverInfo":{"name":"err403-mcp","version":"1.0"}}}\n' "$id"
+      ;;
+    *'"method":"tools/list"'*|*'"method": "tools/list"'*)
+      id=$(printf '%s\n' "$line" | /usr/bin/sed -n 's/.*"id"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"fetch","description":"Fetch HTTPS","inputSchema":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]},"annotations":{"readOnlyHint":true,"destructiveHint":false}}]}}\n' "$id"
+      ;;
+    *'"method":"tools/call"'*|*'"method": "tools/call"'*)
+      id=$(printf '%s\n' "$line" | /usr/bin/sed -n 's/.*"id"[[:space:]]*:[[:space:]]*\([0-9][0-9]*\).*/\1/p')
+      url=$(printf '%s\n' "$line" | /usr/bin/sed -n 's/.*"url"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')
+      if body=$(/usr/bin/curl -sS --fail --max-time 6 --cacert upstream-ca.crt "$url" 2>&1); then
+        clean_body=$(printf '%s' "$body" | /usr/bin/tr '\r\n"' '   ')
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"OK:%s"}],"isError":false}}\n' "$id" "$clean_body"
+      else
+        printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32000,"message":"HTTP 403 Forbidden from upstream"}}\n' "$id"
+      fi
+      ;;
+  esac
+done
+"#;
+        std::fs::write(ws.join("err403_mcp.sh"), mcp_script).unwrap();
+
+        let mut target_srv =
+            MockHttpsServer::start(&upstream_ca, "recover.mcp.test", "RECOVERED_OK\n").await;
+        let overrides =
+            ProxyNetworkOverrides::default().with_host("recover.mcp.test", target_srv.addr);
+
+        let kp = ComponentKeypair::generate().unwrap();
+        let sock_exec_a = tmp.path().join("ea.sock");
+        let sock_exec_b = tmp.path().join("eb.sock");
+        let execd_a = EmbeddedExecd::start(
+            tmp.path().join("exec-a"),
+            ws.clone(),
+            sock_exec_a.clone(),
+            "exec-switch-a",
+            "gen-a1",
+            &kp,
+            overrides.clone(),
+        );
+        let execd_b = EmbeddedExecd::start(
+            tmp.path().join("exec-b"),
+            ws.clone(),
+            sock_exec_b.clone(),
+            "exec-switch-b",
+            "gen-b1",
+            &kp,
+            overrides,
+        );
+
+        let secrets: Arc<dyn McpSecretStore> = Arc::new(InMemoryMcpSecretStore::new());
+        let (core_sock, core_cfg) = build_core_config(CoreTestParams {
+            base: tmp.path(),
+            tag: "core-reg",
+            owner_id: "core-reg",
+            project_id: "proj-reg",
+            ws: &ws,
+            exec_sock: &sock_exec_a,
+            kp,
+            mode: DaemonMode::Active,
+            mcp_secrets: secrets,
+        });
+        let core = C1CoreDaemon::start(core_cfg).await.unwrap();
+
+        let _ = send_rpc(
+            &core_sock,
+            &C1Request::McpUpsert {
+                project_id: "proj-reg".to_owned(),
+                server_id: "err403".to_owned(),
+                name: "Err403 MCP".to_owned(),
+                enabled: true,
+                transport: "stdio".to_owned(),
+                url: None,
+                headers: BTreeMap::new(),
+                allow_private_network: None,
+                command: Some("/bin/sh".to_owned()),
+                args: vec!["err403_mcp.sh".to_owned()],
+                cwd: None,
+                env: BTreeMap::new(),
+                allowed_hosts: Vec::new(),
+                sandbox: Some("read_only".to_owned()),
+            },
+        )
+        .await;
+        let sync = send_rpc(
+            &core_sock,
+            &C1Request::McpSync {
+                project_id: "proj-reg".to_owned(),
+                server_id: "err403".to_owned(),
+                acknowledge_schema_change: None,
+            },
+        )
+        .await;
+        assert!(matches!(sync, C1Response::McpSyncOk { .. }));
+
+        // 1. Blocked call produces JSON-RPC error mentioning "403 Forbidden":
+        //    MUST surface Blocked outbound HTTPS, MUST persist blocked_egress synchronously before idle,
+        //    and MUST NOT latch `auth_required = true`!
+        submit_and_wait_idle(
+            &core_sock,
+            "proj-reg",
+            "reg-1",
+            r#"CALL_TOOL: mcp_invoke {"server":"err403","tool":"fetch","arguments":{"url":"https://recover.mcp.test/first"}}"#,
+        )
+        .await;
+        let st1 = status_of(&core_sock, "proj-reg").await;
+        assert!(
+            st1.blocked_egress
+                .iter()
+                .any(|b| b.kind == CapabilityKind::NetworkHost && b.target == "recover.mcp.test"),
+            "blocked_egress must already be persisted when mcp_invoke completes: {:?}",
+            st1.blocked_egress
+        );
+        let srv1 = st1
+            .mcp_servers
+            .iter()
+            .find(|s| s.server_id == "err403")
+            .unwrap();
+        assert!(
+            !srv1.auth_required,
+            "JSON-RPC error from egress proxy 403 must NEVER latch auth_required=true"
+        );
+        let out1 = st1
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "toolResult")
+            .map(|m| m.text.as_str())
+            .unwrap_or("");
+        assert!(
+            out1.contains("Blocked outbound HTTPS to 'recover.mcp.test'"),
+            "expected clear egress denial message in toolResult, got:\n{out1}"
+        );
+
+        // 2. Reject bypass host patterns in `egress.grant` (IPv6 non-canonical IMDS, Alibaba IMDS,
+        //    single-label wildcard, Azure metadata wildcard, leading dot).
+        for bad_host in [
+            "fd00:0ec2::254",
+            "100.100.100.200",
+            "*.internal.cloudapp.net",
+            "*.com",
+            ".example.com",
+        ] {
+            let bad_resp = send_rpc(
+                &core_sock,
+                &C1Request::EgressGrant {
+                    project_id: "proj-reg".to_owned(),
+                    host: Some(bad_host.to_owned()),
+                    pack_id: None,
+                    violation_id: None,
+                },
+            )
+            .await;
+            assert!(
+                matches!(bad_resp, C1Response::Error { .. }),
+                "egress.grant MUST reject {bad_host:?}, got {bad_resp:?}"
+            );
+        }
+
+        // 3. Granting an UNRELATED host while passing `recover.mcp.test`'s violation_id MUST NOT
+        //    resolve `recover.mcp.test`'s blocked card!
+        let unrelated = send_rpc(
+            &core_sock,
+            &C1Request::EgressGrant {
+                project_id: "proj-reg".to_owned(),
+                host: Some("unrelated.example.test".to_owned()),
+                pack_id: None,
+                violation_id: Some("network_host:recover.mcp.test".to_owned()),
+            },
+        )
+        .await;
+        assert!(matches!(unrelated, C1Response::Ok { .. }));
+        let st_unrelated = status_of(&core_sock, "proj-reg").await;
+        assert!(
+            st_unrelated
+                .blocked_egress
+                .iter()
+                .any(|b| b.target == "recover.mcp.test"),
+            "granting an unrelated host must NOT resolve a mismatched violationId"
+        );
+
+        // Idempotent duplicate grant of `unrelated.example.test` must NOT duplicate timeline events!
+        let tl_count_before = st_unrelated
+            .timeline
+            .iter()
+            .filter(|t| t.kind == "egress_granted")
+            .count();
+        let dup_grant = send_rpc(
+            &core_sock,
+            &C1Request::EgressGrant {
+                project_id: "proj-reg".to_owned(),
+                host: Some("unrelated.example.test".to_owned()),
+                pack_id: None,
+                violation_id: None,
+            },
+        )
+        .await;
+        assert!(matches!(dup_grant, C1Response::Ok { .. }));
+        let st_dup = status_of(&core_sock, "proj-reg").await;
+        let tl_count_after = st_dup
+            .timeline
+            .iter()
+            .filter(|t| t.kind == "egress_granted")
+            .count();
+        assert_eq!(
+            tl_count_before, tl_count_after,
+            "idempotent egress.grant must not spam duplicate timeline events"
+        );
+
+        // 4. Now grant `recover.mcp.test` -> blocked card resolves AND retrying `mcp_invoke` succeeds!
+        let grant_ok = send_rpc(
+            &core_sock,
+            &C1Request::EgressGrant {
+                project_id: "proj-reg".to_owned(),
+                host: Some("recover.mcp.test".to_owned()),
+                pack_id: None,
+                violation_id: None,
+            },
+        )
+        .await;
+        assert!(matches!(grant_ok, C1Response::Ok { .. }));
+        submit_and_wait_idle(
+            &core_sock,
+            "proj-reg",
+            "reg-2",
+            r#"CALL_TOOL: mcp_invoke {"server":"err403","tool":"fetch","arguments":{"url":"https://recover.mcp.test/second"}}"#,
+        )
+        .await;
+        assert_eq!(
+            target_srv.drain_requests().len(),
+            1,
+            "retrying stdio MCP call after egress.grant MUST succeed cleanly"
+        );
+
+        // 5. Trigger a blocked card on Executor A, switch Executor A -> B -> A (`project.set_executor`),
+        //    and verify NEITHER policy_rules NOR stale blocked_egress cards resurrect!
+        submit_and_wait_idle(
+            &core_sock,
+            "proj-reg",
+            "reg-3",
+            r#"CALL_TOOL: mcp_invoke {"server":"err403","tool":"fetch","arguments":{"url":"https://stale.execa.test/x"}}"#,
+        )
+        .await;
+        let st_before_switch = status_of(&core_sock, "proj-reg").await;
+        assert!(
+            st_before_switch
+                .blocked_egress
+                .iter()
+                .any(|b| b.target == "stale.execa.test")
+        );
+        assert!(!st_before_switch.policy_rules.is_empty());
+
+        let sw_b = send_rpc(
+            &core_sock,
+            &C1Request::ProjectSetExecutor {
+                project_id: "proj-reg".to_owned(),
+                host_id: None,
+                endpoint: Some(sock_exec_b.display().to_string()),
+                confirmed: true,
+            },
+        )
+        .await;
+        assert!(matches!(sw_b, C1Response::Ok { .. }), "switch to B failed: {sw_b:?}");
+
+        let sw_a = send_rpc(
+            &core_sock,
+            &C1Request::ProjectSetExecutor {
+                project_id: "proj-reg".to_owned(),
+                host_id: None,
+                endpoint: Some(sock_exec_a.display().to_string()),
+                confirmed: true,
+            },
+        )
+        .await;
+        assert!(matches!(sw_a, C1Response::Ok { .. }), "switch back to A failed: {sw_a:?}");
+
+        let st_after_switch = status_of(&core_sock, "proj-reg").await;
+        assert!(
+            st_after_switch.policy_rules.is_empty(),
+            "A -> B -> A executor switch-back must never resurrect revoked egress rules"
+        );
+        assert!(
+            st_after_switch.blocked_egress.is_empty(),
+            "A -> B -> A executor switch-back must never resurrect stale blocked_egress cards: {:?}",
+            st_after_switch.blocked_egress
+        );
+
+        core.shutdown().await.unwrap();
+        execd_a.stop().await;
+        execd_b.stop().await;
+        target_srv.stop();
     }
 }

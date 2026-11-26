@@ -101,7 +101,10 @@ use crate::mcp::{
     mcp_server_to_move_secret_view, mcp_server_to_view, validate_and_prepare_mcp_invoke_call,
 };
 use crate::mcp_catalog::{CatalogSearchOptions, McpCatalogStore};
-use crate::mcp_client::{McpClientManager, McpTransportKind, is_mcp_auth_error};
+use crate::mcp_client::{
+    McpClientError, McpClientManager, McpTransportKind, StdioCapabilityDeniedEvent,
+    is_mcp_auth_error,
+};
 use crate::mcp_secrets::{
     InMemoryMcpSecretStore, KeychainMcpSecretStore, KeychainMcpSecretStoreOptions, McpSecretBundle,
     McpSecretStore, McpServerSecretTransferEntry, is_disallowed_mcp_env_key,
@@ -124,10 +127,10 @@ use crate::security::{
     GrantScope, McpGateResolution, PolicyRevokeFilter, PolicyScopeKind, RecordBlockedEgressInput,
     SecurityPolicyContext, StoredPolicyRule, ToolCallClassification, approvals_doc,
     blocked_egress_to_view, c1_blocked_egress_doc, c1_draft_doc, c1_jobs_doc, c1_policy_rules_doc,
-    decide_parked_approval, is_sensitive_workspace_path, plan_cross_epoch_rebind,
-    policy_rule_to_view, record_blocked_egress_entry, resolve_active_egress_hosts,
-    resolve_matching_blocked_egress, revoke_policy_rules, sort_extensions_canonically,
-    stored_approval_to_view,
+    decide_parked_approval, dismiss_all_active_blocked_egress, is_sensitive_workspace_path,
+    plan_cross_epoch_rebind, policy_rule_to_view, record_blocked_egress_entry,
+    resolve_active_egress_hosts, resolve_matching_blocked_egress, revoke_policy_rules,
+    sort_extensions_canonically, stored_approval_to_view,
 };
 use crate::shared::{
     BoxFuture, StdioMcpSessionHandle, StdioMcpSpawner, StdioMcpStartRequest, WebGatewayDaemon,
@@ -1339,16 +1342,14 @@ async fn open_project_slot(
     let module_sync = ModuleSyncActor::spawn();
 
     let session_rx_for_cap_denied = session_rx.clone();
-    let exec_rx_for_cap_denied = exec_rx.clone();
     let epoch_for_cap_denied = Arc::clone(&epoch);
     let change_tx_for_cap_denied = Arc::clone(&params.change_tx);
     let on_capability_denied: crate::mcp_client::McpCapabilityDeniedFn = Arc::new(
-        move |server_id: String, denied: c1_proto::exec::CapabilityDenied| {
+        move |ev: StdioCapabilityDeniedEvent| -> BoxFuture<'static, ()> {
             let maybe_sess = session_rx_for_cap_denied.borrow().clone();
-            let exec_client = exec_rx_for_cap_denied.borrow().clone();
             let current_epoch = epoch_for_cap_denied.load(Ordering::Acquire);
             let change_tx = Arc::clone(&change_tx_for_cap_denied);
-            tokio::spawn(async move {
+            Box::pin(async move {
                 let Some(sess) = maybe_sess else {
                     return;
                 };
@@ -1357,23 +1358,11 @@ async fn open_project_slot(
                 }
                 let bg = background_context();
                 let now_ms = now_unix_ms();
-                let hello = tokio::time::timeout(Duration::from_millis(400), exec_client.hello())
-                    .await
-                    .ok()
-                    .and_then(Result::ok);
-                let executor_id = hello
-                    .as_ref()
-                    .map(|h| h.executor_id.clone())
-                    .unwrap_or_default();
-                let executor_generation = hello
-                    .as_ref()
-                    .map(|h| h.generation.clone())
-                    .unwrap_or_default();
-                let workspace_root = hello
-                    .as_ref()
-                    .map(|h| h.workspace_root.clone())
-                    .unwrap_or_default();
-                let source = format!("mcp:{server_id}");
+                let executor_id = ev.executor_id;
+                let executor_generation = ev.executor_generation;
+                let workspace_root = ev.workspace_root;
+                let denied = ev.denied;
+                let source = format!("mcp:{}", ev.server_id);
                 let detail = denied.reason.clone();
                 let target = denied.target.clone();
                 let kind = denied.kind;
@@ -1442,7 +1431,7 @@ async fn open_project_slot(
                     )
                     .await;
                 bump_change(&change_tx);
-            });
+            })
         },
     );
 
@@ -6218,7 +6207,7 @@ impl C1CoreDaemon {
         project_id: String,
         host: Option<String>,
         pack_id: Option<String>,
-        violation_id: Option<String>,
+        _violation_id: Option<String>,
     ) -> C1Response {
         let slot = match self.ensure_writable_slot(&project_id).await {
             Ok(s) => s,
@@ -6234,11 +6223,6 @@ impl C1CoreDaemon {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_ascii_lowercase);
-        let clean_violation_id = violation_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
 
         let (scope_kind, egress_host, egress_pack, granted_hosts, timeline_title) =
             match (clean_host, clean_pack) {
@@ -6307,7 +6291,7 @@ impl C1CoreDaemon {
         let exec_gen_tx = hello.generation.clone();
         let ws_root_tx = hello.workspace_root.clone();
 
-        let saved: Result<PolicyRuleView, _> = slot
+        let saved: Result<(PolicyRuleView, bool), _> = slot
             .harness
             .session()
             .commit(
@@ -6319,7 +6303,6 @@ impl C1CoreDaemon {
                     let egress_host = egress_host.clone();
                     let egress_pack = egress_pack.clone();
                     let granted_hosts = granted_hosts.clone();
-                    let clean_violation_id = clean_violation_id.clone();
                     let timeline_title = timeline_title.clone();
                     async move {
                         let mut policy_doc = tx
@@ -6342,8 +6325,8 @@ impl C1CoreDaemon {
                             })
                             .cloned();
 
-                        let active_rule = if let Some(rule) = existing {
-                            rule
+                        let (active_rule, created_new) = if let Some(rule) = existing {
+                            (rule, false)
                         } else {
                             let rule_id = short_random_id("egr");
                             let rule = StoredPolicyRule {
@@ -6364,41 +6347,39 @@ impl C1CoreDaemon {
                             };
                             policy_doc.items.insert(rule_id, rule.clone());
                             policy_doc.flush()?;
-                            rule
+                            (rule, true)
                         };
 
                         let mut blocked_doc = tx
                             .conversation_doc(c1_blocked_egress_doc(), ROOT_CONVERSATION_ID)
                             .await?;
-                        if resolve_matching_blocked_egress(
-                            &mut blocked_doc,
-                            &granted_hosts,
-                            clean_violation_id.as_deref(),
-                            now_ms,
-                        ) > 0
+                        if resolve_matching_blocked_egress(&mut blocked_doc, &granted_hosts, now_ms)
+                            > 0
                         {
                             blocked_doc.flush()?;
                         }
 
-                        let mut timeline = tx
-                            .conversation_doc(c1_timeline_doc(), ROOT_CONVERSATION_ID)
-                            .await?;
-                        push_timeline_event(
-                            &mut timeline,
-                            StoredTimelineEvent {
-                                event_id: short_random_id("evt"),
-                                kind: "egress_granted".to_owned(),
-                                source: "operator".to_owned(),
-                                title: timeline_title,
-                                detail: Some(granted_hosts.join(", ")),
-                                chat_id: None,
-                                entry_id: None,
-                                created_at_ms: now_ms,
-                            },
-                        );
-                        timeline.flush()?;
+                        if created_new {
+                            let mut timeline = tx
+                                .conversation_doc(c1_timeline_doc(), ROOT_CONVERSATION_ID)
+                                .await?;
+                            push_timeline_event(
+                                &mut timeline,
+                                StoredTimelineEvent {
+                                    event_id: short_random_id("evt"),
+                                    kind: "egress_granted".to_owned(),
+                                    source: "operator".to_owned(),
+                                    title: timeline_title,
+                                    detail: Some(granted_hosts.join(", ")),
+                                    chat_id: None,
+                                    entry_id: None,
+                                    created_at_ms: now_ms,
+                                },
+                            );
+                            timeline.flush()?;
+                        }
 
-                        Ok(policy_rule_to_view(&active_rule))
+                        Ok((policy_rule_to_view(&active_rule), created_new))
                     }
                 },
                 &bg,
@@ -6406,8 +6387,10 @@ impl C1CoreDaemon {
             .await;
 
         match saved {
-            Ok(view) => {
-                let _ = slot.mcp_clients.close_all().await;
+            Ok((view, created_new)) => {
+                if created_new {
+                    let _ = slot.mcp_clients.close_all().await;
+                }
                 self.note_mutation();
                 C1Response::Ok {
                     data: serde_json::to_value(view).ok(),
@@ -8533,6 +8516,13 @@ impl C1CoreDaemon {
                         {
                             policy_doc.flush()?;
                         }
+
+                        let mut blocked_doc = tx
+                            .conversation_doc(c1_blocked_egress_doc(), ROOT_CONVERSATION_ID)
+                            .await?;
+                        if dismiss_all_active_blocked_egress(&mut blocked_doc, now_ms) > 0 {
+                            blocked_doc.flush()?;
+                        }
                         Ok(())
                     }
                 },
@@ -9283,7 +9273,8 @@ impl C1CoreDaemon {
         let list_res = match slot.mcp_clients.list_tools(connect_cfg, secret_bundle).await {
             Ok(r) => r,
             Err(err) => {
-                let is_auth = is_mcp_auth_error(&err);
+                let is_cap_denied = matches!(err, McpClientError::CapabilityDenied { .. });
+                let is_auth = !is_cap_denied && is_mcp_auth_error(&err);
                 let msg = err.to_string();
                 let sid_err = sid.clone();
                 let msg_tx = msg.clone();
@@ -9313,7 +9304,9 @@ impl C1CoreDaemon {
                         &bg,
                     )
                     .await;
-                let code = if is_auth {
+                let code = if is_cap_denied {
+                    "capability_denied"
+                } else if is_auth {
                     "mcp_auth_required"
                 } else {
                     "mcp_sync_failed"
@@ -9438,8 +9431,9 @@ impl C1CoreDaemon {
             && let Some(ref raw_url) = server_cfg.url
             && let Ok(parsed) = Url::parse(raw_url)
             && let Some(host) = parsed.host_str()
+            && let Ok(norm) = normalize_egress_host_pattern(host)
         {
-            clean_allowed_hosts.push(host.to_owned());
+            clean_allowed_hosts.push(norm);
         }
         if server_cfg.transport == McpTransportKind::Stdio
             && clean_allowed_hosts.is_empty()

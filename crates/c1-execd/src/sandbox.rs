@@ -11,7 +11,7 @@ use tokio::process::Command;
 
 use crate::proxy::{
     EgressProxyHandle, EgressProxyStartParams, ProxyNetworkOverrides, ViolationReporter,
-    should_start_egress_proxy, start_egress_proxy, validate_bound_secrets,
+    should_start_egress_proxy_for_backend, start_egress_proxy, validate_bound_secrets,
 };
 use crate::security::is_sensitive_segment;
 
@@ -1742,7 +1742,7 @@ pub fn prepare_job_command_with_backend_and_reporter(
     }
 
     let driver = driver_for_backend(backend, sandbox, "job")?;
-    let use_proxy = should_start_egress_proxy(sandbox, capabilities);
+    let use_proxy = should_start_egress_proxy_for_backend(backend, sandbox, capabilities);
 
     let (
         extra_ro_mounts,
@@ -1989,7 +1989,7 @@ pub fn prepare_argv_command_with_backend_and_reporter(
         validate_bound_secrets(&caps.bound_secrets)?;
     }
 
-    let use_proxy = should_start_egress_proxy(sandbox, capabilities);
+    let use_proxy = should_start_egress_proxy_for_backend(backend, sandbox, capabilities);
 
     let (
         extra_ro_mounts,
@@ -3084,6 +3084,47 @@ mod tests {
         assert_eq!(
             envs.get("C1_PROXY_TOKEN_deadbeef1234").map(String::as_str),
             Some("C1_PROXY_TOKEN_deadbeef1234")
+        );
+
+        // 4. Regression check: on Linux `bwrap`, offline tiers (`read_only`/`workspace_write`) with
+        //    `enforce_egress_proxy: true` and empty `allowed_network_hosts`/`bound_secrets` MUST NOT
+        //    start the loopback proxy and MUST keep `--unshare-net` enabled!
+        let offline_enforce_caps = SandboxCapabilities {
+            tier: SandboxTier::WorkspaceWrite,
+            enforce_egress_proxy: true,
+            ..SandboxCapabilities::default()
+        };
+        assert!(!should_start_egress_proxy_for_backend(
+            SandboxBackend::Bwrap,
+            SandboxTier::WorkspaceWrite,
+            Some(&offline_enforce_caps)
+        ));
+        assert!(!should_start_egress_proxy_for_backend(
+            SandboxBackend::Bwrap,
+            SandboxTier::ReadOnly,
+            Some(&offline_enforce_caps)
+        ));
+        let offline_bwrap_spec = SandboxSpec {
+            ctx: &ctx,
+            tier: SandboxTier::WorkspaceWrite,
+            allow_sensitive: false,
+            cwd: &ctx.workspace_root,
+            job_tmp_dir: Some(&job_tmp),
+            synthetic_home_dir: Some(&synth_home),
+            extra_ro_mounts: &[],
+            extra_rw_mounts: &[],
+            allow_full_network: false,
+            proxy_port: None,
+            proxy_ca_path: None,
+            ca_bundle_path: None,
+            placeholder_tokens: &[],
+            env_allowlist: &[],
+            injected_env: &BTreeMap::new(),
+        };
+        let offline_bwrap_args = build_bwrap_prefix_from_spec(&offline_bwrap_spec, &HashSet::new());
+        assert!(
+            offline_bwrap_args.iter().any(|a| a == "--unshare-net"),
+            "offline Linux bwrap MUST retain --unshare-net: {offline_bwrap_args:?}"
         );
 
         let _ = std::fs::remove_dir_all(&base);

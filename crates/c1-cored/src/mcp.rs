@@ -24,7 +24,8 @@ use crate::mcp_catalog::{
     CatalogSearchOptions, CatalogToolRecord, McpCatalogStore, ServerCatalogDiff,
 };
 use crate::mcp_client::{
-    McpClientManager, McpConnectConfig, McpContentItem, McpTransportKind, is_mcp_auth_error,
+    McpClientError, McpClientManager, McpConnectConfig, McpContentItem, McpTransportKind,
+    format_mcp_capability_denied_line, is_mcp_auth_error,
 };
 use crate::mcp_secrets::McpSecretStore;
 use crate::shared::BoxFuture;
@@ -1974,17 +1975,57 @@ pub fn create_c1_mcp_extension(deps: C1McpExtensionDeps) -> Extension {
                         };
                         let bounded = bound_mcp_output_text(raw_text);
 
+                        let mut display_text = bounded.text;
+                        let mut violation_diags: Vec<ToolDiagnostic> = Vec::new();
+                        if !call_res.capability_violations.is_empty() {
+                            let level = if call_res.is_error { "error" } else { "warning" };
+                            for v in &call_res.capability_violations {
+                                let line = format_mcp_capability_denied_line(v);
+                                if !display_text.contains(&line) {
+                                    if !display_text.is_empty() {
+                                        display_text.push('\n');
+                                    }
+                                    display_text.push_str(&line);
+                                }
+                                violation_diags.push(ToolDiagnostic {
+                                    level: level.to_owned(),
+                                    message: format!(
+                                        "[capability_denied:{}] {} — {}",
+                                        v.kind.as_str(),
+                                        v.target,
+                                        v.reason
+                                    ),
+                                    data: serde_json::to_value(v).ok(),
+                                });
+                            }
+                        }
+
                         if call_res.is_error {
-                            let snippet: String = bounded.text.chars().take(400).collect();
-                            let mut err_res = ToolExecutionResult::error_text(bounded.text);
-                            err_res.diagnostics = Some(vec![ToolDiagnostic {
+                            let snippet: String = display_text.chars().take(400).collect();
+                            let mut err_res = ToolExecutionResult::error_text(display_text);
+                            if !call_res.capability_violations.is_empty() {
+                                err_res.details = Some(serde_json::json!({
+                                    "server": prepared.server.server_id,
+                                    "tool": prepared.tool.tool_name,
+                                    "capabilityViolations": call_res.capability_violations,
+                                }));
+                            }
+                            let mut diags = vec![ToolDiagnostic {
                                 level: "error".to_owned(),
                                 message: format!(
                                     "MCP tool {}/{} returned an error: {snippet}",
                                     prepared.server.server_id, prepared.tool.tool_name
                                 ),
-                                data: Some(serde_json::json!({ "code": "mcp_tool_error" })),
-                            }]);
+                                data: Some(serde_json::json!({
+                                    "code": if call_res.capability_violations.is_empty() {
+                                        "mcp_tool_error"
+                                    } else {
+                                        "capability_denied"
+                                    }
+                                })),
+                            }];
+                            diags.extend(violation_diags);
+                            err_res.diagnostics = Some(diags);
                             return Ok(err_res);
                         }
 
@@ -1998,15 +2039,58 @@ pub fn create_c1_mcp_extension(deps: C1McpExtensionDeps) -> Extension {
                             JsonValue::String(prepared.tool.tool_name),
                         );
                         details_map
-                            .insert("text".to_owned(), JsonValue::String(bounded.text.clone()));
+                            .insert("text".to_owned(), JsonValue::String(display_text.clone()));
                         details_map
                             .insert("truncated".to_owned(), JsonValue::Bool(bounded.truncated));
+                        if !call_res.capability_violations.is_empty()
+                            && let Ok(val) = serde_json::to_value(&call_res.capability_violations)
+                        {
+                            details_map.insert("capabilityViolations".to_owned(), val);
+                        }
                         if let Some(sc) = call_res.structured_content {
                             details_map.insert("structuredContent".to_owned(), sc);
                         }
 
-                        Ok(ToolExecutionResult::text(bounded.text)
-                            .with_details(JsonValue::Object(details_map)))
+                        let mut ok_res = ToolExecutionResult::text(display_text)
+                            .with_details(JsonValue::Object(details_map));
+                        if !violation_diags.is_empty() {
+                            ok_res.diagnostics = Some(violation_diags);
+                        }
+                        Ok(ok_res)
+                    }
+                    Err(McpClientError::CapabilityDenied { violations, detail }) => {
+                        let summary_lines: Vec<String> = violations
+                            .iter()
+                            .map(format_mcp_capability_denied_line)
+                            .collect();
+                        let mut message = summary_lines.join("\n");
+                        if !detail.is_empty() && !message.contains(&detail) {
+                            if !message.is_empty() {
+                                message.push('\n');
+                            }
+                            message.push_str(&detail);
+                        }
+                        let diags: Vec<ToolDiagnostic> = violations
+                            .iter()
+                            .map(|v| ToolDiagnostic {
+                                level: "error".to_owned(),
+                                message: format!(
+                                    "[capability_denied:{}] {} — {}",
+                                    v.kind.as_str(),
+                                    v.target,
+                                    v.reason
+                                ),
+                                data: serde_json::to_value(v).ok(),
+                            })
+                            .collect();
+                        let mut err_res = ToolExecutionResult::error_text(message);
+                        err_res.details = Some(serde_json::json!({
+                            "server": prepared.server.server_id,
+                            "tool": prepared.tool.tool_name,
+                            "capabilityViolations": violations,
+                        }));
+                        err_res.diagnostics = Some(diags);
+                        Ok(err_res)
                     }
                     Err(err) => {
                         let msg = err.to_string();

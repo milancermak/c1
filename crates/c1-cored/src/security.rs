@@ -365,8 +365,23 @@ pub fn policy_rule_to_view(rule: &StoredPolicyRule) -> PolicyRuleView {
     }
 }
 
+fn canonicalize_blocked_egress_target(target: &str) -> String {
+    let trimmed = target.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed)
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if let Ok(ip) = unbracketed.parse::<std::net::IpAddr>() {
+        ip.to_string()
+    } else {
+        unbracketed
+    }
+}
+
 pub fn make_blocked_egress_id(kind: CapabilityKind, target: &str) -> String {
-    let norm_target = target.trim().trim_end_matches('.').to_ascii_lowercase();
+    let norm_target = canonicalize_blocked_egress_target(target);
     format!("{}:{norm_target}", kind.as_str())
 }
 
@@ -401,13 +416,8 @@ pub fn record_blocked_egress_entry(
     state: &mut BlockedEgressState,
     input: &RecordBlockedEgressInput<'_>,
 ) -> StoredBlockedEgress {
-    let violation_id = make_blocked_egress_id(input.denied.kind, &input.denied.target);
-    let clean_target = input
-        .denied
-        .target
-        .trim()
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
+    let clean_target = canonicalize_blocked_egress_target(&input.denied.target);
+    let violation_id = format!("{}:{clean_target}", input.denied.kind.as_str());
     let suggested_grant = if input.denied.kind == CapabilityKind::NetworkHost {
         input
             .denied
@@ -497,13 +507,11 @@ pub fn resolve_active_egress_hosts(
     hosts.into_iter().collect()
 }
 
-/// Marks active `NetworkHost` blocked-egress entries as resolved when their target is matched
-/// by `granted_hosts` (or matches `violation_id` for a `NetworkHost` entry).
-/// Never auto-resolves `SecretHostMismatch` alerts so exfiltration warnings require explicit dismissal.
+/// Marks active `NetworkHost` blocked-egress entries as resolved strictly when their target is
+/// covered by `granted_hosts`. Never auto-resolves `SecretHostMismatch` alerts or unrelated hosts.
 pub fn resolve_matching_blocked_egress(
     state: &mut BlockedEgressState,
     granted_hosts: &[String],
-    violation_id: Option<&str>,
     now_ms: u64,
 ) -> usize {
     let mut resolved = 0usize;
@@ -514,16 +522,28 @@ pub fn resolve_matching_blocked_egress(
         if entry.kind != CapabilityKind::NetworkHost {
             continue;
         }
-        let id_match = violation_id.is_some_and(|vid| entry.violation_id == vid);
         let host_match = granted_hosts
             .iter()
             .any(|pat| egress_host_matches_pattern(&entry.target, pat));
-        if id_match || host_match {
+        if host_match {
             entry.resolved_at_ms = Some(now_ms);
             resolved += 1;
         }
     }
     resolved
+}
+
+/// Dismisses every active blocked-egress entry (used on `project.set_executor` so switching
+/// Executor A -> B -> A never resurrects stale blocked-egress cards from before the switch).
+pub fn dismiss_all_active_blocked_egress(state: &mut BlockedEgressState, now_ms: u64) -> usize {
+    let mut dismissed = 0usize;
+    for entry in state.items.values_mut() {
+        if entry.dismissed_at_ms.is_none() && entry.resolved_at_ms.is_none() {
+            entry.dismissed_at_ms = Some(now_ms);
+            dismissed += 1;
+        }
+    }
+    dismissed
 }
 
 pub fn stored_approval_to_view(entry: &StoredApprovalEntry) -> PendingApprovalView {
@@ -1297,8 +1317,32 @@ pub fn classify_tool_call(
             None => None,
         };
 
+        let requested_credentials: Vec<String> = rec
+            .and_then(|m| m.get("credentials"))
+            .and_then(JsonValue::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(JsonValue::as_str)
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let has_proxy_credentials_param = rec
+            .and_then(|m| m.get("credentials"))
+            .and_then(JsonValue::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+        let cred_suffix = if requested_credentials.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " + zero-secret proxy credentials [{}]",
+                requested_credentials.join(", ")
+            )
+        };
+
         if allow_secrets {
-            let risk_reason = match tier_sbx {
+            let base_reason = match tier_sbx {
                 SandboxTier::Unsandboxed => {
                     "Unsandboxed command explicitly requesting workspace secret access (allowSecrets=true)"
                 }
@@ -1311,7 +1355,7 @@ pub fn classify_tool_call(
                 tier: 3,
                 sandbox: Some(tier_sbx),
                 allow_sensitive: true,
-                risk_reason: risk_reason.to_owned(),
+                risk_reason: format!("{base_reason}{cred_suffix}"),
                 can_grant_epoch: false,
                 policy_scope_kind: None,
             };
@@ -1322,7 +1366,9 @@ pub fn classify_tool_call(
                 tier: 3,
                 sandbox: Some(tier_sbx),
                 allow_sensitive: false,
-                risk_reason: "Runs without OS sandbox isolation (unsandboxed)".to_owned(),
+                risk_reason: format!(
+                    "Runs without OS sandbox isolation (unsandboxed){cred_suffix}"
+                ),
                 can_grant_epoch: false,
                 policy_scope_kind: None,
             };
@@ -1333,24 +1379,28 @@ pub fn classify_tool_call(
                 tier: 3,
                 sandbox: Some(tier_sbx),
                 allow_sensitive: false,
-                risk_reason: "Sandboxed command with outbound network access".to_owned(),
+                risk_reason: format!(
+                    "Sandboxed command with outbound network access{cred_suffix}"
+                ),
                 can_grant_epoch: false,
                 policy_scope_kind: None,
             };
         }
 
-        let requests_proxy_credentials = rec
-            .and_then(|m| m.get("credentials"))
-            .and_then(JsonValue::as_array)
-            .is_some_and(|arr| !arr.is_empty());
-        if requests_proxy_credentials {
+        if has_proxy_credentials_param {
+            let reason = if requested_credentials.is_empty() {
+                "Sandboxed command requesting host-bound zero-secret proxy credentials".to_owned()
+            } else {
+                format!(
+                    "Sandboxed command requesting host-bound zero-secret proxy credentials [{}]",
+                    requested_credentials.join(", ")
+                )
+            };
             return ToolCallClassification {
                 tier: 3,
                 sandbox: Some(tier_sbx),
                 allow_sensitive: false,
-                risk_reason:
-                    "Sandboxed command requesting host-bound zero-secret proxy credentials"
-                        .to_owned(),
+                risk_reason: reason,
                 can_grant_epoch: false,
                 policy_scope_kind: None,
             };
@@ -2284,4 +2334,129 @@ where
         }
         a.name.cmp(&b.name)
     });
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod egress_security_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_matching_blocked_egress_only_resolves_covered_network_hosts() {
+        let mut state = BlockedEgressState::default();
+        let net_a = CapabilityDenied {
+            kind: CapabilityKind::NetworkHost,
+            target: "blocked.a.test".to_owned(),
+            reason: "not allowed".to_owned(),
+            suggested_grant: Some("blocked.a.test".to_owned()),
+        };
+        let sec_b = CapabilityDenied {
+            kind: CapabilityKind::SecretHostMismatch,
+            target: "blocked.a.test".to_owned(),
+            reason: "secret exfil".to_owned(),
+            suggested_grant: None,
+        };
+        record_blocked_egress_entry(
+            &mut state,
+            &RecordBlockedEgressInput {
+                denied: &net_a,
+                source: "exec_job",
+                call_id: Some("c1"),
+                epoch: 1,
+                executor_id: "e1",
+                executor_generation: "g1",
+                workspace_root: "/ws",
+                now_ms: 10,
+            },
+        );
+        record_blocked_egress_entry(
+            &mut state,
+            &RecordBlockedEgressInput {
+                denied: &sec_b,
+                source: "exec_job",
+                call_id: Some("c2"),
+                epoch: 1,
+                executor_id: "e1",
+                executor_generation: "g1",
+                workspace_root: "/ws",
+                now_ms: 11,
+            },
+        );
+
+        // Granting an unrelated host must resolve ZERO entries.
+        assert_eq!(
+            resolve_matching_blocked_egress(&mut state, &["other.b.test".to_owned()], 20),
+            0
+        );
+        // Granting matching host resolves ONLY NetworkHost, NEVER SecretHostMismatch.
+        assert_eq!(
+            resolve_matching_blocked_egress(&mut state, &["blocked.a.test".to_owned()], 21),
+            1
+        );
+        assert!(
+            state
+                .items
+                .get("network_host:blocked.a.test")
+                .unwrap()
+                .resolved_at_ms
+                .is_some()
+        );
+        assert!(
+            state
+                .items
+                .get("secret_host_mismatch:blocked.a.test")
+                .unwrap()
+                .resolved_at_ms
+                .is_none()
+        );
+        assert_eq!(dismiss_all_active_blocked_egress(&mut state, 30), 1);
+        assert!(
+            state
+                .items
+                .get("secret_host_mismatch:blocked.a.test")
+                .unwrap()
+                .dismissed_at_ms
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn classify_tool_call_surfaces_credentials_even_with_workspace_write_net_or_allow_secrets() {
+        let net_and_cred = classify_tool_call(
+            "exec_job",
+            &serde_json::json!({
+                "command": "curl https://api.github.com",
+                "sandbox": "workspace_write_net",
+                "credentials": ["github"]
+            }),
+            Some("/ws"),
+            Some("c1.exec"),
+        );
+        assert_eq!(net_and_cred.tier, 3);
+        assert!(!net_and_cred.can_grant_epoch);
+        assert!(
+            net_and_cred.risk_reason.contains("github"),
+            "got: {}",
+            net_and_cred.risk_reason
+        );
+
+        let sec_and_cred = classify_tool_call(
+            "exec_job",
+            &serde_json::json!({
+                "command": "cat .env",
+                "sandbox": "workspace_write",
+                "allowSecrets": true,
+                "credentials": ["stripe"]
+            }),
+            Some("/ws"),
+            Some("c1.exec"),
+        );
+        assert_eq!(sec_and_cred.tier, 3);
+        assert!(sec_and_cred.allow_sensitive);
+        assert!(
+            sec_and_cred.risk_reason.contains("stripe"),
+            "got: {}",
+            sec_and_cred.risk_reason
+        );
+    }
 }

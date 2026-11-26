@@ -1004,6 +1004,9 @@ impl StdioMcpSpawner for MockStdioSpawner {
 
             Ok(StdioMcpSessionHandle {
                 pid: 4242,
+                executor_id: "mock-exec".to_owned(),
+                executor_generation: "mock-gen-1".to_owned(),
+                workspace_root: "/mock/ws".to_owned(),
                 input_tx,
                 events_rx,
             })

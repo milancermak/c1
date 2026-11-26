@@ -303,27 +303,7 @@ pub fn is_secret_like_mcp_env_key(key: &str) -> bool {
 }
 
 fn normalize_host_pattern(raw: &str) -> Result<String, String> {
-    let trimmed = raw.trim();
-    let unbracketed = trimmed
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(trimmed)
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if unbracketed.is_empty() || unbracketed.len() > 253 {
-        return Err(format!(
-            "Invalid empty or oversized allowed_host entry: {raw:?}"
-        ));
-    }
-    if unbracketed
-        .chars()
-        .any(|c| c.is_whitespace() || matches!(c, '/' | '@' | '?' | '#' | '\\' | '\0'))
-    {
-        return Err(format!(
-            "Invalid characters in MCP secret allowed_hosts pattern: {raw:?}"
-        ));
-    }
-    Ok(unbracketed)
+    c1_proto::core::normalize_egress_host_pattern(raw)
 }
 
 /// Verifies that `target_host` is permitted by `bundle.allowed_hosts` before transmitting
@@ -335,31 +315,20 @@ pub fn verify_secret_host_allowed(
     if !bundle.has_http_secrets() || bundle.allowed_hosts.is_empty() {
         return Ok(());
     }
-    let clean_target = target_host
-        .trim()
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(target_host.trim())
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-
-    let matched = bundle.allowed_hosts.iter().any(|pattern_raw| {
-        let pat = pattern_raw
+    let clean_target = c1_proto::core::normalize_egress_host_pattern(target_host).unwrap_or_else(|_| {
+        target_host
             .trim()
             .strip_prefix('[')
             .and_then(|s| s.strip_suffix(']'))
-            .unwrap_or(pattern_raw.trim())
+            .unwrap_or(target_host.trim())
             .trim_end_matches('.')
-            .to_ascii_lowercase();
-        if let Some(suffix) = pat.strip_prefix("*.") {
-            !suffix.is_empty()
-                && clean_target.len() > suffix.len() + 1
-                && clean_target.ends_with(suffix)
-                && clean_target.as_bytes()[clean_target.len() - suffix.len() - 1] == b'.'
-        } else {
-            pat == clean_target
-        }
+            .to_ascii_lowercase()
     });
+
+    let matched = bundle
+        .allowed_hosts
+        .iter()
+        .any(|pattern_raw| c1_proto::core::egress_host_matches_pattern(&clean_target, pattern_raw));
 
     if matched {
         Ok(())
@@ -1022,5 +991,54 @@ impl McpSecretStore for KeychainMcpSecretStore {
             rx.await
                 .map_err(|_| "KeychainMcpSecretStore actor dropped reply".to_owned())?
         })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_allowed_hosts_rejects_wildcards_metadata_and_canonicalizes_ipv6() {
+        for bad in [
+            "*",
+            "*.com",
+            "169.254.169.254",
+            "100.100.100.200",
+            "fd00:0ec2::254",
+            "::ffff:169.254.169.254",
+            "metadata.google.internal",
+            "*.internal.cloudapp.net",
+            ".example.com",
+            "api.github.com:443",
+        ] {
+            let bundle = McpSecretBundle {
+                bearer_token: Some("tok".to_owned()),
+                headers: BTreeMap::new(),
+                env: BTreeMap::new(),
+                allowed_hosts: vec![bad.to_owned()],
+            };
+            assert!(
+                normalize_secret_bundle(&bundle).is_err(),
+                "expected secret allowed_hosts to reject {bad:?}"
+            );
+        }
+
+        let good_bundle = McpSecretBundle {
+            bearer_token: Some("tok".to_owned()),
+            headers: BTreeMap::new(),
+            env: BTreeMap::new(),
+            allowed_hosts: vec![
+                "[0:0:0:0:0:0:0:1]".to_owned(),
+                "*.Vendor.Test.".to_owned(),
+            ],
+        };
+        let (norm, meta) = normalize_secret_bundle(&good_bundle).unwrap();
+        assert_eq!(meta.allowed_hosts, vec!["*.vendor.test", "::1"]);
+        assert!(verify_secret_host_allowed(&norm, "api.vendor.test").is_ok());
+        assert!(verify_secret_host_allowed(&norm, "[0:0:0:0:0:0:0:1]").is_ok());
+        assert!(verify_secret_host_allowed(&norm, "vendor.test").is_err());
+        assert!(verify_secret_host_allowed(&norm, "evil.test").is_err());
     }
 }

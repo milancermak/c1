@@ -27,7 +27,7 @@ use crate::mcp_ssrf::{
     MCP_DEFAULT_CONNECT_TIMEOUT_MS, MCP_MAX_RESPONSE_BYTES, ValidatedMcpUrl,
     build_pinned_mcp_http_client, validate_mcp_http_url,
 };
-use crate::shared::{StdioMcpEvent, StdioMcpSpawner, StdioMcpStartRequest};
+use crate::shared::{BoxFuture, StdioMcpEvent, StdioMcpSpawner, StdioMcpStartRequest};
 
 pub const MCP_PROTOCOL_VERSION_LATEST: &str = "2025-03-26";
 pub const MCP_PROTOCOL_VERSION_COMPAT: &str = "2024-11-05";
@@ -133,12 +133,33 @@ pub struct McpCallToolResult {
     pub structured_content: Option<JsonValue>,
     #[serde(default)]
     pub is_error: bool,
+    #[serde(skip)]
+    pub capability_violations: Vec<CapabilityDenied>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpListToolsResult {
     pub tools: Vec<McpRawTool>,
     pub protocol_version: Option<String>,
+}
+
+pub fn format_mcp_capability_denied_line(denied: &CapabilityDenied) -> String {
+    match denied.kind {
+        CapabilityKind::NetworkHost => format!(
+            "Blocked outbound HTTPS to '{}': {}",
+            denied.target, denied.reason
+        ),
+        CapabilityKind::SecretHostMismatch => format!(
+            "Blocked credential transmission to unauthorized host '{}': {}",
+            denied.target, denied.reason
+        ),
+        _ => format!(
+            "Capability denied ({}) for '{}': {}",
+            denied.kind.as_str(),
+            denied.target,
+            denied.reason
+        ),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -155,6 +176,10 @@ pub enum McpClientError {
         code: i64,
         message: String,
         data: Option<JsonValue>,
+    },
+    CapabilityDenied {
+        violations: Vec<CapabilityDenied>,
+        detail: String,
     },
     Timeout(String),
     Transport(String),
@@ -175,6 +200,19 @@ impl fmt::Display for McpClientError {
             Self::JsonRpc { code, message, .. } => {
                 write!(f, "MCP JSON-RPC error ({code}): {message}")
             }
+            Self::CapabilityDenied { violations, detail } => {
+                let summary: Vec<String> = violations
+                    .iter()
+                    .map(format_mcp_capability_denied_line)
+                    .collect();
+                if summary.is_empty() {
+                    write!(f, "{detail}")
+                } else if detail.is_empty() {
+                    write!(f, "{}", summary.join("; "))
+                } else {
+                    write!(f, "{} ({detail})", summary.join("; "))
+                }
+            }
             Self::Timeout(msg) => write!(f, "{msg}"),
             Self::Transport(msg) => write!(f, "{msg}"),
         }
@@ -185,6 +223,16 @@ impl std::error::Error for McpClientError {}
 
 pub fn is_mcp_auth_error_str(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
+    if lower.contains("blocked outbound http")
+        || lower.contains("blocked exfiltration")
+        || lower.contains("blocked cleartext http")
+        || lower.contains("blocked credential transmission")
+        || lower.contains("secret placeholder")
+        || lower.contains("allowed_network_hosts")
+        || lower.contains("capability_denied")
+    {
+        return false;
+    }
     lower.contains("unauthorized")
         || lower.contains("authentication required")
         || lower
@@ -194,6 +242,7 @@ pub fn is_mcp_auth_error_str(msg: &str) -> bool {
 
 pub fn is_mcp_auth_error(err: &McpClientError) -> bool {
     match err {
+        McpClientError::CapabilityDenied { .. } => false,
         McpClientError::Unauthorized { .. } => true,
         McpClientError::HttpStatus {
             status: 401 | 403, ..
@@ -520,12 +569,14 @@ async fn read_bounded_body_bytes(
     Ok(out)
 }
 
+type RpcRequestOutcome = Result<(JsonValue, Vec<CapabilityDenied>), McpClientError>;
+
 enum SessionTransportCmd {
     Request {
         method: String,
         params: Option<JsonValue>,
         timeout: Duration,
-        reply: oneshot::Sender<Result<JsonValue, McpClientError>>,
+        reply: oneshot::Sender<RpcRequestOutcome>,
     },
     Notify {
         method: String,
@@ -553,12 +604,12 @@ impl McpTransportSession {
         *self.closed_rx.borrow()
     }
 
-    async fn request(
+    async fn request_with_violations(
         &self,
         method: &str,
         params: Option<JsonValue>,
         timeout: Duration,
-    ) -> Result<JsonValue, McpClientError> {
+    ) -> RpcRequestOutcome {
         let (tx, rx) = oneshot::channel();
         self.cmd_tx
             .send(SessionTransportCmd::Request {
@@ -570,6 +621,17 @@ impl McpTransportSession {
             .map_err(|_| McpClientError::Transport("MCP transport session closed".to_owned()))?;
         rx.await
             .map_err(|_| McpClientError::Transport("MCP transport session dropped".to_owned()))?
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        params: Option<JsonValue>,
+        timeout: Duration,
+    ) -> Result<JsonValue, McpClientError> {
+        self.request_with_violations(method, params, timeout)
+            .await
+            .map(|(val, _)| val)
     }
 
     async fn notify(
@@ -710,9 +772,13 @@ async fn spawn_http_transport_session(
                                         if let Some(sid) = maybe_sid {
                                             let _ = sid_tx_clone.send(sid);
                                         }
-                                        let out = maybe_val.ok_or_else(|| {
-                                            McpClientError::Transport("Missing JSON-RPC response body".to_owned())
-                                        });
+                                        let out = maybe_val
+                                            .map(|v| (v, Vec::new()))
+                                            .ok_or_else(|| {
+                                                McpClientError::Transport(
+                                                    "Missing JSON-RPC response body".to_owned(),
+                                                )
+                                            });
                                         let _ = reply.send(out);
                                     }
                                     Err(err) => {
@@ -794,7 +860,42 @@ async fn spawn_http_transport_session(
 
 // ─── Sandboxed Stdio Session Actor ───────────────────────────────────────────
 
-pub type McpCapabilityDeniedFn = Arc<dyn Fn(String, CapabilityDenied) + Send + Sync>;
+#[derive(Debug, Clone)]
+pub struct StdioCapabilityDeniedEvent {
+    pub server_id: String,
+    pub executor_id: String,
+    pub executor_generation: String,
+    pub workspace_root: String,
+    pub denied: CapabilityDenied,
+}
+
+pub type McpCapabilityDeniedFn =
+    Arc<dyn Fn(StdioCapabilityDeniedEvent) -> BoxFuture<'static, ()> + Send + Sync>;
+
+struct PendingStdioRequest {
+    reply: oneshot::Sender<RpcRequestOutcome>,
+    violations: Vec<CapabilityDenied>,
+}
+
+fn push_unique_violation(list: &mut Vec<CapabilityDenied>, denied: &CapabilityDenied) {
+    if !list
+        .iter()
+        .any(|existing| existing.kind == denied.kind && existing.target == denied.target)
+    {
+        list.push(denied.clone());
+    }
+}
+
+fn resolve_pending_with_error(pending: PendingStdioRequest, err: McpClientError) {
+    if pending.violations.is_empty() {
+        let _ = pending.reply.send(Err(err));
+    } else {
+        let _ = pending.reply.send(Err(McpClientError::CapabilityDenied {
+            violations: pending.violations,
+            detail: err.to_string(),
+        }));
+    }
+}
 
 async fn spawn_stdio_transport_session(
     config: &McpConnectConfig,
@@ -863,6 +964,13 @@ async fn spawn_stdio_transport_session(
             allowed_network_set.insert(host.clone());
         }
 
+        if !bundle.allowed_hosts.is_empty() && secret_hosts.is_empty() {
+            return Err(McpClientError::Transport(format!(
+                "Refusing stdio MCP secrets for {}: no valid allowedHosts remain after validation",
+                config.server_id
+            )));
+        }
+
         if !secret_hosts.is_empty() {
             // Zero-secret credential proxy mode: child receives ONLY ephemeral `C1_PROXY_TOKEN_*`
             // placeholders; real secret values stay strictly in outer `c1-execd` proxy memory.
@@ -910,6 +1018,12 @@ async fn spawn_stdio_transport_session(
                 }
             }
         } else {
+            if bundle.bearer_token.is_some() || !bundle.headers.is_empty() {
+                return Err(McpClientError::Transport(format!(
+                    "Refusing stdio MCP bearer/header secrets for {} without explicit allowedHosts",
+                    config.server_id
+                )));
+            }
             for (k, v) in &bundle.env {
                 let kt = k.trim();
                 if kt.is_empty() {
@@ -965,9 +1079,11 @@ async fn spawn_stdio_transport_session(
     tokio::spawn(async move {
         let mut input_tx = Some(handle.input_tx);
         let mut events_rx = handle.events_rx;
+        let session_executor_id = handle.executor_id;
+        let session_executor_generation = handle.executor_generation;
+        let session_workspace_root = handle.workspace_root;
         let mut next_id: u64 = 1;
-        let mut pending: BTreeMap<u64, oneshot::Sender<Result<JsonValue, McpClientError>>> =
-            BTreeMap::new();
+        let mut pending: BTreeMap<u64, PendingStdioRequest> = BTreeMap::new();
         let mut stderr_tail: VecDeque<String> = VecDeque::with_capacity(16);
 
         let format_stderr_suffix = |tail: &VecDeque<String>| -> String {
@@ -998,7 +1114,7 @@ async fn spawn_stdio_transport_session(
                                     "stdio MCP {server_id} frame exceeded {MCP_MAX_RESPONSE_BYTES}-byte cap"
                                 ));
                                 for (_, waiter) in std::mem::take(&mut pending) {
-                                    let _ = waiter.send(Err(err.clone()));
+                                    resolve_pending_with_error(waiter, err.clone());
                                 }
                                 break;
                             }
@@ -1045,7 +1161,14 @@ async fn spawn_stdio_transport_session(
                                 && let Some(waiter) = pending.remove(&id)
                                 && let Some(outcome) = extract_jsonrpc_response_by_id(&parsed, id)
                             {
-                                let _ = waiter.send(outcome);
+                                match outcome {
+                                    Ok(val) => {
+                                        let _ = waiter.reply.send(Ok((val, waiter.violations)));
+                                    }
+                                    Err(err) => {
+                                        resolve_pending_with_error(waiter, err);
+                                    }
+                                }
                             }
                         }
                         Some(StdioMcpEvent::StderrLine(err_line)) => {
@@ -1058,28 +1181,23 @@ async fn spawn_stdio_transport_session(
                             }
                         }
                         Some(StdioMcpEvent::CapabilityDenied(denied)) => {
-                            let msg = match denied.kind {
-                                CapabilityKind::NetworkHost => format!(
-                                    "Blocked outbound HTTPS to '{}': {}",
-                                    denied.target, denied.reason
-                                ),
-                                CapabilityKind::SecretHostMismatch => format!(
-                                    "Blocked credential transmission to unauthorized host '{}': {}",
-                                    denied.target, denied.reason
-                                ),
-                                _ => format!(
-                                    "Capability denied ({}) for '{}': {}",
-                                    denied.kind.as_str(),
-                                    denied.target,
-                                    denied.reason
-                                ),
-                            };
+                            let msg = format_mcp_capability_denied_line(&denied);
                             if stderr_tail.len() >= 16 {
                                 stderr_tail.pop_front();
                             }
                             stderr_tail.push_back(msg.chars().take(240).collect());
+                            for entry in pending.values_mut() {
+                                push_unique_violation(&mut entry.violations, &denied);
+                            }
                             if let Some(ref cb) = on_capability_denied {
-                                cb(server_id.clone(), denied);
+                                let fut = cb(StdioCapabilityDeniedEvent {
+                                    server_id: server_id.clone(),
+                                    executor_id: session_executor_id.clone(),
+                                    executor_generation: session_executor_generation.clone(),
+                                    workspace_root: session_workspace_root.clone(),
+                                    denied,
+                                });
+                                let _ = tokio::time::timeout(Duration::from_secs(3), fut).await;
                             }
                         }
                         Some(StdioMcpEvent::Exited { exit_code, signal }) => {
@@ -1088,7 +1206,7 @@ async fn spawn_stdio_transport_session(
                                 "stdio MCP {server_id} exited (code={exit_code:?}, signal={signal:?}){suffix}"
                             ));
                             for (_, waiter) in std::mem::take(&mut pending) {
-                                let _ = waiter.send(Err(err.clone()));
+                                resolve_pending_with_error(waiter, err.clone());
                             }
                             break;
                         }
@@ -1098,7 +1216,7 @@ async fn spawn_stdio_transport_session(
                                 "stdio MCP {server_id} stream closed unexpectedly{suffix}"
                             ));
                             for (_, waiter) in std::mem::take(&mut pending) {
-                                let _ = waiter.send(Err(err.clone()));
+                                resolve_pending_with_error(waiter, err.clone());
                             }
                             break;
                         }
@@ -1142,7 +1260,13 @@ async fn spawn_stdio_transport_session(
                                 break;
                             }
                             let (inner_tx, inner_rx) = oneshot::channel();
-                            pending.insert(req_id, inner_tx);
+                            pending.insert(
+                                req_id,
+                                PendingStdioRequest {
+                                    reply: inner_tx,
+                                    violations: Vec::new(),
+                                },
+                            );
                             let cancel_tx = timeout_cancel_tx.clone();
                             let srv = server_id.clone();
                             tokio::spawn(async move {
@@ -1197,9 +1321,12 @@ async fn spawn_stdio_transport_session(
                         SessionTransportCmd::Close { reply } => {
                             drop(input_tx.take());
                             for (_, waiter) in std::mem::take(&mut pending) {
-                                let _ = waiter.send(Err(McpClientError::Transport(format!(
-                                    "stdio MCP {server_id} closed"
-                                ))));
+                                resolve_pending_with_error(
+                                    waiter,
+                                    McpClientError::Transport(format!(
+                                        "stdio MCP {server_id} closed"
+                                    )),
+                                );
                             }
                             let _ = closed_tx.send(true);
                             let _ = reply.send(());
@@ -1373,9 +1500,14 @@ async fn call_tool_on_session(
         "name": tool_name,
         "arguments": tool_args,
     });
-    let raw = session.request("tools/call", Some(params), timeout).await?;
-    serde_json::from_value(raw)
-        .map_err(|err| McpClientError::Transport(format!("Invalid MCP tools/call response: {err}")))
+    let (raw, violations) = session
+        .request_with_violations("tools/call", Some(params), timeout)
+        .await?;
+    let mut parsed: McpCallToolResult = serde_json::from_value(raw).map_err(|err| {
+        McpClientError::Transport(format!("Invalid MCP tools/call response: {err}"))
+    })?;
+    parsed.capability_violations = violations;
+    Ok(parsed)
 }
 
 // ─── Actor-Managed McpClientManager ──────────────────────────────────────────

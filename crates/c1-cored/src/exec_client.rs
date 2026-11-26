@@ -1592,6 +1592,9 @@ impl ExecClient {
 
         Ok(StdioMcpSessionHandle {
             pid,
+            executor_id: live_hello.executor_id,
+            executor_generation: live_hello.generation,
+            workspace_root: live_hello.workspace_root,
             input_tx,
             events_rx,
         })
