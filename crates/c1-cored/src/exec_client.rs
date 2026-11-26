@@ -11,6 +11,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::Arc;
 
 use c1_proto::exec::{
     CapabilityDenied, ExecRequest, ExecResponse, FsListEntry, FsSearchMatch, JobRecord, JobState,
@@ -210,8 +211,14 @@ pub struct ExecHelloInfo {
     pub executor_pubkey: Option<ComponentPublicKey>,
 }
 
-type BoxAsyncRead = Pin<Box<dyn AsyncRead + Send>>;
-type BoxAsyncWrite = Pin<Box<dyn AsyncWrite + Send>>;
+pub type BoxAsyncRead = Pin<Box<dyn AsyncRead + Send>>;
+pub type BoxAsyncWrite = Pin<Box<dyn AsyncWrite + Send>>;
+
+/// Injectable transport opener for deterministic simulation testing (bypasses Unix/SSH sockets
+/// while preserving 100% of `ExecClient`'s handshake, Ed25519 signing, reconnect, and retry logic).
+pub type ExecStreamOpener = Arc<
+    dyn Fn(&str) -> BoxFuture<Result<(BoxAsyncRead, BoxAsyncWrite), ExecClientError>> + Send + Sync,
+>;
 
 struct ExecTransportStream {
     reader: BoundedJsonReader<BoxAsyncRead>,
@@ -454,12 +461,28 @@ fn verify_expected_hello(
     Ok(())
 }
 
+async fn open_exec_stream_with_opener(
+    endpoint: &str,
+    opener: Option<&ExecStreamOpener>,
+) -> Result<ExecTransportStream, ExecClientError> {
+    if let Some(custom) = opener {
+        let (reader_box, writer_box) = custom(endpoint).await?;
+        return Ok(ExecTransportStream {
+            reader: BoundedJsonReader::new(reader_box, DEFAULT_MAX_FRAME_BYTES),
+            writer: JsonLineWriter::new(writer_box),
+            _child: None,
+        });
+    }
+    open_exec_stream(endpoint).await
+}
+
 async fn ensure_connected<'a>(
     endpoint: &str,
+    opener: Option<&ExecStreamOpener>,
     slot: &'a mut Option<(ExecTransportStream, ExecHelloInfo)>,
 ) -> Result<&'a mut (ExecTransportStream, ExecHelloInfo), ExecClientError> {
     if slot.is_none() {
-        let mut stream = open_exec_stream(endpoint).await?;
+        let mut stream = open_exec_stream_with_opener(endpoint, opener).await?;
         let hello = perform_hello_handshake(&mut stream).await?;
         *slot = Some((stream, hello));
     }
@@ -471,7 +494,11 @@ async fn ensure_connected<'a>(
     }
 }
 
-fn spawn_exec_actor(endpoint: String, signer: TicketSigner) -> mpsc::UnboundedSender<ExecActorCmd> {
+fn spawn_exec_actor(
+    endpoint: String,
+    signer: TicketSigner,
+    opener: Option<ExecStreamOpener>,
+) -> mpsc::UnboundedSender<ExecActorCmd> {
     let (tx, mut rx) = mpsc::unbounded_channel::<ExecActorCmd>();
     tokio::spawn(async move {
         let mut active: Option<(ExecTransportStream, ExecHelloInfo)> = None;
@@ -495,13 +522,13 @@ fn spawn_exec_actor(endpoint: String, signer: TicketSigner) -> mpsc::UnboundedSe
                             }
                             Err(_) => {
                                 active = None;
-                                ensure_connected(&endpoint, &mut active)
+                                ensure_connected(&endpoint, opener.as_ref(), &mut active)
                                     .await
                                     .map(|(_, h)| h.clone())
                             }
                         }
                     } else {
-                        ensure_connected(&endpoint, &mut active)
+                        ensure_connected(&endpoint, opener.as_ref(), &mut active)
                             .await
                             .map(|(_, h)| h.clone())
                     };
@@ -515,9 +542,10 @@ fn spawn_exec_actor(endpoint: String, signer: TicketSigner) -> mpsc::UnboundedSe
                 } => {
                     let had_cached_conn = active.is_some();
                     let first_attempt = async {
-                        let (stream, hello) = ensure_connected(&endpoint, &mut active)
-                            .await
-                            .map_err(|e| (false, e))?;
+                        let (stream, hello) =
+                            ensure_connected(&endpoint, opener.as_ref(), &mut active)
+                                .await
+                                .map_err(|e| (false, e))?;
                         verify_expected_hello(expected_hello.as_deref(), hello)
                             .map_err(|e| (false, e))?;
                         let req = build_req(hello, &signer).map_err(|e| (false, e))?;
@@ -549,7 +577,8 @@ fn spawn_exec_actor(endpoint: String, signer: TicketSigner) -> mpsc::UnboundedSe
                             if had_cached_conn && transport_dropped && allow_reconnect_retry {
                                 async {
                                     let (stream, hello) =
-                                        ensure_connected(&endpoint, &mut active).await?;
+                                        ensure_connected(&endpoint, opener.as_ref(), &mut active)
+                                            .await?;
                                     verify_expected_hello(expected_hello.as_deref(), hello)?;
                                     let req = build_req(hello, &signer)?;
                                     stream
@@ -733,6 +762,7 @@ pub struct FsSearchOutcome {
 pub struct ExecClient {
     endpoint: String,
     signer: TicketSigner,
+    opener: Option<ExecStreamOpener>,
     tx: mpsc::UnboundedSender<ExecActorCmd>,
 }
 
@@ -749,20 +779,37 @@ impl ExecClient {
     pub fn new(endpoint: impl Into<String>, keypair: ComponentKeypair) -> Self {
         let ep = endpoint.into();
         let signer = TicketSigner::new(keypair);
-        let tx = spawn_exec_actor(ep.clone(), signer.clone());
+        let tx = spawn_exec_actor(ep.clone(), signer.clone(), None);
         Self {
             endpoint: ep,
             signer,
+            opener: None,
             tx,
         }
     }
 
     pub fn from_signer(endpoint: impl Into<String>, signer: TicketSigner) -> Self {
         let ep = endpoint.into();
-        let tx = spawn_exec_actor(ep.clone(), signer.clone());
+        let tx = spawn_exec_actor(ep.clone(), signer.clone(), None);
         Self {
             endpoint: ep,
             signer,
+            opener: None,
+            tx,
+        }
+    }
+
+    pub fn with_stream_opener(
+        endpoint: impl Into<String>,
+        signer: TicketSigner,
+        opener: ExecStreamOpener,
+    ) -> Self {
+        let ep = endpoint.into();
+        let tx = spawn_exec_actor(ep.clone(), signer.clone(), Some(Arc::clone(&opener)));
+        Self {
+            endpoint: ep,
+            signer,
+            opener: Some(opener),
             tx,
         }
     }
@@ -1005,7 +1052,8 @@ impl ExecClient {
             });
         }
 
-        let mut stream = open_exec_stream(&self.endpoint).await?;
+        let mut stream =
+            open_exec_stream_with_opener(&self.endpoint, self.opener.as_ref()).await?;
         stream
             .send(&ExecRequest::JobAttach {
                 job_id: params.job_id.clone(),
@@ -1443,7 +1491,8 @@ impl ExecClient {
         &self,
         request: StdioMcpStartRequest,
     ) -> Result<StdioMcpSessionHandle, ExecClientError> {
-        let mut stream = open_exec_stream(&self.endpoint).await?;
+        let mut stream =
+            open_exec_stream_with_opener(&self.endpoint, self.opener.as_ref()).await?;
         let live_hello = perform_hello_handshake(&mut stream).await?;
 
         let args_refs: Vec<&str> = request.args.iter().map(String::as_str).collect();

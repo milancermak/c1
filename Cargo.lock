@@ -240,6 +240,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "c1-sim"
+version = "0.1.0"
+dependencies = [
+ "c1-cored",
+ "c1-execd",
+ "c1-proto",
+ "rpi-durable",
+ "rpi-foundation",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "c1-sys"
 version = "0.1.0"
 dependencies = [

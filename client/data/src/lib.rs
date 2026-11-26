@@ -78,6 +78,8 @@ pub struct C1Client {
     poller_tx: Option<mpsc::Sender<PollTarget>>,
     #[cfg(not(target_arch = "wasm32"))]
     active_endpoint: Option<String>,
+    #[cfg(not(target_arch = "wasm32"))]
+    endpoint_router: c1_proto::client_routing::ClientEndpointRouter,
     pub(crate) selected_project_id: Option<String>,
     pub(crate) selected_conversation_id: Option<String>,
     pub(crate) memory_query: String,
@@ -112,8 +114,9 @@ pub struct C1Client {
 enum FetchResult {
     Snapshot(Box<WorkspaceSnapshot>),
     Redirect {
-        endpoint: String,
+        moved_to: c1_proto::core::MovedTarget,
         project_id: String,
+        fallback: Box<WorkspaceSnapshot>,
     },
 }
 
@@ -804,14 +807,12 @@ fn fetch_workspace_once(
     )
     .ok();
 
-    if let Some(C1Response::ProjectMoved { ref moved_to, .. }) = status {
-        if moved_to.socket != endpoint && is_core_reachable(&moved_to.socket) {
-            return FetchResult::Redirect {
-                endpoint: moved_to.socket.clone(),
-                project_id: target_project_id,
-            };
+    let moved_target = match status {
+        Some(C1Response::ProjectMoved { ref moved_to, .. }) if moved_to.socket != endpoint => {
+            Some(moved_to.clone())
         }
-    }
+        _ => None,
+    };
 
     let models = rpc::send_request(endpoint, &C1Request::ModelsList).ok();
     let presets = rpc::send_request(endpoint, &C1Request::ModulesPresets).ok();
@@ -830,6 +831,13 @@ fn fetch_workspace_once(
         },
         requested_project,
     );
+    if let Some(moved_to) = moved_target {
+        return FetchResult::Redirect {
+            moved_to,
+            project_id: target_project_id,
+            fallback: Box::new(snap),
+        };
+    }
     FetchResult::Snapshot(Box::new(snap))
 }
 
@@ -2659,7 +2667,7 @@ impl C1Client {
     }
 
     fn fetch_workspace_following_redirects(&mut self) -> WorkspaceSnapshot {
-        let Some(endpoint) = self.current_endpoint() else {
+        let Some(mut endpoint) = self.current_endpoint() else {
             return self.attach_client_local_state(empty_snapshot());
         };
         if !rpc::endpoint_looks_present(&endpoint) {
@@ -2670,33 +2678,59 @@ impl C1Client {
         } else {
             Some(self.memory_query.clone())
         };
-        let snap = match fetch_workspace_once(
-            &endpoint,
-            self.selected_project_id.as_deref(),
-            self.selected_conversation_id.as_deref(),
-            mem_q.as_deref(),
-        ) {
-            FetchResult::Snapshot(snap) => {
-                if snap.connected && !snap.project_id.is_empty() {
-                    self.selected_project_id = Some(snap.project_id.clone());
+        let mut visited = std::collections::BTreeSet::new();
+        visited.insert(endpoint.clone());
+        let mut requested_project = self.selected_project_id.clone();
+        let mut requested_conversation = self.selected_conversation_id.clone();
+        let mut snap = empty_snapshot();
+        for _hop in 0..4 {
+            match fetch_workspace_once(
+                &endpoint,
+                requested_project.as_deref(),
+                requested_conversation.as_deref(),
+                mem_q.as_deref(),
+            ) {
+                FetchResult::Snapshot(s) => {
+                    if s.connected && !s.project_id.is_empty() {
+                        self.selected_project_id = Some(s.project_id.clone());
+                    }
+                    snap = *s;
+                    break;
                 }
-                *snap
-            }
-            FetchResult::Redirect {
-                endpoint: new_endpoint,
-                project_id,
-            } => {
-                self.active_endpoint = Some(new_endpoint.clone());
-                self.selected_project_id = Some(project_id.clone());
-                self.selected_conversation_id = None;
-                self.clear_project_local_caches();
-                self.push_poll_target();
-                match fetch_workspace_once(&new_endpoint, Some(&project_id), None, mem_q.as_deref()) {
-                    FetchResult::Snapshot(snap) => *snap,
-                    FetchResult::Redirect { .. } => empty_snapshot(),
+                FetchResult::Redirect {
+                    moved_to,
+                    project_id,
+                    fallback,
+                } => {
+                    match self.endpoint_router.decide_redirect(
+                        &project_id,
+                        &endpoint,
+                        &moved_to,
+                        &mut visited,
+                        is_core_reachable,
+                    ) {
+                        c1_proto::client_routing::RedirectDecision::Follow {
+                            endpoint: new_endpoint,
+                            ..
+                        } => {
+                            self.active_endpoint = Some(new_endpoint.clone());
+                            self.selected_project_id = Some(project_id.clone());
+                            self.selected_conversation_id = None;
+                            self.clear_project_local_caches();
+                            self.push_poll_target();
+                            endpoint = new_endpoint;
+                            requested_project = Some(project_id);
+                            requested_conversation = None;
+                        }
+                        c1_proto::client_routing::RedirectDecision::ReadOnlyUnreachable { .. }
+                        | c1_proto::client_routing::RedirectDecision::Ignore { .. } => {
+                            snap = *fallback;
+                            break;
+                        }
+                    }
                 }
             }
-        };
+        }
         self.attach_client_local_state(snap)
     }
 
@@ -2809,14 +2843,25 @@ impl C1Client {
                     Ok(C1Response::ProjectMoved {
                         moved_to, message, ..
                     }) => {
-                        if is_core_reachable(&moved_to.socket) {
+                        let mut visited = std::collections::BTreeSet::new();
+                        visited.insert(target_endpoint.clone());
+                        if let c1_proto::client_routing::RedirectDecision::Follow {
+                            endpoint: next_socket,
+                            ..
+                        } = self.endpoint_router.decide_redirect(
+                            &project_id,
+                            &target_endpoint,
+                            &moved_to,
+                            &mut visited,
+                            is_core_reachable,
+                        ) {
                             let _ = rpc::send_request(
-                                &moved_to.socket,
+                                &next_socket,
                                 &C1Request::ProjectSelect {
                                     project_id: project_id.clone(),
                                 },
                             );
-                            self.active_endpoint = Some(moved_to.socket);
+                            self.active_endpoint = Some(next_socket);
                             self.selected_project_id = Some(project_id);
                             self.selected_conversation_id = None;
                             self.memory_query.clear();

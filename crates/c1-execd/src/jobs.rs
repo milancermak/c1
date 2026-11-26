@@ -10,6 +10,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
+use c1_proto::clock::{Clock, system_clock};
 use c1_proto::exec::{
     CapabilityDenied, JobRecord, JobState, SandboxCapabilities, SandboxTier,
 };
@@ -94,6 +95,26 @@ pub enum RegistryCmd {
     },
 }
 
+/// Specification handed to an injectable `JobProcessSpawner` for deterministic simulation testing.
+#[derive(Debug, Clone)]
+pub struct SimulatedJobSpec {
+    pub job_id: String,
+    pub project_id: String,
+    pub command: String,
+    pub cwd: PathBuf,
+    pub sandbox: SandboxTier,
+    pub timeout_ms: u64,
+    pub log_path: PathBuf,
+    pub notify_tx: mpsc::Sender<RegistryCmd>,
+}
+
+/// Optional job-process spawner seam allowing `c1-sim` to run `RegistryActor` deterministically
+/// without spawning OS child processes or signalling real process groups.
+pub trait JobProcessSpawner: Send + Sync + 'static {
+    fn spawn_job(&self, spec: SimulatedJobSpec) -> Result<u32, SandboxError>;
+    fn cancel_job(&self, job_id: &str, pid: u32);
+}
+
 struct LiveJob {
     record: JobRecord,
     log_path: PathBuf,
@@ -105,6 +126,8 @@ pub struct RegistryActor {
     logs_dir: PathBuf,
     sandbox_ctx: SandboxContext,
     generation: String,
+    clock: Arc<dyn Clock>,
+    spawner: Option<Arc<dyn JobProcessSpawner>>,
     jobs: HashMap<String, LiveJob>,
     idempotency: HashMap<(String, String), String>,
     cmd_tx: mpsc::Sender<RegistryCmd>,
@@ -134,6 +157,47 @@ impl RegistryActor {
         socket_path: PathBuf,
         generation: String,
         proxy_overrides: Option<ProxyNetworkOverrides>,
+    ) -> Result<(Self, mpsc::Sender<RegistryCmd>), String> {
+        Self::open_internal(
+            state_dir,
+            workspace_root,
+            socket_path,
+            generation,
+            proxy_overrides,
+            system_clock(),
+            None,
+        )
+    }
+
+    /// Opens `RegistryActor` with an injected deterministic `Clock` and `JobProcessSpawner`
+    /// while preserving 100% of job persistence, epoch fencing, idempotency, and restart recovery.
+    pub fn open_with_sim_hooks(
+        state_dir: PathBuf,
+        workspace_root: PathBuf,
+        socket_path: PathBuf,
+        generation: String,
+        clock: Arc<dyn Clock>,
+        spawner: Arc<dyn JobProcessSpawner>,
+    ) -> Result<(Self, mpsc::Sender<RegistryCmd>), String> {
+        Self::open_internal(
+            state_dir,
+            workspace_root,
+            socket_path,
+            generation,
+            None,
+            clock,
+            Some(spawner),
+        )
+    }
+
+    fn open_internal(
+        state_dir: PathBuf,
+        workspace_root: PathBuf,
+        socket_path: PathBuf,
+        generation: String,
+        proxy_overrides: Option<ProxyNetworkOverrides>,
+        clock: Arc<dyn Clock>,
+        spawner: Option<Arc<dyn JobProcessSpawner>>,
     ) -> Result<(Self, mpsc::Sender<RegistryCmd>), String> {
         let logs_dir = state_dir.join("logs");
         std::fs::create_dir_all(&logs_dir)
@@ -196,6 +260,8 @@ impl RegistryActor {
             logs_dir,
             sandbox_ctx,
             generation,
+            clock,
+            spawner,
             jobs,
             idempotency,
             cmd_tx: cmd_tx.clone(),
@@ -300,7 +366,7 @@ impl RegistryActor {
                         entry.record.state = JobState::Exited {
                             exit_code,
                             signal,
-                            finished_at_ms: now_ms(),
+                            finished_at_ms: self.clock.now_unix_ms(),
                         };
                         entry.progress_tx.send_replace(JobProgress {
                             bytes_written: entry.record.bytes_written,
@@ -334,11 +400,59 @@ impl RegistryActor {
         }
 
         let effective_timeout_ms = validate_timeout_ms(timeout_ms)?;
+        let job_id = format!("job_{}", Uuid::now_v7());
+        let log_path = self.logs_dir.join(format!("{job_id}.log"));
+
+        if let Some(ref spawner) = self.spawner {
+            let pid = spawner.spawn_job(SimulatedJobSpec {
+                job_id: job_id.clone(),
+                project_id: project_id.clone(),
+                command: command.clone(),
+                cwd: cwd.clone(),
+                sandbox,
+                timeout_ms: effective_timeout_ms,
+                log_path: log_path.clone(),
+                notify_tx: self.cmd_tx.clone(),
+            })?;
+            let record = JobRecord {
+                job_id: job_id.clone(),
+                project_id: project_id.clone(),
+                idempotency_key: idempotency_key.clone(),
+                generation: self.generation.clone(),
+                owner_epoch: epoch,
+                command,
+                cwd: cwd.display().to_string(),
+                sandbox,
+                started_at_ms: self.clock.now_unix_ms(),
+                bytes_written: 0,
+                truncated: false,
+                cancel_requested: false,
+                timed_out: false,
+                capability_violations: Vec::new(),
+                state: JobState::Running { pid },
+            };
+            let (progress_tx, _) = watch::channel(JobProgress {
+                bytes_written: 0,
+                state: record.state.clone(),
+            });
+            self.idempotency.insert(key, job_id.clone());
+            self.jobs.insert(
+                job_id,
+                LiveJob {
+                    record: record.clone(),
+                    log_path,
+                    progress_tx,
+                },
+            );
+            self.persist_sync()
+                .map_err(|err| SandboxError::plain("start_failed", err))?;
+            return Ok((record, false));
+        }
+
         let rlimits = c1_sys::resolve_default_job_rlimits().map_err(|err| {
             SandboxError::plain("start_failed", format!("failed to resolve rlimits: {err}"))
         })?;
 
-        let job_id = format!("job_{}", Uuid::now_v7());
         let mut prepared = prepare_job_command_with_reporter(
             &self.sandbox_ctx,
             &job_id,
@@ -354,7 +468,6 @@ impl RegistryActor {
         )?;
         c1_sys::apply_pre_exec_rlimits(prepared.command.as_std_mut(), rlimits);
 
-        let log_path = self.logs_dir.join(format!("{job_id}.log"));
         let log_file = match OpenOptions::new()
             .create(true)
             .write(true)
@@ -420,7 +533,7 @@ impl RegistryActor {
             command,
             cwd: cwd.display().to_string(),
             sandbox,
-            started_at_ms: now_ms(),
+            started_at_ms: self.clock.now_unix_ms(),
             bytes_written: 0,
             truncated: false,
             cancel_requested: false,
@@ -510,37 +623,42 @@ impl RegistryActor {
         let mut progress_rx = entry.progress_tx.subscribe();
         let _ = self.persist_sync();
 
-        if let JobState::Running { pid } = state
-            && let Ok(raw_pid) = i32::try_from(pid)
-            && let Some(pgid) = Pid::from_raw(raw_pid)
-        {
-            let _ = kill_process_group(pgid, Signal::TERM);
-            tokio::spawn(async move {
-                let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-                loop {
-                    if !matches!(progress_rx.borrow().state, JobState::Running { .. }) {
-                        break;
+        if let JobState::Running { pid } = state {
+            if let Some(ref spawner) = self.spawner {
+                spawner.cancel_job(job_id, pid);
+            } else if let Ok(raw_pid) = i32::try_from(pid)
+                && let Some(pgid) = Pid::from_raw(raw_pid)
+            {
+                let _ = kill_process_group(pgid, Signal::TERM);
+                tokio::spawn(async move {
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+                    loop {
+                        if !matches!(progress_rx.borrow().state, JobState::Running { .. }) {
+                            break;
+                        }
+                        let remaining =
+                            deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        match tokio::time::timeout(remaining, progress_rx.changed()).await {
+                            Ok(Ok(())) => continue,
+                            Ok(Err(_)) | Err(_) => break,
+                        }
                     }
-                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    if remaining.is_zero() {
-                        break;
+                    // Even if the direct child exited promptly on SIGTERM, ensure no grandchild
+                    // trapping SIGTERM remains alive in the process group.
+                    while test_kill_process_group(pgid).is_ok() {
+                        let remaining =
+                            deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if remaining.is_zero() {
+                            let _ = kill_process_group(pgid, Signal::KILL);
+                            break;
+                        }
+                        tokio::time::sleep(remaining.min(Duration::from_millis(50))).await;
                     }
-                    match tokio::time::timeout(remaining, progress_rx.changed()).await {
-                        Ok(Ok(())) => continue,
-                        Ok(Err(_)) | Err(_) => break,
-                    }
-                }
-                // Even if the direct child exited promptly on SIGTERM, ensure no grandchild
-                // trapping SIGTERM remains alive in the process group.
-                while test_kill_process_group(pgid).is_ok() {
-                    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    if remaining.is_zero() {
-                        let _ = kill_process_group(pgid, Signal::KILL);
-                        break;
-                    }
-                    tokio::time::sleep(remaining.min(Duration::from_millis(50))).await;
-                }
-            });
+                });
+            }
         }
         Ok((state, true))
     }

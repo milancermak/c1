@@ -6,6 +6,7 @@ members = [
     "crates/c1-execd",
     "crates/c1-keychain",
     "crates/c1-cored",
+    "crates/c1-sim",
     "crates/rpi-telemetry",
     "crates/rpi-foundation",
     "crates/rpi-schema",
