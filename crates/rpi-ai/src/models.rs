@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
-use pi_foundation::{Context, NativeWatch, background_context};
+use rpi_foundation::{Context, NativeWatch, background_context};
 use tokio::sync::watch;
 
 use crate::api::shared::{current_unix_ms, has_non_empty_header, has_option_header};
@@ -238,7 +238,7 @@ impl Default for ModelsOptions {
 }
 
 /// Lock-free `Models` registry & coordinator backed by copy-on-write `watch::Sender` snapshots,
-/// `AuthContext`, and optional `pi_foundation::NativeWatch` change notifications.
+/// `AuthContext`, and optional `rpi_foundation::NativeWatch` change notifications.
 #[derive(Clone)]
 pub struct Models {
     state_tx: Arc<watch::Sender<Arc<RegistryState>>>,

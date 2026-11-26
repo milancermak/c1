@@ -1,11 +1,11 @@
 # C1
 
-**Be useful.** A fast, native, local-first, malleable AI OS built with [Exact](https://github.com/expo/exact), [`@earendil-works/pi-durable`](https://github.com/earendil-works/pi/tree/main/packages/durable) + `@earendil-works/pi-ai` + `@earendil-works/pi-codemode` on Node 26 Active LTS, and a detached Rust Executor (`c1-execd`).
+**Be useful.** A fast, native, local-first, malleable AI OS built with [Exact](https://github.com/expo/exact), a pure-Rust Core (`c1-cored`) powered by `rpi-*` (`rpi-durable`, `rpi-ai`, `rpi-codemode` — our Rust port of [`@earendil-works/pi-*`](https://github.com/earendil-works/pi)), and a detached Rust Executor (`c1-execd`).
 
 ## Architecture at a glance
 
 - **Client** (`client/`, `client/data/`): Native Exact UI (macOS first; Linux, Windows, iOS, Android, and Web later). Pure observer and commander; closing or reloading a Client never interrupts running work.
-- **Core** (`core/`): Headless per-project durable coordinator (`c1-cored`) on Node 26 using `pi-durable`, `pi-ai`, and deterministic QuickJS Code Mode. Owns `project.sqlite`, single-writer epochs, project moves, and mandatory policy gates.
+- **Core** (`crates/c1-cored/`, `crates/rpi-*`): Headless per-project durable Rust coordinator (`c1-cored`, `#![forbid(unsafe_code)]`) built on `rpi-durable`, `rpi-ai`, and deterministic `wasmi`/QuickJS Code Mode (`rpi-codemode`). Owns `project.sqlite`, single-writer epochs, project moves, and mandatory policy gates.
 - **Executor** (`crates/c1-execd/`): Detached local and remote Rust daemon (`#![forbid(unsafe_code)]`) that persists running jobs on disk so builds, tests, and tools keep running across Client closes and Core relocations.
 
 ## Documents

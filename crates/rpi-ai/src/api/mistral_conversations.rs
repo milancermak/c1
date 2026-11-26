@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use pi_foundation::{JsonObject, JsonValue};
+use rpi_foundation::{JsonObject, JsonValue};
 use serde_json::json;
 use url::Url;
 

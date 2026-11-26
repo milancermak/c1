@@ -1,4 +1,4 @@
-//! `pi-durable`: Durable SQLite/in-memory storage, transactional sessions, task scheduler,
+//! `rpi-durable`: Durable SQLite/in-memory storage, transactional sessions, task scheduler,
 //! agent harness, durable Code Mode replay, tool search, `MandatoryToolGateway`, and `CompactionStrategy`.
 
 pub mod codemode;

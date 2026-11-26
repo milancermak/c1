@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use pi_foundation::{JsonObject, JsonValue};
-use pi_schema::JsonSchema;
+use rpi_foundation::{JsonObject, JsonValue};
+use rpi_schema::JsonSchema;
 
 use crate::types::{
     ConstrainedSamplingConfig, ConstrainedSamplingSetting, ConstrainedStrictness, GrammarFormat,

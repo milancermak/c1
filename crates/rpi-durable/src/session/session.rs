@@ -4,10 +4,10 @@ use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use pi_foundation::{
+use rpi_foundation::{
     Context, ContextKey, DeltaOp, JsonObject, JsonValue, JsonWatch, WatchEnd, await_with_context,
 };
-use pi_telemetry::TelemetrySpan;
+use rpi_telemetry::TelemetrySpan;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -208,7 +208,7 @@ impl SessionActorState {
                 }
                 StorageWrite::Entry(entry) => {
                     if let Some(ref span) = active_span {
-                        let mut attrs = pi_telemetry::SpanAttributes::new();
+                        let mut attrs = rpi_telemetry::SpanAttributes::new();
                         attrs.insert("entry.id".to_owned(), entry.id.into());
                         attrs.insert("entry.kind".to_owned(), entry.kind.clone().into());
                         span.add_event("pi.durable.entry", attrs);
@@ -216,7 +216,7 @@ impl SessionActorState {
                 }
                 StorageWrite::Submission(sub) if sub.is_settled() => {
                     if let Some(ref span) = active_span {
-                        let mut attrs = pi_telemetry::SpanAttributes::new();
+                        let mut attrs = rpi_telemetry::SpanAttributes::new();
                         attrs.insert("submission.id".to_owned(), sub.id.into());
                         attrs.insert("status".to_owned(), sub.status().as_str().into());
                         if let Some(answer_id) = sub.state.answer() {

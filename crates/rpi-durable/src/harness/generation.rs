@@ -1,13 +1,13 @@
 use std::sync::Arc;
 
-use pi_ai::utils::{
+use rpi_ai::utils::{
     RetryPolicy, compute_retry_delay_ms, is_context_overflow, is_retryable_assistant_error,
 };
-use pi_ai::{
+use rpi_ai::{
     AssistantContentBlock, Message, SimpleStreamOptions, StopReason, StreamContext, StreamOptions,
     TextContent, ToolCall, ToolResultContentBlock, ToolResultMessage, clamp_reasoning,
 };
-use pi_foundation::{JsonValue, background_context};
+use rpi_foundation::{JsonValue, background_context};
 use serde::{Deserialize, Serialize};
 
 use crate::entries::{ASSISTANT_ENTRY, TOOL_RESULT_ENTRY};

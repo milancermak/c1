@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 
-use pi_ai::{
+use rpi_ai::{
     AssistantContentBlock, Message, StopReason, TextContent, ToolResultContentBlock,
     ToolResultMessage,
 };
@@ -41,7 +41,7 @@ pub async fn read_context_tx(
 pub async fn read_context_session(
     session: &Session,
     conversation_id: ConversationId,
-    context: &pi_foundation::Context,
+    context: &rpi_foundation::Context,
 ) -> Result<ContextView, SessionError> {
     read_context_session_at(session, conversation_id, None, context).await
 }
@@ -50,7 +50,7 @@ pub async fn read_context_session_at(
     session: &Session,
     conversation_id: ConversationId,
     max_entry_id: Option<EntryId>,
-    context: &pi_foundation::Context,
+    context: &rpi_foundation::Context,
 ) -> Result<ContextView, SessionError> {
     let head_marker = session
         .latest_head_marker(conversation_id, max_entry_id, context)
@@ -231,7 +231,7 @@ pub fn order_tool_results(messages: Vec<Message>) -> Vec<Message> {
         let Message::Assistant(asst) = message else {
             continue;
         };
-        let calls: Vec<&pi_ai::ToolCall> = asst
+        let calls: Vec<&rpi_ai::ToolCall> = asst
             .content
             .iter()
             .filter_map(|b| match b {

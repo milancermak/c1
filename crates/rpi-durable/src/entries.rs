@@ -1,6 +1,6 @@
 use std::marker::PhantomData;
 
-use pi_foundation::JsonValue;
+use rpi_foundation::JsonValue;
 
 use crate::types::EntryRecord;
 

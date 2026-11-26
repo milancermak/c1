@@ -285,7 +285,7 @@ pub fn load_catalog_with_filter(filter: &CatalogFilter) -> Result<FilteredCatalo
     })
 }
 
-/// Loads the default built-in filtered catalog using `crates/pi-ai/catalog-filter.toml`.
+/// Loads the default built-in filtered catalog using `crates/rpi-ai/catalog-filter.toml`.
 pub fn load_builtin_catalog() -> Result<FilteredCatalog, String> {
     let filter = CatalogFilter::default_builtin()?;
     load_catalog_with_filter(&filter)

@@ -3,13 +3,13 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use pi_ai::{
+use rpi_ai::{
     Api, FauxMessageOptions, FauxModelDefinition, FauxProvider, FauxProviderOptions, Message,
     ModelCost, Models, ModelsOptions, Usage, UsageCost, faux_assistant_message, faux_text,
     faux_thinking, faux_tool_call, is_tool_choice_none_cache_safe,
 };
-use pi_codemode::{InlineCodemodeSandbox, InlineCodemodeSandboxOptions};
-use pi_durable::{
+use rpi_codemode::{InlineCodemodeSandbox, InlineCodemodeSandboxOptions};
+use rpi_durable::{
     ASSISTANT_ENTRY, COMPACTION_ENTRY, CompactionCheckContext, CompactionOutcome,
     CompactionRunContext, CompactionStrategy, DurableCodemodeOptions, DurableError,
     GatewayCapabilityViolation, GatewayDecision, Harness, HarnessOptions, HarnessSettings,
@@ -19,9 +19,9 @@ use pi_durable::{
     create_codemode_extension, create_routed_tool_search_extension, define_tool,
     read_codemode_store, static_section_with_priority,
 };
-use pi_foundation::{JsonObject, JsonValue, NativeWatch, NativeWatchCall, background_context};
-use pi_schema::{int_schema, obj_with, req, str_schema};
-use pi_telemetry::InMemoryTelemetry;
+use rpi_foundation::{JsonObject, JsonValue, NativeWatch, NativeWatchCall, background_context};
+use rpi_schema::{int_schema, obj_with, req, str_schema};
+use rpi_telemetry::InMemoryTelemetry;
 use tokio::sync::{mpsc, oneshot};
 
 fn setup_faux_models() -> (FauxProvider, Models, ModelRef) {
@@ -119,7 +119,7 @@ async fn multi_turn_agent_loop_live_streaming_canonical_prompt_and_telemetry() {
     let (faux, models, model_ref) = setup_faux_models();
 
     // Queue 2 assistant responses:
-    // Turn 1: thinking + text + tool_call with string `"4"` that `pi-schema` coerces to integer `4`!
+    // Turn 1: thinking + text + tool_call with string `"4"` that `rpi-schema` coerces to integer `4`!
     let mut msg1 = faux_assistant_message(
         vec![
             faux_thinking("Checking inventory pricing..."),
@@ -206,7 +206,7 @@ async fn multi_turn_agent_loop_live_streaming_canonical_prompt_and_telemetry() {
     let alpha_tool = define_tool(
         "alpha_ping",
         "Health ping.",
-        obj_with::<[(&str, pi_schema::Prop); 0], &str>([], Default::default()),
+        obj_with::<[(&str, rpi_schema::Prop); 0], &str>([], Default::default()),
         |_args: JsonValue, _ctx| async move { Ok(ToolExecutionResult::text("pong")) },
     );
 
@@ -286,7 +286,7 @@ async fn multi_turn_agent_loop_live_streaming_canonical_prompt_and_telemetry() {
         _ => None,
     }
     .unwrap();
-    let sys_text = pi_ai::utils::system_content_text(&first_sys.content, "\n\n");
+    let sys_text = rpi_ai::utils::system_content_text(&first_sys.content, "\n\n");
     assert_eq!(
         sys_text,
         "You are a precise quoting agent.\n\nAlways quote prices in USD."
@@ -304,7 +304,7 @@ async fn multi_turn_agent_loop_live_streaming_canonical_prompt_and_telemetry() {
     let model_usage = view.usage.models.get("faux/faux-chat").unwrap();
     assert!(model_usage.total_tokens > 0);
 
-    // Verify `pi-telemetry` recorded `pi.durable.task.pi.generation` and `pi.durable.task.pi.tool` spans & metrics!
+    // Verify `rpi-telemetry` recorded `pi.durable.task.pi.generation` and `pi.durable.task.pi.tool` spans & metrics!
     let spans = mem_telemetry.get_spans().await;
     let all_span_names: Vec<String> = spans.iter().map(|s| s.name.clone()).collect();
     assert!(
@@ -372,7 +372,7 @@ impl MandatoryToolGateway for TestSecurityGateway {
     fn authorize<'a>(
         &'a self,
         ctx: ToolGatewayContext,
-    ) -> pi_durable::BoxFuture<'a, Result<GatewayDecision, DurableError>> {
+    ) -> rpi_durable::BoxFuture<'a, Result<GatewayDecision, DurableError>> {
         Box::pin(async move {
             match ctx.tool_name.as_str() {
                 "deploy_service" => Ok(GatewayDecision::Park {
@@ -443,7 +443,7 @@ async fn mandatory_tool_gateway_park_sqlite_restart_resume_and_capability_deny()
         define_tool(
             "delete_cluster",
             "Delete infrastructure cluster.",
-            obj_with::<[(&str, pi_schema::Prop); 0], &str>([], Default::default()),
+            obj_with::<[(&str, rpi_schema::Prop); 0], &str>([], Default::default()),
             |_args: JsonValue, _ctx| async move { Ok(ToolExecutionResult::text("deleted")) },
         )
     };
@@ -562,7 +562,7 @@ async fn mandatory_tool_gateway_park_sqlite_restart_resume_and_capability_deny()
     }
     .unwrap();
     assert_eq!(
-        pi_ai::utils::assistant_content_text(&last_asst.content, "\n"),
+        rpi_ai::utils::assistant_content_text(&last_asst.content, "\n"),
         "Deployment finished after approval."
     );
 
@@ -575,7 +575,7 @@ impl MandatoryToolGateway for CodemodeStepGateway {
     fn authorize<'a>(
         &'a self,
         ctx: ToolGatewayContext,
-    ) -> pi_durable::BoxFuture<'a, Result<GatewayDecision, DurableError>> {
+    ) -> rpi_durable::BoxFuture<'a, Result<GatewayDecision, DurableError>> {
         Box::pin(async move {
             if ctx.tool_name == "secondStep" {
                 assert_eq!(ctx.source, ToolCallSource::Codemode);
@@ -825,7 +825,7 @@ impl CompactionStrategy for WarmPrefixForkCompaction {
     fn compact<'a>(
         &'a self,
         ctx: CompactionRunContext,
-    ) -> pi_durable::BoxFuture<'a, Result<CompactionOutcome, DurableError>> {
+    ) -> rpi_durable::BoxFuture<'a, Result<CompactionOutcome, DurableError>> {
         self.compact_calls.fetch_add(1, Ordering::SeqCst);
         Box::pin(async move {
             // Verify Warm-Prefix Fork context exposes cached prefix (`system_message`, `tools`, `messages`) + `ApiCacheRules`!
@@ -1052,7 +1052,7 @@ async fn compaction_strategy_warm_prefix_fork_conversation_fork_and_deferred_too
     );
     assert!(
         view_after_t2.messages.iter().any(|m| match m {
-            Message::User(u) => pi_ai::utils::user_content_text(&u.content, "\n")
+            Message::User(u) => rpi_ai::utils::user_content_text(&u.content, "\n")
                 .contains("Warm-prefix fork compacted"),
             _ => false,
         }),
@@ -1086,7 +1086,7 @@ async fn compaction_strategy_warm_prefix_fork_conversation_fork_and_deferred_too
     assert_eq!(main_view_after.entries.len(), main_len_before);
     assert!(
         child_view.messages.iter().any(|m| match m {
-            Message::Assistant(a) => pi_ai::utils::assistant_content_text(&a.content, "\n")
+            Message::Assistant(a) => rpi_ai::utils::assistant_content_text(&a.content, "\n")
                 .contains("Forked branch independent response."),
             _ => false,
         })

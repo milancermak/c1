@@ -1,6 +1,6 @@
 use std::ops::{Deref, DerefMut};
 
-use pi_foundation::{DeltaOp, JsonObject, JsonValue, diff_revisions};
+use rpi_foundation::{DeltaOp, JsonObject, JsonValue, diff_revisions};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::mpsc;
@@ -15,7 +15,7 @@ pub(crate) struct DocGuardFlush {
 
 /// Ergonomic Rust replacement for Chord's V8 Proxy: deserializes a document's JSON into `T`,
 /// yields `&T` / `&mut T` inside a transaction, and on `flush()` or `Drop` serializes `T` back
-/// to JSON and runs `pi_foundation::diff_revisions` to stage exact minimal Chord deltas.
+/// to JSON and runs `rpi_foundation::diff_revisions` to stage exact minimal Chord deltas.
 pub struct DocGuard<T: Serialize> {
     slot_id: usize,
     before: JsonValue,

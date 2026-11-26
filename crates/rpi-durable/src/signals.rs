@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::marker::PhantomData;
 use std::sync::{Arc, OnceLock};
 
-use pi_foundation::{JsonValue, is_json_value};
-use pi_schema::{
+use rpi_foundation::{JsonValue, is_json_value};
+use rpi_schema::{
     CompileOptions, JsonSchema, Prop, Validator, compile, int_schema, lit, obj_open, obj_with, opt,
     req, str_schema, union_of,
 };

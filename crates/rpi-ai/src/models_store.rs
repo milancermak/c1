@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 
-use pi_foundation::AbortSignal;
+use rpi_foundation::AbortSignal;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 

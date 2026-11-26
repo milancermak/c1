@@ -7,13 +7,13 @@
 use std::sync::Arc;
 
 use c1_proto::core::ModelSelection;
-use pi_ai::{
+use rpi_ai::{
     Api, AuthContext, CredentialStore, FauxMessageOptions, FauxModelDefinition, FauxProvider,
     FauxProviderOptions, FauxRecordedRequest, FauxResponseStep, HttpTransport,
     InMemoryCredentialStore, Message, Models, ModelsOptions, OAuthHttpClient, ReqwestHttpTransport,
     StopReason, faux_assistant_message, faux_tool_call,
 };
-use pi_foundation::{JsonObject, JsonValue};
+use rpi_foundation::{JsonObject, JsonValue};
 
 use crate::oauth::register_builtin_oauth_refreshers;
 pub use crate::shared::{extract_message_text, strip_c1_turn_tail_tags};
@@ -117,7 +117,7 @@ pub struct BuiltModels {
 fn build_faux_response_for_request(
     req: &FauxRecordedRequest,
     faux_command: &str,
-) -> pi_ai::AssistantMessage {
+) -> rpi_ai::AssistantMessage {
     let messages = &req.context.messages;
     let last_msg = messages
         .iter()
@@ -310,7 +310,7 @@ pub fn build_c1_models(options: BuildC1ModelsOptions) -> BuiltModels {
             tokens_per_second: Some(100_000.0),
         });
 
-        let step_fn: Arc<dyn Fn(&FauxRecordedRequest) -> pi_ai::AssistantMessage + Send + Sync> =
+        let step_fn: Arc<dyn Fn(&FauxRecordedRequest) -> rpi_ai::AssistantMessage + Send + Sync> =
             Arc::new(move |req| build_faux_response_for_request(req, &faux_command));
         let steps: Vec<FauxResponseStep> = (0..512)
             .map(|_| FauxResponseStep::Dynamic(Arc::clone(&step_fn)))

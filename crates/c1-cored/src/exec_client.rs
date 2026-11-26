@@ -26,7 +26,7 @@ use c1_proto::transport::{
     BoundedJsonReader, DEFAULT_MAX_FRAME_BYTES, JsonLineWriter, RpcConnection, RpcConnector,
     RpcFrameError, UnixRpcConnector,
 };
-use pi_foundation::AbortSignal;
+use rpi_foundation::AbortSignal;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, oneshot};

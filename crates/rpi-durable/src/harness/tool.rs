@@ -1,10 +1,10 @@
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use pi_ai::utils::validate_and_coerce;
-use pi_ai::{NestedToolCallRecord, NestedToolCallStatus, NestedToolCalls, TextContent, ToolResultContentBlock};
-use pi_foundation::{JsonObject, JsonValue, background_context};
-use pi_telemetry::SpanAttributes;
+use rpi_ai::utils::validate_and_coerce;
+use rpi_ai::{NestedToolCallRecord, NestedToolCallStatus, NestedToolCalls, TextContent, ToolResultContentBlock};
+use rpi_foundation::{JsonObject, JsonValue, background_context};
+use rpi_telemetry::SpanAttributes;
 use serde::{Deserialize, Serialize};
 
 use crate::documents::{DocFamilyToken, DocSpec};
@@ -355,7 +355,7 @@ pub fn decode_child_parked_error(err: &DurableError) -> Option<TaskId> {
     None
 }
 
-/// Built-in durable `pi.tool` v4 `ExecutableTask` with `pi-schema` validation/coercion,
+/// Built-in durable `pi.tool` v4 `ExecutableTask` with `rpi-schema` validation/coercion,
 /// unconditional `MandatoryToolGateway` evaluation, `ParksDoc` suspension/resume, live updates,
 /// and durable nested child tool replay.
 pub fn tool_task() -> ExecutableTask {
@@ -419,7 +419,7 @@ pub fn tool_task() -> ExecutableTask {
                     .unwrap_or_else(|| input.arguments.clone());
 
                 if phase == "gate" {
-                    // 1. Validate & coerce arguments via `pi-schema`.
+                    // 1. Validate & coerce arguments via `rpi-schema`.
                     let coerced = match validate_and_coerce(
                         &tool_reg.name,
                         &tool_reg.parameters,
@@ -847,7 +847,7 @@ pub fn tool_task() -> ExecutableTask {
                                     if let Some(sig) = ctx_n.context.abort_signal() {
                                         Some(sig.cancelled().await)
                                     } else {
-                                        std::future::pending::<Option<pi_foundation::ContextAborted>>().await
+                                        std::future::pending::<Option<rpi_foundation::ContextAborted>>().await
                                     }
                                 } => {
                                     if let Some(ab) = aborted {

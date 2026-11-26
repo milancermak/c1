@@ -1,6 +1,6 @@
 use std::fmt;
 
-use pi_telemetry::{SpanErrorDetail, SpanFailure};
+use rpi_telemetry::{SpanErrorDetail, SpanFailure};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

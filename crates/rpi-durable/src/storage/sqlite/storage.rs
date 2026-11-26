@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use pi_foundation::{Context, DeltaOp, JsonObject, JsonValue, apply_delta_in_place};
+use rpi_foundation::{Context, DeltaOp, JsonObject, JsonValue, apply_delta_in_place};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{OpenFlags, OptionalExtension, TransactionBehavior};
 use tokio::sync::{oneshot, watch};

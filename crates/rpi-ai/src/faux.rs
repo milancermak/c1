@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use pi_foundation::JsonObject;
+use rpi_foundation::JsonObject;
 use tokio::sync::watch;
 
 use crate::event_stream::{AssistantMessageEvent, AssistantMessageEventStream};
@@ -712,7 +712,7 @@ async fn stream_with_deltas(
     message: AssistantMessage,
     tokens_per_chunk: usize,
     tokens_per_second: Option<f64>,
-    signal: Option<&pi_foundation::AbortSignal>,
+    signal: Option<&rpi_foundation::AbortSignal>,
 ) {
     if matches!(message.stop_reason, StopReason::Error | StopReason::Aborted)
         && message.content.is_empty()

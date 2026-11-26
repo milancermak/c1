@@ -7,13 +7,13 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use c1_proto::exec::{CapabilityDenied, JobRecord, JobState, SandboxTier};
-use pi_ai::{TextContent, ToolResultContentBlock};
-use pi_durable::{
+use rpi_ai::{TextContent, ToolResultContentBlock};
+use rpi_durable::{
     DurableError, Extension, ParkStatus, ToolDiagnostic, ToolExecuteContext, ToolExecutionResult,
     ToolReplayPolicy, define_tool, parks_doc,
 };
-use pi_foundation::JsonValue;
-use pi_schema::{NumberOptions, StringOptions, bool_desc, int_with, obj, opt, req, str_desc};
+use rpi_foundation::JsonValue;
+use rpi_schema::{NumberOptions, StringOptions, bool_desc, int_with, obj, opt, req, str_desc};
 use serde::Deserialize;
 
 use crate::exec_client::{
@@ -425,7 +425,7 @@ pub async fn run_detached_exec_job(
     let mut last_commit_at: Option<Instant> = None;
 
     if !accumulated.is_empty() {
-        ctx.emit_update(pi_durable::ToolUpdate {
+        ctx.emit_update(rpi_durable::ToolUpdate {
             content: Some(vec![ToolResultContentBlock::Text(TextContent::new(
                 accumulated.clone(),
             ))]),
@@ -451,7 +451,7 @@ pub async fn run_detached_exec_job(
                     if should_apply {
                         cursor = next_cursor;
                         append_utf8_bounded(&mut accumulated, &data, MAX_IN_DOC_OUTPUT_BYTES);
-                        ctx.emit_update(pi_durable::ToolUpdate {
+                        ctx.emit_update(rpi_durable::ToolUpdate {
                             content: Some(vec![ToolResultContentBlock::Text(TextContent::new(
                                 accumulated.clone(),
                             ))]),
@@ -1020,7 +1020,7 @@ pub fn create_exec_extension(deps: Arc<dyn ExecExtensionDeps>) -> Extension {
         ),
         (
             "content",
-            req(pi_schema::str_with(StringOptions {
+            req(rpi_schema::str_with(StringOptions {
                 description: Some("Full UTF-8 file contents to write atomically.".to_owned()),
                 ..StringOptions::default()
             })),

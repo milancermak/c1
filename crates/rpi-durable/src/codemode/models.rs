@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
-use pi_ai::utils::assistant_content_text;
-use pi_ai::{
+use rpi_ai::utils::assistant_content_text;
+use rpi_ai::{
     Message, SimpleStreamOptions, StopReason, StreamContext, StreamOptions, TextContent,
     UserContent, UserContentBlock, UserMessage,
 };
-use pi_codemode::GlobalDeclaration;
-use pi_foundation::JsonValue;
+use rpi_codemode::GlobalDeclaration;
+use rpi_foundation::JsonValue;
 use serde::Deserialize;
 
 use crate::errors::DurableError;

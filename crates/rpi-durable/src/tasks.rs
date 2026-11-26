@@ -1,7 +1,7 @@
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use pi_foundation::JsonValue;
+use rpi_foundation::JsonValue;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 

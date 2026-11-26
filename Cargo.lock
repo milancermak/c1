@@ -139,14 +139,14 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "pi-ai",
- "pi-codemode",
- "pi-durable",
- "pi-foundation",
- "pi-schema",
- "pi-telemetry",
  "regex",
  "reqwest",
+ "rpi-ai",
+ "rpi-codemode",
+ "rpi-durable",
+ "rpi-foundation",
+ "rpi-schema",
+ "rpi-telemetry",
  "rusqlite",
  "rustix",
  "serde",
@@ -1216,99 +1216,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
-name = "pi-ai"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "futures-util",
- "hex",
- "http",
- "pi-foundation",
- "pi-schema",
- "pi-telemetry",
- "regex",
- "reqwest",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tokio",
- "toml",
- "tracing",
- "url",
- "uuid",
- "zeroize",
-]
-
-[[package]]
-name = "pi-codemode"
-version = "0.1.0"
-dependencies = [
- "pi-foundation",
- "pi-schema",
- "regex",
- "serde",
- "serde_json",
- "tokio",
- "wasmi",
-]
-
-[[package]]
-name = "pi-durable"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "futures-util",
- "hex",
- "pi-ai",
- "pi-codemode",
- "pi-foundation",
- "pi-schema",
- "pi-telemetry",
- "regex",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
-name = "pi-foundation"
-version = "0.1.0"
-dependencies = [
- "pi-telemetry",
- "serde",
- "serde_json",
- "tokio",
-]
-
-[[package]]
-name = "pi-schema"
-version = "0.1.0"
-dependencies = [
- "num-bigint",
- "regex",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "pi-telemetry"
-version = "0.1.0"
-dependencies = [
- "serde",
- "serde_json",
- "tokio",
- "tracing",
- "uuid",
-]
-
-[[package]]
 name = "pin-project-lite"
 version = "0.2.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1590,6 +1497,99 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "rpi-ai"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "futures-util",
+ "hex",
+ "http",
+ "regex",
+ "reqwest",
+ "rpi-foundation",
+ "rpi-schema",
+ "rpi-telemetry",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "toml",
+ "tracing",
+ "url",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "rpi-codemode"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "rpi-foundation",
+ "rpi-schema",
+ "serde",
+ "serde_json",
+ "tokio",
+ "wasmi",
+]
+
+[[package]]
+name = "rpi-durable"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "futures-util",
+ "hex",
+ "regex",
+ "rpi-ai",
+ "rpi-codemode",
+ "rpi-foundation",
+ "rpi-schema",
+ "rpi-telemetry",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "rpi-foundation"
+version = "0.1.0"
+dependencies = [
+ "rpi-telemetry",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
+name = "rpi-schema"
+version = "0.1.0"
+dependencies = [
+ "num-bigint",
+ "regex",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "rpi-telemetry"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]

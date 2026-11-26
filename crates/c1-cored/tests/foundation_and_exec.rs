@@ -40,16 +40,16 @@ use c1_cored::security::{
 use c1_cored::shared::ExecTemplateRunner;
 use c1_proto::core::{AuthorityState, ModelSelection, MovedTarget};
 use c1_proto::exec::{CapabilityKind, JobState, SandboxTier};
-use pi_ai::{
+use rpi_ai::{
     Credential, CredentialKind, CredentialStore, InMemoryCredentialStore, ModelsError,
     OAuthHttpClient, OAuthHttpRequest, OAuthHttpResponse,
 };
-use pi_durable::{
+use rpi_durable::{
     AgentChange, Extension, Harness, HarnessOptions, HarnessSettings, MemoryStorage, ModelRef,
     ROOT_CONVERSATION_ID, Storage, define_tool,
 };
-use pi_foundation::{AbortSignal, background_context};
-use pi_schema::{obj, req, str_schema};
+use rpi_foundation::{AbortSignal, background_context};
+use rpi_schema::{obj, req, str_schema};
 use serde::Deserialize;
 use tempfile::TempDir;
 use tokio::process::{Child, Command};
@@ -657,7 +657,7 @@ PY
             .is_some()
     );
 
-    // 3. `build_c1_models("faux")` + `pi_durable::Harness` scripted `PLAIN_REPLY:` and `CALL_TOOL:`.
+    // 3. `build_c1_models("faux")` + `rpi_durable::Harness` scripted `PLAIN_REPLY:` and `CALL_TOOL:`.
     let built = build_c1_models(BuildC1ModelsOptions::faux());
     assert_eq!(built.mode, C1ModelMode::Faux);
     assert_eq!(built.default_model.provider, "c1-faux");
@@ -672,7 +672,7 @@ PY
         "Uppercases word",
         obj([("word", req(str_schema()))]),
         |args: EchoArgs, _ctx| async move {
-            Ok(pi_durable::ToolExecutionResult::text(
+            Ok(rpi_durable::ToolExecutionResult::text(
                 args.word.to_ascii_uppercase(),
             ))
         },

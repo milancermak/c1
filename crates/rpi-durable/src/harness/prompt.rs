@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
-use pi_ai::utils::{declarations_equal, get_current_system_message, get_current_tools};
-use pi_ai::{Message, SystemContent, SystemMessage, Tool, ToolReference};
-use pi_foundation::Context;
+use rpi_ai::utils::{declarations_equal, get_current_system_message, get_current_tools};
+use rpi_ai::{Message, SystemContent, SystemMessage, Tool, ToolReference};
+use rpi_foundation::Context;
 
 use crate::entries::SYSTEM_ENTRY;
 use crate::errors::DurableError;
@@ -134,7 +134,7 @@ pub fn plan_system_entry(
     } else {
         let prev_text = prev_sys
             .as_ref()
-            .map(|s| pi_ai::utils::system_content_text(&s.content, "\n\n"))
+            .map(|s| rpi_ai::utils::system_content_text(&s.content, "\n\n"))
             .unwrap_or_default();
         if prev_text != rendered.full_text {
             for (k, v) in &rendered.sections {
@@ -173,7 +173,7 @@ pub fn plan_system_entry(
 
     let prev_full_text = prev_sys
         .as_ref()
-        .map(|s| pi_ai::utils::system_content_text(&s.content, "\n\n"))
+        .map(|s| rpi_ai::utils::system_content_text(&s.content, "\n\n"))
         .unwrap_or_default();
     let text_changed = prev_full_text != rendered.full_text;
 

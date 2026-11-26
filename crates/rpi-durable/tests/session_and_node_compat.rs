@@ -3,9 +3,9 @@
 use std::path::Path;
 use std::process::Command;
 
-use pi_ai::{Message, UserContent, UserMessage};
-use pi_foundation::{DeltaOp, JsonWatchCall, WatchEndKind, background_context};
-use pi_durable::{
+use rpi_ai::{Message, UserContent, UserMessage};
+use rpi_foundation::{DeltaOp, JsonWatchCall, WatchEndKind, background_context};
+use rpi_durable::{
     ConversationOwnership, DocDefinition, DocFamilyDefinition, DocumentAddress,
     DocumentForkPolicy, DocumentPoint, DocumentScope, DocumentSemantics,
     EntryDraft, EntryHeadDraft, EntryQuery, EntrySearchQuery, GatedStorage, MemoryStorage,
@@ -150,7 +150,7 @@ async fn run_concurrent_group_commit_suite<S: Storage + Clone>(storage: S) {
                         tx.create_task(
                             &tspec,
                             j,
-                            pi_durable::TaskOptions::conversation_owned(ROOT_CONVERSATION_ID),
+                            rpi_durable::TaskOptions::conversation_owned(ROOT_CONVERSATION_ID),
                         )
                         .await?;
                         Ok(())
@@ -337,7 +337,7 @@ async fn session_features_read_after_write_watches_forks_and_submission_settleme
                     assert_eq!(
                         ops,
                         vec![DeltaOp::Set {
-                            path: vec![pi_foundation::PathSegment::from("banner")],
+                            path: vec![rpi_foundation::PathSegment::from("banner")],
                             value: json!("before-fork")
                         }]
                     );
@@ -355,7 +355,7 @@ async fn session_features_read_after_write_watches_forks_and_submission_settleme
                         .create_task(
                             &task_spec,
                             (),
-                            pi_durable::TaskOptions::conversation_owned(ROOT_CONVERSATION_ID),
+                            rpi_durable::TaskOptions::conversation_owned(ROOT_CONVERSATION_ID),
                         )
                         .await?;
                     let mut tdoc = tx.task_doc(&task_doc, tid).await?;
@@ -577,8 +577,8 @@ async fn gated_storage_fences_in_flight_and_subsequent_operations_cleanly() {
     assert!(!gated.is_fenced());
     commit_writes(
         &gated,
-        vec![pi_durable::StorageWrite::Conversation(
-            pi_durable::ConversationRecord::root(ROOT_CONVERSATION_ID),
+        vec![rpi_durable::StorageWrite::Conversation(
+            rpi_durable::ConversationRecord::root(ROOT_CONVERSATION_ID),
         )],
         &ctx,
     )
@@ -601,8 +601,8 @@ async fn gated_storage_fences_in_flight_and_subsequent_operations_cleanly() {
     assert!(matches!(
         commit_writes(
             &gated,
-            vec![pi_durable::StorageWrite::Entry(
-                pi_durable::EntryRecord::basic(2, ROOT_CONVERSATION_ID, "pi.user")
+            vec![rpi_durable::StorageWrite::Entry(
+                rpi_durable::EntryRecord::basic(2, ROOT_CONVERSATION_ID, "pi.user")
             )],
             &ctx
         )
@@ -954,13 +954,13 @@ process.stdout.write(JSON.stringify({ ...step1, ...step3, ...step4 }));
     })
     .unwrap();
 
-    let approval_sig: pi_durable::SignalToken<serde_json::Value> =
+    let approval_sig: rpi_durable::SignalToken<serde_json::Value> =
         define_signal(SignalDefinition {
             name: "compat.approval".to_owned(),
             version: 1,
-            schema: pi_schema::obj_open([
-                ("approved", pi_schema::req(pi_schema::bool_schema())),
-                ("actor", pi_schema::req(pi_schema::str_schema())),
+            schema: rpi_schema::obj_open([
+                ("approved", rpi_schema::req(rpi_schema::bool_schema())),
+                ("actor", rpi_schema::req(rpi_schema::str_schema())),
             ]),
             migrate: None,
         })
@@ -1191,7 +1191,7 @@ process.stdout.write(JSON.stringify({ ...step1, ...step3, ...step4 }));
                             .create_task(
                                 &rust_task_spec,
                                 "created-by-rust".to_owned(),
-                                pi_durable::TaskOptions::conversation_owned(child_conv_id),
+                                rpi_durable::TaskOptions::conversation_owned(child_conv_id),
                             )
                             .await?;
 

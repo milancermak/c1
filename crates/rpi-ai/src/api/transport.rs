@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
-use pi_foundation::{AbortSignal, Context, background_context};
+use rpi_foundation::{AbortSignal, Context, background_context};
 use url::{Host, Url};
 
 use crate::auth::{
@@ -379,7 +379,7 @@ pub fn validate_outbound_request(
     Ok(parsed)
 }
 
-/// Transport-agnostic async HTTP interface used by all `pi-ai` wire adapters.
+/// Transport-agnostic async HTTP interface used by all `rpi-ai` wire adapters.
 pub trait HttpTransport: Send + Sync {
     fn security_policy(&self) -> &TransportSecurityPolicy;
 

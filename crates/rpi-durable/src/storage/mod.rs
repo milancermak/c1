@@ -10,10 +10,10 @@ use std::sync::Arc;
 
 pub use gated::GatedStorage;
 pub use memory::MemoryStorage;
-use pi_ai::{
+use rpi_ai::{
     AssistantContentBlock, Message, SystemContent, UserContent, UserContentBlock,
 };
-use pi_foundation::{Context, JsonValue};
+use rpi_foundation::{Context, JsonValue};
 pub use scan::{ScanStart, cursor_id, next_cursor, paginate, scan_start};
 pub use sqlite::{
     CURRENT_SQLITE_SCHEMA_VERSION, DEFAULT_SQLITE_SCHEMA, SqliteIndexes, SqliteOpenOptions,
@@ -404,7 +404,7 @@ fn collect_system_content(content: &SystemContent, out: &mut Vec<String>) {
         SystemContent::Text(s) => out.push(s.clone()),
         SystemContent::Blocks(blocks) => {
             for b in blocks {
-                let pi_ai::SystemTextBlock::Text(t) = b;
+                let rpi_ai::SystemTextBlock::Text(t) = b;
                 out.push(t.text.clone());
             }
         }

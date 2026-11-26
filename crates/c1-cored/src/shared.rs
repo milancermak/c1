@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 
 use c1_proto::core::{C1Request, C1Response};
 use c1_proto::exec::{SandboxCapabilities, SandboxTier};
-use pi_ai::{AssistantContentBlock, Message, ToolResultContentBlock, UserContent, UserContentBlock};
+use rpi_ai::{AssistantContentBlock, Message, ToolResultContentBlock, UserContent, UserContentBlock};
 use regex::Regex;
 use tokio::sync::{mpsc, watch};
 
@@ -57,18 +57,18 @@ pub fn strip_c1_turn_tail_tags(text: &str) -> String {
     out.trim().to_owned()
 }
 
-fn system_content_text(content: &pi_ai::SystemContent) -> String {
+fn system_content_text(content: &rpi_ai::SystemContent) -> String {
     match content {
-        pi_ai::SystemContent::Text(s) => s.clone(),
-        pi_ai::SystemContent::Blocks(blocks) => blocks
+        rpi_ai::SystemContent::Text(s) => s.clone(),
+        rpi_ai::SystemContent::Blocks(blocks) => blocks
             .iter()
-            .map(|pi_ai::SystemTextBlock::Text(t)| t.text.as_str())
+            .map(|rpi_ai::SystemTextBlock::Text(t)| t.text.as_str())
             .collect::<Vec<_>>()
             .join("\n"),
     }
 }
 
-/// Extracts readable text content from a `pi_ai::Message` across all message variants.
+/// Extracts readable text content from a `rpi_ai::Message` across all message variants.
 pub fn extract_message_text(message: &Message) -> String {
     match message {
         Message::System(m) => system_content_text(&m.content),

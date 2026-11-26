@@ -27,12 +27,12 @@ use c1_proto::transport::{
     BoundedJsonReader, BoundedLine, JsonLineWriter, RpcConnection, RpcConnector, RpcListener,
     UnixRpcConnector, UnixRpcListener,
 };
-use pi_ai::{
+use rpi_ai::{
     AssistantContentBlock, Credential, CredentialKind, Message, StopReason, ToolResultContentBlock,
     UserContent, UserMessage, default_allowed_hosts_for_provider,
 };
-use pi_codemode::{CodemodeSandbox, CodemodeSandboxOptions};
-use pi_durable::{
+use rpi_codemode::{CodemodeSandbox, CodemodeSandboxOptions};
+use rpi_durable::{
     ASSISTANT_ENTRY, AgentChange, COMPACTION_ENTRY, CommitChange, CommitPublication,
     ConversationId, ConversationQuery, DurableCodemodeOptions, EntryDraft, EntryId,
     GENERATION_TASK_NAME, GatedStorage, Harness, HarnessOptions, HarnessSettings, LiveToolStatus,
@@ -42,7 +42,7 @@ use pi_durable::{
     USER_ENTRY, WhenBusy, WhenIdle, build_conversation_snapshot, create_codemode_extension,
     is_valid_id, live_doc, parks_doc, read_context_session,
 };
-use pi_foundation::{Context, JsonObject, JsonValue, background_context};
+use rpi_foundation::{Context, JsonObject, JsonValue, background_context};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::process::{Child, Command};
@@ -1074,7 +1074,7 @@ async fn process_commit_hooks(
                                 let entry_str = entry_str.clone();
                                 async move {
                                     let mut opts =
-                                        pi_durable::TaskOptions::conversation_owned(
+                                        rpi_durable::TaskOptions::conversation_owned(
                                             ROOT_CONVERSATION_ID,
                                         );
                                     opts.background = true;
@@ -2076,13 +2076,13 @@ impl C1CoreDaemon {
         let profile = ProfileStore::open(config.config_dir.join("profile.sqlite"))?;
 
         let keychain_bin = resolve_keychain_binary(config.keychain_bin.as_deref());
-        let credentials_opt: Option<Arc<dyn pi_ai::CredentialStore>> =
+        let credentials_opt: Option<Arc<dyn rpi_ai::CredentialStore>> =
             if config.model_mode == C1ModelMode::Live || config.keychain_bin.is_some() {
                 keychain_bin.as_ref().map(|bin| {
                     let mut opts = KeychainStoreOptions::new(bin);
                     opts.service_name = config.keychain_service.clone();
                     opts.allow_insecure_textual_keyring = config.allow_insecure_textual_keyring;
-                    Arc::new(KeychainCredentialStore::new(opts)) as Arc<dyn pi_ai::CredentialStore>
+                    Arc::new(KeychainCredentialStore::new(opts)) as Arc<dyn rpi_ai::CredentialStore>
                 })
             } else {
                 None
@@ -5359,7 +5359,7 @@ impl C1CoreDaemon {
         let selection = slot
             .harness
             .session()
-            .snapshot_conversation(pi_durable::agent_doc(), conv_id, &bg)
+            .snapshot_conversation(rpi_durable::agent_doc(), conv_id, &bg)
             .await
             .ok()
             .flatten()
@@ -8550,7 +8550,7 @@ async fn open_or_root_conversation(
     harness: &Harness,
     conv_id: ConversationId,
     ctx: &Context,
-) -> Result<pi_durable::Conversation, String> {
+) -> Result<rpi_durable::Conversation, String> {
     if conv_id == ROOT_CONVERSATION_ID {
         harness
             .root_conversation(ctx)
@@ -8575,7 +8575,7 @@ fn tool_blocks_to_text(blocks: &[ToolResultContentBlock]) -> String {
         .join("\n")
 }
 
-fn entries_to_message_views(entries: &[pi_durable::EntryRecord]) -> Vec<MessageView> {
+fn entries_to_message_views(entries: &[rpi_durable::EntryRecord]) -> Vec<MessageView> {
     let mut views = Vec::new();
     for entry in entries {
         if entry.kind == SYSTEM_ENTRY.kind {
@@ -8693,7 +8693,7 @@ async fn collect_task_views(
     };
 
     let mut sleeping = Vec::new();
-    let mut latest_gen: Option<&pi_durable::TaskRecord> = None;
+    let mut latest_gen: Option<&rpi_durable::TaskRecord> = None;
 
     for task in &page.items {
         if matches!(task.state, TaskState::Sleeping { .. }) {

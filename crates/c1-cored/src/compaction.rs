@@ -10,10 +10,10 @@ use c1_proto::core::{
     CompactionDecisionView, CompactionStatusView, KvCacheTelemetryView, KvCacheTurnSampleView,
     ModelSelection,
 };
-use pi_ai::utils::{
+use rpi_ai::utils::{
     calculate_context_tokens, estimate_message_tokens, get_current_system_message,
 };
-use pi_ai::{
+use rpi_ai::{
     Api, AssistantContentBlock, AssistantMessage, CacheRetention, Message, Model, ModelCostRates,
     Models, NestedToolCallStatus, SimpleStreamOptions, StopReason,
     StreamContext, StreamOptions, SystemMessage, TextContent, ToolCall, ToolChoice,
@@ -21,13 +21,13 @@ use pi_ai::{
     is_tool_choice_none_cache_safe, prompt_cache_ttl_ms, resolve_cache_safe_fork_reasoning,
     resolve_tier_rates,
 };
-use pi_durable::{
+use rpi_durable::{
     BoxFuture, COMPACTION_ENTRY, CompactionCheckContext, CompactionOutcome, CompactionRunContext,
     CompactionStrategy, ContextEdit, ContextView, DocSpec, DocToken, DocumentForkPolicy,
     DurableError, EntryId, EntryRecord, ROOT_CONVERSATION_ID, SYSTEM_ENTRY, USER_ENTRY, agent_doc,
     latest_semantics, select_cut,
 };
-use pi_foundation::{JsonObject, JsonValue};
+use rpi_foundation::{JsonObject, JsonValue};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -2563,7 +2563,7 @@ fn current_unix_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-/// Pluggable C1 SSSM compaction strategy implementing `pi_durable::CompactionStrategy` with
+/// Pluggable C1 SSSM compaction strategy implementing `rpi_durable::CompactionStrategy` with
 /// `warm_prefix_fork` primary execution, `cold_serialized` fallback, ROI + `model.cost.tiers`
 /// cliff gating, and deterministic Core state preservation.
 #[derive(Clone)]

@@ -1,4 +1,4 @@
-pub use pi_foundation::utf8_byte_length;
+pub use rpi_foundation::utf8_byte_length;
 use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_MAX_LINES: usize = 2000;

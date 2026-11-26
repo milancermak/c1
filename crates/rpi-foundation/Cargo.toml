@@ -1,11 +1,11 @@
 [package]
-name = "pi-foundation"
+name = "rpi-foundation"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-pi-telemetry.workspace = true
+rpi-telemetry.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

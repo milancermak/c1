@@ -8,13 +8,13 @@ use c1_proto::core::{
     McpCatalogToolView, McpMoveSecretServiceView, McpServerView, McpSyncResultView,
 };
 use c1_proto::exec::SandboxTier;
-use pi_ai::utils::validate_and_coerce;
-use pi_durable::{
+use rpi_ai::utils::validate_and_coerce;
+use rpi_durable::{
     DocSpec, DocToken, DocumentForkPolicy, Extension, ToolDiagnostic, ToolExecuteContext,
     ToolExecutionResult, ToolReplayPolicy, define_extension, define_tool, latest_semantics,
 };
-use pi_foundation::{JsonObject, JsonValue};
-use pi_schema::{
+use rpi_foundation::{JsonObject, JsonValue};
+use rpi_schema::{
     NumberOptions, bool_desc, int_with, map_schema, obj, opt, req, str_desc, unknown_schema,
 };
 use serde::{Deserialize, Serialize};
@@ -257,7 +257,7 @@ pub fn compute_mcp_server_config_digest(spec: &McpServerConfigDigestSpec<'_>) ->
     let mut secret_envs = spec.secret_env_keys.to_vec();
     secret_envs.sort();
 
-    let payload = pi_durable::canonicalize_json_value(&serde_json::json!({
+    let payload = rpi_durable::canonicalize_json_value(&serde_json::json!({
         "v": "c1.mcp.config/1",
         "serverId": spec.server_id,
         "transport": spec.transport.as_str(),
@@ -647,7 +647,7 @@ pub struct PreparedMcpInvokeError {
 }
 
 /// Pre-gate validation and tool resolution for `mcp_invoke`.
-/// Validates inner `arguments` against the synced tool's JSON Schema via `pi_schema` (`validate_and_coerce`)
+/// Validates inner `arguments` against the synced tool's JSON Schema via `rpi_schema` (`validate_and_coerce`)
 /// and classifies read-only vs write vs destructive/schema-changed approval requirements.
 pub async fn validate_and_prepare_mcp_invoke_call(
     raw_args: &JsonValue,

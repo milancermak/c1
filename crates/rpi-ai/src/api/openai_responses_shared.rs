@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use pi_foundation::{JsonObject, JsonValue};
+use rpi_foundation::{JsonObject, JsonValue};
 use serde_json::json;
 
 use crate::api::constrained_sampling::{

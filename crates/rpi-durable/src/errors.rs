@@ -1,7 +1,7 @@
 use std::fmt;
 
-use pi_foundation::ContextAborted;
-use pi_telemetry::{SpanErrorDetail, SpanFailure};
+use rpi_foundation::ContextAborted;
+use rpi_telemetry::{SpanErrorDetail, SpanFailure};
 
 use crate::ids::ConversationId;
 

@@ -1,19 +1,19 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
-use pi_ai::{
+use rpi_ai::{
     ConstrainedSamplingConfig, ConstrainedSamplingSetting, GrammarFormat, NestedToolCallRecord,
     NestedToolCallStatus, TextContent, ToolResultContentBlock, Usage,
 };
-use pi_codemode::{
+use rpi_codemode::{
      CODEMODE_SOURCE_GRAMMAR, CallOutcome, CallTarget, CodemodeDeclaredGlobal,
     CodemodeDeclaredTool, CodemodeHostCall, CodemodeOutputItem, CodemodeRunOptions,
     CodemodeSandbox, Execution, ExecutionEvent, InlineCodemodeSandbox, SandboxError, StoreWrite,
     parse_codemode_source, to_codemode_identifier,
 };
-use pi_foundation::{JsonObject, JsonValue};
-use pi_schema::{obj_open, req, str_schema};
-use pi_telemetry::SpanAttributes;
+use rpi_foundation::{JsonObject, JsonValue};
+use rpi_schema::{obj_open, req, str_schema};
+use rpi_telemetry::SpanAttributes;
 use serde::{Deserialize, Serialize};
 
 use crate::codemode::describe::{CODEMODE_TOOL_NAME, render_codemode_prompt_section};
@@ -196,7 +196,7 @@ pub fn codemode_journal_doc() -> &'static DocToken<CodemodeJournalState> {
 pub async fn read_codemode_store(
     session: &Session,
     conversation_id: ConversationId,
-    context: &pi_foundation::Context,
+    context: &rpi_foundation::Context,
 ) -> Result<BTreeMap<String, JsonValue>, DurableError> {
     let snap = session
         .snapshot_conversation(codemode_store_doc(), conversation_id, context)

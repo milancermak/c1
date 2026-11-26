@@ -12,11 +12,11 @@ use c1_proto::core::{
     ProjectModuleView, ScheduleView, TimelineEventView, VerificationView,
 };
 use c1_proto::exec::SandboxTier;
-use pi_ai::{
+use rpi_ai::{
     Api, Message, Model, Models, SimpleStreamOptions, StopReason, StreamContext, StreamOptions,
     UserContent, UserMessage,
 };
-use pi_durable::{
+use rpi_durable::{
     ConversationId, DocSpec, DocToken, DocumentForkPolicy, DurableError, EntryDraft,
     ExecutableTask, Extension, GENERATION_TASK_NAME, GenerationTaskInput, Harness, InboxItem,
     InboxItemKind, ROOT_CONVERSATION_ID, Registry, SessionError, SignalDefinition, SignalResult,
@@ -27,8 +27,8 @@ use pi_durable::{
     define_signal, define_tool, inbox_doc, is_valid_id, latest_semantics, read_context_session,
     read_signal, static_section,
 };
-use pi_foundation::{Context, JsonObject, JsonValue};
-use pi_schema::{
+use rpi_foundation::{Context, JsonObject, JsonValue};
+use rpi_schema::{
     ObjectOptions, arr, bool_desc, obj_open, obj_with, opt, req, str_desc, str_schema,
 };
 use regex::Regex;
@@ -1320,7 +1320,7 @@ pub fn c1_schedule_runner_task() -> ExecutableTask {
                                     inbox.items.push(InboxItem {
                                         submission_id: sub.id,
                                         kind: InboxItemKind::Input,
-                                        when_busy: pi_durable::WhenBusy::FollowUp,
+                                        when_busy: rpi_durable::WhenBusy::FollowUp,
                                         content: Some(UserContent::Text(inp.payload.clone())),
                                         draft_kind: None,
                                         draft_model: None,
@@ -2253,7 +2253,7 @@ pub fn module_extension_name(module_id: &str) -> String {
     format!("c1-mod:{module_id}")
 }
 
-/// Compiles a `StoredModuleSpec` into a `pi_durable::Extension`.
+/// Compiles a `StoredModuleSpec` into a `rpi_durable::Extension`.
 /// Dynamic module `prompt_section` guidance is never placed into static `PromptSection`s so
 /// installing or editing modules never busts provider KV prefix caches.
 pub fn compile_project_module_extension(
@@ -2275,7 +2275,7 @@ pub fn compile_project_module_extension(
     ext
 }
 
-/// Synchronizes `C1ModulesDoc` into the live `pi_durable::Registry`.
+/// Synchronizes `C1ModulesDoc` into the live `rpi_durable::Registry`.
 pub fn sync_modules_to_registry(
     registry: &Registry,
     modules: &BTreeMap<String, StoredModuleSpec>,

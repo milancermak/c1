@@ -1,4 +1,4 @@
-use pi_foundation::JsonValue;
+use rpi_foundation::JsonValue;
 
 use crate::errors::StorageError;
 use crate::ids::is_safe_integer;

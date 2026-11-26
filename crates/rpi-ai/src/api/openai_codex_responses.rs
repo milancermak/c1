@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
-use pi_foundation::JsonValue;
+use rpi_foundation::JsonValue;
 use serde_json::json;
 
 use crate::api::constrained_sampling::create_grammar_tool_input_properties;

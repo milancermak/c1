@@ -1,8 +1,8 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use pi_foundation::JsonValue;
-use pi_schema::JsonSchema;
+use rpi_foundation::JsonValue;
+use rpi_schema::JsonSchema;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 

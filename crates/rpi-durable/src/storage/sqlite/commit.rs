@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use pi_foundation::JsonValue;
+use rpi_foundation::JsonValue;
 
 use crate::errors::{ConflictError, StorageError};
 use crate::ids::{DocumentId, Seq};

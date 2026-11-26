@@ -1,4 +1,4 @@
-//! Host-local OS Keychain `CredentialStore` for `pi-ai`.
+//! Host-local OS Keychain `CredentialStore` for `rpi-ai`.
 //!
 //! Secrets travel strictly over local process `stdin`/`stdout` pipes to `c1-keychain`
 //! serialized by a single-owner Tokio actor (lock-free message passing), and never touch
@@ -11,11 +11,11 @@ use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
 
-use pi_ai::{
+use rpi_ai::{
     Credential, CredentialInfo, CredentialKind, CredentialStore, ModelsError, ModelsErrorCode,
     default_allowed_hosts_for_provider,
 };
-use pi_foundation::AbortSignal;
+use rpi_foundation::AbortSignal;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;

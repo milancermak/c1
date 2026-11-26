@@ -1,6 +1,6 @@
 use std::sync::LazyLock;
 
-pub use pi_foundation::validate_sqlite_schema_prefix;
+pub use rpi_foundation::validate_sqlite_schema_prefix;
 
 use crate::errors::StorageError;
 

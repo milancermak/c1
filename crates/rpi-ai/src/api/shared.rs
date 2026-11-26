@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use pi_foundation::{AbortSignal, Context, JsonValue, background_context};
+use rpi_foundation::{AbortSignal, Context, JsonValue, background_context};
 
 use crate::api::transport::{
     HttpRequest, HttpResponse, HttpTransport, HttpTransportError, validate_outbound_request,
@@ -25,7 +25,7 @@ pub fn current_unix_ms() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
-/// Builds a `pi_foundation::Context` carrying `signal` if present.
+/// Builds a `rpi_foundation::Context` carrying `signal` if present.
 pub fn context_from_signal(signal: Option<&AbortSignal>) -> Context {
     match signal {
         Some(sig) => background_context().with_abort_signal(sig.clone()),

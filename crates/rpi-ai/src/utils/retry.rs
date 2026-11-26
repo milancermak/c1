@@ -3,7 +3,7 @@ use std::future::Future;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use pi_foundation::AbortSignal;
+use rpi_foundation::AbortSignal;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 

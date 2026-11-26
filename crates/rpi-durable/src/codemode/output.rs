@@ -1,8 +1,8 @@
-use pi_ai::{
+use rpi_ai::{
     ImageContent, NestedToolCallRecord, NestedToolCalls, TextContent, ToolResultContentBlock, Usage,
 };
-use pi_codemode::{CodemodeOutputItem, CodemodeResult};
-use pi_foundation::JsonValue;
+use rpi_codemode::{CodemodeOutputItem, CodemodeResult};
+use rpi_foundation::JsonValue;
 
 use crate::harness::types::ToolExecutionResult;
 use crate::truncate::{TruncateOptions, truncate_head};

@@ -1,12 +1,12 @@
 [package]
-name = "pi-codemode"
+name = "rpi-codemode"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-pi-foundation.workspace = true
-pi-schema.workspace = true
+rpi-foundation.workspace = true
+rpi-schema.workspace = true
 regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true

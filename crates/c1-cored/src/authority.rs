@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use c1_proto::core::{AuthorityRecord, AuthorityState, MovedTarget};
-use pi_durable::{SqliteOpenOptions, SqliteStorage};
+use rpi_durable::{SqliteOpenOptions, SqliteStorage};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use rustix::io::Errno;
 use rustix::process::{Pid, test_kill_process};
@@ -313,7 +313,7 @@ pub fn ensure_authority_table(conn: &Connection) -> Result<(), String> {
         .map_err(|e| format!("failed to create c1_authority table: {e}"))
 }
 
-/// Opens `project.sqlite` as a hardened `pi_durable::SqliteStorage` (`WAL` + `synchronous = FULL`).
+/// Opens `project.sqlite` as a hardened `rpi_durable::SqliteStorage` (`WAL` + `synchronous = FULL`).
 pub async fn open_hardened_project_storage(
     db_path: &Path,
     read_only: bool,

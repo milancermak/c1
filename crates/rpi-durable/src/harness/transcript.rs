@@ -1,7 +1,7 @@
-use pi_ai::utils::{
+use rpi_ai::utils::{
     get_current_system_message, get_current_system_prompt, get_current_tools, normalize_context,
 };
-use pi_ai::{Message, StreamContext, SystemMessage, Tool};
+use rpi_ai::{Message, StreamContext, SystemMessage, Tool};
 
 use crate::harness::context::read_context_session;
 use crate::ids::ConversationId;
@@ -54,7 +54,7 @@ impl ResolvedTranscript {
 pub async fn resolve_conversation_transcript(
     session: &Session,
     conversation_id: ConversationId,
-    context: &pi_foundation::Context,
+    context: &rpi_foundation::Context,
 ) -> Result<ResolvedTranscript, crate::errors::SessionError> {
     let view = read_context_session(session, conversation_id, context).await?;
     Ok(ResolvedTranscript::from_messages(view.messages))

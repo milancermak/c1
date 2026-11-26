@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-use pi_ai::{Api, Model};
+use rpi_ai::{Api, Model};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
@@ -305,7 +305,7 @@ pub const fn resolve_compaction_prompt_spec(family: ModelFamily) -> CompactionPr
     }
 }
 
-/// Resolves the `ModelFamily` of a `pi_ai::Model` from provider ID, gateway vendor prefixes,
+/// Resolves the `ModelFamily` of a `rpi_ai::Model` from provider ID, gateway vendor prefixes,
 /// model-ID tokens, and wire API.
 pub fn resolve_model_family(model: &Model) -> ModelFamily {
     let provider = model.provider.trim().to_ascii_lowercase();

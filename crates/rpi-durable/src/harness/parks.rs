@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::{Arc, OnceLock};
 
-use pi_foundation::{JsonObject, JsonValue};
-use pi_schema::{obj_open, opt, req, str_schema, unknown_schema};
+use rpi_foundation::{JsonObject, JsonValue};
+use rpi_schema::{obj_open, opt, req, str_schema, unknown_schema};
 use serde::{Deserialize, Serialize};
 
 use crate::documents::{DocSpec, DocToken, latest_semantics};

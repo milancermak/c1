@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use pi_codemode::{
+use rpi_codemode::{
     CODEMODE_OPTIONS_PREFIX, CODEMODE_SOURCE_GRAMMAR, CallOutcome, CallTarget,
     CodemodeDeclaredGlobal, CodemodeDeclaredTool, CodemodeErrorKind, CodemodeExecuteOptions,
     CodemodeOutputItem, CodemodeRunOptions, CodemodeSandbox, CodemodeSandboxOptions, CodemodeTool,
@@ -17,7 +17,7 @@ use pi_codemode::{
     parse_store_writes, render_declarations, render_tool_declaration, render_tool_sample,
     resolve_schema_ref, schema_to_type, to_codemode_identifier,
 };
-use pi_foundation::background_context;
+use rpi_foundation::background_context;
 use serde_json::{Value, json};
 
 fn resolve_upstream_index_js() -> std::path::PathBuf {
@@ -293,11 +293,11 @@ async fn deterministic_out_of_order_replay_and_monotonic_clock() {
     sandbox.close().await;
 }
 
-fn unreachable_result() -> (Vec<String>, pi_codemode::CodemodeResult) {
+fn unreachable_result() -> (Vec<String>, rpi_codemode::CodemodeResult) {
     (
         Vec::new(),
-        pi_codemode::CodemodeResult::err(
-            pi_codemode::CodemodeError::sandbox("unreachable"),
+        rpi_codemode::CodemodeResult::err(
+            rpi_codemode::CodemodeError::sandbox("unreachable"),
             Vec::new(),
             Vec::new(),
             None,

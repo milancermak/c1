@@ -4,11 +4,11 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use pi_ai::{Message, UserContent, UserMessage};
-use pi_foundation::{
+use rpi_ai::{Message, UserContent, UserMessage};
+use rpi_foundation::{
     AbortController, Context, DeltaOp, JsonObject, JsonValue, PathSegment, background_context,
 };
-use pi_durable::{
+use rpi_durable::{
     BoxFuture, CommitReceive, CommitResult, ContextEdit, ConversationOwner, ConversationParent,
     ConversationQuery, ConversationRecord, Cursor, DocumentAddress, DocumentContent,
     DocumentCopySource, DocumentCreate, DocumentForkPolicy, DocumentHistory, DocumentPoint,
@@ -4107,10 +4107,10 @@ async fn c49_fork_aware_search_entries_excludes_post_fork_parent_entries<S: Stor
 async fn c50_delivers_consumes_and_expires_signals_across_durable_tasks<S: Storage>(storage: S) {
     let ctx = background_context();
     let root_id = create_root(&storage).await;
-    let tok: pi_durable::SignalToken<JsonValue> = define_signal(SignalDefinition {
+    let tok: rpi_durable::SignalToken<JsonValue> = define_signal(SignalDefinition {
         name: "approval.decision".to_owned(),
         version: 1,
-        schema: pi_schema::obj_open([("approved", pi_schema::req(pi_schema::bool_schema()))]),
+        schema: rpi_schema::obj_open([("approved", rpi_schema::req(rpi_schema::bool_schema()))]),
         migrate: None,
     })
     .unwrap();
@@ -5069,10 +5069,10 @@ async fn c72_signal_sleep_deadline_expiration_marks_unreceived_keys_expired<S: S
 ) {
     let ctx = background_context();
     let root_id = create_root(&storage).await;
-    let tok: pi_durable::SignalToken<JsonValue> = define_signal(SignalDefinition {
+    let tok: rpi_durable::SignalToken<JsonValue> = define_signal(SignalDefinition {
         name: "ext.webhook".to_owned(),
         version: 1,
-        schema: pi_schema::obj_open([("ok", pi_schema::req(pi_schema::bool_schema()))]),
+        schema: rpi_schema::obj_open([("ok", rpi_schema::req(rpi_schema::bool_schema()))]),
         migrate: None,
     })
     .unwrap();

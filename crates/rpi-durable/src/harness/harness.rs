@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use pi_ai::{Message, Models, ModelsOptions, UserMessage};
-use pi_foundation::{Context, JsonValue, JsonWatch, NativeWatch};
-use pi_telemetry::{SpanAttributes, TelemetryHandle};
+use rpi_ai::{Message, Models, ModelsOptions, UserMessage};
+use rpi_foundation::{Context, JsonValue, JsonWatch, NativeWatch};
+use rpi_telemetry::{SpanAttributes, TelemetryHandle};
 
 use crate::entries::{RESET_ENTRY, USER_ENTRY};
 use crate::errors::{ConversationBusy, ConversationIdle, DurableError, SessionError};
@@ -144,7 +144,7 @@ impl Harness {
             let mut attrs = SpanAttributes::new();
             attrs.insert("report.kind".to_owned(), rep.kind.clone().into());
             attrs.insert("report.message".to_owned(), rep.message.clone().into());
-            record_span_event(&pi_foundation::background_context(), "pi.durable.report", attrs);
+            record_span_event(&rpi_foundation::background_context(), "pi.durable.report", attrs);
             if let Some(ref cb) = user_report {
                 cb(rep);
             }

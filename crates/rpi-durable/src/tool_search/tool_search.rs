@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use pi_foundation::JsonValue;
-use pi_schema::{JsonSchema, int_schema, obj_with, opt, req, str_schema, unknown_schema};
+use rpi_foundation::JsonValue;
+use rpi_schema::{JsonSchema, int_schema, obj_with, opt, req, str_schema, unknown_schema};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 
@@ -258,7 +258,7 @@ impl DeferredToolRouter for InMemoryDeferredToolRouter {
                     "Deferred tool \"{target_name}\" not found"
                 )));
             };
-            let coerced = match pi_ai::utils::validate_and_coerce(
+            let coerced = match rpi_ai::utils::validate_and_coerce(
                 &reg.name,
                 &reg.parameters,
                 &arguments,

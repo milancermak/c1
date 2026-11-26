@@ -1,4 +1,4 @@
-use pi_foundation::{SqliteMigration, SqliteMigrationTx, apply_sqlite_migrations};
+use rpi_foundation::{SqliteMigration, SqliteMigrationTx, apply_sqlite_migrations};
 use rusqlite::{OptionalExtension, TransactionBehavior};
 
 use crate::errors::StorageError;

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use pi_foundation::JsonValue;
+use rpi_foundation::JsonValue;
 
 use crate::api::shared::{
     ProviderHttpError, context_from_signal, merge_header_layers, send_provider_request,

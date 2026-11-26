@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use pi_telemetry::{
+use rpi_telemetry::{
     AttributeValue, HistogramOptions, InMemoryTelemetry, InstrumentOptions, MetricKind,
     MetricQuery, RecordedTelemetrySpan, ScalarAttributeValue, SpanErrorDetail, SpanFailure,
     SpanLink, SpanOptions, SpanStatus, TelemetryCarrier, TelemetryHandle, TraceQuery,

@@ -3,7 +3,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use pi_foundation::AbortSignal;
+use rpi_foundation::AbortSignal;
 use serde::Deserialize;
 use url::Url;
 use uuid::Uuid;

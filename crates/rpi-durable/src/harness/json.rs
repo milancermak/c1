@@ -1,4 +1,4 @@
-use pi_foundation::{JsonObject, JsonValue};
+use rpi_foundation::{JsonObject, JsonValue};
 
 /// Structural JSON equality matching upstream `harness/json.js`.
 pub fn json_equal(a: &JsonValue, b: &JsonValue) -> bool {

@@ -1,4 +1,4 @@
-use pi_codemode::{
+use rpi_codemode::{
     GlobalDeclaration, RenderDeclarationsOptions, ToolDeclaration, render_declarations,
     to_codemode_identifier,
 };

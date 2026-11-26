@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
-use pi_ai::utils::ToolCallArgumentsStream;
-use pi_ai::{AssistantContentBlock, AssistantMessage, AssistantMessageEvent};
+use rpi_ai::utils::ToolCallArgumentsStream;
+use rpi_ai::{AssistantContentBlock, AssistantMessage, AssistantMessageEvent};
 
 /// Tracks streaming `AssistantMessageEvent` deltas and maintains a live partial `AssistantMessage`.
 #[derive(Debug, Default)]

@@ -1,6 +1,6 @@
 use std::sync::{Arc, OnceLock};
 
-use pi_foundation::{JsonObject, JsonValue};
+use rpi_foundation::{JsonObject, JsonValue};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 

@@ -2,9 +2,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-use pi_foundation::{AbortSignal, JsonObject, JsonValue};
-use pi_schema::JsonSchema;
-use pi_telemetry::TelemetryHandle;
+use rpi_foundation::{AbortSignal, JsonObject, JsonValue};
+use rpi_schema::JsonSchema;
+use rpi_telemetry::TelemetryHandle;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::cache_rules::ApiCacheRules;

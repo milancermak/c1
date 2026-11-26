@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use pi_ai::utils::{
+use rpi_ai::utils::{
     RetryPolicy, ToolCallArgumentsStream, calculate_context_tokens, compute_retry_delay_ms,
     declarations_equal, estimate_context_tokens, estimate_message_tokens, format_provider_error,
     get_current_system_message, get_current_tools, get_identity_headers, is_context_overflow,
@@ -17,7 +17,7 @@ use pi_ai::utils::{
     parse_retry_after_ms, parse_streaming_json, sanitize_surrogates, sanitize_utf16_surrogates,
     transform_messages, validate_tool_arguments, validate_tool_call,
 };
-use pi_ai::{
+use rpi_ai::{
     AnthropicOAuth, Api, ApiCacheRules, AssistantContentBlock, AssistantMessage,
     AssistantMessageEvent, AuthContext, CacheRetention, CacheWarmingPhase, ClientAttribution,
     ClientIdentity, Credential, CredentialKind, CredentialStore, FauxMessageOptions,
@@ -35,9 +35,9 @@ use pi_ai::{
     parse_authorization_input, pkce_from_verifier, prompt_cache_ttl_ms,
     resolve_cache_safe_fork_reasoning, should_warm_cache, supports_xhigh,
 };
-use pi_foundation::{AbortController, AbortSignal, JsonObject};
-use pi_schema::{int_schema, obj, opt, req, str_schema};
-use pi_telemetry::{InMemoryTelemetry, MetricQuery, TraceQuery};
+use rpi_foundation::{AbortController, AbortSignal, JsonObject};
+use rpi_schema::{int_schema, obj, opt, req, str_schema};
+use rpi_telemetry::{InMemoryTelemetry, MetricQuery, TraceQuery};
 use serde_json::json;
 use tokio::sync::watch;
 
@@ -764,7 +764,7 @@ fn transcript_replay_and_message_transformation() {
         system_prompt: Some("Base prompt".to_owned()),
         tools: Some(vec![tool_a.clone(), tool_b.clone()]),
         messages: vec![
-            Message::User(pi_ai::UserMessage {
+            Message::User(rpi_ai::UserMessage {
                 content: UserContent::from("First user turn"),
                 timestamp: 10,
             }),
@@ -799,9 +799,9 @@ fn transcript_replay_and_message_transformation() {
     assert_eq!(collapsed.messages.len(), 2);
     let head_sys = get_current_system_message(&collapsed.messages).unwrap();
     assert!(
-        pi_ai::utils::get_system_message_text(&head_sys).contains("Base prompt\n\nMid-turn policy addition\n\n<rules>strict</rules>")
+        rpi_ai::utils::get_system_message_text(&head_sys).contains("Base prompt\n\nMid-turn policy addition\n\n<rules>strict</rules>")
     );
-    assert!(!pi_ai::utils::get_system_message_text(&head_sys).contains("old"));
+    assert!(!rpi_ai::utils::get_system_message_text(&head_sys).contains("old"));
 
     // Cross-model transformation + orphaned tool call synthesis + mid-turn system holdback.
     let target_model = Model {
@@ -885,10 +885,10 @@ fn transcript_replay_and_message_transformation() {
     };
 
     let raw_history = vec![
-        Message::User(pi_ai::UserMessage {
+        Message::User(rpi_ai::UserMessage {
             content: UserContent::Blocks(vec![
                 UserContentBlock::Text(TextContent::new("Inspect screenshot")),
-                UserContentBlock::Image(pi_ai::ImageContent {
+                UserContentBlock::Image(rpi_ai::ImageContent {
                     data: "aGVsbG8=".to_owned(),
                     mime_type: "image/png".to_owned(),
                 }),
@@ -915,7 +915,7 @@ fn transcript_replay_and_message_transformation() {
             duration_ms: None,
         }),
         Message::Assistant(errored_assistant),
-        Message::User(pi_ai::UserMessage {
+        Message::User(rpi_ai::UserMessage {
             content: UserContent::from("Continue"),
             timestamp: 120,
         }),
@@ -934,7 +934,7 @@ fn transcript_replay_and_message_transformation() {
 
     assert!(matches!(&transformed[0], Message::User(_)));
     if let Message::User(u0) = &transformed[0] {
-        let txt = pi_ai::utils::user_content_text(&u0.content, "\n");
+        let txt = rpi_ai::utils::user_content_text(&u0.content, "\n");
         assert!(txt.contains("(image omitted: model does not support images)"));
     }
 
@@ -1004,7 +1004,7 @@ fn streaming_json_incremental_repair_and_schema_coercion() {
         json!({"items": [{"name": "alpha"}, {"name": "be"}]})
     );
 
-    // Schema validation + string-to-integer coercion via `pi-schema`.
+    // Schema validation + string-to-integer coercion via `rpi-schema`.
     let search_tool = Tool {
         name: "search".to_owned(),
         description: "Search lines".to_owned(),
@@ -1096,7 +1096,7 @@ async fn faux_provider_streaming_multi_turn_tools_watch_and_telemetry() {
         .write(
             "faux-test",
             StoredProviderModels {
-                models: vec![pi_ai::AnyModel::Chat(model.clone())],
+                models: vec![rpi_ai::AnyModel::Chat(model.clone())],
                 checked_at: 12345,
             },
             None,
@@ -1144,7 +1144,7 @@ async fn faux_provider_streaming_multi_turn_tools_watch_and_telemetry() {
 
     let mut ctx = StreamContext {
         system_prompt: Some("You are a precise calculator assistant.".to_owned()),
-        messages: vec![Message::User(pi_ai::UserMessage {
+        messages: vec![Message::User(rpi_ai::UserMessage {
             content: UserContent::from("What is 19 + 23?"),
             timestamp: 1_000,
         })],
@@ -1212,7 +1212,7 @@ async fn faux_provider_streaming_multi_turn_tools_watch_and_telemetry() {
         "expected simulated KV prefix cache hit on Turn 2"
     );
     assert_eq!(
-        pi_ai::utils::assistant_content_text(&turn_2_msg.content, ""),
+        rpi_ai::utils::assistant_content_text(&turn_2_msg.content, ""),
         "The sum is 42."
     );
     assert_eq!(faux.pending_count(), 0);
@@ -1308,7 +1308,7 @@ fn estimate_retry_overflow_unicode_error_body_and_identity() {
     asst.usage.output = 20;
     asst.usage.total_tokens = 520;
     assert_eq!(calculate_context_tokens(&asst.usage), 520);
-    let trail_user = Message::User(pi_ai::UserMessage {
+    let trail_user = Message::User(rpi_ai::UserMessage {
         content: UserContent::from("follow-up question text"),
         timestamp: 200,
     });

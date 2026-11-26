@@ -1,5 +1,5 @@
-use pi_ai::Message;
-use pi_foundation::{Context, NativeWatch, background_context};
+use rpi_ai::Message;
+use rpi_foundation::{Context, NativeWatch, background_context};
 use serde::{Deserialize, Serialize};
 
 use crate::errors::DurableError;

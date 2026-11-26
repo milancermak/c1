@@ -4,7 +4,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use pi_foundation::AbortSignal;
+use rpi_foundation::AbortSignal;
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::auth::credential_store::CredentialStore;

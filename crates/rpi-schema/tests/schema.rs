@@ -1,6 +1,6 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use pi_schema::{
+use rpi_schema::{
     CompileOptions, NumberOptions, StringOptions, UnresolvedRefPolicy, arr, bool_schema, compile,
     format_validation_path, int_schema, lit, map_schema, nullable, num_with, obj, obj_open, one_of,
     opt, recursive, req, str_schema, str_with, tuple_schema, union_of, validate_tool_arguments,

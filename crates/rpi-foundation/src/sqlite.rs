@@ -56,7 +56,7 @@ pub fn validate_sqlite_schema_prefix(prefix: &str) -> Result<(), SqliteMigration
     Ok(())
 }
 
-/// Minimal synchronous/transactional SQLite migration target implemented by `rusqlite::Transaction` in `pi-durable`.
+/// Minimal synchronous/transactional SQLite migration target implemented by `rusqlite::Transaction` in `rpi-durable`.
 pub trait SqliteMigrationTx {
     fn exec_batch(&mut self, sql: &str) -> Result<(), String>;
     fn query_schema_version(&mut self, table: &str) -> Result<Option<i64>, String>;

@@ -1,15 +1,15 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use pi_ai::utils::{
+use rpi_ai::utils::{
     assistant_content_text, calculate_context_tokens, estimate_message_tokens, user_content_text,
 };
-use pi_ai::{
+use rpi_ai::{
     AssistantContentBlock, CacheRetention, Message, Model, Models, SimpleStreamOptions, StopReason,
     StreamContext, StreamOptions, SystemContent, SystemMessage, TextContent, ToolResultContentBlock,
     Usage, UserContent, UserContentBlock, UserMessage, clamp_reasoning,
 };
-use pi_foundation::{Context, JsonValue};
+use rpi_foundation::{Context, JsonValue};
 use serde::{Deserialize, Serialize};
 
 use crate::entries::COMPACTION_ENTRY;
@@ -64,7 +64,7 @@ pub struct CompactionCheckContext {
 /// Rich context passed to `CompactionStrategy::compact`, exposing the full cached prefix
 /// (`transcript.system_message`, `transcript.tools`, `transcript.messages`), `Model`, `Models`,
 /// conversation entries, cut selection, and token/cost usage for both cold serialized and warm-prefix fork
-/// (Warm-Prefix Fork with `pi_ai::ApiCacheRules`).
+/// (Warm-Prefix Fork with `rpi_ai::ApiCacheRules`).
 #[derive(Clone)]
 pub struct CompactionRunContext {
     pub conversation_id: ConversationId,

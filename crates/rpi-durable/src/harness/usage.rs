@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
-use pi_ai::Usage;
-use pi_foundation::{JsonObject, JsonValue};
+use rpi_ai::Usage;
+use rpi_foundation::{JsonObject, JsonValue};
 use serde::{Deserialize, Serialize};
 
 use crate::documents::{DocSpec, DocToken, latest_semantics};

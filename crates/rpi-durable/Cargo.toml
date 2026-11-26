@@ -1,5 +1,5 @@
 [package]
-name = "pi-durable"
+name = "rpi-durable"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,11 +9,11 @@ base64.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 hex.workspace = true
-pi-ai.workspace = true
-pi-codemode.workspace = true
-pi-foundation.workspace = true
-pi-schema.workspace = true
-pi-telemetry.workspace = true
+rpi-ai.workspace = true
+rpi-codemode.workspace = true
+rpi-foundation.workspace = true
+rpi-schema.workspace = true
+rpi-telemetry.workspace = true
 regex.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

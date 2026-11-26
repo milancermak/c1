@@ -1,4 +1,4 @@
-//! `pi-ai`: Model catalog, transcript, zero-trust auth, and provider runtime.
+//! `rpi-ai`: Model catalog, transcript, zero-trust auth, and provider runtime.
 
 pub mod api;
 pub mod auth;

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use pi_foundation::{
+use rpi_foundation::{
      ContextKey, DeltaDecoder, DeltaEncoder, DeltaError, DeltaOp, JsonWatch, JsonWatchCall,
     NativeWatch, NativeWatchCall, OutputBuffer, OutputLimits, PathSegment, PendingBatch,
     PendingOps, RetainMode, SkippedOutput, SqliteMigration, SqliteMigrationError,
@@ -325,7 +325,7 @@ fn sqlite_schema_prefix_and_migration_runner_guards() {
         version: None,
         executed: Vec::new(),
     };
-    pi_foundation::apply_sqlite_migrations(&mut tx, &migrations, "durable_schema")
+    rpi_foundation::apply_sqlite_migrations(&mut tx, &migrations, "durable_schema")
         .expect("migrate");
     assert_eq!(tx.version, Some(2));
 
@@ -335,7 +335,7 @@ fn sqlite_schema_prefix_and_migration_runner_guards() {
         executed: Vec::new(),
     };
     assert_eq!(
-        pi_foundation::apply_sqlite_migrations(&mut future_tx, &migrations, "durable_schema"),
+        rpi_foundation::apply_sqlite_migrations(&mut future_tx, &migrations, "durable_schema"),
         Err(SqliteMigrationError::UnsupportedFutureVersion {
             found: 99,
             supported: 2,

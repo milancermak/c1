@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use pi_foundation::Context;
+use rpi_foundation::Context;
 
 use crate::api::transport::{HttpBodyStream, HttpTransportError};
 
@@ -99,7 +99,7 @@ impl FrameBuilder {
 
 /// Incremental async Server-Sent Events parser handling arbitrary byte-chunk boundaries,
 /// mid-sequence UTF-8 splits, `\r\n` / `\n` / `\r` line breaks, multi-line `data:` concatenation,
-/// comment keepalives, and `pi_foundation::Context` cancellation.
+/// comment keepalives, and `rpi_foundation::Context` cancellation.
 pub struct SseParser {
     body: HttpBodyStream,
     utf8_buf: Vec<u8>,

@@ -1,13 +1,13 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use pi_ai::{
+use rpi_ai::{
     CacheRetention, ConstrainedSamplingSetting, Message, Model, ModelThinkingLevel, Models,
     Tool, ToolResultContentBlock, Transport, Usage, UserContent,
 };
-use pi_foundation::{Context, JsonValue};
-use pi_schema::JsonSchema;
-use pi_telemetry::TelemetryHandle;
+use rpi_foundation::{Context, JsonValue};
+use rpi_schema::JsonSchema;
+use rpi_telemetry::TelemetryHandle;
 use serde::{Deserialize, Serialize};
 
 use crate::documents::DocSpec;
@@ -117,7 +117,7 @@ pub struct ToolExecutionResult {
 impl ToolExecutionResult {
     pub fn text(text: impl Into<String>) -> Self {
         Self {
-            content: vec![ToolResultContentBlock::Text(pi_ai::TextContent::new(text))],
+            content: vec![ToolResultContentBlock::Text(rpi_ai::TextContent::new(text))],
             details: None,
             is_error: false,
             usage: None,
@@ -128,7 +128,7 @@ impl ToolExecutionResult {
 
     pub fn error_text(message: impl Into<String>) -> Self {
         Self {
-            content: vec![ToolResultContentBlock::Text(pi_ai::TextContent::new(
+            content: vec![ToolResultContentBlock::Text(rpi_ai::TextContent::new(
                 message,
             ))],
             details: None,

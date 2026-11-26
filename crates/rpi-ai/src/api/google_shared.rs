@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use pi_foundation::{Context, JsonObject, JsonValue};
+use rpi_foundation::{Context, JsonObject, JsonValue};
 use serde_json::json;
 
 use crate::api::constrained_sampling::{

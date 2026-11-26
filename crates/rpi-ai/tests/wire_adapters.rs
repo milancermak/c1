@@ -9,7 +9,7 @@ use std::time::Duration;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use bytes::Bytes;
-use pi_ai::{
+use rpi_ai::{
     AnyModel, Api, ApiProvider, AssistantContentBlock, AssistantMessageEvent, AuthContext,
     CacheRetention, ClassifierAnswer, ClassifierBoolCriteria, ClassifierContext, ClassifierModel,
     ClassifierOptions, ClassifierQuestion, ConstrainedSamplingConfig, ConstrainedSamplingSetting,
@@ -25,9 +25,9 @@ use pi_ai::{
     is_tool_choice_none_cache_safe, resolve_cache_safe_fork_reasoning, stream_with_transport,
     validate_outbound_request,
 };
-use pi_foundation::{AbortController, Context, JsonObject, JsonValue, background_context};
-use pi_schema::{int_schema, obj, opt, req, str_schema};
-use pi_telemetry::{InMemoryTelemetry, MetricQuery, TraceQuery};
+use rpi_foundation::{AbortController, Context, JsonObject, JsonValue, background_context};
+use rpi_schema::{int_schema, obj, opt, req, str_schema};
+use rpi_telemetry::{InMemoryTelemetry, MetricQuery, TraceQuery};
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -532,7 +532,7 @@ async fn zero_trust_transport_blocks_ssrf_insecure_http_host_mismatch_and_redire
         "gpt-5",
         &format!("http://{origin_addr}/v1"),
     );
-    let transcript = pi_ai::utils::normalize_context(&stream_ctx);
+    let transcript = rpi_ai::utils::normalize_context(&stream_ctx);
     let redirect_msg = oa_provider
         .stream(
             &local_model,
@@ -1034,7 +1034,7 @@ async fn openai_responses_and_codex_responses_sse_and_jwt_headers() {
         .await;
     assert_eq!(codex_msg.stop_reason, StopReason::Stop);
     assert_eq!(
-        pi_ai::utils::assistant_content_text(&codex_msg.content, ""),
+        rpi_ai::utils::assistant_content_text(&codex_msg.content, ""),
         "Codex ready."
     );
 
@@ -1170,7 +1170,7 @@ async fn openai_completions_deepseek_and_github_copilot_compat() {
                 ]),
                 timestamp: 10,
             }),
-            Message::Assistant(pi_ai::AssistantMessage {
+            Message::Assistant(rpi_ai::AssistantMessage {
                 content: vec![AssistantContentBlock::ToolCall(ToolCall {
                     id: "call_prev_1".to_owned(),
                     name: "get_weather".to_owned(),
@@ -1652,7 +1652,7 @@ async fn google_generative_ai_gemini_cli_and_vertex_sse_and_thought_signatures()
 
     assert_eq!(vtx_msg.stop_reason, StopReason::Stop);
     assert_eq!(
-        pi_ai::utils::assistant_content_text(&vtx_msg.content, ""),
+        rpi_ai::utils::assistant_content_text(&vtx_msg.content, ""),
         "Rome is 22C and sunny."
     );
 
@@ -1861,7 +1861,7 @@ async fn openrouter_images_and_top_level_stream_registry() {
     .await;
     assert_eq!(top_msg.stop_reason, StopReason::Stop);
     assert_eq!(
-        pi_ai::utils::assistant_content_text(&top_msg.content, ""),
+        rpi_ai::utils::assistant_content_text(&top_msg.content, ""),
         "Top-level stream OK"
     );
 }
@@ -1924,7 +1924,7 @@ async fn http_errors_retry_after_and_mid_stream_cancellation() {
     .await;
     assert_eq!(recovered.stop_reason, StopReason::Stop);
     assert_eq!(
-        pi_ai::utils::assistant_content_text(&recovered.content, ""),
+        rpi_ai::utils::assistant_content_text(&recovered.content, ""),
         "Recovered!"
     );
     assert_eq!(transport.recorded_requests().await.len(), 2);
@@ -2296,7 +2296,7 @@ async fn mistral_conversations_streaming_thinking_tools_and_id_normalization() {
                 content: UserContent::from("Weather in Lyon then Paris?"),
                 timestamp: 1,
             }),
-            Message::Assistant(pi_ai::AssistantMessage {
+            Message::Assistant(rpi_ai::AssistantMessage {
                 content: vec![AssistantContentBlock::ToolCall(ToolCall {
                     id: "call_long_anthropic_style_id_12345".to_owned(),
                     name: "get_weather".to_owned(),

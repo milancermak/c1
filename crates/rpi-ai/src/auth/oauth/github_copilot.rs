@@ -3,7 +3,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use pi_foundation::{AbortSignal, JsonValue};
+use rpi_foundation::{AbortSignal, JsonValue};
 use url::Url;
 
 use crate::auth::oauth::{

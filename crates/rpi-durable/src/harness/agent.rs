@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
-use pi_foundation::JsonObject;
+use rpi_foundation::JsonObject;
 
 use crate::documents::{DocSpec, DocToken, rewindable_semantics};
 use crate::errors::SessionError;

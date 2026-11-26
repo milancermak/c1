@@ -31,20 +31,20 @@ use c1_cored::module_share::{export_module_bundle, parse_module_bundle_or_link};
 use c1_cored::shared::{BoxFuture, C1_JOBS_DOC_KIND, ExecTemplateRunner, extract_message_text};
 use c1_proto::core::{ModelSelection, OperatorPreferenceView};
 use c1_proto::exec::SandboxTier;
-use pi_ai::{
+use rpi_ai::{
     Api, AssistantMessage, AuthContext, CacheRetention, Credential, CredentialStore,
     FauxMessageOptions, FauxModelDefinition, FauxProvider, FauxProviderOptions,
     InMemoryCredentialStore, Message, Model, ModelCost, ModelCostTier, Models, ModelsOptions,
     SecretString, StopReason, ToolChoice, Usage, UsageCost, UserContent, UserMessage,
     faux_assistant_message, faux_text, faux_tool_call,
 };
-use pi_durable::{
+use rpi_durable::{
     COMPACTION_ENTRY, DocSpec, DocToken, DocumentForkPolicy, Harness, HarnessOptions,
     HarnessSettings, ModelRef, ROOT_CONVERSATION_ID, SqliteStorage, ToolExecutionResult,
     define_tool, latest_semantics, static_section,
 };
-use pi_foundation::{JsonObject, JsonValue, background_context};
-use pi_schema::{ObjectOptions, obj_with, req, str_schema};
+use rpi_foundation::{JsonObject, JsonValue, background_context};
+use rpi_schema::{ObjectOptions, obj_with, req, str_schema};
 use tokio::sync::mpsc;
 
 fn make_obj(pairs: impl IntoIterator<Item = (&'static str, JsonValue)>) -> JsonObject {
@@ -171,7 +171,7 @@ struct ExecArgs {
     command: String,
 }
 
-fn build_workspace_stub_tools() -> Vec<pi_durable::ToolRegistration> {
+fn build_workspace_stub_tools() -> Vec<rpi_durable::ToolRegistration> {
     let fs_read = define_tool(
         "fs_read",
         "Read file lines with hashline anchors.",
@@ -461,7 +461,7 @@ async fn warm_prefix_fork_preserves_system_and_tools_extracts_anchors_and_folds_
     };
 
     let jobs_tok = test_jobs_doc();
-    let mut docs_ext = pi_durable::define_extension("test-c1-docs");
+    let mut docs_ext = rpi_durable::define_extension("test-c1-docs");
     docs_ext.docs = vec![
         c1_compaction_doc().spec.clone(),
         c1_modules_doc().spec.clone(),
@@ -666,7 +666,7 @@ async fn warm_prefix_fork_tool_call_falls_back_cleanly_to_cold_serialized_and_kv
     let long_output_tool = define_tool(
         "dump_logs",
         "Return verbose build output.",
-        obj_with::<[(&str, pi_schema::Prop); 0], &str>([], ObjectOptions::default()),
+        obj_with::<[(&str, rpi_schema::Prop); 0], &str>([], ObjectOptions::default()),
         |_args: JsonValue, _ctx| async move {
             let big = "BUILD_LINE_OK ".repeat(220);
             Ok(ToolExecutionResult::text(big))
@@ -694,7 +694,7 @@ async fn warm_prefix_fork_tool_call_falls_back_cleanly_to_cold_serialized_and_kv
         ),
     ]);
 
-    let mut docs_ext = pi_durable::define_extension("test-c1-compaction-doc");
+    let mut docs_ext = rpi_durable::define_extension("test-c1-compaction-doc");
     docs_ext.docs = vec![c1_compaction_doc().spec.clone(), c1_modules_doc().spec.clone()];
 
     let storage = SqliteStorage::open(&db_path).await.unwrap();

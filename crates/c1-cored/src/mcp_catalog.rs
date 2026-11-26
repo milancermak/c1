@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use pi_codemode::{RenderToolOptions, ToolDeclaration, render_tool_sample};
-use pi_durable::canonicalize_json_value;
+use rpi_codemode::{RenderToolOptions, ToolDeclaration, render_tool_sample};
+use rpi_durable::canonicalize_json_value;
 use rusqlite::{Connection, types::Value as SqlValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as JsonValue};

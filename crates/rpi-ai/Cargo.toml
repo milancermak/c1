@@ -1,5 +1,5 @@
 [package]
-name = "pi-ai"
+name = "rpi-ai"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,9 +10,9 @@ bytes.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 http.workspace = true
-pi-foundation.workspace = true
-pi-schema.workspace = true
-pi-telemetry.workspace = true
+rpi-foundation.workspace = true
+rpi-schema.workspace = true
+rpi-telemetry.workspace = true
 regex.workspace = true
 reqwest.workspace = true
 serde.workspace = true

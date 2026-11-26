@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
-use pi_foundation::{AbortSignal, JsonValue};
+use rpi_foundation::{AbortSignal, JsonValue};
 use serde::Deserialize;
 use serde_json::json;
 use url::Url;

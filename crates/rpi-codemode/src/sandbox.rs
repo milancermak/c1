@@ -118,7 +118,7 @@ impl VmLauncher for WorkerThreadLauncher {
         let max_stack_size = self.max_stack_size;
 
         std::thread::Builder::new()
-            .name("pi-codemode-vm".to_owned())
+            .name("rpi-codemode-vm".to_owned())
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 let mut session = match VmSession::start(VmLaunchOptions {

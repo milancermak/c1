@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 
-use pi_foundation::{Context, JsonValue, apply_delta_in_place};
+use rpi_foundation::{Context, JsonValue, apply_delta_in_place};
 use tokio::sync::oneshot;
 
 use crate::errors::{ConflictError, StorageError};

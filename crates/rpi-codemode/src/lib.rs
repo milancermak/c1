@@ -1,4 +1,4 @@
-//! `pi-codemode`: Deterministic QuickJS-WASI sandbox powered by `wasmi`.
+//! `rpi-codemode`: Deterministic QuickJS-WASI sandbox powered by `wasmi`.
 
 pub mod declarations;
 pub mod execution;

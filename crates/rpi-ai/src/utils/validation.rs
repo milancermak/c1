@@ -1,16 +1,16 @@
-use pi_foundation::{JsonObject, JsonValue};
-use pi_schema::JsonSchema;
+use rpi_foundation::{JsonObject, JsonValue};
+use rpi_schema::JsonSchema;
 
 use crate::types::{Tool, ToolCall};
 
-/// Validates and coerces arbitrary JSON arguments against `schema` using `pi-schema`.
+/// Validates and coerces arbitrary JSON arguments against `schema` using `rpi-schema`.
 pub fn validate_and_coerce(
     tool_name: &str,
     schema: &JsonSchema,
     arguments: &JsonValue,
     arguments_error: Option<&str>,
 ) -> Result<JsonValue, String> {
-    pi_schema::validate_tool_arguments(tool_name, schema, arguments, arguments_error)
+    rpi_schema::validate_tool_arguments(tool_name, schema, arguments, arguments_error)
 }
 
 /// Validates and coerces `tool_call.arguments` against `tool.parameters` without mutating

@@ -6,7 +6,7 @@ use std::marker::PhantomData;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use pi_telemetry::{SpanFailure, SpanOptions, TelemetryHandle, TelemetrySpan, noop_telemetry};
+use rpi_telemetry::{SpanFailure, SpanOptions, TelemetryHandle, TelemetrySpan, noop_telemetry};
 use tokio::sync::watch;
 
 static NEXT_CONTEXT_KEY_ID: AtomicU64 = AtomicU64::new(1);
@@ -25,8 +25,8 @@ impl fmt::Display for ContextAborted {
 impl std::error::Error for ContextAborted {}
 
 impl SpanFailure for ContextAborted {
-    fn span_error_detail(&self) -> Option<pi_telemetry::SpanErrorDetail> {
-        Some(pi_telemetry::SpanErrorDetail {
+    fn span_error_detail(&self) -> Option<rpi_telemetry::SpanErrorDetail> {
+        Some(rpi_telemetry::SpanErrorDetail {
             name: "AbortError".to_owned(),
             message: self.reason.clone(),
         })

@@ -1,5 +1,5 @@
-# Declarative provider & deprecated model filter for `pi-ai`.
-# Upstream JSON catalogs in `crates/pi-ai/data/*.json` remain untouched for 1:1 diffing.
+# Declarative provider & deprecated model filter for `rpi-ai`.
+# Upstream JSON catalogs in `crates/rpi-ai/data/*.json` remain untouched for 1:1 diffing.
 
 active_providers = [
     "anthropic",

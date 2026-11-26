@@ -1,4 +1,4 @@
-use pi_foundation::JsonValue;
+use rpi_foundation::JsonValue;
 use rusqlite::types::Value as SqlValue;
 
 use crate::errors::StorageError;

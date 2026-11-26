@@ -1,6 +1,6 @@
 //! Interactive, non-blocking OAuth login flow coordinator (`OAuthFlowManager`).
 //!
-//! Drives `pi-ai` OAuth flows (`anthropic`, `openai-codex`, `github-copilot` device code,
+//! Drives `rpi-ai` OAuth flows (`anthropic`, `openai-codex`, `github-copilot` device code,
 //! `google-gemini-cli`, and `google-antigravity`) over `OAuthHttpClient` (`ReqwestHttpTransport`),
 //! persisting completed OAuth credentials directly into `CredentialStore` and never exposing
 //! tokens over RPC or SQLite.
@@ -10,13 +10,13 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use c1_proto::core::OAuthFlowView;
-use pi_ai::{
+use rpi_ai::{
     AnthropicAuthorizationRequest, AnthropicOAuth, AuthContext, Credential, CredentialStore,
     GitHubCopilotOAuth, GoogleAntigravityOAuth, GoogleAuthorizationRequest, GoogleGeminiCliOAuth,
     GoogleOAuthConfig, ModelsError, ModelsErrorCode, OAuthHttpClient,
     OpenAiCodexAuthorizationRequest, OpenAiCodexOAuth, ReqwestHttpTransport,
 };
-use pi_foundation::AbortController;
+use rpi_foundation::AbortController;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 

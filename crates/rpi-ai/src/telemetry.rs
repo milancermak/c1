@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use pi_telemetry::{
+use rpi_telemetry::{
     AttributeValue, MetricKind, NOOP_TELEMETRY_METRICS, SpanAttributes, SpanErrorDetail,
     SpanOptions, SpanStatus, TelemetryHandle, TelemetryMetricAttributeDefinition,
     TelemetryMetricDefinition, TelemetrySchemaDefinition, create_typed_metrics, noop_telemetry,

@@ -2,11 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Instant;
 
-use pi_ai::Models;
-use pi_foundation::{
+use rpi_ai::Models;
+use rpi_foundation::{
     AbortController, Context, JsonValue, await_with_context, background_context,
 };
-use pi_telemetry::{SpanAttributes, SpanLink, TelemetryHandle};
+use rpi_telemetry::{SpanAttributes, SpanLink, TelemetryHandle};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::errors::{DurableError, SessionError};

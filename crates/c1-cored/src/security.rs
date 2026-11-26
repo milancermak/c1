@@ -1,6 +1,6 @@
 //! C1 Core authorization boundary: `ApprovalsDoc`, `C1PolicyRulesDoc`, `C1DraftDoc`, `C1JobsDoc`,
 //! `ApprovalDecisionSignal`, Tier 1/2/3 risk & scope-digest classification, epoch policy matching,
-//! `EscalationPolicy`, and `C1SecurityGate` (`pi_durable::MandatoryToolGateway`).
+//! `EscalationPolicy`, and `C1SecurityGate` (`rpi_durable::MandatoryToolGateway`).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,14 +9,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use c1_proto::core::{PendingApprovalView, PolicyRuleView};
 use c1_proto::exec::{CapabilityDenied, CapabilityKind, SandboxTier};
-use pi_durable::{
+use rpi_durable::{
     DocSpec, DocToken, DocumentForkPolicy, DurableError, Extension, GatewayCapabilityViolation,
     GatewayDecision, Harness, MandatoryToolGateway, ParkResolution, ROOT_CONVERSATION_ID,
     RegistryReader, SignalDefinition, SignalToken, TaskId, ToolGatewayContext,
     canonicalize_json_value, define_signal, latest_semantics,
 };
-use pi_foundation::{Context, JsonObject, JsonValue};
-use pi_schema::{lit, obj, req, str_schema, union_of};
+use rpi_foundation::{Context, JsonObject, JsonValue};
+use rpi_schema::{lit, obj, req, str_schema, union_of};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1510,7 +1510,7 @@ pub enum GrantScope {
 #[derive(Debug, Clone)]
 pub struct DecideApprovalParams {
     pub project_id: String,
-    pub conversation_id: pi_durable::ConversationId,
+    pub conversation_id: rpi_durable::ConversationId,
     pub call_id: String,
     pub approve: bool,
     pub scope_digest: String,

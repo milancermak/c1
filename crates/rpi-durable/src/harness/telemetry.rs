@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 
-use pi_foundation::Context;
-use pi_telemetry::{
+use rpi_foundation::Context;
+use rpi_telemetry::{
     HistogramOptions, InstrumentOptions, MetricKind, SpanAttributes, SpanFailure, SpanLink,
     SpanOptions, TelemetryHandle, TelemetryMetricAttributeDefinition, TelemetryMetricDefinition,
     TelemetrySchemaDefinition, TelemetrySpan, define_telemetry_schema,

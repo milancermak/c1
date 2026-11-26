@@ -38,17 +38,17 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use pi_ai::Models;
-use pi_durable::{
+use rpi_ai::Models;
+use rpi_durable::{
     MemoryStorage, NestedToolExecutionResult, ROOT_CONVERSATION_ID, SessionOptions, ToolCallSource,
     ToolExecuteContext, ToolExecutionOutcome, create_registry, create_session,
 };
-use pi_foundation::background_context;
+use rpi_foundation::background_context;
 use serde_json::{Value as JsonValue, json};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
-fn unwrap_completed(outcome: ToolExecutionOutcome) -> pi_durable::ToolExecutionResult {
+fn unwrap_completed(outcome: ToolExecutionOutcome) -> rpi_durable::ToolExecutionResult {
     let completed = match outcome {
         ToolExecutionOutcome::Completed(res) => Some(res),
         _ => None,
@@ -759,7 +759,7 @@ async fn streamable_http_mcp_server_catalog_fts5_invoke_and_rug_pull_detection()
             .contains("search_issues")
     );
 
-    // 3) mcp_invoke pre-gate pi_schema argument validation rejects missing required `repo`:
+    // 3) mcp_invoke pre-gate rpi_schema argument validation rejects missing required `repo`:
     let invalid_invoke_res = unwrap_completed(
         (mcp_invoke_reg.execute)(
             json!({
@@ -787,7 +787,7 @@ async fn streamable_http_mcp_server_catalog_fts5_invoke_and_rug_pull_detection()
             json!({
                 "server": "github",
                 "tool": "search_issues",
-                "arguments": { "repo": "earendil/c1", "limit": "12" } // string "12" coerced to integer 12 by pi_schema!
+                "arguments": { "repo": "earendil/c1", "limit": "12" } // string "12" coerced to integer 12 by rpi_schema!
             }),
             make_tool_execute_context("mcp_invoke"),
         )

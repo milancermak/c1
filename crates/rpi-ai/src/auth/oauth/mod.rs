@@ -9,7 +9,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 
-use pi_foundation::AbortSignal;
+use rpi_foundation::AbortSignal;
 use serde::{Deserialize, Serialize};
 use url::Url;
 

@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use pi_ai::Message;
-use pi_foundation::{DeltaOp, JsonObject, JsonValue};
-use pi_telemetry::TelemetryCarrier;
+use rpi_ai::Message;
+use rpi_foundation::{DeltaOp, JsonObject, JsonValue};
+use rpi_telemetry::TelemetryCarrier;
 use serde::de::Error as DeError;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
