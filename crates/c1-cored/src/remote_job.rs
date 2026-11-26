@@ -1330,7 +1330,7 @@ pub async fn run_detached_exec_job(
                                     denied.target
                                 ),
                             };
-                            let short = &Uuid::now_v7().simple().to_string()[..8];
+                            let short = &Uuid::new_v4().simple().to_string()[..12];
                             push_timeline_event(
                                 &mut tl,
                                 StoredTimelineEvent {

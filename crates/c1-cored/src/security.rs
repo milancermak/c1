@@ -2170,7 +2170,7 @@ pub async fn decide_parked_approval(
                         if let Some(found) = already {
                             created_rule = Some(found);
                         } else {
-                            let short = &Uuid::now_v7().simple().to_string()[..8];
+                            let short = &Uuid::new_v4().simple().to_string()[..12];
                             let rule_id = format!("pol-{short}");
                             let rule = StoredPolicyRule {
                                 rule_id: rule_id.clone(),

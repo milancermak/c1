@@ -177,8 +177,8 @@ fn now_unix_ms() -> u64 {
 }
 
 fn short_random_id(prefix: &str) -> String {
-    let raw = Uuid::now_v7().simple().to_string();
-    let suffix: String = raw.chars().take(8).collect();
+    let raw = Uuid::new_v4().simple().to_string();
+    let suffix: String = raw.chars().take(12).collect();
     format!("{prefix}-{suffix}")
 }
 
@@ -199,7 +199,7 @@ fn slugify_project_id(name: &str) -> String {
     }
     let clean = slug.trim_matches('-');
     let base = if clean.is_empty() { "proj" } else { clean };
-    let suffix = &Uuid::now_v7().simple().to_string()[..6];
+    let suffix = &Uuid::new_v4().simple().to_string()[..8];
     format!("{base}-{suffix}")
 }
 

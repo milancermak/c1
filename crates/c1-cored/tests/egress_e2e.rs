@@ -710,7 +710,20 @@ mod macos_live_egress {
         )
         .await;
         assert!(matches!(pack_grant, C1Response::Ok { .. }));
-        assert!(status_of(&core_sock, "proj-egr").await.blocked_egress.is_empty());
+        let st_both = status_of(&core_sock, "proj-egr").await;
+        assert!(st_both.blocked_egress.is_empty());
+        assert!(
+            st_both.policy_rules.iter().any(|r| {
+                r.scope_kind == "egress_host" && r.egress_host.as_deref() == Some("api.example.test")
+            }),
+            "granting a second egress rule must not overwrite prior egress_host rule"
+        );
+        assert!(
+            st_both.policy_rules.iter().any(|r| {
+                r.scope_kind == "egress_pack" && r.egress_pack.as_deref() == Some("rust")
+            }),
+            "rust pack rule must be present alongside egress_host rule"
+        );
 
         submit_and_wait_idle(
             &core_sock,
@@ -722,6 +735,18 @@ mod macos_live_egress {
         let crates_reqs = crates_srv.drain_requests();
         assert_eq!(crates_reqs.len(), 1);
         assert_eq!(crates_reqs[0].path, "/api/v1/crates");
+
+        // Confirm earlier `api.example.test` grant STILL works concurrently after granting `rust` pack!
+        submit_and_wait_idle(
+            &core_sock,
+            "proj-egr",
+            "req-api-still-ok",
+            r#"CALL_TOOL: exec_job {"command":"/usr/bin/curl -sS --fail --max-time 6 --cacert upstream-ca.crt https://api.example.test/v1/still-ok","sandbox":"workspace_write"}"#,
+        )
+        .await;
+        let api_still_reqs = api_srv.drain_requests();
+        assert_eq!(api_still_reqs.len(), 1);
+        assert_eq!(api_still_reqs[0].path, "/v1/still-ok");
 
         // 5. Bare '*' wildcard and cloud metadata hosts are unconditionally rejected by `egress.grant`!
         let wildcard_err = send_rpc(
