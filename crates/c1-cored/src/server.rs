@@ -74,7 +74,7 @@ use crate::compaction::{
 };
 use crate::credentials::{KeychainCredentialStore, KeychainStoreOptions};
 use crate::exec_client::{
-    ExecClient, ExecHelloInfo, FsReadParams, JobCancelParams, parse_sandbox_tier,
+    ExecClient, ExecHelloInfo, ExecStreamOpener, FsReadParams, JobCancelParams, parse_sandbox_tier,
 };
 use crate::glossary::{
     C1_MODULE_PRESETS, GlossaryChatMessage, GlossaryScanInput, find_module_preset,
@@ -296,6 +296,18 @@ impl std::fmt::Debug for CoreDaemonConfig {
     }
 }
 
+/// Optional in-memory simulation seams for `c1-sim` (`C1CoreDaemon::start_with_sim_hooks`).
+#[derive(Clone, Default)]
+pub struct CoreSimHooks {
+    /// When set, `C1CoreDaemon` skips binding a real Unix socket on disk and advertises this
+    /// logical endpoint (e.g., `sim://mac-core.sock`) in `ProfileStore` and `MovedTarget`.
+    pub sim_endpoint: Option<String>,
+    /// Custom peer-Core stream opener for `transfer.*`, `Hello`, and `profile.sync` RPCs.
+    pub peer_stream_opener: Option<ExecStreamOpener>,
+    /// Custom Executor stream opener injected into all `ExecClient` instances.
+    pub exec_stream_opener: Option<ExecStreamOpener>,
+}
+
 /// Phase-1 (`MovePrepare`) result for a fenced project relocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedMove {
@@ -463,7 +475,20 @@ fn spawn_peer_stdio_bridge(program: &str, args: &[String]) -> Result<PeerCoreStr
     })
 }
 
-async fn open_peer_core_stream(endpoint: &str) -> Result<PeerCoreStream, String> {
+async fn open_peer_core_stream(
+    endpoint: &str,
+    peer_opener: Option<&ExecStreamOpener>,
+) -> Result<PeerCoreStream, String> {
+    if let Some(opener) = peer_opener {
+        let (r_box, w_box) = opener(endpoint)
+            .await
+            .map_err(|e| format!("failed connecting to simulated peer Core {endpoint}: {e}"))?;
+        return Ok(PeerCoreStream {
+            reader: BoundedJsonReader::new(r_box, MAX_CORE_WIRE_FRAME_BYTES),
+            writer: JsonLineWriter::new(w_box),
+            _child: None,
+        });
+    }
     if endpoint.starts_with("ssh://") {
         let parsed =
             Url::parse(endpoint).map_err(|e| format!("invalid peer SSH endpoint URL: {e}"))?;
@@ -562,9 +587,10 @@ async fn send_peer_core_payload<T: Serialize>(
     endpoint: &str,
     payload: &T,
     timeout: Duration,
+    peer_opener: Option<&ExecStreamOpener>,
 ) -> Result<C1Response, String> {
     let fut = async {
-        let mut stream = open_peer_core_stream(endpoint).await?;
+        let mut stream = open_peer_core_stream(endpoint, peer_opener).await?;
         let mut encoded = serde_json::to_string(payload)
             .map_err(|e| format!("failed encoding peer payload: {e}"))?;
         let send_res = stream.writer.send_line(&encoded).await;
@@ -977,6 +1003,7 @@ struct OpenSlotParams {
     owner_id: String,
     owner_socket: String,
     default_execd_socket: String,
+    exec_stream_opener: Option<ExecStreamOpener>,
     core_keypair: ComponentKeypair,
     daemon_mode: DaemonMode,
     built_models: BuiltModels,
@@ -1321,10 +1348,17 @@ async fn open_project_slot(
     let epoch = Arc::new(AtomicU64::new(initial_epoch));
     let closing = Arc::new(AtomicBool::new(false));
 
-    let initial_exec = ExecClient::new(
-        params.default_execd_socket.clone(),
-        params.core_keypair.clone(),
-    );
+    let initial_exec = match params.exec_stream_opener.clone() {
+        Some(opener) => ExecClient::with_stream_opener(
+            params.default_execd_socket.clone(),
+            c1_proto::ticket::TicketSigner::new(params.core_keypair.clone()),
+            opener,
+        ),
+        None => ExecClient::new(
+            params.default_execd_socket.clone(),
+            params.core_keypair.clone(),
+        ),
+    };
     let (exec_tx, exec_rx) = watch::channel(initial_exec);
     let exec_tx = Arc::new(exec_tx);
 
@@ -1872,7 +1906,15 @@ async fn open_project_slot(
             && let Some(ref ep) = exec_doc.endpoint
             && !ep.trim().is_empty()
         {
-            let _ = exec_tx.send(ExecClient::new(ep.clone(), params.core_keypair.clone()));
+            let restored_exec = match params.exec_stream_opener.clone() {
+                Some(opener) => ExecClient::with_stream_opener(
+                    ep.clone(),
+                    c1_proto::ticket::TicketSigner::new(params.core_keypair.clone()),
+                    opener,
+                ),
+                None => ExecClient::new(ep.clone(), params.core_keypair.clone()),
+            };
+            let _ = exec_tx.send(restored_exec);
         }
 
         if let Ok(Some(sb_doc)) = harness
@@ -2350,6 +2392,7 @@ fn spawn_daemon_slot_actor() -> mpsc::UnboundedSender<DaemonActorCmd> {
 
 struct CoreDaemonInner {
     config: CoreDaemonConfig,
+    sim_hooks: CoreSimHooks,
     socket_path: PathBuf,
     socket_str: String,
     core_keypair: ComponentKeypair,
@@ -2431,6 +2474,14 @@ impl C1CoreDaemon {
     /// loading or creating `<config_dir>/core.seed`, initializing `profile.sqlite`, and opening
     /// the initial project slot when in `DaemonMode::Active` (or staged `Standby`).
     pub async fn start(config: CoreDaemonConfig) -> Result<Self, String> {
+        Self::start_with_sim_hooks(config, CoreSimHooks::default()).await
+    }
+
+    /// Starts `C1CoreDaemon` with optional in-memory simulation hooks (`c1-sim`).
+    pub async fn start_with_sim_hooks(
+        config: CoreDaemonConfig,
+        sim_hooks: CoreSimHooks,
+    ) -> Result<Self, String> {
         if !is_safe_id(&config.project_id) {
             return Err(format!("Invalid initial projectId: {}", config.project_id));
         }
@@ -2450,8 +2501,14 @@ impl C1CoreDaemon {
             let _ = std::fs::create_dir_all(&config.workspace_path);
         }
 
-        let socket_path = canonicalize_socket_target(&config.socket_path)?;
-        let socket_str = socket_path.display().to_string();
+        let (socket_path, socket_str) = match sim_hooks.sim_endpoint.clone() {
+            Some(ep) => (config.socket_path.clone(), ep),
+            None => {
+                let canon = canonicalize_socket_target(&config.socket_path)?;
+                let s = canon.display().to_string();
+                (canon, s)
+            }
+        };
 
         let core_keypair = match config.core_keypair.clone() {
             Some(kp) => kp,
@@ -2526,16 +2583,21 @@ impl C1CoreDaemon {
         let change_tx = Arc::new(change_tx_raw);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
-        let listener = UnixRpcListener::bind(&socket_path).map_err(|e| {
-            format!(
-                "failed binding Core UnixRpcListener {}: {e}",
-                socket_path.display()
-            )
-        })?;
+        let listener = if sim_hooks.sim_endpoint.is_some() {
+            None
+        } else {
+            Some(UnixRpcListener::bind(&socket_path).map_err(|e| {
+                format!(
+                    "failed binding Core UnixRpcListener {}: {e}",
+                    socket_path.display()
+                )
+            })?)
+        };
 
         let daemon = Self {
             inner: Arc::new(CoreDaemonInner {
                 config: config.clone(),
+                sim_hooks,
                 socket_path,
                 socket_str,
                 core_keypair,
@@ -2586,12 +2648,24 @@ impl C1CoreDaemon {
                 })?;
         }
 
-        daemon.spawn_accept_loop(listener);
+        if let Some(unix_listener) = listener {
+            daemon.spawn_accept_loop(unix_listener);
+        }
         Ok(daemon)
     }
 
     pub fn socket_path(&self) -> &Path {
         &self.inner.socket_path
+    }
+
+    pub fn socket_str(&self) -> &str {
+        &self.inner.socket_str
+    }
+
+    /// Serves a single `c1.proto/1` + `transfer.*` wire connection over any `RpcConnection`
+    /// (used by `c1-sim` to attach `C1CoreDaemon` directly onto `SimNetwork`).
+    pub async fn serve_connection<C: RpcConnection>(&self, conn: C) {
+        self.serve_unix_connection(conn).await;
     }
 
     pub fn owner_id(&self) -> &str {
@@ -2639,7 +2713,9 @@ impl C1CoreDaemon {
         }
 
         let _ = self.inner.profile.close().await;
-        let _ = std::fs::remove_file(&self.inner.socket_path);
+        if self.inner.sim_hooks.sim_endpoint.is_none() {
+            let _ = std::fs::remove_file(&self.inner.socket_path);
+        }
         Ok(())
     }
 
@@ -3031,6 +3107,7 @@ impl C1CoreDaemon {
             owner_id: self.inner.config.owner_id.clone(),
             owner_socket: self.inner.socket_str.clone(),
             default_execd_socket: self.inner.config.execd_socket.clone(),
+            exec_stream_opener: self.inner.sim_hooks.exec_stream_opener.clone(),
             core_keypair: self.inner.core_keypair.clone(),
             daemon_mode: self.inner.config.mode,
             built_models: self.inner.built_models.clone(),
@@ -3210,7 +3287,8 @@ impl C1CoreDaemon {
             sha256: snap.sha256.clone(),
         };
 
-        match send_peer_core_payload(&peer_socket, &wire, Duration::from_secs(30)).await {
+        let peer_opener = self.inner.sim_hooks.peer_stream_opener.as_ref();
+        match send_peer_core_payload(&peer_socket, &wire, Duration::from_secs(30), peer_opener).await {
             Ok(C1Response::Ok { .. }) => {}
             Ok(C1Response::Error { message, .. }) => return Err(message),
             Ok(other) => return Err(format!("Unexpected peer response: {other:?}")),
@@ -3227,6 +3305,7 @@ impl C1CoreDaemon {
                     preferences: prof_snap.preferences,
                 },
                 Duration::from_secs(5),
+                peer_opener,
             )
             .await;
         }
@@ -3354,6 +3433,7 @@ impl C1CoreDaemon {
                 owner_id: self.inner.config.owner_id.clone(),
                 owner_socket: self.inner.socket_str.clone(),
                 default_execd_socket: self.inner.config.execd_socket.clone(),
+            exec_stream_opener: self.inner.sim_hooks.exec_stream_opener.clone(),
                 core_keypair: self.inner.core_keypair.clone(),
                 daemon_mode: self.inner.config.mode,
                 built_models: self.inner.built_models.clone(),
@@ -3666,6 +3746,7 @@ impl C1CoreDaemon {
             owner_id: self.inner.config.owner_id.clone(),
             owner_socket: self.inner.socket_str.clone(),
             default_execd_socket: self.inner.config.execd_socket.clone(),
+            exec_stream_opener: self.inner.sim_hooks.exec_stream_opener.clone(),
             core_keypair: self.inner.core_keypair.clone(),
             daemon_mode: DaemonMode::Active,
             built_models: self.inner.built_models.clone(),
@@ -3994,6 +4075,7 @@ impl C1CoreDaemon {
             owner_id: self.inner.config.owner_id.clone(),
             owner_socket: self.inner.socket_str.clone(),
             default_execd_socket: self.inner.config.execd_socket.clone(),
+            exec_stream_opener: self.inner.sim_hooks.exec_stream_opener.clone(),
             core_keypair: self.inner.core_keypair.clone(),
             daemon_mode: DaemonMode::Active,
             built_models: self.inner.built_models.clone(),
@@ -4114,6 +4196,7 @@ impl C1CoreDaemon {
             owner_id: self.inner.config.owner_id.clone(),
             owner_socket: self.inner.socket_str.clone(),
             default_execd_socket: self.inner.config.execd_socket.clone(),
+            exec_stream_opener: self.inner.sim_hooks.exec_stream_opener.clone(),
             core_keypair: self.inner.core_keypair.clone(),
             daemon_mode: self.inner.config.mode,
             built_models: self.inner.built_models.clone(),
@@ -4242,6 +4325,7 @@ impl C1CoreDaemon {
             owner_id: self.inner.config.owner_id.clone(),
             owner_socket: self.inner.socket_str.clone(),
             default_execd_socket: self.inner.config.execd_socket.clone(),
+            exec_stream_opener: self.inner.sim_hooks.exec_stream_opener.clone(),
             core_keypair: self.inner.core_keypair.clone(),
             daemon_mode: DaemonMode::Standby,
             built_models: self.inner.built_models.clone(),
@@ -5116,7 +5200,14 @@ impl C1CoreDaemon {
         let started = Instant::now();
 
         if clean_kind == "executor" {
-            let probe = ExecClient::new(clean_ep.clone(), self.inner.core_keypair.clone());
+            let probe = match self.inner.sim_hooks.exec_stream_opener.clone() {
+                Some(opener) => ExecClient::with_stream_opener(
+                    clean_ep.clone(),
+                    c1_proto::ticket::TicketSigner::new(self.inner.core_keypair.clone()),
+                    opener,
+                ),
+                None => ExecClient::new(clean_ep.clone(), self.inner.core_keypair.clone()),
+            };
             let probe_res = tokio::time::timeout(Duration::from_secs(5), probe.hello()).await;
             let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
             let result = match probe_res {
@@ -5155,8 +5246,13 @@ impl C1CoreDaemon {
         }
 
         if clean_kind == "core" {
-            let probe_res =
-                send_peer_core_payload(&clean_ep, &C1Request::Hello, Duration::from_secs(5)).await;
+            let probe_res = send_peer_core_payload(
+                &clean_ep,
+                &C1Request::Hello,
+                Duration::from_secs(5),
+                self.inner.sim_hooks.peer_stream_opener.as_ref(),
+            )
+            .await;
             let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
             let result = match probe_res {
                 Ok(C1Response::HelloOk { owner_id, pid, .. }) => HostVerifyResult {
@@ -8228,6 +8324,7 @@ impl C1CoreDaemon {
             owner_id: self.inner.config.owner_id.clone(),
             owner_socket: self.inner.socket_str.clone(),
             default_execd_socket: self.inner.config.execd_socket.clone(),
+            exec_stream_opener: self.inner.sim_hooks.exec_stream_opener.clone(),
             core_keypair: self.inner.core_keypair.clone(),
             daemon_mode: DaemonMode::Active,
             built_models: self.inner.built_models.clone(),
@@ -8377,8 +8474,14 @@ impl C1CoreDaemon {
         };
 
         // Phase 3: Stage snapshot on destination Core (`Staging` at `new_epoch`).
-        let stage_res =
-            send_peer_core_payload(&clean_socket, &stage_wire, Duration::from_secs(30)).await;
+        let peer_opener = self.inner.sim_hooks.peer_stream_opener.as_ref();
+        let stage_res = send_peer_core_payload(
+            &clean_socket,
+            &stage_wire,
+            Duration::from_secs(30),
+            peer_opener,
+        )
+        .await;
         match stage_res {
             Ok(C1Response::Ok { .. }) => {}
             Ok(C1Response::Error { message, .. }) => {
@@ -8432,8 +8535,13 @@ impl C1CoreDaemon {
         // Phase 4b: Activate destination Core at `new_epoch`. Source is already durably `Fenced`
         // and MUST NEVER roll back from here on.
         let activate_wire = fenced_token.into_activate_wire();
-        let activate_res =
-            send_peer_core_payload(&clean_socket, &activate_wire, Duration::from_secs(30)).await;
+        let activate_res = send_peer_core_payload(
+            &clean_socket,
+            &activate_wire,
+            Duration::from_secs(30),
+            peer_opener,
+        )
+        .await;
         match activate_res {
             Ok(C1Response::Ok { .. }) => {}
             Ok(C1Response::Error { message, .. }) => {
@@ -8460,6 +8568,7 @@ impl C1CoreDaemon {
                     preferences: prof_snap.preferences,
                 },
                 Duration::from_secs(5),
+                peer_opener,
             )
             .await;
         }
@@ -8709,7 +8818,14 @@ impl C1CoreDaemon {
             )
         };
 
-        let new_client = ExecClient::new(resolved_ep.clone(), self.inner.core_keypair.clone());
+        let new_client = match self.inner.sim_hooks.exec_stream_opener.clone() {
+            Some(opener) => ExecClient::with_stream_opener(
+                resolved_ep.clone(),
+                c1_proto::ticket::TicketSigner::new(self.inner.core_keypair.clone()),
+                opener,
+            ),
+            None => ExecClient::new(resolved_ep.clone(), self.inner.core_keypair.clone()),
+        };
         let hello = match tokio::time::timeout(Duration::from_secs(5), new_client.hello()).await {
             Ok(Ok(h)) => h,
             Ok(Err(e)) => return error_resp("executor_unreachable", e.to_string()),
@@ -8966,6 +9082,7 @@ impl C1CoreDaemon {
             owner_id: self.inner.config.owner_id.clone(),
             owner_socket: self.inner.socket_str.clone(),
             default_execd_socket: self.inner.config.execd_socket.clone(),
+            exec_stream_opener: self.inner.sim_hooks.exec_stream_opener.clone(),
             core_keypair: self.inner.core_keypair.clone(),
             daemon_mode: DaemonMode::Active,
             built_models: self.inner.built_models.clone(),

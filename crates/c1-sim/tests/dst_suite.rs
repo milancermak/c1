@@ -16,6 +16,7 @@ use c1_proto::exec::{JobState, SandboxTier};
 use c1_proto::identity::ComponentKeypair;
 use c1_sim::authority_sim::run_authority_simulation;
 use c1_sim::configured_seeds;
+use c1_sim::core_sim::run_core_daemon_simulation;
 use c1_sim::durable_sim::run_durable_simulation;
 use c1_sim::execd::{SimExecdNode, SimJobScript};
 use c1_sim::network::{FaultProfile, SimNetwork};
@@ -291,6 +292,49 @@ async fn dst_durable_drafts_admission_storage_faults_and_kv_prefix() {
         assert!(total_deduped > 0, "must exercise requestId deduplication");
         assert!(total_conflicts > 0, "must exercise draft CAS conflicts");
         assert!(total_io_faults > 0, "must exercise GatedStorage commit faults");
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dst_full_core_daemon_cluster_mobility_restarts_and_faults() {
+    // Default: 25 seeds (each boots 3 real C1CoreDaemons + 1 SimExecdNode over SimNetwork).
+    let seeds = configured_seeds(25);
+    let mut total_moves = 0usize;
+    let mut total_standby_syncs = 0usize;
+    let mut total_takeovers = 0usize;
+    let mut total_restarts = 0usize;
+    let mut total_drafts = 0usize;
+    let mut total_work_submits = 0usize;
+    let mut total_exec_verifies = 0usize;
+    let mut total_redirects = 0usize;
+
+    let seed_count = seeds.len();
+    for seed in seeds {
+        let report = Box::pin(run_core_daemon_simulation(seed, 24))
+            .await
+            .unwrap_or_else(|err| panic!("DST full C1CoreDaemon failure on seed {seed}: {err}"));
+        total_moves += report.moves_succeeded;
+        total_standby_syncs += report.standby_syncs;
+        total_takeovers += report.takeovers;
+        total_restarts += report.restarts;
+        total_drafts += report.drafts_saved;
+        total_work_submits += report.work_submits_ok;
+        total_exec_verifies += report.executor_verifies_ok;
+        total_redirects += report.client_redirects;
+    }
+
+    if seed_count >= 10 {
+        assert!(total_moves > 0, "must exercise real C1CoreDaemon 4-phase moves");
+        assert!(total_standby_syncs > 0, "must exercise real C1CoreDaemon standby syncs");
+        assert!(total_takeovers > 0, "must exercise real C1CoreDaemon break-glass takeovers");
+        assert!(total_restarts > 0, "must exercise real C1CoreDaemon restarts");
+        assert!(total_drafts > 0, "must exercise real C1CoreDaemon draft persistence");
+        assert!(total_work_submits > 0, "must exercise real C1CoreDaemon work submissions");
+        assert!(total_redirects > 0, "must exercise real C1CoreDaemon ProjectMoved redirects");
+        assert!(
+            total_exec_verifies > 0,
+            "must exercise real C1CoreDaemon <-> SimExecdNode verification over SimNetwork"
+        );
     }
 }
 
