@@ -14,6 +14,7 @@ pub use copilot_headers as github_copilot_headers;
 pub mod google_generative_ai;
 pub mod google_shared;
 pub mod google_vertex;
+pub mod mistral_conversations;
 pub mod openai_codex_responses;
 pub mod openai_completions;
 pub mod openai_decisions;
@@ -31,6 +32,7 @@ pub mod transport;
 pub use anthropic_messages::AnthropicMessagesProvider;
 pub use google_generative_ai::{GoogleGeminiCliProvider, GoogleGenerativeAiProvider};
 pub use google_vertex::GoogleVertexProvider;
+pub use mistral_conversations::MistralConversationsProvider;
 pub use openai_codex_responses::{
     OpenAiCodexResponsesProvider, extract_codex_account_id, resolve_codex_url,
 };
@@ -105,6 +107,11 @@ pub fn builtin_api_providers(
             GoogleVertexProvider::with_auth_context,
         )),
         Arc::new(attach_auth(
+            MistralConversationsProvider::new(Arc::clone(&transport)),
+            auth_ref,
+            MistralConversationsProvider::with_auth_context,
+        )),
+        Arc::new(attach_auth(
             OpenRouterImagesProvider::new(transport),
             auth_ref,
             OpenRouterImagesProvider::with_auth_context,
@@ -164,6 +171,11 @@ pub fn create_builtin_api_provider(
             GoogleVertexProvider::new(transport),
             auth_ref,
             GoogleVertexProvider::with_auth_context,
+        ))),
+        Api::MistralConversations => Some(Arc::new(attach_auth(
+            MistralConversationsProvider::new(transport),
+            auth_ref,
+            MistralConversationsProvider::with_auth_context,
         ))),
         Api::OpenRouterImages => Some(Arc::new(attach_auth(
             OpenRouterImagesProvider::new(transport),

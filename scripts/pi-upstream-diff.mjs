@@ -118,15 +118,32 @@ function classifyEntry(pkg, rel) {
 	if (pkg === "pi-ai") {
 		const activeProviders = new Set([
 			"anthropic",
-			"openai",
-			"openai-codex",
+			"baseten",
+			"cerebras",
+			"cloudflare-ai-gateway",
+			"deepseek",
+			"fireworks",
+			"github-copilot",
 			"google",
 			"google-vertex",
-			"deepseek",
-			"zai",
+			"groq",
+			"huggingface",
+			"kimi-coding",
+			"meta",
+			"minimax",
+			"mistral",
+			"moonshotai",
+			"nvidia",
+			"openai",
+			"openai-codex",
+			"opencode",
+			"opencode-go",
 			"openrouter",
-			"github-copilot",
+			"together",
+			"typesafe",
+			"vercel-ai-gateway",
 			"xai",
+			"zai",
 		]);
 		if (
 			rel === "cli.js" ||
@@ -137,7 +154,6 @@ function classifyEntry(pkg, rel) {
 			rel.startsWith("api/cloudflare") ||
 			rel === "api/pi-messages.js" ||
 			rel === "api/llama-cpp-classify.js" ||
-			rel === "api/mistral-conversations.js" ||
 			rel === "bun-oauth.js" ||
 			rel === "lazy-oauth.js" ||
 			rel === "lazy-bedrock-provider.js" ||

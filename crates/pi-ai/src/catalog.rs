@@ -9,27 +9,61 @@ use crate::types::{AnyModel, ClassifierModel, ImageModel, Model};
 pub const DEFAULT_CATALOG_FILTER_TOML: &str = include_str!("../catalog-filter.toml");
 
 const ANTHROPIC_JSON: &str = include_str!("../data/anthropic.json");
-const OPENAI_JSON: &str = include_str!("../data/openai.json");
-const OPENAI_CODEX_JSON: &str = include_str!("../data/openai-codex.json");
+const BASETEN_JSON: &str = include_str!("../data/baseten.json");
+const CEREBRAS_JSON: &str = include_str!("../data/cerebras.json");
+const CLOUDFLARE_AI_GATEWAY_JSON: &str = include_str!("../data/cloudflare-ai-gateway.json");
+const DEEPSEEK_JSON: &str = include_str!("../data/deepseek.json");
+const FIREWORKS_JSON: &str = include_str!("../data/fireworks.json");
+const GITHUB_COPILOT_JSON: &str = include_str!("../data/github-copilot.json");
 const GOOGLE_JSON: &str = include_str!("../data/google.json");
 const GOOGLE_VERTEX_JSON: &str = include_str!("../data/google-vertex.json");
-const DEEPSEEK_JSON: &str = include_str!("../data/deepseek.json");
-const ZAI_JSON: &str = include_str!("../data/zai.json");
+const GROQ_JSON: &str = include_str!("../data/groq.json");
+const HUGGINGFACE_JSON: &str = include_str!("../data/huggingface.json");
+const KIMI_CODING_JSON: &str = include_str!("../data/kimi-coding.json");
+const META_JSON: &str = include_str!("../data/meta.json");
+const MINIMAX_JSON: &str = include_str!("../data/minimax.json");
+const MISTRAL_JSON: &str = include_str!("../data/mistral.json");
+const MOONSHOTAI_JSON: &str = include_str!("../data/moonshotai.json");
+const NVIDIA_JSON: &str = include_str!("../data/nvidia.json");
+const OPENAI_JSON: &str = include_str!("../data/openai.json");
+const OPENAI_CODEX_JSON: &str = include_str!("../data/openai-codex.json");
+const OPENCODE_JSON: &str = include_str!("../data/opencode.json");
+const OPENCODE_GO_JSON: &str = include_str!("../data/opencode-go.json");
 const OPENROUTER_JSON: &str = include_str!("../data/openrouter.json");
-const GITHUB_COPILOT_JSON: &str = include_str!("../data/github-copilot.json");
+const TOGETHER_JSON: &str = include_str!("../data/together.json");
+const TYPESAFE_JSON: &str = include_str!("../data/typesafe.json");
+const VERCEL_AI_GATEWAY_JSON: &str = include_str!("../data/vercel-ai-gateway.json");
 const XAI_JSON: &str = include_str!("../data/xai.json");
+const ZAI_JSON: &str = include_str!("../data/zai.json");
 
-pub const EMBEDDED_PROVIDER_CATALOGS: [(&str, &str); 10] = [
+pub const EMBEDDED_PROVIDER_CATALOGS: [(&str, &str); 27] = [
     ("anthropic", ANTHROPIC_JSON),
-    ("openai", OPENAI_JSON),
-    ("openai-codex", OPENAI_CODEX_JSON),
+    ("baseten", BASETEN_JSON),
+    ("cerebras", CEREBRAS_JSON),
+    ("cloudflare-ai-gateway", CLOUDFLARE_AI_GATEWAY_JSON),
+    ("deepseek", DEEPSEEK_JSON),
+    ("fireworks", FIREWORKS_JSON),
+    ("github-copilot", GITHUB_COPILOT_JSON),
     ("google", GOOGLE_JSON),
     ("google-vertex", GOOGLE_VERTEX_JSON),
-    ("deepseek", DEEPSEEK_JSON),
-    ("zai", ZAI_JSON),
+    ("groq", GROQ_JSON),
+    ("huggingface", HUGGINGFACE_JSON),
+    ("kimi-coding", KIMI_CODING_JSON),
+    ("meta", META_JSON),
+    ("minimax", MINIMAX_JSON),
+    ("mistral", MISTRAL_JSON),
+    ("moonshotai", MOONSHOTAI_JSON),
+    ("nvidia", NVIDIA_JSON),
+    ("openai", OPENAI_JSON),
+    ("openai-codex", OPENAI_CODEX_JSON),
+    ("opencode", OPENCODE_JSON),
+    ("opencode-go", OPENCODE_GO_JSON),
     ("openrouter", OPENROUTER_JSON),
-    ("github-copilot", GITHUB_COPILOT_JSON),
+    ("together", TOGETHER_JSON),
+    ("typesafe", TYPESAFE_JSON),
+    ("vercel-ai-gateway", VERCEL_AI_GATEWAY_JSON),
     ("xai", XAI_JSON),
+    ("zai", ZAI_JSON),
 ];
 
 /// Declarative provider and model pruning filter loaded from `catalog-filter.toml`.

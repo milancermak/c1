@@ -49,16 +49,34 @@ fn filtered_catalog_drops_deprecated_models_and_retains_active_models() {
 
     let expected_providers = [
         "anthropic",
-        "openai",
-        "openai-codex",
+        "baseten",
+        "cerebras",
+        "cloudflare-ai-gateway",
+        "deepseek",
+        "fireworks",
+        "github-copilot",
         "google",
         "google-vertex",
-        "deepseek",
-        "zai",
+        "groq",
+        "huggingface",
+        "kimi-coding",
+        "meta",
+        "minimax",
+        "mistral",
+        "moonshotai",
+        "nvidia",
+        "openai",
+        "openai-codex",
+        "opencode",
+        "opencode-go",
         "openrouter",
-        "github-copilot",
+        "together",
+        "typesafe",
+        "vercel-ai-gateway",
         "xai",
+        "zai",
     ];
+    assert_eq!(catalog.providers.len(), expected_providers.len());
     for prov in expected_providers {
         assert!(
             catalog.providers.contains_key(prov),
@@ -67,6 +85,25 @@ fn filtered_catalog_drops_deprecated_models_and_retains_active_models() {
         assert!(
             !catalog.all_models(Some(prov)).is_empty(),
             "provider {prov} should retain active models"
+        );
+        assert!(
+            !default_allowed_hosts_for_provider(prov).is_empty(),
+            "provider {prov} must have non-empty default_allowed_hosts_for_provider"
+        );
+    }
+    // Regional Chinese variants remain excluded.
+    for excluded in [
+        "minimax-cn",
+        "moonshotai-cn",
+        "zai-coding-cn",
+        "qwen-token-plan",
+        "qwen-token-plan-cn",
+        "xiaomi",
+        "ant-ling",
+    ] {
+        assert!(
+            !catalog.providers.contains_key(excluded),
+            "excluded regional provider {excluded} should not be active"
         );
     }
     assert!(

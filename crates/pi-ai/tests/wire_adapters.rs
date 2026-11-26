@@ -2247,3 +2247,146 @@ async fn kv_prefix_cache_byte_stability_across_turns_and_warm_forks() {
     assert!(any_chat.as_image().is_none());
     assert!(any_chat.as_classifier().is_none());
 }
+
+// ============================================================================
+// 11. Mistral Conversations (`mistral-conversations`) Wire Adapter
+// ============================================================================
+
+#[tokio::test]
+async fn mistral_conversations_streaming_thinking_tools_and_id_normalization() {
+    let transport = MockHttpTransport::strict();
+    let models = Models::with_builtin_providers(
+        ModelsOptions {
+            load_builtin_catalog: false,
+            ..ModelsOptions::default()
+        },
+        Arc::new(transport.clone()),
+        None,
+    );
+
+    transport
+        .enqueue(MockResponseSpec::sse_chunks([
+            b"data: {\"id\":\"cmpl_mistral_1\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":[{\"type\":\"text\",\"text\":\"Checking Paris weather.\"}]}]},\"finish_reason\":null}]}\n\n".as_slice(),
+            b"data: {\"id\":\"cmpl_mistral_1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":[{\"type\":\"text\",\"text\":\"Let me look that up.\"}]},\"finish_reason\":null}]}\n\n".as_slice(),
+            b"data: {\"id\":\"cmpl_mistral_1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"abc123456\",\"type\":\"function\",\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"Par\"}}]},\"finish_reason\":null}]}\n\n".as_slice(),
+            b"data: {\"id\":\"cmpl_mistral_1\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"is\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":200,\"completion_tokens\":40,\"total_tokens\":240,\"prompt_tokens_details\":{\"cached_tokens\":120}}}\n\n".as_slice(),
+            b"data: [DONE]\n\n".as_slice(),
+        ]))
+        .await;
+
+    let mut mistral_model = make_test_model(
+        Api::MistralConversations,
+        "mistral",
+        "mistral-large-latest",
+        "https://api.mistral.ai",
+    );
+    mistral_model.reasoning = true;
+    mistral_model.thinking_level_map = Some(BTreeMap::from([
+        (ModelThinkingLevel::Off, Some("none".to_owned())),
+        (ModelThinkingLevel::High, Some("high".to_owned())),
+    ]));
+
+    // Include a prior non-9-char tool call + result to verify Mistral 9-char ID normalization on replay.
+    let mut prior_args = JsonObject::new();
+    prior_args.insert("city".to_owned(), json!("Lyon"));
+    let ctx = StreamContext {
+        system_prompt: Some("You are helpful.".to_owned()),
+        messages: vec![
+            Message::User(UserMessage {
+                content: UserContent::from("Weather in Lyon then Paris?"),
+                timestamp: 1,
+            }),
+            Message::Assistant(pi_ai::AssistantMessage {
+                content: vec![AssistantContentBlock::ToolCall(ToolCall {
+                    id: "call_long_anthropic_style_id_12345".to_owned(),
+                    name: "get_weather".to_owned(),
+                    arguments: prior_args,
+                    thought_signature: None,
+                    namespace: None,
+                    arguments_error: None,
+                })],
+                api: Api::AnthropicMessages,
+                provider: "anthropic".to_owned(),
+                model: "claude-sonnet-4-5".to_owned(),
+                response_model: None,
+                response_id: None,
+                provider_thinking_level: None,
+                thinking_level: None,
+                diagnostics: None,
+                usage: Usage::default(),
+                stop_reason: StopReason::ToolUse,
+                deferred: None,
+                error_message: None,
+                raw_stop_reason: None,
+                end_turn: None,
+                timestamp: 2,
+                duration_ms: None,
+            }),
+            Message::ToolResult(ToolResultMessage {
+                tool_call_id: "call_long_anthropic_style_id_12345".to_owned(),
+                tool_name: "get_weather".to_owned(),
+                content: vec![UserContentBlock::Text(TextContent::new("Sunny, 21C"))],
+                details: None,
+                is_error: false,
+                usage: None,
+                nested_calls: None,
+                timestamp: 3,
+                duration_ms: None,
+            }),
+        ],
+        tools: Some(vec![make_weather_tool()]),
+    };
+
+    let msg = models
+        .complete_simple(
+            &mistral_model,
+            &ctx,
+            &SimpleStreamOptions {
+                stream: StreamOptions {
+                    api_key: Some("sk-mistral-test".to_owned()),
+                    session_id: Some("sess_mistral_42".to_owned()),
+                    ..StreamOptions::default()
+                },
+                reasoning: Some(ThinkingLevel::High),
+                ..SimpleStreamOptions::default()
+            },
+        )
+        .await;
+
+    assert_eq!(msg.stop_reason, StopReason::ToolUse);
+    assert_eq!(msg.response_id.as_deref(), Some("cmpl_mistral_1"));
+    assert_eq!(msg.usage.input, 80); // 200 - 120 cached
+    assert_eq!(msg.usage.cache_read, 120);
+    assert_eq!(msg.usage.output, 40);
+    assert_eq!(msg.usage.total_tokens, 240);
+    assert!(matches!(
+        &msg.content[0],
+        AssistantContentBlock::Thinking(th) if th.thinking == "Checking Paris weather."
+    ));
+    assert!(matches!(
+        &msg.content[1],
+        AssistantContentBlock::Text(t) if t.text == "Let me look that up."
+    ));
+    assert!(matches!(
+        &msg.content[2],
+        AssistantContentBlock::ToolCall(tc)
+            if tc.id == "abc123456" && tc.name == "get_weather" && tc.arguments["city"] == json!("Paris")
+    ));
+
+    let reqs = transport.recorded_requests().await;
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].url, "https://api.mistral.ai/v1/chat/completions");
+    assert_eq!(reqs[0].header("authorization"), Some("Bearer sk-mistral-test"));
+    assert_eq!(reqs[0].header("x-affinity"), Some("sess_mistral_42"));
+
+    let body = reqs[0].json_body.as_ref().unwrap();
+    assert_eq!(body["model"], json!("mistral-large-latest"));
+    assert_eq!(body["prompt_cache_key"], json!("sess_mistral_42"));
+    assert_eq!(body["reasoning_effort"], json!("high"));
+    // Replayed cross-provider tool call ID must be normalized to 9 alphanumeric chars and match tool result.
+    let replayed_asst_id = body["messages"][2]["tool_calls"][0]["id"].as_str().unwrap();
+    let replayed_tool_id = body["messages"][3]["tool_call_id"].as_str().unwrap();
+    assert_eq!(replayed_asst_id.len(), 9);
+    assert!(replayed_asst_id.chars().all(|c| c.is_ascii_alphanumeric()));
+    assert_eq!(replayed_asst_id, replayed_tool_id);
+}

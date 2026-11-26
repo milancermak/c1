@@ -17,12 +17,12 @@ pub mod utils;
 pub use api::{
     AnthropicMessagesProvider, GoogleGeminiCliProvider, GoogleGenerativeAiProvider,
     GoogleVertexProvider, HttpBodyStream, HttpRequest, HttpResponse, HttpTransport,
-    HttpTransportError, OpenAiCodexResponsesProvider, OpenAiCompletionsProvider,
-    OpenAiDecisionsProvider, OpenAiResponsesProvider, OpenRouterImagesProvider,
-    ReqwestHttpTransport, SseEvent, SseParser, TransportSecurityPolicy, TypesafeSystemOneProvider,
-    builtin_api_providers, builtin_classifier_api_providers, builtin_image_api_providers,
-    create_builtin_api_provider, extract_codex_account_id, resolve_codex_url,
-    validate_outbound_request,
+    HttpTransportError, MistralConversationsProvider, OpenAiCodexResponsesProvider,
+    OpenAiCompletionsProvider, OpenAiDecisionsProvider, OpenAiResponsesProvider,
+    OpenRouterImagesProvider, ReqwestHttpTransport, SseEvent, SseParser, TransportSecurityPolicy,
+    TypesafeSystemOneProvider, builtin_api_providers, builtin_classifier_api_providers,
+    builtin_image_api_providers, create_builtin_api_provider, extract_codex_account_id,
+    resolve_codex_url, validate_outbound_request,
 };
 
 pub use auth::{
