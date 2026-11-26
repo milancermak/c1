@@ -9,9 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use c1_proto::core::{
     ChatSummaryView, CouncilEntryView, CouncilParticipantView, CouncilView, ModelSelection,
     OperatorPreferenceView, PendingQuestionView, ProjectModuleHookSpec, ProjectModuleToolSpec,
-    ProjectModuleView, ScheduleView, TimelineEventView, VerificationView,
+    ProjectModuleView, ScheduleView, StandbyPeerView, TimelineEventView, VerificationView,
 };
-use c1_proto::exec::SandboxTier;
 use rpi_ai::{
     Api, Message, Model, Models, SimpleStreamOptions, StopReason, StreamContext, StreamOptions,
     UserContent, UserMessage,
@@ -22,7 +21,7 @@ use rpi_durable::{
     InboxItemKind, ROOT_CONVERSATION_ID, Registry, SessionError, SignalDefinition, SignalResult,
     SignalState, SignalToken, SubmissionCreate, SubmissionState, TaskExecutionContext, TaskId,
     TaskOptions, TaskQuery, TaskSleepOptions, TaskSpec, TaskState, TaskStatus, TaskStepResult,
-    ToolDiagnostic, ToolExecuteContext, ToolExecutionOutcome, ToolExecutionResult,
+    ToolCaller, ToolDiagnostic, ToolExecuteContext, ToolExecutionOutcome, ToolExecutionResult,
     ToolRegistration, ToolReplayPolicy, USER_ENTRY, define_executable_task, define_extension,
     define_signal, define_tool, inbox_doc, is_valid_id, latest_semantics, read_context_session,
     read_signal, static_section,
@@ -37,11 +36,13 @@ use uuid::Uuid;
 
 use crate::compaction::c1_compaction_doc;
 use crate::memory::{MemoryQueryOptions, MemoryUpsertInput, ProjectMemoryStore};
-use crate::shared::{BoxFuture, C1_MODULES_DOC_KIND, ExecTemplateRunner, extract_message_text};
+use crate::remote_job::{DetachedExecJobParams, DetachedJobRunner};
+use crate::shared::{BoxFuture, C1_MODULES_DOC_KIND, extract_message_text};
 
 pub const MAX_TIMELINE_EVENTS: usize = 200;
 
 pub const C1_EXECUTOR_DOC_KIND: &str = "c1.executor";
+pub const C1_STANDBY_DOC_KIND: &str = "c1.standby";
 pub const C1_CHATS_DOC_KIND: &str = "c1.chats";
 pub const C1_TIMELINE_DOC_KIND: &str = "c1.timeline";
 pub const C1_SCHEDULES_DOC_KIND: &str = "c1.schedules";
@@ -467,6 +468,26 @@ impl C1ExecutorDoc {
 pub fn c1_executor_doc() -> &'static DocToken<C1ExecutorDoc> {
     static DOC: OnceLock<DocToken<C1ExecutorDoc>> = OnceLock::new();
     DOC.get_or_init(|| make_latest_doc_token(C1_EXECUTOR_DOC_KIND))
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct C1StandbyDoc {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer: Option<StandbyPeerView>,
+}
+
+impl C1StandbyDoc {
+    pub const KIND: &'static str = C1_STANDBY_DOC_KIND;
+
+    pub fn token() -> &'static DocToken<Self> {
+        c1_standby_doc()
+    }
+}
+
+pub fn c1_standby_doc() -> &'static DocToken<C1StandbyDoc> {
+    static DOC: OnceLock<DocToken<C1StandbyDoc>> = OnceLock::new();
+    DOC.get_or_init(|| make_latest_doc_token(C1_STANDBY_DOC_KIND))
 }
 
 /// Signal payload delivered when an operator answers a parked `c1_ask_questions` prompt (`"c1.question.answer"`).
@@ -2008,7 +2029,7 @@ pub struct ModuleRuntimeDeps {
     pub project_id: String,
     pub memory: ProjectMemoryStore,
     pub models: Models,
-    pub exec_runner: Arc<dyn ExecTemplateRunner>,
+    pub exec_runner: Arc<dyn DetachedJobRunner>,
     pub get_epoch: Arc<dyn Fn() -> u64 + Send + Sync>,
     pub on_modules_changed: Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>,
     pub inspect_project:
@@ -2028,7 +2049,7 @@ impl ModuleRuntimeDeps {
         project_id: impl Into<String>,
         memory: ProjectMemoryStore,
         models: Models,
-        exec_runner: Arc<dyn ExecTemplateRunner>,
+        exec_runner: Arc<dyn DetachedJobRunner>,
     ) -> Self {
         Self {
             project_id: project_id.into(),
@@ -2182,9 +2203,7 @@ pub fn compile_module_tool(
         .clone()
         .unwrap_or_else(|| "echo module_ok".to_owned());
     let mod_id = module_id.to_owned();
-    let project_id = deps.project_id.clone();
     let exec_runner = Arc::clone(&deps.exec_runner);
-    let get_epoch = Arc::clone(&deps.get_epoch);
 
     let mut reg = define_tool(
         spec.name.clone(),
@@ -2199,49 +2218,23 @@ pub fn compile_module_tool(
         move |args: ExecTemplateToolArgs, ctx: ToolExecuteContext| {
             let template = template.clone();
             let mod_id = mod_id.clone();
-            let project_id = project_id.clone();
             let exec_runner = Arc::clone(&exec_runner);
-            let get_epoch = Arc::clone(&get_epoch);
             async move {
                 let command = render_exec_template(&template, args.input.as_deref().unwrap_or(""));
-                let epoch = get_epoch();
-                let idempotency_key = format!("mod:{mod_id}:{}", ctx.call_id);
-                match exec_runner
-                    .run_template_command(
-                        &project_id,
-                        epoch,
-                        &idempotency_key,
-                        &command,
-                        SandboxTier::WorkspaceWrite,
-                        None,
+                exec_runner
+                    .run_detached_job(
+                        DetachedExecJobParams {
+                            command,
+                            cwd: None,
+                            sandbox: Some("workspace_write".to_owned()),
+                            timeout_ms: None,
+                            allow_secrets: Some(false),
+                            idempotency_prefix: Some(format!("mod:{mod_id}")),
+                            trim_output: true,
+                        },
+                        &ctx,
                     )
                     .await
-                {
-                    Ok((exit_code, output)) => {
-                        let is_error = exit_code.is_none_or(|c| c != 0);
-                        let trimmed = output.trim();
-                        let display = if !trimmed.is_empty() {
-                            trimmed.to_owned()
-                        } else if let Some(code) = exit_code {
-                            format!("Command exited with code {code}")
-                        } else {
-                            "Command finished with unknown exit status".to_owned()
-                        };
-                        let mut res = if is_error {
-                            ToolExecutionResult::error_text(display)
-                        } else {
-                            ToolExecutionResult::text(display)
-                        };
-                        res.details = Some(serde_json::json!({
-                            "command": command,
-                            "exitCode": exit_code,
-                            "output": output,
-                            "state": "exited",
-                        }));
-                        Ok(res)
-                    }
-                    Err(err_msg) => Ok(ToolExecutionResult::error_text(err_msg)),
-                }
             }
         },
     );
@@ -2544,7 +2537,7 @@ fn build_ask_questions_tool() -> ToolRegistration {
         },
     );
     reg.replay = ToolReplayPolicy::Safe;
-    reg
+    reg.with_callers(vec![ToolCaller::Model])
 }
 
 fn build_classify_tool(models: Models) -> ToolRegistration {
@@ -2724,6 +2717,7 @@ pub fn create_c1_os_extension(deps: ModuleRuntimeDeps) -> Extension {
         },
     );
     inspect_project_tool.replay = ToolReplayPolicy::Safe;
+    inspect_project_tool.callers = Some(vec![ToolCaller::Model]);
 
     let memory_for_search = deps.memory.clone();
     let mut memory_search_tool = define_tool(
@@ -2994,6 +2988,7 @@ pub fn create_c1_os_extension(deps: ModuleRuntimeDeps) -> Extension {
         },
     );
     module_upsert_tool.replay = ToolReplayPolicy::Unsafe;
+    module_upsert_tool.callers = Some(vec![ToolCaller::Model]);
 
     Extension {
         name: "c1-os".to_owned(),
@@ -3015,6 +3010,7 @@ pub fn create_c1_os_extension(deps: ModuleRuntimeDeps) -> Extension {
         ],
         docs: vec![
             c1_executor_doc().spec.clone(),
+            c1_standby_doc().spec.clone(),
             c1_chats_doc().spec.clone(),
             c1_modules_doc().spec.clone(),
             c1_timeline_doc().spec.clone(),

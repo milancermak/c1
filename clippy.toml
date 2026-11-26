@@ -7,3 +7,8 @@ disallowed-types = [
     { path = "tokio::sync::Mutex", reason = "Use single-owner actors, channels, or watch/mpsc instead of async mutex locks." },
     { path = "tokio::sync::RwLock", reason = "Use single-owner actors, channels, or watch/mpsc instead of async rwlocks." },
 ]
+
+disallowed-methods = [
+    { path = "c1_cored::exec_client::ExecClient::job_start", reason = "Route all command execution through remote_job::run_detached_exec_job so C1JobsDoc durability, streaming, work.abort, and restart fencing are never bypassed." },
+    { path = "c1_cored::exec_client::ExecClient::job_attach", reason = "Route all command execution through remote_job::run_detached_exec_job so C1JobsDoc durability, cursor checkpoints, and generation fencing are never bypassed." },
+]

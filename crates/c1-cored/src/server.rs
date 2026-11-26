@@ -21,7 +21,6 @@ use c1_proto::core::{
     ProjectStatusPayload, ProjectSummary, RecoveryItemView, RunFailureView, ScheduleView,
     StandbyPeerView, SubmissionView, TimelineEventView, TrackedJobView, VerificationView,
 };
-use c1_proto::exec::SandboxTier;
 use c1_proto::identity::ComponentKeypair;
 use c1_proto::transport::{
     BoundedJsonReader, BoundedLine, JsonLineWriter, RpcConnection, RpcConnector, RpcListener,
@@ -36,11 +35,12 @@ use rpi_durable::{
     ASSISTANT_ENTRY, AgentChange, COMPACTION_ENTRY, CommitChange, CommitPublication,
     ConversationId, ConversationQuery, DurableCodemodeOptions, EntryDraft, EntryId,
     GENERATION_TASK_NAME, GatedStorage, Harness, HarnessOptions, HarnessSettings, LiveToolStatus,
-    ModelRef, ParkStatus, ROOT_CONVERSATION_ID, Registry, SYSTEM_ENTRY, Session, SessionOptions,
-    SqliteStorage, Storage, SubmissionQuery, SubmissionState, SubmitInputOptions,
-    SubmitWriteOptions, TOOL_RESULT_ENTRY, TaskId, TaskOutcome, TaskQuery, TaskState, TaskStatus,
-    USER_ENTRY, WhenBusy, WhenIdle, build_conversation_snapshot, create_codemode_extension,
-    is_valid_id, live_doc, parks_doc, read_context_session,
+    ModelRef, ParkResolution, ParkStatus, ROOT_CONVERSATION_ID, Registry, RegistryReader,
+    SYSTEM_ENTRY, Session, SessionOptions, SqliteStorage, Storage, SubmissionQuery,
+    SubmissionState, SubmitInTxOutcome, SubmitInputOptions, SubmitWriteOptions, TOOL_RESULT_ENTRY,
+    TaskId, TaskOutcome, TaskQuery, TaskState, TaskStatus, USER_ENTRY, WhenBusy, WhenIdle,
+    build_conversation_snapshot, create_codemode_extension, is_valid_id, live_doc, parks_doc,
+    read_context_session,
 };
 use rpi_foundation::{Context, JsonObject, JsonValue, background_context};
 use serde::{Deserialize, Serialize};
@@ -51,10 +51,15 @@ use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroize;
 
+use crate::authority::move_protocol::{MoveFrozen, TransferActivateWire};
 use crate::authority::{
-    ProjectLock, UpdateAuthorityOptions, checkpoint_and_read_snapshot_sync,
-    init_or_read_authority_sync, open_hardened_project_storage, project_db_path, project_lock_path,
-    read_authority_sync, read_live_snapshot_copy_sync, stage_snapshot_sync, update_authority_sync,
+    OpenSlotAuthorityPlan, ProjectLock, UpdateAuthorityOptions, checkpoint_and_read_snapshot_sync,
+    init_or_read_authority_sync, open_hardened_project_storage, plan_open_slot_authority,
+    project_db_path, project_lock_path, read_authority_sync, read_live_snapshot_copy_sync,
+    stage_snapshot_sync, transition_move_activate, transition_move_commit_fence,
+    transition_move_prepare, transition_move_rollback, transition_move_stage,
+    transition_profile_sync_fence, transition_standby_receive, transition_takeover,
+    update_authority_sync,
 };
 use crate::backups::{
     CreateProjectBackupParams, create_project_backup_sync, list_project_backups_sync,
@@ -75,19 +80,20 @@ use crate::glossary::{
 };
 use crate::malleability::{
     C1CouncilRunnerTask, C1ScheduleRunnerTask, C1TimelineRecordTask, C1VerifyAnswerTask,
-    CouncilTaskInput, ExplainPassageOptions, ModuleRuntimeDeps, ScheduleTaskInput, StoredChatMeta,
-    StoredCouncilParticipant, StoredModuleHook, StoredModuleSpec, StoredModuleTool,
-    StoredTimelineEvent, TimelineRecordInput, VerifyAnswerInput, answer_question, c1_chats_doc,
-    c1_councils_doc, c1_executor_doc, c1_modules_doc, c1_questions_doc, c1_schedules_doc,
-    c1_timeline_doc, c1_verifications_doc, chat_to_view, council_to_view, create_c1_os_extension,
+    CouncilTaskInput, ExplainPassageOptions, ModuleRuntimeDeps, ScheduleTaskInput, StoredChatMeta, StoredCouncilParticipant, StoredModuleHook,
+    StoredModuleSpec, StoredModuleTool, StoredTimelineEvent, TimelineRecordInput,
+    VerifyAnswerInput, answer_question, c1_chats_doc, c1_councils_doc, c1_executor_doc,
+    c1_modules_doc, c1_questions_doc, c1_schedules_doc, c1_standby_doc, c1_timeline_doc,
+    c1_verifications_doc, chat_to_view, council_to_view, create_c1_os_extension,
     explain_passage_with_model, is_safe_module_id, module_to_view, normalize_module_hooks,
     normalize_module_tools, parse_conversation_id, push_timeline_event, question_to_view,
     schedule_to_view, sync_modules_to_registry, timeline_to_view, verification_to_view,
 };
 use crate::mcp::{
     C1McpExtensionDeps, MCP_HTTP_EXECUTOR_SENTINEL, McpInvokeAccessTier, McpServerConfigDigestSpec,
-    StoredMcpServerConfig, TurnTailModuleInput, TurnTailModuleToolInput, apply_sync_diff_to_server,
-    build_turn_tail_injection, c1_mcp_servers_doc, c1_turn_tail_state_doc, catalog_tool_to_view,
+    McpUpsertTransitionInput, StoredMcpServerConfig, TurnTailModuleInput, TurnTailModuleToolInput,
+    apply_mcp_upsert_transition, apply_sync_diff_to_server, build_turn_tail_injection,
+    c1_mcp_servers_doc, c1_turn_tail_state_doc, catalog_tool_to_view,
     compute_mcp_server_config_digest, create_c1_mcp_extension, has_unacknowledged_schema_change,
     is_safe_mcp_server_id, mcp_server_to_connect_config, mcp_server_to_move_secret_view,
     mcp_server_to_view, validate_and_prepare_mcp_invoke_call,
@@ -112,19 +118,20 @@ use crate::profile::{
 };
 use crate::remote_job::{ExecExtensionDeps, create_exec_extension};
 use crate::security::{
-    C1SecurityGate, DecideApprovalParams, ExecutorIdentitySnapshot, GrantScope, McpGateResolution,
-    PolicyScopeKind, ScopeDigestParams, SecurityPolicyContext, ToolCallClassification,
-    approvals_doc, c1_draft_doc, c1_jobs_doc, c1_policy_rules_doc, classify_tool_call,
-    compute_scope_digest, decide_parked_approval, is_sensitive_workspace_path, policy_rule_to_view,
-    sort_extensions_canonically, stored_approval_to_view,
+    C1SecurityGate, CrossEpochRebindDecision, DecideApprovalParams, ExecutorIdentitySnapshot,
+    GrantScope, McpGateResolution, PolicyRevokeFilter, PolicyScopeKind, SecurityPolicyContext,
+    ToolCallClassification, approvals_doc, c1_draft_doc, c1_jobs_doc, c1_policy_rules_doc,
+    decide_parked_approval, is_sensitive_workspace_path, plan_cross_epoch_rebind,
+    policy_rule_to_view, revoke_policy_rules, sort_extensions_canonically, stored_approval_to_view,
 };
 use crate::shared::{
-    BoxFuture, ExecTemplateRunner, StdioMcpSessionHandle, StdioMcpSpawner, StdioMcpStartRequest,
-    WebGatewayDaemon, extract_message_text, is_safe_id, strip_c1_turn_tail_tags,
+    BoxFuture, StdioMcpSessionHandle, StdioMcpSpawner, StdioMcpStartRequest, WebGatewayDaemon,
+    extract_message_text, is_safe_id, strip_c1_turn_tail_tags,
 };
 
 const MAX_CORE_WIRE_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const MUTATION_BUSY_GRACE_MS: u64 = 1_500;
+const STANDBY_SYNC_DEBOUNCE_MS: u64 = 250;
 
 const KNOWN_CREDENTIAL_PROVIDERS: &[&str] = &[
     "anthropic",
@@ -337,15 +344,6 @@ struct TransferStageWire {
     sha256: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     mcp_secrets: Vec<McpServerSecretTransferEntry>,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct TransferActivateWire {
-    #[serde(rename = "type")]
-    kind: String,
-    project_id: String,
-    expected_epoch: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -592,32 +590,6 @@ impl ExecExtensionDeps for SlotExecBridge {
 
     fn is_core_closing(&self) -> bool {
         self.closing.load(Ordering::Acquire)
-    }
-}
-
-impl ExecTemplateRunner for SlotExecBridge {
-    fn run_template_command<'a>(
-        &'a self,
-        project_id: &'a str,
-        epoch: u64,
-        idempotency_key: &'a str,
-        command: &'a str,
-        sandbox: SandboxTier,
-        timeout_ms: Option<u64>,
-    ) -> BoxFuture<'a, Result<(Option<i32>, String), String>> {
-        let client = self.exec_rx.borrow().clone();
-        Box::pin(async move {
-            client
-                .run_template_command(
-                    project_id,
-                    epoch,
-                    idempotency_key,
-                    command,
-                    sandbox,
-                    timeout_ms,
-                )
-                .await
-        })
     }
 }
 
@@ -961,14 +933,17 @@ struct OpenSlotParams {
     codemode_sandbox: Arc<CodemodeSandbox>,
     profile: ProfileStore,
     change_tx: Arc<watch::Sender<u64>>,
+    standby_sync_tx: mpsc::UnboundedSender<String>,
     inspect_cb: InspectProjectFn,
     force_read_only: bool,
     existing_lock: Option<ProjectLock>,
 }
 
 fn spawn_slot_commit_observer(
+    project_id: String,
     harness: Harness,
     change_tx: Arc<watch::Sender<u64>>,
+    standby_sync_tx: mpsc::UnboundedSender<String>,
 ) {
     let Ok(mut commit_rx) = harness.session().observe_commits() else {
         return;
@@ -979,6 +954,17 @@ fn spawn_slot_commit_observer(
 
         while let Some(publication) = commit_rx.recv().await {
             bump_change(&change_tx);
+            let has_non_standby_mutation = publication.changes.iter().any(|change| match change {
+                CommitChange::DocumentChange { record, .. }
+                | CommitChange::DocumentRetire { record, .. }
+                | CommitChange::DocumentCopy { record, .. } => {
+                    record.kind != crate::malleability::C1_STANDBY_DOC_KIND
+                }
+                _ => true,
+            });
+            if has_non_standby_mutation {
+                let _ = standby_sync_tx.send(project_id.clone());
+            }
             process_commit_hooks(
                 &harness,
                 &publication,
@@ -1158,84 +1144,105 @@ async fn open_project_slot(
     }
 
     let existing_auth = read_authority_sync(&db_path)?;
-    let (read_only, authority, lock) = if params.force_read_only {
-        (true, existing_auth, None)
-    } else {
-        match existing_auth {
-            Some(ref auth) if auth.state == AuthorityState::Fenced => {
-                (true, existing_auth, None)
-            }
-            Some(ref auth)
-                if auth.state == AuthorityState::Staging
-                    && params.daemon_mode == DaemonMode::Standby =>
-            {
-                (true, existing_auth, None)
-            }
-            Some(auth) => {
-                let mut lk = match params.existing_lock {
-                    Some(held) => held,
-                    None => {
-                        let mut fresh = ProjectLock::new(project_lock_path(
-                            &params.data_dir,
-                            &params.project_id,
-                        ));
-                        fresh.acquire(&params.owner_id)?;
-                        fresh
-                    }
-                };
-                let normalized_auth = if auth.state == AuthorityState::Freezing {
-                    match update_authority_sync(
-                        &db_path,
-                        AuthorityState::Active,
-                        Some(UpdateAuthorityOptions {
-                            epoch: Some(auth.epoch),
-                            owner_id: Some(params.owner_id.clone()),
-                            moved_to: None,
-                        }),
-                    ) {
-                        Ok(updated) => updated,
-                        Err(err) => {
-                            lk.release();
-                            return Err(err);
-                        }
-                    }
-                } else {
-                    auth
-                };
-                (false, Some(normalized_auth), Some(lk))
-            }
-            None => {
-                if params.daemon_mode == DaemonMode::Standby {
-                    return Err(format!(
-                        "Standby project {} has no staged snapshot yet",
-                        params.project_id
+    let profile_summary = params
+        .profile
+        .get_project(&params.project_id)
+        .await
+        .ok()
+        .flatten();
+    let authority_plan = plan_open_slot_authority(
+        existing_auth.as_ref(),
+        profile_summary.as_ref(),
+        &params.owner_id,
+        params.daemon_mode == DaemonMode::Standby,
+        params.force_read_only,
+    )?;
+
+    let (read_only, authority, lock) = match authority_plan {
+        OpenSlotAuthorityPlan::OpenReadOnly(auth_opt) => (true, auth_opt, None),
+        OpenSlotAuthorityPlan::AutoFenceAndOpenReadOnly {
+            moved_to,
+            source_epoch,
+        } => {
+            let fenced_auth = update_authority_sync(
+                &db_path,
+                AuthorityState::Fenced,
+                Some(UpdateAuthorityOptions {
+                    epoch: Some(source_epoch),
+                    owner_id: Some(params.owner_id.clone()),
+                    moved_to: Some(moved_to),
+                }),
+            )?;
+            (true, Some(fenced_auth), None)
+        }
+        OpenSlotAuthorityPlan::PromoteFreezingToActive { epoch } => {
+            let mut lk = match params.existing_lock {
+                Some(held) => held,
+                None => {
+                    let mut fresh = ProjectLock::new(project_lock_path(
+                        &params.data_dir,
+                        &params.project_id,
                     ));
+                    fresh.acquire(&params.owner_id)?;
+                    fresh
                 }
-                let mut lk = match params.existing_lock {
-                    Some(held) => held,
-                    None => {
-                        let mut fresh = ProjectLock::new(project_lock_path(
-                            &params.data_dir,
-                            &params.project_id,
-                        ));
-                        fresh.acquire(&params.owner_id)?;
-                        fresh
-                    }
-                };
-                let created_auth = match init_or_read_authority_sync(
-                    &db_path,
-                    &params.project_id,
-                    &params.owner_id,
-                    1,
-                ) {
-                    Ok(a) => a,
-                    Err(err) => {
-                        lk.release();
-                        return Err(err);
-                    }
-                };
-                (false, Some(created_auth), Some(lk))
-            }
+            };
+            let normalized_auth = match update_authority_sync(
+                &db_path,
+                AuthorityState::Active,
+                Some(UpdateAuthorityOptions {
+                    epoch: Some(epoch),
+                    owner_id: Some(params.owner_id.clone()),
+                    moved_to: None,
+                }),
+            ) {
+                Ok(updated) => updated,
+                Err(err) => {
+                    lk.release();
+                    return Err(err);
+                }
+            };
+            (false, Some(normalized_auth), Some(lk))
+        }
+        OpenSlotAuthorityPlan::OpenWritable(auth) => {
+            let lk = match params.existing_lock {
+                Some(held) => held,
+                None => {
+                    let mut fresh = ProjectLock::new(project_lock_path(
+                        &params.data_dir,
+                        &params.project_id,
+                    ));
+                    fresh.acquire(&params.owner_id)?;
+                    fresh
+                }
+            };
+            (false, Some(auth), Some(lk))
+        }
+        OpenSlotAuthorityPlan::InitActive { epoch } => {
+            let mut lk = match params.existing_lock {
+                Some(held) => held,
+                None => {
+                    let mut fresh = ProjectLock::new(project_lock_path(
+                        &params.data_dir,
+                        &params.project_id,
+                    ));
+                    fresh.acquire(&params.owner_id)?;
+                    fresh
+                }
+            };
+            let created_auth = match init_or_read_authority_sync(
+                &db_path,
+                &params.project_id,
+                &params.owner_id,
+                epoch,
+            ) {
+                Ok(a) => a,
+                Err(err) => {
+                    lk.release();
+                    return Err(err);
+                }
+            };
+            (false, Some(created_auth), Some(lk))
         }
     };
 
@@ -1427,6 +1434,7 @@ async fn open_project_slot(
     let mut extensions = vec![codemode_ext, exec_ext, mcp_ext, os_ext];
     sort_extensions_canonically(&mut extensions, |_| usize::MAX);
 
+    let (gate_reg_tx, gate_reg_rx) = watch::channel::<Option<RegistryReader>>(None);
     let sec_policy = SlotSecurityPolicy {
         project_id: params.project_id.clone(),
         epoch: Arc::clone(&epoch),
@@ -1435,7 +1443,8 @@ async fn open_project_slot(
         mcp_catalog: mcp_catalog.clone(),
         module_order_rx,
     };
-    let gateway = Arc::new(C1SecurityGate::new(Arc::new(sec_policy)));
+    let gateway =
+        Arc::new(C1SecurityGate::new(Arc::new(sec_policy)).with_registry_watch(gate_reg_rx));
     let compaction = Arc::new(C1CompactionStrategy::new());
 
     let settings = HarnessSettings {
@@ -1470,7 +1479,9 @@ async fn open_project_slot(
         on_report: Some(Arc::new(move |_rep| {
             bump_change(&change_tx_for_report);
         })),
-        start_paused: read_only,
+        // Start paused until `session_tx`, `registry_tx`, `gate_reg_tx`, `exec_tx`,
+        // `standby_tx`, and dynamic modules are initialized, then resume when writable.
+        start_paused: true,
     };
 
     let bg = background_context();
@@ -1480,10 +1491,18 @@ async fn open_project_slot(
 
     let _ = session_tx.send(Some(harness.session().clone()));
     let _ = registry_tx.send(Some(harness.registry().clone()));
+    let _ = gate_reg_tx.send(Some(harness.registry().reader()));
 
     let (name_tx, name_rx) = watch::channel(params.name.clone());
     let _ = name_tx;
-    let (standby_tx_raw, standby_rx) = watch::channel(None);
+    let persisted_standby = harness
+        .session()
+        .snapshot_conversation(c1_standby_doc(), ROOT_CONVERSATION_ID, &bg)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|d| d.peer);
+    let (standby_tx_raw, standby_rx) = watch::channel(persisted_standby);
     let standby_tx = Arc::new(standby_tx_raw);
 
     let slot_handle = SlotHandle {
@@ -1526,8 +1545,23 @@ async fn open_project_slot(
             let _ = exec_tx.send(ExecClient::new(ep.clone(), params.core_keypair.clone()));
         }
 
+        if let Ok(Some(sb_doc)) = harness
+            .session()
+            .snapshot_conversation(c1_standby_doc(), ROOT_CONVERSATION_ID, &bg)
+            .await
+            && sb_doc.peer.is_some()
+        {
+            let _ = slot_handle.standby_tx.send(sb_doc.peer);
+        }
+
         let _ = slot_handle.sync_modules().await;
-        spawn_slot_commit_observer(harness, Arc::clone(&params.change_tx));
+        spawn_slot_commit_observer(
+            params.project_id.clone(),
+            harness.clone(),
+            Arc::clone(&params.change_tx),
+            params.standby_sync_tx,
+        );
+        harness.scheduler().resume();
 
         if let Some(ref auth) = authority {
             let _ = params
@@ -1573,6 +1607,7 @@ fn stored_module_to_turn_tail(spec: &StoredModuleSpec) -> TurnTailModuleInput {
 async fn reconcile_mcp_auth_on_destination(
     slot: &SlotHandle,
     mcp_secrets: &Arc<dyn McpSecretStore>,
+    failed_secret_writes: &BTreeMap<String, String>,
 ) {
     if slot.read_only {
         return;
@@ -1588,14 +1623,26 @@ async fn reconcile_mcp_auth_on_destination(
         .map(|d| d.items)
         .unwrap_or_default();
 
-    let mut updates: Vec<(String, bool)> = Vec::new();
+    let mut updates: Vec<(String, bool, Option<String>)> = Vec::new();
     for srv in servers.values() {
-        if srv.has_secret {
+        if let Some(err_msg) = failed_secret_writes.get(&srv.server_id) {
+            updates.push((
+                srv.server_id.clone(),
+                true,
+                Some(format!(
+                    "Failed persisting transferred MCP credentials to host Keychain: {err_msg}; reconfigure via mcp.set_secret"
+                )),
+            ));
+        } else if srv.has_secret {
             let present = mcp_secrets
                 .has_secret(&slot.project_id, &srv.server_id)
                 .await
                 .unwrap_or(false);
-            updates.push((srv.server_id.clone(), !present));
+            let reason = (!present).then(|| {
+                "Host-local MCP credentials are missing on this Core host; configure via mcp.set_secret"
+                    .to_owned()
+            });
+            updates.push((srv.server_id.clone(), !present, reason));
         }
     }
     if updates.is_empty() {
@@ -1613,19 +1660,12 @@ async fn reconcile_mcp_auth_on_destination(
                         .conversation_doc(c1_mcp_servers_doc(), ROOT_CONVERSATION_ID)
                         .await?;
                     let mut dirty = false;
-                    for (sid, auth_req) in updates {
+                    for (sid, auth_req, err_opt) in updates {
                         if let Some(srv) = doc.items.get_mut(&sid)
-                            && srv.auth_required != auth_req
+                            && (srv.auth_required != auth_req || srv.last_error != err_opt)
                         {
                             srv.auth_required = auth_req;
-                            if auth_req {
-                                srv.last_error = Some(
-                                    "Host-local MCP credentials are missing on this Core host; configure via mcp.set_secret"
-                                        .to_owned(),
-                                );
-                            } else {
-                                srv.last_error = None;
-                            }
+                            srv.last_error = err_opt;
                             srv.updated_at_ms = now_ms;
                             dirty = true;
                         }
@@ -1645,6 +1685,7 @@ async fn rebind_stale_epoch_approvals_for_conversation(
     slot: &SlotHandle,
     conv_id: ConversationId,
     ctx: &Context,
+    settle_invalidated_mcp: bool,
 ) {
     if slot.read_only {
         return;
@@ -1661,92 +1702,83 @@ async fn rebind_stale_epoch_approvals_for_conversation(
         return;
     };
 
-    let stale_pending: Vec<_> = approvals_snap
+    let pending_entries: Vec<_> = approvals_snap
         .items
         .values()
-        .filter(|e| e.status == "pending" && e.epoch != current_epoch)
+        .filter(|e| e.status == "pending")
         .cloned()
         .collect();
-    if stale_pending.is_empty() {
+    if pending_entries.is_empty() {
         return;
     }
 
-    let need_live_exec = stale_pending
+    let need_live_exec = pending_entries
         .iter()
         .any(|e| e.executor_id != MCP_HTTP_EXECUTOR_SENTINEL);
     let live_exec = if need_live_exec {
-        slot.exec_client().hello().await.ok().map(|h| ExecutorIdentitySnapshot {
-            executor_id: h.executor_id,
-            executor_generation: h.generation,
-            workspace_root: h.workspace_root,
-        })
+        slot.exec_client()
+            .hello()
+            .await
+            .ok()
+            .map(|h| ExecutorIdentitySnapshot {
+                executor_id: h.executor_id,
+                executor_generation: h.generation,
+                workspace_root: h.workspace_root,
+            })
     } else {
         None
     };
 
+    let need_mcp = pending_entries.iter().any(|e| e.mcp_server_id.is_some());
+    let mcp_servers = if need_mcp {
+        slot.harness
+            .session()
+            .snapshot_conversation(c1_mcp_servers_doc(), ROOT_CONVERSATION_ID, ctx)
+            .await
+            .ok()
+            .flatten()
+            .map(|d| d.items)
+            .unwrap_or_default()
+    } else {
+        BTreeMap::new()
+    };
+
     let mut rebound = Vec::new();
-    for mut entry in stale_pending {
-        let exec_id = if entry.executor_id == MCP_HTTP_EXECUTOR_SENTINEL {
-            ExecutorIdentitySnapshot {
-                executor_id: MCP_HTTP_EXECUTOR_SENTINEL.to_owned(),
-                executor_generation: MCP_HTTP_EXECUTOR_SENTINEL.to_owned(),
-                workspace_root: String::new(),
+    let mut invalidated: Vec<(String, String)> = Vec::new();
+    for entry in pending_entries {
+        let live_mcp = entry
+            .mcp_server_id
+            .as_deref()
+            .and_then(|sid| mcp_servers.get(sid));
+        match plan_cross_epoch_rebind(
+            &slot.project_id,
+            &entry,
+            current_epoch,
+            live_exec.as_ref(),
+            live_mcp,
+        ) {
+            CrossEpochRebindDecision::Unchanged => {}
+            CrossEpochRebindDecision::Rebound(updated) => rebound.push(*updated),
+            CrossEpochRebindDecision::InvalidateAndDeny { reason } => {
+                if settle_invalidated_mcp || entry.epoch != current_epoch {
+                    invalidated.push((entry.call_id, reason));
+                }
             }
-        } else if let Some(ref live) = live_exec {
-            live.clone()
-        } else {
-            continue;
-        };
-
-        if entry.mcp_server_id.is_none() {
-            let cls = classify_tool_call(
-                &entry.tool_name,
-                &entry.args,
-                Some(&exec_id.workspace_root),
-                None,
-            );
-            entry.tier = cls.tier;
-            entry.sandbox = cls.sandbox;
-            entry.allow_sensitive = cls.allow_sensitive;
-            entry.risk_reason = cls.risk_reason;
-            entry.can_grant_epoch = cls.can_grant_epoch;
-            entry.policy_scope_kind = cls.policy_scope_kind;
         }
-
-        let next_digest = compute_scope_digest(&ScopeDigestParams {
-            project_id: &slot.project_id,
-            epoch: current_epoch,
-            executor_id: &exec_id.executor_id,
-            executor_generation: &exec_id.executor_generation,
-            workspace_root: &exec_id.workspace_root,
-            task_id: &entry.task_id,
-            call_id: &entry.call_id,
-            tool_name: &entry.tool_name,
-            args: &entry.args,
-            allow_sensitive: entry.allow_sensitive,
-            mcp_server_id: entry.mcp_server_id.as_deref(),
-            mcp_config_digest: entry.mcp_config_digest.as_deref(),
-            mcp_catalog_digest: entry.mcp_catalog_digest.as_deref(),
-        });
-
-        entry.epoch = current_epoch;
-        entry.scope_digest = next_digest;
-        entry.executor_id = exec_id.executor_id;
-        entry.executor_generation = exec_id.executor_generation;
-        entry.workspace_root = exec_id.workspace_root;
-        rebound.push(entry);
     }
 
-    if rebound.is_empty() {
+    if rebound.is_empty() && invalidated.is_empty() {
         return;
     }
 
+    let invalidated_for_tx = invalidated.clone();
     let _ = slot
         .harness
         .session()
         .commit(
             move |tx| {
                 let rebound = rebound.clone();
+                let invalidated_for_tx = invalidated_for_tx.clone();
                 async move {
                     let mut app_doc = tx.conversation_doc(approvals_doc(), conv_id).await?;
                     let mut pk_doc = tx.conversation_doc(parks_doc(), conv_id).await?;
@@ -1766,6 +1798,13 @@ async fn rebind_stale_epoch_approvals_for_conversation(
                             app_doc.items.insert(entry.call_id.clone(), entry);
                         }
                     }
+                    for (call_id, _reason) in invalidated_for_tx {
+                        if let Some(cur) = app_doc.items.get_mut(&call_id)
+                            && cur.status == "pending"
+                        {
+                            cur.status = "denied".to_owned();
+                        }
+                    }
                     app_doc.flush()?;
                     pk_doc.flush()?;
                     Ok(())
@@ -1774,6 +1813,21 @@ async fn rebind_stale_epoch_approvals_for_conversation(
             ctx,
         )
         .await;
+
+    for (call_id, reason) in invalidated {
+        let _ = slot
+            .harness
+            .resolve_park(
+                conv_id,
+                &call_id,
+                ParkResolution::Deny {
+                    message: reason,
+                    capability_violation: None,
+                },
+                ctx,
+            )
+            .await;
+    }
 }
 
 async fn rebind_all_stale_epoch_approvals(slot: &SlotHandle) {
@@ -1791,7 +1845,7 @@ async fn rebind_all_stale_epoch_approvals(slot: &SlotHandle) {
         return;
     };
     for conv in convs.items {
-        rebind_stale_epoch_approvals_for_conversation(slot, conv.id, &bg).await;
+        rebind_stale_epoch_approvals_for_conversation(slot, conv.id, &bg, true).await;
     }
 }
 
@@ -1837,15 +1891,6 @@ enum DaemonActorCmd {
         project_id: String,
         entry: Option<SlotEntry>,
     },
-    StoreStagedMcpSecrets {
-        project_id: String,
-        secrets: Vec<McpServerSecretTransferEntry>,
-        reply: oneshot::Sender<()>,
-    },
-    TakeStagedMcpSecrets {
-        project_id: String,
-        reply: oneshot::Sender<Vec<McpServerSecretTransferEntry>>,
-    },
     TakeAllSlotsForShutdown {
         reply: oneshot::Sender<Vec<SlotEntry>>,
     },
@@ -1886,8 +1931,6 @@ fn spawn_daemon_slot_actor() -> mpsc::UnboundedSender<DaemonActorCmd> {
             String,
             std::collections::VecDeque<oneshot::Sender<Option<SlotEntry>>>,
         > = BTreeMap::new();
-        let mut staged_secrets: BTreeMap<String, Vec<McpServerSecretTransferEntry>> =
-            BTreeMap::new();
 
         while let Some(cmd) = rx.recv().await {
             match cmd {
@@ -1936,24 +1979,7 @@ fn spawn_daemon_slot_actor() -> mpsc::UnboundedSender<DaemonActorCmd> {
                         transitioning.remove(&project_id);
                     }
                 }
-                DaemonActorCmd::StoreStagedMcpSecrets {
-                    project_id,
-                    secrets,
-                    reply,
-                } => {
-                    if secrets.is_empty() {
-                        staged_secrets.remove(&project_id);
-                    } else {
-                        staged_secrets.insert(project_id, secrets);
-                    }
-                    let _ = reply.send(());
-                }
-                DaemonActorCmd::TakeStagedMcpSecrets { project_id, reply } => {
-                    let taken = staged_secrets.remove(&project_id).unwrap_or_default();
-                    let _ = reply.send(taken);
-                }
                 DaemonActorCmd::TakeAllSlotsForShutdown { reply } => {
-                    staged_secrets.clear();
                     let taken: Vec<SlotEntry> = std::mem::take(&mut slots).into_values().collect();
                     let _ = reply.send(taken);
                 }
@@ -1976,6 +2002,7 @@ struct CoreDaemonInner {
     oauth_manager: OAuthFlowManager,
     codemode_sandbox: Arc<CodemodeSandbox>,
     actor_tx: mpsc::UnboundedSender<DaemonActorCmd>,
+    standby_sync_tx: mpsc::UnboundedSender<String>,
     active_project_tx: watch::Sender<String>,
     active_project_rx: watch::Receiver<String>,
     default_model_tx: watch::Sender<ModelSelection>,
@@ -2133,6 +2160,7 @@ impl C1CoreDaemon {
         );
 
         let actor_tx = spawn_daemon_slot_actor();
+        let (standby_sync_tx, standby_sync_rx) = mpsc::unbounded_channel::<String>();
         let (active_project_tx, active_project_rx) = watch::channel(config.project_id.clone());
         let (default_model_tx, default_model_rx) = watch::channel(initial_default_model);
         let (change_tx_raw, change_rx) = watch::channel(1_u64);
@@ -2158,6 +2186,7 @@ impl C1CoreDaemon {
                 oauth_manager,
                 codemode_sandbox,
                 actor_tx,
+                standby_sync_tx,
                 active_project_tx,
                 active_project_rx,
                 default_model_tx,
@@ -2169,6 +2198,8 @@ impl C1CoreDaemon {
                 shutdown_rx,
             }),
         };
+
+        daemon.spawn_standby_sync_debouncer(standby_sync_rx);
 
         let initial_db = project_db_path(&config.data_dir, &config.project_id);
         if config.mode == DaemonMode::Active || initial_db.exists() {
@@ -2382,7 +2413,10 @@ impl C1CoreDaemon {
                         );
                     }
                 };
-                match self.move_activate(&msg.project_id, msg.expected_epoch).await {
+                match self
+                    .move_activate(msg.project_id(), msg.expected_epoch())
+                    .await
+                {
                     Ok(auth) => C1Response::Ok {
                         data: serde_json::to_value(auth).ok(),
                     },
@@ -2644,6 +2678,7 @@ impl C1CoreDaemon {
             codemode_sandbox: Arc::clone(&self.inner.codemode_sandbox),
             profile: self.inner.profile.clone(),
             change_tx: Arc::clone(&self.inner.change_tx),
+            standby_sync_tx: self.inner.standby_sync_tx.clone(),
             inspect_cb: self.build_inspect_callback(),
             force_read_only,
             existing_lock: None,
@@ -2697,12 +2732,308 @@ impl C1CoreDaemon {
         bump_change(&self.inner.change_tx);
     }
 
+    fn schedule_standby_sync(&self, project_id: &str) {
+        let _ = self.inner.standby_sync_tx.send(project_id.to_owned());
+    }
+
+    fn spawn_standby_sync_debouncer(&self, mut rx: mpsc::UnboundedReceiver<String>) {
+        let weak_inner = Arc::downgrade(&self.inner);
+        let mut shutdown_rx = self.inner.shutdown_rx.clone();
+        tokio::spawn(async move {
+            let mut deadlines: BTreeMap<String, tokio::time::Instant> = BTreeMap::new();
+            loop {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+                let next_due = deadlines
+                    .iter()
+                    .min_by_key(|(_, due)| **due)
+                    .map(|(pid, due)| (pid.clone(), *due));
+
+                match next_due {
+                    None => {
+                        tokio::select! {
+                            maybe_pid = rx.recv() => {
+                                let Some(pid) = maybe_pid else { break; };
+                                deadlines.insert(
+                                    pid,
+                                    tokio::time::Instant::now()
+                                        + Duration::from_millis(STANDBY_SYNC_DEBOUNCE_MS),
+                                );
+                            }
+                            _ = shutdown_rx.changed() => {
+                                if *shutdown_rx.borrow() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Some((due_pid, due_at)) => {
+                        tokio::select! {
+                            maybe_pid = rx.recv() => {
+                                let Some(pid) = maybe_pid else { break; };
+                                deadlines.insert(
+                                    pid,
+                                    tokio::time::Instant::now()
+                                        + Duration::from_millis(STANDBY_SYNC_DEBOUNCE_MS),
+                                );
+                            }
+                            _ = tokio::time::sleep_until(due_at) => {
+                                deadlines.remove(&due_pid);
+                                let Some(inner) = weak_inner.upgrade() else {
+                                    break;
+                                };
+                                let daemon = C1CoreDaemon { inner };
+                                let _ = daemon.push_configured_standby_sync(&due_pid).await;
+                            }
+                            _ = shutdown_rx.changed() => {
+                                if *shutdown_rx.borrow() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    async fn push_configured_standby_sync(&self, project_id: &str) -> Result<(), String> {
+        let SlotLookup::Open(slot) = self.lookup_slot(project_id).await else {
+            return Ok(());
+        };
+        if slot.read_only
+            || slot
+                .authority()
+                .is_none_or(|a| a.state != AuthorityState::Active)
+        {
+            return Ok(());
+        }
+        let Some(peer) = slot.standby_rx.borrow().clone() else {
+            return Ok(());
+        };
+        let _ = self
+            .push_standby_sync_to_peer(
+                &slot,
+                project_id,
+                peer.target_owner_id,
+                peer.target_socket,
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn push_standby_sync_to_peer(
+        &self,
+        slot: &SlotHandle,
+        project_id: &str,
+        peer_owner: String,
+        peer_socket: String,
+    ) -> Result<(u64, String, StandbyPeerView), String> {
+        let db_path = slot.db_path.clone();
+        let snap = tokio::task::spawn_blocking(move || read_live_snapshot_copy_sync(&db_path))
+            .await
+            .map_err(|e| format!("standby snapshot worker panicked: {e}"))??;
+
+        let epoch = slot.current_epoch();
+        let wire = TransferStandbyReceiveWire {
+            kind: "transfer.standby_receive".to_owned(),
+            project_id: project_id.to_owned(),
+            name: slot.project_name(),
+            workspace_path: slot.workspace_path.clone(),
+            epoch,
+            owner_id: self.inner.config.owner_id.clone(),
+            owner_socket: self.inner.socket_str.clone(),
+            snapshot_base64: BASE64_STANDARD.encode(&snap.bytes),
+            sha256: snap.sha256.clone(),
+        };
+
+        match send_peer_core_payload(&peer_socket, &wire, Duration::from_secs(30)).await {
+            Ok(C1Response::Ok { .. }) => {}
+            Ok(C1Response::Error { message, .. }) => return Err(message),
+            Ok(other) => return Err(format!("Unexpected peer response: {other:?}")),
+            Err(err) => return Err(err),
+        }
+
+        if let Ok(prof_snap) = self.inner.profile.export_sync_snapshot().await {
+            let _ = send_peer_core_payload(
+                &peer_socket,
+                &C1Request::ProfileSync {
+                    source_owner_id: self.inner.config.owner_id.clone(),
+                    projects: prof_snap.projects,
+                    hosts: prof_snap.hosts,
+                    preferences: prof_snap.preferences,
+                },
+                Duration::from_secs(5),
+            )
+            .await;
+        }
+
+        let now_ms = now_unix_ms();
+        let updated_peer = StandbyPeerView {
+            target_owner_id: peer_owner,
+            target_socket: peer_socket,
+            last_synced_at_ms: Some(now_ms),
+            last_synced_epoch: Some(epoch),
+        };
+        let _ = slot.standby_tx.send(Some(updated_peer.clone()));
+        let bg = background_context();
+        let peer_for_tx = updated_peer.clone();
+        let _ = slot
+            .harness
+            .session()
+            .commit(
+                move |tx| {
+                    let peer_for_tx = peer_for_tx.clone();
+                    async move {
+                        let mut doc = tx
+                            .conversation_doc(c1_standby_doc(), ROOT_CONVERSATION_ID)
+                            .await?;
+                        doc.peer = Some(peer_for_tx);
+                        doc.flush()?;
+                        Ok(())
+                    }
+                },
+                &bg,
+            )
+            .await;
+        bump_change(&self.inner.change_tx);
+        Ok((epoch, snap.sha256, updated_peer))
+    }
+
+    async fn reconcile_profile_sync_fencing(&self, merged_projects: &[ProjectSummary]) {
+        for proj in merged_projects {
+            if proj.owner_id == self.inner.config.owner_id || !is_safe_id(&proj.project_id) {
+                continue;
+            }
+            let db_path = project_db_path(&self.inner.config.data_dir, &proj.project_id);
+            let slot_loaded = !matches!(self.lookup_slot(&proj.project_id).await, SlotLookup::Missing);
+            if !slot_loaded && !db_path.exists() {
+                continue;
+            }
+            self.auto_fence_project_if_stale(proj).await;
+        }
+    }
+
+    async fn auto_fence_project_if_stale(&self, remote_summary: &ProjectSummary) {
+        let project_id = &remote_summary.project_id;
+        let Ok((current, guard)) = self.acquire_transition(project_id).await else {
+            return;
+        };
+        let db_path = project_db_path(&self.inner.config.data_dir, project_id);
+
+        let local_auth = match current {
+            Some(SlotEntry::Open { ref handle, .. }) => handle
+                .authority()
+                .or_else(|| read_authority_sync(&db_path).ok().flatten()),
+            Some(SlotEntry::Freezing { ref record, .. }) => Some(record.authority.clone()),
+            None => read_authority_sync(&db_path).ok().flatten(),
+        };
+        let Some(local_auth) = local_auth else {
+            guard.finish(current);
+            return;
+        };
+
+        let Some(fenced_target) =
+            transition_profile_sync_fence(&local_auth, &self.inner.config.owner_id, remote_summary)
+        else {
+            guard.finish(current);
+            return;
+        };
+
+        let was_open = matches!(current, Some(SlotEntry::Open { .. }));
+        let (name_hint, ws_hint) = match current {
+            Some(SlotEntry::Open { handle, mut lock }) => {
+                let nm = handle.project_name();
+                let ws = handle.workspace_path.clone();
+                handle.shutdown_slot(true).await;
+                if let Some(ref mut lk) = lock {
+                    lk.release();
+                }
+                (Some(nm), Some(ws))
+            }
+            Some(SlotEntry::Freezing { record, mut lock }) => {
+                if let Some(ref mut lk) = lock {
+                    lk.release();
+                }
+                (
+                    Some(record.prepared.name),
+                    Some(record.prepared.workspace_path),
+                )
+            }
+            None => (None, None),
+        };
+
+        if update_authority_sync(
+            &db_path,
+            AuthorityState::Fenced,
+            Some(UpdateAuthorityOptions {
+                epoch: Some(fenced_target.epoch),
+                owner_id: Some(self.inner.config.owner_id.clone()),
+                moved_to: fenced_target.moved_to,
+            }),
+        )
+        .is_err()
+        {
+            guard.finish(None);
+            return;
+        }
+
+        if was_open {
+            let (name, workspace_path) = self
+                .resolve_project_metadata(project_id, name_hint.as_deref(), ws_hint.as_deref())
+                .await;
+            let default_model = self.inner.default_model_rx.borrow().clone();
+            if let Ok((ro_handle, ro_lock)) = open_project_slot(OpenSlotParams {
+                project_id: project_id.clone(),
+                name,
+                workspace_path,
+                data_dir: self.inner.config.data_dir.clone(),
+                owner_id: self.inner.config.owner_id.clone(),
+                owner_socket: self.inner.socket_str.clone(),
+                default_execd_socket: self.inner.config.execd_socket.clone(),
+                core_keypair: self.inner.core_keypair.clone(),
+                daemon_mode: self.inner.config.mode,
+                built_models: self.inner.built_models.clone(),
+                default_model,
+                mcp_secrets: Arc::clone(&self.inner.mcp_secrets),
+                codemode_sandbox: Arc::clone(&self.inner.codemode_sandbox),
+                profile: self.inner.profile.clone(),
+                change_tx: Arc::clone(&self.inner.change_tx),
+                standby_sync_tx: self.inner.standby_sync_tx.clone(),
+                inspect_cb: self.build_inspect_callback(),
+                force_read_only: true,
+                existing_lock: None,
+            })
+            .await
+            {
+                guard.finish(Some(SlotEntry::Open {
+                    handle: Box::new(ro_handle),
+                    lock: ro_lock,
+                }));
+            } else {
+                guard.finish(None);
+            }
+        } else {
+            guard.finish(None);
+        }
+        bump_change(&self.inner.change_tx);
+    }
+
     // ─── Explicit 4-Phase Fenced Project Mobility API ────────────────────────
 
     /// **Phase 1 (`MovePrepare`)**: Transitions `Active -> Freezing`, fences `GatedStorage`,
     /// marks `closing = true` (so any attached `c1-execd` stream detaches cleanly WITHOUT
     /// cancelling the remote job!), and drains `Harness` + SQLite handles.
     pub async fn move_prepare(&self, project_id: &str) -> Result<PreparedMove, String> {
+        let (prepared, _frozen) = self.move_prepare_typed(project_id).await?;
+        Ok(prepared)
+    }
+
+    async fn move_prepare_typed(
+        &self,
+        project_id: &str,
+    ) -> Result<(PreparedMove, MoveFrozen), String> {
         let _ = self
             .ensure_writable_slot(project_id)
             .await
@@ -2729,6 +3060,14 @@ impl C1CoreDaemon {
                 ));
             }
             return Err(format!("Project {project_id} is read-only"));
+        }
+
+        let current_auth = handle
+            .authority()
+            .ok_or_else(|| format!("Missing authority record for project {project_id}"))?;
+        if let Err(err) = transition_move_prepare(&current_auth, &self.inner.config.owner_id) {
+            guard.finish(Some(SlotEntry::Open { handle, lock }));
+            return Err(err);
         }
 
         let bg = background_context();
@@ -2758,6 +3097,7 @@ impl C1CoreDaemon {
         handle.shutdown_slot(true).await;
 
         let freezing_auth = update_authority_sync(&db_path, AuthorityState::Freezing, None)?;
+        let frozen_token = MoveFrozen::from_freezing_authority(&freezing_auth)?;
         let prepared = PreparedMove {
             project_id: project_id.to_owned(),
             name,
@@ -2775,7 +3115,7 @@ impl C1CoreDaemon {
             lock,
         }));
         bump_change(&self.inner.change_tx);
-        Ok(prepared)
+        Ok((prepared, frozen_token))
     }
 
     /// **Phase 2 (`MoveSnapshot`)**: Checkpoints WAL (`PRAGMA wal_checkpoint(TRUNCATE)`),
@@ -2838,7 +3178,96 @@ impl C1CoreDaemon {
         })
     }
 
-    /// Rolls a `Freezing` slot back to `Active` on the source Core if Phase 2/3/4 fails prior to commit.
+    fn staged_secret_scope(project_id: &str) -> String {
+        format!("__c1_stage__:{project_id}")
+    }
+
+    fn staged_secret_ids_path(&self, project_id: &str) -> PathBuf {
+        self.inner
+            .config
+            .data_dir
+            .join("projects")
+            .join(project_id)
+            .join(".staged-secret-ids.json")
+    }
+
+    fn read_staged_secret_ids_sync(path: &Path) -> Result<Vec<String>, String> {
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let raw = std::fs::read_to_string(path).map_err(|e| {
+            format!(
+                "Failed to read staged MCP secret manifest {}: {e}",
+                path.display()
+            )
+        })?;
+        serde_json::from_str::<Vec<String>>(&raw).map_err(|e| {
+            format!(
+                "Failed to parse staged MCP secret manifest {}: {e}",
+                path.display()
+            )
+        })
+    }
+
+    fn write_staged_secret_ids_sync(path: &Path, ids: &[String]) -> Result<(), String> {
+        if ids.is_empty() {
+            if path.exists() {
+                std::fs::remove_file(path).map_err(|e| {
+                    format!(
+                        "Failed to remove staged MCP secret manifest {}: {e}",
+                        path.display()
+                    )
+                })?;
+            }
+            return Ok(());
+        }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "Failed to create staged secret directory {}: {e}",
+                    parent.display()
+                )
+            })?;
+        }
+        let encoded = serde_json::to_vec(ids)
+            .map_err(|e| format!("Failed to encode staged MCP secret manifest: {e}"))?;
+        let tmp_path = path.with_extension("json.tmp");
+        {
+            use std::io::Write;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp_path).map_err(|e| {
+                format!(
+                    "Failed to open temp staged secret manifest {}: {e}",
+                    tmp_path.display()
+                )
+            })?;
+            file.write_all(&encoded)
+                .and_then(|()| file.sync_all())
+                .map_err(|e| {
+                    format!(
+                        "Failed to write staged secret manifest {}: {e}",
+                        tmp_path.display()
+                    )
+                })?;
+        }
+        std::fs::rename(&tmp_path, path).map_err(|e| {
+            format!(
+                "Failed to commit staged secret manifest {}: {e}",
+                path.display()
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Rolls a `Freezing` slot back to `Active` on the source Core if Phase 2/3 fails prior to fencing.
     pub async fn move_rollback(&self, project_id: &str) -> Result<AuthorityRecord, String> {
         let (current, guard) = self.acquire_transition(project_id).await?;
         let Some(SlotEntry::Freezing { record, lock }) = current else {
@@ -2846,12 +3275,21 @@ impl C1CoreDaemon {
             return Err(format!("Project {project_id} is not in Freezing state"));
         };
 
+        let next_auth =
+            match transition_move_rollback(&record.authority, &self.inner.config.owner_id) {
+                Ok(a) => a,
+                Err(err) => {
+                    guard.finish(Some(SlotEntry::Freezing { record, lock }));
+                    return Err(err);
+                }
+            };
+
         let restored_auth = update_authority_sync(
             &record.prepared.db_path,
-            AuthorityState::Active,
+            next_auth.state,
             Some(UpdateAuthorityOptions {
-                epoch: Some(record.prepared.source_epoch),
-                owner_id: Some(self.inner.config.owner_id.clone()),
+                epoch: Some(next_auth.epoch),
+                owner_id: Some(next_auth.owner_id),
                 moved_to: None,
             }),
         )?;
@@ -2873,6 +3311,7 @@ impl C1CoreDaemon {
             codemode_sandbox: Arc::clone(&self.inner.codemode_sandbox),
             profile: self.inner.profile.clone(),
             change_tx: Arc::clone(&self.inner.change_tx),
+            standby_sync_tx: self.inner.standby_sync_tx.clone(),
             inspect_cb: self.build_inspect_callback(),
             force_read_only: false,
             existing_lock: lock,
@@ -2888,55 +3327,55 @@ impl C1CoreDaemon {
     }
 
     /// **Phase 3 (`MoveStage`)**: Verifies SHA-256 on the destination/standby Core, atomically writes
-    /// `project.sqlite` in `AuthorityState::Staging` at `new_epoch`, and holds any transferred MCP
-    /// secrets strictly in RAM until `move_activate`.
+    /// `project.sqlite` in `AuthorityState::Staging` at `new_epoch`, and durably stages any
+    /// transferred MCP secrets into the host-local `McpSecretStore` staging scope (with a `0600`
+    /// non-secret ID manifest so staged secrets survive a destination Core restart before activation).
     pub async fn move_stage(&self, input: MoveStageInput) -> Result<AuthorityRecord, String> {
         if !is_safe_id(&input.project_id) {
             return Err(format!("Invalid projectId: {}", input.project_id));
         }
 
         let (current, guard) = self.acquire_transition(&input.project_id).await?;
-        if let Some(existing) = current {
-            match existing {
-                SlotEntry::Open { handle, mut lock } => {
-                    if !handle.read_only
-                        && handle
-                            .authority()
-                            .is_some_and(|a| a.state == AuthorityState::Active && a.epoch >= input.new_epoch)
-                    {
-                        guard.finish(Some(SlotEntry::Open { handle, lock }));
-                        return Err(format!(
-                            "Refusing stage on active project {} at epoch >= {}",
-                            input.project_id, input.new_epoch
-                        ));
-                    }
-                    handle.shutdown_slot(true).await;
-                    if let Some(ref mut lk) = lock {
-                        lk.release();
-                    }
-                }
-                SlotEntry::Freezing { record, lock } => {
-                    guard.finish(Some(SlotEntry::Freezing { record, lock }));
-                    return Err(format!("Project {} is currently freezing", input.project_id));
-                }
-            }
-        }
-
         let db_path = project_db_path(&self.inner.config.data_dir, &input.project_id);
-        let pid_for_stage = input.project_id.clone();
         let owner_for_stage = if input.target_owner_id.trim().is_empty() {
             self.inner.config.owner_id.clone()
         } else {
             input.target_owner_id.clone()
         };
+
+        let existing_auth = match &current {
+            Some(SlotEntry::Open { handle, .. }) => handle.authority(),
+            Some(SlotEntry::Freezing { record, .. }) => Some(record.authority.clone()),
+            None => read_authority_sync(&db_path).ok().flatten(),
+        };
+
+        if let Err(err) = transition_move_stage(
+            existing_auth.as_ref(),
+            &input.project_id,
+            input.new_epoch,
+            &owner_for_stage,
+        ) {
+            guard.finish(current);
+            return Err(err);
+        }
+
+        if let Some(SlotEntry::Open { handle, mut lock }) = current {
+            handle.shutdown_slot(true).await;
+            if let Some(ref mut lk) = lock {
+                lk.release();
+            }
+        }
+
+        let pid_for_stage = input.project_id.clone();
         let bytes = input.bytes;
         let expected_sha = input.sha256;
         let new_epoch = input.new_epoch;
 
         let owner_for_blocking = owner_for_stage.clone();
+        let db_for_stage = db_path.clone();
         let staged_auth = tokio::task::spawn_blocking(move || {
             stage_snapshot_sync(
-                &db_path,
+                &db_for_stage,
                 &pid_for_stage,
                 new_epoch,
                 &owner_for_blocking,
@@ -2946,6 +3385,64 @@ impl C1CoreDaemon {
         })
         .await
         .map_err(|e| format!("stage_snapshot worker panicked: {e}"))??;
+
+        let stage_scope = Self::staged_secret_scope(&input.project_id);
+        let manifest_path = self.staged_secret_ids_path(&input.project_id);
+        if let Ok(prev_ids) = Self::read_staged_secret_ids_sync(&manifest_path) {
+            for old_sid in prev_ids {
+                let _ = self
+                    .inner
+                    .mcp_secrets
+                    .delete_secret(&stage_scope, &old_sid)
+                    .await;
+            }
+        }
+
+        let mut staged_ids: Vec<String> = Vec::with_capacity(input.mcp_secrets.len());
+        for entry in &input.mcp_secrets {
+            if let Err(err) = self
+                .inner
+                .mcp_secrets
+                .set_secret(
+                    &stage_scope,
+                    &entry.server_id,
+                    McpSecretBundle {
+                        bearer_token: entry.bearer_token.clone(),
+                        headers: entry.headers.clone(),
+                        env: entry.env.clone(),
+                        allowed_hosts: entry.allowed_hosts.clone(),
+                    },
+                )
+                .await
+            {
+                for written_sid in &staged_ids {
+                    let _ = self
+                        .inner
+                        .mcp_secrets
+                        .delete_secret(&stage_scope, written_sid)
+                        .await;
+                }
+                let _ = Self::write_staged_secret_ids_sync(&manifest_path, &[]);
+                guard.finish(None);
+                return Err(format!(
+                    "Failed to durably stage MCP secret for server {}: {err}",
+                    entry.server_id
+                ));
+            }
+            staged_ids.push(entry.server_id.clone());
+        }
+
+        if let Err(err) = Self::write_staged_secret_ids_sync(&manifest_path, &staged_ids) {
+            for written_sid in &staged_ids {
+                let _ = self
+                    .inner
+                    .mcp_secrets
+                    .delete_secret(&stage_scope, written_sid)
+                    .await;
+            }
+            guard.finish(None);
+            return Err(err);
+        }
 
         let _ = self
             .inner
@@ -2962,26 +3459,15 @@ impl C1CoreDaemon {
             })
             .await;
 
-        let (sec_tx, sec_rx) = oneshot::channel();
-        let _ = self
-            .inner
-            .actor_tx
-            .send(DaemonActorCmd::StoreStagedMcpSecrets {
-                project_id: input.project_id,
-                secrets: input.mcp_secrets,
-                reply: sec_tx,
-            });
-        let _ = sec_rx.await;
-
         guard.finish(None);
         bump_change(&self.inner.change_tx);
         Ok(staged_auth)
     }
 
-    /// **Phase 4a (`MoveActivate` on destination Core)**: Persists staged MCP secrets to host-local
-    /// `McpSecretStore`, acquires `ProjectLock`, transitions `Staging -> Active` at `expected_epoch`,
-    /// opens writable `Harness` (automatically replaying Code Mode journals and re-attaching
-    /// in-flight `c1-execd` jobs from `C1JobsDoc`!), reconciles MCP auth, and rebinds parked approvals.
+    /// **Phase 4b (`MoveActivate` on destination Core)**: Promotes durably staged MCP secrets into
+    /// live host-local `McpSecretStore` entries (explicitly surfacing any Keychain write failure and
+    /// marking failed servers `auth_required`), acquires `ProjectLock`, transitions `Staging -> Active`
+    /// at `expected_epoch`, opens writable `Harness`, reconciles MCP auth, and rebinds parked approvals.
     pub async fn move_activate(
         &self,
         project_id: &str,
@@ -3004,53 +3490,87 @@ impl C1CoreDaemon {
         }
 
         let db_path = project_db_path(&self.inner.config.data_dir, project_id);
-        let Some(cur_auth) = read_authority_sync(&db_path)? else {
-            guard.finish(None);
-            return Err(format!("No staged database found for project {project_id}"));
+        let cur_auth = read_authority_sync(&db_path)?;
+        let next_auth = match transition_move_activate(
+            cur_auth.as_ref(),
+            expected_epoch,
+            &self.inner.config.owner_id,
+        ) {
+            Ok(a) => a,
+            Err(err) => {
+                guard.finish(None);
+                return Err(err);
+            }
         };
-        if cur_auth.epoch != expected_epoch {
-            guard.finish(None);
-            return Err(format!(
-                "Staged epoch mismatch for {project_id}: expected {expected_epoch}, found {}",
-                cur_auth.epoch
-            ));
-        }
 
-        let (sec_tx, sec_rx) = oneshot::channel();
-        let _ = self
-            .inner
-            .actor_tx
-            .send(DaemonActorCmd::TakeStagedMcpSecrets {
-                project_id: project_id.to_owned(),
-                reply: sec_tx,
-            });
-        let staged_secrets = sec_rx.await.unwrap_or_default();
-        for entry in staged_secrets {
-            let _ = self
-                .inner
-                .mcp_secrets
-                .set_secret(
-                    project_id,
-                    &entry.server_id,
-                    McpSecretBundle {
-                        bearer_token: entry.bearer_token.clone(),
-                        headers: entry.headers.clone(),
-                        env: entry.env.clone(),
-                        allowed_hosts: entry.allowed_hosts.clone(),
-                    },
-                )
-                .await;
+        let stage_scope = Self::staged_secret_scope(project_id);
+        let manifest_path = self.staged_secret_ids_path(project_id);
+        let mut failed_secret_writes: BTreeMap<String, String> = BTreeMap::new();
+        let mut remaining_staged_ids: Vec<String> = Vec::new();
+        let staged_ids = match Self::read_staged_secret_ids_sync(&manifest_path) {
+            Ok(ids) => ids,
+            Err(err) => {
+                failed_secret_writes.insert("*".to_owned(), err);
+                Vec::new()
+            }
+        };
+
+        for sid in staged_ids {
+            match self.inner.mcp_secrets.get_secret(&stage_scope, &sid).await {
+                Ok(Some(bundle)) => {
+                    match self
+                        .inner
+                        .mcp_secrets
+                        .set_secret(project_id, &sid, bundle)
+                        .await
+                    {
+                        Ok(_) => {
+                            let _ = self
+                                .inner
+                                .mcp_secrets
+                                .delete_secret(&stage_scope, &sid)
+                                .await;
+                        }
+                        Err(err) => {
+                            failed_secret_writes.insert(
+                                sid.clone(),
+                                format!(
+                                    "Failed to persist migrated MCP secret into destination secret store: {err}"
+                                ),
+                            );
+                            remaining_staged_ids.push(sid);
+                        }
+                    }
+                }
+                Ok(None) => {
+                    failed_secret_writes.insert(
+                        sid,
+                        "Staged MCP secret was missing from destination secret store during activation"
+                            .to_owned(),
+                    );
+                }
+                Err(err) => {
+                    failed_secret_writes.insert(
+                        sid.clone(),
+                        format!(
+                            "Failed to read staged MCP secret from destination secret store: {err}"
+                        ),
+                    );
+                    remaining_staged_ids.push(sid);
+                }
+            }
         }
+        let _ = Self::write_staged_secret_ids_sync(&manifest_path, &remaining_staged_ids);
 
         let mut lock = ProjectLock::new(project_lock_path(&self.inner.config.data_dir, project_id));
         lock.acquire(&self.inner.config.owner_id)?;
 
         let active_auth = match update_authority_sync(
             &db_path,
-            AuthorityState::Active,
+            next_auth.state,
             Some(UpdateAuthorityOptions {
-                epoch: Some(expected_epoch),
-                owner_id: Some(self.inner.config.owner_id.clone()),
+                epoch: Some(next_auth.epoch),
+                owner_id: Some(next_auth.owner_id),
                 moved_to: None,
             }),
         ) {
@@ -3083,6 +3603,7 @@ impl C1CoreDaemon {
             codemode_sandbox: Arc::clone(&self.inner.codemode_sandbox),
             profile: self.inner.profile.clone(),
             change_tx: Arc::clone(&self.inner.change_tx),
+            standby_sync_tx: self.inner.standby_sync_tx.clone(),
             inspect_cb: self.build_inspect_callback(),
             force_read_only: false,
             existing_lock: Some(lock),
@@ -3096,7 +3617,8 @@ impl C1CoreDaemon {
             }
         };
 
-        reconcile_mcp_auth_on_destination(&handle, &self.inner.mcp_secrets).await;
+        reconcile_mcp_auth_on_destination(&handle, &self.inner.mcp_secrets, &failed_secret_writes)
+            .await;
         rebind_all_stale_epoch_approvals(&handle).await;
 
         let _ = self.inner.active_project_tx.send(project_id.to_owned());
@@ -3105,12 +3627,25 @@ impl C1CoreDaemon {
             lock: held_lock,
         }));
         self.note_mutation();
+
+        if !failed_secret_writes.is_empty() {
+            let summary = failed_secret_writes
+                .iter()
+                .map(|(sid, msg)| format!("{sid}: {msg}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(format!(
+                "Activated project {project_id} at epoch {expected_epoch}, but failed to persist migrated MCP secrets (affected servers marked authRequired): {summary}"
+            ));
+        }
+
         Ok(active_auth)
     }
 
-    /// **Phase 4b (`MoveCommit` on source Core)**: Stamps `Freezing -> Fenced` with `MovedTarget`,
-    /// updates `ProfileStore`, releases `ProjectLock`, and reopens the slot in read-only mode so
-    /// status inspection succeeds while mutating RPCs return `C1Response::ProjectMoved`.
+    /// **Phase 4a (`MoveCommit` on source Core)**: Stamps `Freezing -> Fenced` with `MovedTarget`
+    /// (`fsync`) BEFORE destination activation, updates `ProfileStore`, releases `ProjectLock`,
+    /// and reopens the slot in read-only mode so status inspection succeeds while mutating RPCs
+    /// return `C1Response::ProjectMoved`.
     pub async fn move_commit(
         &self,
         project_id: &str,
@@ -3129,13 +3664,25 @@ impl C1CoreDaemon {
             socket: target_socket.to_owned(),
             epoch: new_epoch,
         };
+        let next_auth = match transition_move_commit_fence(
+            &record.authority,
+            &self.inner.config.owner_id,
+            moved_target,
+        ) {
+            Ok(a) => a,
+            Err(err) => {
+                guard.finish(Some(SlotEntry::Freezing { record, lock }));
+                return Err(err);
+            }
+        };
+
         let fenced_auth = update_authority_sync(
             &record.prepared.db_path,
-            AuthorityState::Fenced,
+            next_auth.state,
             Some(UpdateAuthorityOptions {
-                epoch: Some(record.prepared.source_epoch),
-                owner_id: Some(self.inner.config.owner_id.clone()),
-                moved_to: Some(moved_target),
+                epoch: Some(next_auth.epoch),
+                owner_id: Some(next_auth.owner_id),
+                moved_to: next_auth.moved_to,
             }),
         )?;
 
@@ -3175,6 +3722,7 @@ impl C1CoreDaemon {
             codemode_sandbox: Arc::clone(&self.inner.codemode_sandbox),
             profile: self.inner.profile.clone(),
             change_tx: Arc::clone(&self.inner.change_tx),
+            standby_sync_tx: self.inner.standby_sync_tx.clone(),
             inspect_cb: self.build_inspect_callback(),
             force_read_only: true,
             existing_lock: None,
@@ -3214,28 +3762,37 @@ impl C1CoreDaemon {
             return Err(format!("Invalid projectId: {project_id}"));
         }
         let (current, guard) = self.acquire_transition(project_id).await?;
-        if let Some(existing) = current {
-            match existing {
-                SlotEntry::Open { handle, mut lock } => {
-                    if !handle.read_only {
-                        guard.finish(Some(SlotEntry::Open { handle, lock }));
-                        return Err(format!(
-                            "Refusing standby_receive over writable active project {project_id}"
-                        ));
-                    }
-                    handle.shutdown_slot(true).await;
-                    if let Some(ref mut lk) = lock {
-                        lk.release();
-                    }
-                }
-                SlotEntry::Freezing { record, lock } => {
-                    guard.finish(Some(SlotEntry::Freezing { record, lock }));
-                    return Err(format!("Project {project_id} is freezing"));
-                }
+        let db_path = project_db_path(&self.inner.config.data_dir, project_id);
+
+        let existing_auth = match &current {
+            Some(SlotEntry::Open { handle, .. }) => handle.authority(),
+            Some(SlotEntry::Freezing { record, .. }) => Some(record.authority.clone()),
+            None => read_authority_sync(&db_path).ok().flatten(),
+        };
+
+        if let Err(err) = transition_standby_receive(
+            existing_auth.as_ref(),
+            project_id,
+            epoch,
+            &self.inner.config.owner_id,
+        ) {
+            guard.finish(current);
+            return Err(err);
+        }
+
+        if let Some(SlotEntry::Open { handle, mut lock }) = current {
+            if !handle.read_only {
+                guard.finish(Some(SlotEntry::Open { handle, lock }));
+                return Err(format!(
+                    "Refusing standby_receive over writable active project {project_id}"
+                ));
+            }
+            handle.shutdown_slot(true).await;
+            if let Some(ref mut lk) = lock {
+                lk.release();
             }
         }
 
-        let db_path = project_db_path(&self.inner.config.data_dir, project_id);
         let pid_owned = project_id.to_owned();
         let self_owner = self.inner.config.owner_id.clone();
         let bytes_vec = bytes.to_vec();
@@ -3286,6 +3843,7 @@ impl C1CoreDaemon {
             codemode_sandbox: Arc::clone(&self.inner.codemode_sandbox),
             profile: self.inner.profile.clone(),
             change_tx: Arc::clone(&self.inner.change_tx),
+            standby_sync_tx: self.inner.standby_sync_tx.clone(),
             inspect_cb: self.build_inspect_callback(),
             force_read_only: true,
             existing_lock: None,
@@ -4163,14 +4721,19 @@ impl C1CoreDaemon {
         match self
             .inner
             .profile
-            .import_sync_snapshot(ProfileSyncSnapshot {
+            .import_sync_snapshot_for_reconcile(ProfileSyncSnapshot {
                 projects,
                 hosts,
                 preferences,
             })
             .await
         {
-            Ok(merged) => {
+            Ok(pending) => {
+                let merged = pending
+                    .reconcile_with(|projs| async move {
+                        self.reconcile_profile_sync_fencing(&projs).await;
+                    })
+                    .await;
                 if let Ok(Some(sel)) = self.inner.profile.get_default_model().await
                     && self
                         .inner
@@ -4461,7 +5024,7 @@ impl C1CoreDaemon {
             let _ = slot.harness.root_conversation(&bg).await;
         }
 
-        rebind_stale_epoch_approvals_for_conversation(&slot, conv_id, &bg).await;
+        rebind_stale_epoch_approvals_for_conversation(&slot, conv_id, &bg, true).await;
 
         let conv_exists = slot
             .harness
@@ -4910,120 +5473,134 @@ impl C1CoreDaemon {
             Err(e) => return error_resp("not_found", e),
         };
 
-        if let Ok(Some(existing)) = slot
-            .harness
-            .session()
-            .storage()
-            .submission_by_request(conv_id, &clean_req_id, &bg)
-            .await
-        {
-            return C1Response::Ok {
-                data: Some(serde_json::json!({
-                    "submissionId": existing.id.to_string(),
-                    "deduplicated": true,
-                })),
-            };
-        }
-
-        let modules_map: BTreeMap<String, TurnTailModuleInput> = slot
-            .harness
-            .session()
-            .snapshot_conversation(c1_modules_doc(), ROOT_CONVERSATION_ID, &bg)
-            .await
-            .ok()
-            .flatten()
-            .map(|d| {
-                d.items
-                    .into_iter()
-                    .map(|(k, v)| (k, stored_module_to_turn_tail(&v)))
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let mcp_servers_map = slot
-            .harness
-            .session()
-            .snapshot_conversation(c1_mcp_servers_doc(), ROOT_CONVERSATION_ID, &bg)
-            .await
-            .ok()
-            .flatten()
-            .map(|d| d.items)
-            .unwrap_or_default();
-
+        let _ = (&params.local_time_iso, &params.timezone);
         let expected_draft = params.expected_draft;
+        let content_raw = params.content;
         let now_ms = now_unix_ms();
-        let pre_submit_res: Result<Result<String, String>, _> = slot
+        let req_id_tx = clean_req_id.clone();
+        let conv_tx = conv.clone();
+        let bg_tx = bg.clone();
+
+        let commit_res = slot
             .harness
             .session()
             .commit(
                 move |tx| {
                     let expected_draft = expected_draft.clone();
-                    let modules_map = modules_map.clone();
-                    let mcp_servers_map = mcp_servers_map.clone();
+                    let content_raw = content_raw.clone();
+                    let req_id = req_id_tx.clone();
+                    let conv = conv_tx.clone();
+                    let ctx = bg_tx.clone();
                     async move {
-                        let mut draft_guard = tx.conversation_doc(c1_draft_doc(), conv_id).await?;
-                        if let Some(ref exp) = expected_draft
-                            && &draft_guard.text != exp
-                        {
-                            return Ok(Err(format!(
-                                "Draft conflict: expected {:?}, current {:?}",
-                                exp, draft_guard.text
-                            )));
+                        if let Some(existing) = tx.submission_by_request(conv_id, &req_id).await? {
+                            return Ok(SubmitInTxOutcome::Admitted {
+                                submission: existing,
+                                wake_scheduler: false,
+                                deduplicated: true,
+                            });
                         }
-                        draft_guard.text.clear();
-                        draft_guard.updated_at_ms = now_ms;
-                        draft_guard.flush()?;
+
+                        let modules_doc = tx
+                            .conversation_doc(c1_modules_doc(), ROOT_CONVERSATION_ID)
+                            .await?;
+                        let modules_map: BTreeMap<String, TurnTailModuleInput> = modules_doc
+                            .items
+                            .iter()
+                            .map(|(k, v)| (k.clone(), stored_module_to_turn_tail(v)))
+                            .collect();
+                        let mcp_doc = tx
+                            .conversation_doc(c1_mcp_servers_doc(), ROOT_CONVERSATION_ID)
+                            .await?;
+                        let mcp_servers_map = mcp_doc.items.clone();
 
                         let mut tail_guard = tx
                             .conversation_doc(c1_turn_tail_state_doc(), conv_id)
                             .await?;
+                        let mut draft_guard = tx.conversation_doc(c1_draft_doc(), conv_id).await?;
+
                         let tail = build_turn_tail_injection(
                             &mut tail_guard,
                             &modules_map,
                             &mcp_servers_map,
                         );
-                        tail_guard.flush()?;
-                        Ok(Ok(tail))
+                        let final_text = if tail.is_empty() {
+                            content_raw
+                        } else {
+                            format!("{content_raw}\n\n{tail}")
+                        };
+
+                        let outcome = conv
+                            .submit_in_tx(
+                                &tx,
+                                SubmitInputOptions {
+                                    content: UserContent::Text(final_text),
+                                    request_id: Some(req_id),
+                                    when_busy: WhenBusy::FollowUp,
+                                    when_idle: WhenIdle::Run,
+                                    model_override: None,
+                                    data: None,
+                                },
+                                &ctx,
+                            )
+                            .await?;
+
+                        if matches!(
+                            outcome,
+                            SubmitInTxOutcome::Admitted {
+                                deduplicated: false,
+                                ..
+                            }
+                        ) {
+                            tail_guard.flush()?;
+                            let should_clear_draft = match expected_draft.as_deref() {
+                                None => !draft_guard.text.is_empty(),
+                                Some(exp) => {
+                                    draft_guard.text == exp && !draft_guard.text.is_empty()
+                                }
+                            };
+                            if should_clear_draft {
+                                draft_guard.text.clear();
+                                draft_guard.updated_at_ms = now_ms;
+                                draft_guard.flush()?;
+                            }
+                        }
+
+                        Ok(outcome)
                     }
                 },
                 &bg,
             )
             .await;
 
-        let tail = match pre_submit_res {
-            Ok(Ok(t)) => t,
-            Ok(Err(conflict_msg)) => return error_resp("draft_conflict", conflict_msg),
-            Err(e) => return error_resp("submit_error", e.to_string()),
-        };
-
-        let _ = (&params.local_time_iso, &params.timezone);
-        let final_text = if tail.is_empty() {
-            params.content
-        } else {
-            format!("{}\n\n{tail}", params.content)
-        };
-
-        match conv
-            .submit(
-                SubmitInputOptions {
-                    content: UserContent::Text(final_text),
-                    request_id: Some(clean_req_id),
-                    when_busy: WhenBusy::FollowUp,
-                    when_idle: WhenIdle::Run,
-                    model_override: None,
-                    data: None,
-                },
-                &bg,
-            )
-            .await
-        {
-            Ok(sub) => {
-                self.note_mutation();
-                C1Response::Ok {
-                    data: Some(serde_json::json!({
-                        "submissionId": sub.id().to_string(),
-                    })),
+        match commit_res {
+            Ok(SubmitInTxOutcome::Admitted {
+                submission,
+                wake_scheduler,
+                deduplicated,
+            }) => {
+                if wake_scheduler {
+                    slot.harness.scheduler().wake();
                 }
+                if !deduplicated {
+                    self.note_mutation();
+                }
+                let data = if deduplicated {
+                    serde_json::json!({
+                        "submissionId": submission.id.to_string(),
+                        "deduplicated": true,
+                    })
+                } else {
+                    serde_json::json!({
+                        "submissionId": submission.id.to_string(),
+                    })
+                };
+                C1Response::Ok { data: Some(data) }
+            }
+            Ok(SubmitInTxOutcome::RejectedBusy) => {
+                error_resp("conversation_busy", "Conversation is busy")
+            }
+            Ok(SubmitInTxOutcome::RejectedIdle) => {
+                error_resp("conversation_idle", "Conversation is idle")
             }
             Err(e) => error_resp("submit_error", e.to_string()),
         }
@@ -5169,9 +5746,9 @@ impl C1CoreDaemon {
 
         let conv_id = parse_conversation_id(params.conversation_id.as_deref());
         let bg = background_context();
-        rebind_stale_epoch_approvals_for_conversation(&slot, conv_id, &bg).await;
+        rebind_stale_epoch_approvals_for_conversation(&slot, conv_id, &bg, false).await;
 
-        let live_executor = if grant_scope == GrantScope::Epoch {
+        let live_executor = if approve {
             let pending_exec_id = slot
                 .harness
                 .session()
@@ -5195,10 +5772,17 @@ impl C1CoreDaemon {
                         workspace_root: h.workspace_root,
                     }),
                     Err(e) => {
-                        return error_resp(
-                            "executor_unavailable",
-                            format!("Cannot verify executor identity for epoch grant: {e}"),
-                        );
+                        if grant_scope == GrantScope::Epoch
+                            || pending_exec_id
+                                .as_deref()
+                                .is_some_and(|id| !id.is_empty() && id != "local-executor")
+                        {
+                            return error_resp(
+                                "executor_unavailable",
+                                format!("Cannot verify executor identity for approval: {e}"),
+                            );
+                        }
+                        None
                     }
                 }
             }
@@ -5266,26 +5850,17 @@ impl C1CoreDaemon {
                         let mut doc = tx
                             .conversation_doc(c1_policy_rules_doc(), ROOT_CONVERSATION_ID)
                             .await?;
-                        let mut count = 0_usize;
-                        if let Some(ref target_id) = rule_id {
-                            let Some(rule) = doc.items.get_mut(target_id) else {
+                        let filter = if let Some(ref target_id) = rule_id {
+                            if !doc.items.contains_key(target_id) {
                                 return Ok(Err(format!("Unknown policy ruleId: {target_id}")));
-                            };
-                            if rule.revoked_at_ms.is_none() {
-                                rule.revoked_at_ms = Some(now_ms);
-                                count = 1;
-                                doc.flush()?;
                             }
+                            PolicyRevokeFilter::RuleId(target_id.clone())
                         } else {
-                            for rule in doc.items.values_mut() {
-                                if rule.revoked_at_ms.is_none() && rule.epoch == current_epoch {
-                                    rule.revoked_at_ms = Some(now_ms);
-                                    count += 1;
-                                }
-                            }
-                            if count > 0 {
-                                doc.flush()?;
-                            }
+                            PolicyRevokeFilter::CurrentEpoch(current_epoch)
+                        };
+                        let count = revoke_policy_rules(&mut doc, &filter, now_ms);
+                        if count > 0 {
+                            doc.flush()?;
                         }
                         Ok(Ok(count))
                     }
@@ -6661,7 +7236,31 @@ impl C1CoreDaemon {
             last_synced_at_ms: None,
             last_synced_epoch: None,
         };
+        let bg = background_context();
+        let peer_for_tx = view.clone();
+        if let Err(err) = slot
+            .harness
+            .session()
+            .commit(
+                move |tx| {
+                    let peer_for_tx = peer_for_tx.clone();
+                    async move {
+                        let mut doc = tx
+                            .conversation_doc(c1_standby_doc(), ROOT_CONVERSATION_ID)
+                            .await?;
+                        doc.peer = Some(peer_for_tx);
+                        doc.flush()?;
+                        Ok(())
+                    }
+                },
+                &bg,
+            )
+            .await
+        {
+            return error_resp("standby_error", err.to_string());
+        }
         let _ = slot.standby_tx.send(Some(view.clone()));
+        self.schedule_standby_sync(&project_id);
         bump_change(&self.inner.change_tx);
         C1Response::Ok {
             data: serde_json::to_value(view).ok(),
@@ -6693,69 +7292,18 @@ impl C1CoreDaemon {
             );
         };
 
-        let db_path = slot.db_path.clone();
-        let snap = match tokio::task::spawn_blocking(move || read_live_snapshot_copy_sync(&db_path))
+        match self
+            .push_standby_sync_to_peer(&slot, &project_id, peer_owner, peer_socket)
             .await
         {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => return error_resp("snapshot_error", e),
-            Err(e) => return error_resp("snapshot_error", e.to_string()),
-        };
-
-        let epoch = slot.current_epoch();
-        let wire = TransferStandbyReceiveWire {
-            kind: "transfer.standby_receive".to_owned(),
-            project_id: project_id.clone(),
-            name: slot.project_name(),
-            workspace_path: slot.workspace_path.clone(),
-            epoch,
-            owner_id: self.inner.config.owner_id.clone(),
-            owner_socket: self.inner.socket_str.clone(),
-            snapshot_base64: BASE64_STANDARD.encode(&snap.bytes),
-            sha256: snap.sha256.clone(),
-        };
-
-        match send_peer_core_payload(&peer_socket, &wire, Duration::from_secs(30)).await {
-            Ok(C1Response::Ok { .. }) => {}
-            Ok(C1Response::Error { code, message }) => return error_resp(code, message),
-            Ok(other) => {
-                return error_resp(
-                    "standby_sync_failed",
-                    format!("Unexpected peer response: {other:?}"),
-                );
-            }
-            Err(err) => return error_resp("standby_sync_failed", err),
-        }
-
-        if let Ok(prof_snap) = self.inner.profile.export_sync_snapshot().await {
-            let _ = send_peer_core_payload(
-                &peer_socket,
-                &C1Request::ProfileSync {
-                    source_owner_id: self.inner.config.owner_id.clone(),
-                    projects: prof_snap.projects,
-                    hosts: prof_snap.hosts,
-                    preferences: prof_snap.preferences,
-                },
-                Duration::from_secs(5),
-            )
-            .await;
-        }
-
-        let now_ms = now_unix_ms();
-        let updated_peer = StandbyPeerView {
-            target_owner_id: peer_owner,
-            target_socket: peer_socket,
-            last_synced_at_ms: Some(now_ms),
-            last_synced_epoch: Some(epoch),
-        };
-        let _ = slot.standby_tx.send(Some(updated_peer.clone()));
-        bump_change(&self.inner.change_tx);
-        C1Response::Ok {
-            data: Some(serde_json::json!({
-                "syncedEpoch": epoch,
-                "sha256": snap.sha256,
-                "standby": updated_peer,
-            })),
+            Ok((epoch, sha256, updated_peer)) => C1Response::Ok {
+                data: Some(serde_json::json!({
+                    "syncedEpoch": epoch,
+                    "sha256": sha256,
+                    "standby": updated_peer,
+                })),
+            },
+            Err(err) => error_resp("standby_sync_failed", err),
         }
     }
 
@@ -6773,14 +7321,22 @@ impl C1CoreDaemon {
             );
         }
         let db_path = project_db_path(&self.inner.config.data_dir, &project_id);
-        let Some(prior_auth) = read_authority_sync(&db_path).ok().flatten() else {
-            return error_resp(
-                "not_found",
-                format!("No local database found to take over for project {project_id}"),
-            );
+        let prior_auth = read_authority_sync(&db_path).ok().flatten();
+        let next_auth = match transition_takeover(prior_auth.as_ref(), &self.inner.config.owner_id)
+        {
+            Ok(a) => a,
+            Err(err) => {
+                let code = if prior_auth.is_none() {
+                    "not_found"
+                } else {
+                    "takeover_failed"
+                };
+                return error_resp(code, err);
+            }
         };
+        let previous_epoch = prior_auth.as_ref().map_or(0, |a| a.epoch);
+        let new_epoch = next_auth.epoch;
 
-        let new_epoch = prior_auth.epoch.saturating_add(1);
         let (current, guard) = match self.acquire_transition(&project_id).await {
             Ok(pair) => pair,
             Err(e) => return error_resp("internal_error", e),
@@ -6809,10 +7365,10 @@ impl C1CoreDaemon {
 
         if let Err(err) = update_authority_sync(
             &db_path,
-            AuthorityState::Active,
+            next_auth.state,
             Some(UpdateAuthorityOptions {
-                epoch: Some(new_epoch),
-                owner_id: Some(self.inner.config.owner_id.clone()),
+                epoch: Some(next_auth.epoch),
+                owner_id: Some(next_auth.owner_id),
                 moved_to: None,
             }),
         ) {
@@ -6842,6 +7398,7 @@ impl C1CoreDaemon {
             codemode_sandbox: Arc::clone(&self.inner.codemode_sandbox),
             profile: self.inner.profile.clone(),
             change_tx: Arc::clone(&self.inner.change_tx),
+            standby_sync_tx: self.inner.standby_sync_tx.clone(),
             inspect_cb: self.build_inspect_callback(),
             force_read_only: false,
             existing_lock: Some(lock),
@@ -6849,7 +7406,12 @@ impl C1CoreDaemon {
         .await
         {
             Ok((handle, held_lock)) => {
-                reconcile_mcp_auth_on_destination(&handle, &self.inner.mcp_secrets).await;
+                reconcile_mcp_auth_on_destination(
+                    &handle,
+                    &self.inner.mcp_secrets,
+                    &BTreeMap::new(),
+                )
+                .await;
                 rebind_all_stale_epoch_approvals(&handle).await;
                 let _ = self.inner.active_project_tx.send(project_id.clone());
                 guard.finish(Some(SlotEntry::Open {
@@ -6860,7 +7422,7 @@ impl C1CoreDaemon {
                 C1Response::Ok {
                     data: Some(serde_json::json!({
                         "projectId": project_id,
-                        "previousEpoch": prior_auth.epoch,
+                        "previousEpoch": previous_epoch,
                         "newEpoch": new_epoch,
                         "ownerId": self.inner.config.owner_id,
                     })),
@@ -6942,22 +7504,27 @@ impl C1CoreDaemon {
 
         let include_secrets = secret_mode == "include";
 
-        // Phase 1: Prepare & fence source slot.
-        let prep = match self.move_prepare(&project_id).await {
-            Ok(p) => p,
+        // Phase 1: Prepare & freeze source slot (`Active -> Freezing`).
+        let (prep, frozen_token) = match self.move_prepare_typed(&project_id).await {
+            Ok(pair) => pair,
             Err(err) => return error_resp("prepare_failed", err),
         };
 
         // Phase 2: Checkpoint WAL & capture verified snapshot.
-        let mut snap = match self.move_snapshot(&project_id, include_secrets).await {
+        let mut snap = match self
+            .move_snapshot(frozen_token.project_id(), include_secrets)
+            .await
+        {
             Ok(s) => s,
             Err(err) => {
-                let _ = self.move_rollback(&project_id).await;
+                let rollback_id = frozen_token.into_rollback_project_id();
+                let _ = self.move_rollback(&rollback_id).await;
                 return error_resp("snapshot_failed", err);
             }
         };
+        let snapshotted_token = frozen_token.into_snapshotted();
+        let new_epoch = snapshotted_token.new_epoch();
 
-        let new_epoch = prep.source_epoch.saturating_add(1);
         let stage_wire = TransferStageWire {
             kind: "transfer.stage".to_owned(),
             project_id: project_id.clone(),
@@ -6970,60 +7537,78 @@ impl C1CoreDaemon {
             mcp_secrets: std::mem::take(&mut snap.mcp_secrets),
         };
 
-        // Phase 3: Stage snapshot on destination Core.
+        // Phase 3: Stage snapshot on destination Core (`Staging` at `new_epoch`).
         let stage_res =
             send_peer_core_payload(&clean_socket, &stage_wire, Duration::from_secs(30)).await;
         match stage_res {
             Ok(C1Response::Ok { .. }) => {}
             Ok(C1Response::Error { message, .. }) => {
-                let _ = self.move_rollback(&project_id).await;
+                let rollback_id = snapshotted_token.into_rollback_project_id();
+                let _ = self.move_rollback(&rollback_id).await;
                 return error_resp("stage_failed", message);
             }
             Ok(other) => {
-                let _ = self.move_rollback(&project_id).await;
+                let rollback_id = snapshotted_token.into_rollback_project_id();
+                let _ = self.move_rollback(&rollback_id).await;
                 return error_resp(
                     "stage_failed",
                     format!("Unexpected stage reply: {other:?}"),
                 );
             }
             Err(err) => {
-                let _ = self.move_rollback(&project_id).await;
+                let rollback_id = snapshotted_token.into_rollback_project_id();
+                let _ = self.move_rollback(&rollback_id).await;
                 return error_resp("stage_failed", err);
             }
         }
+        let staged_token =
+            snapshotted_token.into_staged(clean_owner.clone(), clean_socket.clone());
 
-        // Phase 4: Activate destination Core at `new_epoch`, then commit `Fenced` on source Core.
-        let activate_wire = TransferActivateWire {
-            kind: "transfer.activate".to_owned(),
-            project_id: project_id.clone(),
-            expected_epoch: new_epoch,
+        // Phase 4a (Invariant #1 — fence BEFORE activate):
+        // Commit `Freezing -> Fenced` (+ fsync) on the source Core BEFORE sending
+        // `transfer.activate`. `MoveFenced` exposes NO rollback method, making split-brain
+        // impossible even if the network drops the activation ACK.
+        let fenced_auth = match self
+            .move_commit(
+                staged_token.project_id(),
+                staged_token.target_owner_id(),
+                staged_token.target_socket(),
+                staged_token.new_epoch(),
+            )
+            .await
+        {
+            Ok(auth) => auth,
+            Err(err) => {
+                let rollback_id = staged_token.into_rollback_project_id();
+                let _ = self.move_rollback(&rollback_id).await;
+                return error_resp("commit_failed", err);
+            }
         };
+
+        let fenced_token = match staged_token.into_fenced(&fenced_auth) {
+            Ok(tok) => tok,
+            Err(err) => return error_resp("commit_failed", err),
+        };
+
+        // Phase 4b: Activate destination Core at `new_epoch`. Source is already durably `Fenced`
+        // and MUST NEVER roll back from here on.
+        let activate_wire = fenced_token.into_activate_wire();
         let activate_res =
             send_peer_core_payload(&clean_socket, &activate_wire, Duration::from_secs(30)).await;
         match activate_res {
             Ok(C1Response::Ok { .. }) => {}
             Ok(C1Response::Error { message, .. }) => {
-                let _ = self.move_rollback(&project_id).await;
                 return error_resp("activate_failed", message);
             }
             Ok(other) => {
-                let _ = self.move_rollback(&project_id).await;
                 return error_resp(
                     "activate_failed",
                     format!("Unexpected activate reply: {other:?}"),
                 );
             }
             Err(err) => {
-                let _ = self.move_rollback(&project_id).await;
                 return error_resp("activate_failed", err);
             }
-        }
-
-        if let Err(err) = self
-            .move_commit(&project_id, &clean_owner, &clean_socket, new_epoch)
-            .await
-        {
-            return error_resp("commit_failed", err);
         }
 
         if let Ok(prof_snap) = self.inner.profile.export_sync_snapshot().await {
@@ -7327,12 +7912,26 @@ impl C1CoreDaemon {
                         doc.workspace_root = Some(ws_root_tx);
                         doc.updated_at_ms = now_ms;
                         doc.flush()?;
+
+                        let mut policy_doc = tx
+                            .conversation_doc(c1_policy_rules_doc(), ROOT_CONVERSATION_ID)
+                            .await?;
+                        if revoke_policy_rules(
+                            &mut policy_doc,
+                            &PolicyRevokeFilter::AllActive,
+                            now_ms,
+                        ) > 0
+                        {
+                            policy_doc.flush()?;
+                        }
                         Ok(())
                     }
                 },
                 &bg,
             )
             .await;
+
+        rebind_all_stale_epoch_approvals(&slot).await;
 
         let view = ProjectExecutorView {
             mode,
@@ -7525,6 +8124,7 @@ impl C1CoreDaemon {
             codemode_sandbox: Arc::clone(&self.inner.codemode_sandbox),
             profile: self.inner.profile.clone(),
             change_tx: Arc::clone(&self.inner.change_tx),
+            standby_sync_tx: self.inner.standby_sync_tx.clone(),
             inspect_cb: self.build_inspect_callback(),
             force_read_only: false,
             existing_lock,
@@ -7532,7 +8132,12 @@ impl C1CoreDaemon {
         .await
         {
             Ok((reopened, held_lock)) => {
-                reconcile_mcp_auth_on_destination(&reopened, &self.inner.mcp_secrets).await;
+                reconcile_mcp_auth_on_destination(
+                    &reopened,
+                    &self.inner.mcp_secrets,
+                    &BTreeMap::new(),
+                )
+                .await;
                 rebind_all_stale_epoch_approvals(&reopened).await;
                 guard.finish(Some(SlotEntry::Open {
                     handle: Box::new(reopened),
@@ -7843,78 +8448,42 @@ impl C1CoreDaemon {
                             .conversation_doc(c1_mcp_servers_doc(), ROOT_CONVERSATION_ID)
                             .await?;
                         let prev = doc.items.get(&sid).cloned();
-                        let has_secret = prev.as_ref().is_some_and(|p| p.has_secret);
-                        let has_bearer = prev.as_ref().is_some_and(|p| p.has_bearer_token);
-                        let sec_headers = prev
-                            .as_ref()
-                            .map(|p| p.secret_header_names.clone())
-                            .unwrap_or_default();
-                        let sec_envs = prev
-                            .as_ref()
-                            .map(|p| p.secret_env_keys.clone())
-                            .unwrap_or_default();
-                        let sec_rev = prev.as_ref().map_or(0, |p| p.secret_revision);
-
-                        let config_digest =
-                            compute_mcp_server_config_digest(&McpServerConfigDigestSpec {
-                                server_id: &sid,
+                        let outcome = apply_mcp_upsert_transition(
+                            prev.as_ref(),
+                            McpUpsertTransitionInput {
+                                server_id: sid.clone(),
+                                name: clean_name,
+                                enabled,
                                 transport: transport_kind,
-                                url: clean_url.as_deref(),
-                                headers: &clean_headers,
+                                url: clean_url,
+                                headers: clean_headers,
                                 allow_private_network: allow_priv,
-                                command: clean_cmd.as_deref(),
-                                args: &args_vec,
-                                cwd: clean_cwd.as_deref(),
-                                env: &clean_env,
+                                command: clean_cmd,
+                                args: args_vec,
+                                cwd: clean_cwd,
+                                env: clean_env,
                                 sandbox: sandbox_tier,
-                                has_bearer_token: has_bearer,
-                                secret_header_names: &sec_headers,
-                                secret_env_keys: &sec_envs,
-                                secret_revision: sec_rev,
-                            });
-
-                        let next = StoredMcpServerConfig {
-                            server_id: sid.clone(),
-                            name: clean_name,
-                            enabled,
-                            transport: transport_kind,
-                            url: clean_url,
-                            headers: clean_headers,
-                            allow_private_network: allow_priv,
-                            command: clean_cmd,
-                            args: args_vec,
-                            cwd: clean_cwd,
-                            env: clean_env,
-                            sandbox: sandbox_tier,
-                            has_secret,
-                            has_bearer_token: has_bearer,
-                            secret_header_names: sec_headers,
-                            secret_env_keys: sec_envs,
-                            secret_revision: sec_rev,
-                            config_digest,
-                            catalog_digest: prev.as_ref().and_then(|p| p.catalog_digest.clone()),
-                            acknowledged_catalog_digest: prev
-                                .as_ref()
-                                .and_then(|p| p.acknowledged_catalog_digest.clone()),
-                            schema_changed_at_ms: prev
-                                .as_ref()
-                                .and_then(|p| p.schema_changed_at_ms),
-                            schema_changed_summary: prev
-                                .as_ref()
-                                .and_then(|p| p.schema_changed_summary.clone()),
-                            tool_count: prev.as_ref().map_or(0, |p| p.tool_count),
-                            protocol_version: prev
-                                .as_ref()
-                                .and_then(|p| p.protocol_version.clone()),
-                            last_synced_at_ms: prev.as_ref().and_then(|p| p.last_synced_at_ms),
-                            last_error: prev.as_ref().and_then(|p| p.last_error.clone()),
-                            auth_required: prev.as_ref().is_some_and(|p| p.auth_required),
-                            created_at_ms: prev.as_ref().map_or(now_ms, |p| p.created_at_ms),
-                            updated_at_ms: now_ms,
-                        };
-                        doc.items.insert(sid, next.clone());
+                                now_ms,
+                            },
+                        );
+                        doc.items.insert(sid.clone(), outcome.server.clone());
                         doc.flush()?;
-                        Ok(next)
+
+                        if outcome.revoke_policy_rules {
+                            let mut policy_doc = tx
+                                .conversation_doc(c1_policy_rules_doc(), ROOT_CONVERSATION_ID)
+                                .await?;
+                            if revoke_policy_rules(
+                                &mut policy_doc,
+                                &PolicyRevokeFilter::McpServer(sid),
+                                now_ms,
+                            ) > 0
+                            {
+                                policy_doc.flush()?;
+                            }
+                        }
+
+                        Ok(outcome)
                     }
                 },
                 &bg,
@@ -7922,13 +8491,16 @@ impl C1CoreDaemon {
             .await;
 
         match saved_res {
-            Ok(server) => {
-                if !server.enabled {
+            Ok(outcome) => {
+                if outcome.clear_catalog {
+                    let _ = slot.mcp_catalog.delete_server_tools(&sid).await;
+                }
+                if outcome.close_session {
                     let _ = slot.mcp_clients.close_server(&sid).await;
                 }
                 self.note_mutation();
                 C1Response::Ok {
-                    data: serde_json::to_value(mcp_server_to_view(&server)).ok(),
+                    data: serde_json::to_value(mcp_server_to_view(&outcome.server)).ok(),
                 }
             }
             Err(e) => error_resp("mcp_error", e.to_string()),
@@ -7957,6 +8529,7 @@ impl C1CoreDaemon {
         let _ = self.inner.mcp_secrets.delete_secret(&project_id, &sid).await;
 
         let bg = background_context();
+        let now_ms = now_unix_ms();
         let sid_tx = sid.clone();
         let existed = slot
             .harness
@@ -7971,6 +8544,18 @@ impl C1CoreDaemon {
                         let removed = doc.items.remove(&sid_tx).is_some();
                         if removed {
                             doc.flush()?;
+                        }
+
+                        let mut policy_doc = tx
+                            .conversation_doc(c1_policy_rules_doc(), ROOT_CONVERSATION_ID)
+                            .await?;
+                        if revoke_policy_rules(
+                            &mut policy_doc,
+                            &PolicyRevokeFilter::McpServer(sid_tx),
+                            now_ms,
+                        ) > 0
+                        {
+                            policy_doc.flush()?;
                         }
                         Ok(removed)
                     }
@@ -8129,8 +8714,23 @@ impl C1CoreDaemon {
                         };
                         let sync_view =
                             apply_sync_diff_to_server(srv, &diff_tx, proto_ver, ack, now_ms);
+                        let should_revoke = diff_tx.changed || has_unacknowledged_schema_change(srv);
                         let srv_view = mcp_server_to_view(srv);
                         doc.flush()?;
+
+                        if should_revoke {
+                            let mut policy_doc = tx
+                                .conversation_doc(c1_policy_rules_doc(), ROOT_CONVERSATION_ID)
+                                .await?;
+                            if revoke_policy_rules(
+                                &mut policy_doc,
+                                &PolicyRevokeFilter::McpServer(sid_tx),
+                                now_ms,
+                            ) > 0
+                            {
+                                policy_doc.flush()?;
+                            }
+                        }
                         Ok(Some((srv_view, sync_view)))
                     }
                 },
@@ -8251,6 +8851,18 @@ impl C1CoreDaemon {
                         srv.updated_at_ms = now_ms;
                         let view = mcp_server_to_view(srv);
                         doc.flush()?;
+
+                        let mut policy_doc = tx
+                            .conversation_doc(c1_policy_rules_doc(), ROOT_CONVERSATION_ID)
+                            .await?;
+                        if revoke_policy_rules(
+                            &mut policy_doc,
+                            &PolicyRevokeFilter::McpServer(sid_tx),
+                            now_ms,
+                        ) > 0
+                        {
+                            policy_doc.flush()?;
+                        }
                         Ok(Some(view))
                     }
                 },
@@ -8330,6 +8942,18 @@ impl C1CoreDaemon {
                                 });
                             srv.updated_at_ms = now_ms;
                             doc.flush()?;
+                        }
+
+                        let mut policy_doc = tx
+                            .conversation_doc(c1_policy_rules_doc(), ROOT_CONVERSATION_ID)
+                            .await?;
+                        if revoke_policy_rules(
+                            &mut policy_doc,
+                            &PolicyRevokeFilter::McpServer(sid_tx),
+                            now_ms,
+                        ) > 0
+                        {
+                            policy_doc.flush()?;
                         }
                         Ok(())
                     }

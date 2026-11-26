@@ -25,6 +25,7 @@ use crate::security::{
     ApprovalGrantSource, StoredJobRecord, approvals_doc, c1_jobs_doc, c1_security_doc_specs,
     capability_denied_to_gateway_violation,
 };
+use crate::shared::BoxFuture;
 
 const MAX_IN_DOC_OUTPUT_BYTES: usize = 256 * 1024;
 const CURSOR_COMMIT_INTERVAL: Duration = Duration::from_millis(250);
@@ -37,6 +38,192 @@ pub trait ExecExtensionDeps: Send + Sync + 'static {
     fn get_exec_client(&self) -> ExecClient;
     fn get_epoch(&self) -> u64;
     fn is_core_closing(&self) -> bool;
+}
+
+/// Choke-point runner interface used by dynamic module `exec_template` tools so every
+/// command execution routes through `run_detached_exec_job` (`C1JobsDoc`, live updates,
+/// Core-move re-attachment, `work.abort`, and `lost_on_executor_restart`).
+pub trait DetachedJobRunner: Send + Sync {
+    fn run_detached_job<'a>(
+        &'a self,
+        params: DetachedExecJobParams,
+        ctx: &'a ToolExecuteContext,
+    ) -> BoxFuture<'a, Result<ToolExecutionResult, DurableError>>;
+}
+
+impl<T: ExecExtensionDeps> DetachedJobRunner for T {
+    fn run_detached_job<'a>(
+        &'a self,
+        params: DetachedExecJobParams,
+        ctx: &'a ToolExecuteContext,
+    ) -> BoxFuture<'a, Result<ToolExecutionResult, DurableError>> {
+        Box::pin(async move { run_detached_exec_job(self, params, ctx).await })
+    }
+}
+
+// ─── Pure Detached-Job Lifecycle Transitions (Production + Stateright Model #2) ─
+
+/// Entry decision upon entering or replaying `run_detached_exec_job` for a tool `call_id`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobEntryAction {
+    StartNew,
+    AttachExisting {
+        job_id: String,
+        cursor: u64,
+    },
+    AlreadyExited {
+        job_id: String,
+        exit_code: Option<i32>,
+        truncated: bool,
+    },
+    SettleLostOnRestart {
+        job_id: String,
+        prior_generation: String,
+    },
+}
+
+/// Pure generation-fenced entry transition for Invariant #2:
+/// - Never starts a second execution when `C1JobsDoc` already tracks `call_id`.
+/// - If executor `generation` changed and executor did not persist `JobState::Exited`,
+///   always settles as `SettleLostOnRestart` (`is_error = true`) instead of replaying.
+pub fn decide_job_entry_action(
+    tracked: Option<&StoredJobRecord>,
+    live_generation: &str,
+    executor_status: Option<&JobState>,
+) -> JobEntryAction {
+    let Some(prior) = tracked else {
+        return JobEntryAction::StartNew;
+    };
+    if prior.state == "lost_on_executor_restart" {
+        return JobEntryAction::SettleLostOnRestart {
+            job_id: prior.job_id.clone(),
+            prior_generation: prior.executor_generation.clone(),
+        };
+    }
+    if prior.state == "exited" {
+        return JobEntryAction::AlreadyExited {
+            job_id: prior.job_id.clone(),
+            exit_code: prior.exit_code,
+            truncated: prior.truncated,
+        };
+    }
+    if prior.executor_generation != live_generation {
+        if matches!(executor_status, Some(JobState::Exited { .. })) {
+            return JobEntryAction::AttachExisting {
+                job_id: prior.job_id.clone(),
+                cursor: prior.cursor,
+            };
+        }
+        return JobEntryAction::SettleLostOnRestart {
+            job_id: prior.job_id.clone(),
+            prior_generation: prior.executor_generation.clone(),
+        };
+    }
+    JobEntryAction::AttachExisting {
+        job_id: prior.job_id.clone(),
+        cursor: prior.cursor,
+    }
+}
+
+/// Pure reconnect/error decision when `job_attach` terminates with an error or abort signal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttachErrorAction {
+    DetachWithoutCancel,
+    CancelAndAbort,
+    SettleExited,
+    SettleLostOnRestart,
+    RetryAttach,
+    FailAttach,
+}
+
+pub fn decide_attach_error_action(
+    aborted: bool,
+    is_core_closing: bool,
+    tracked_generation: &str,
+    reconnected_generation: Option<&str>,
+    status_on_reconnect: Option<&JobState>,
+    attempt: u32,
+    max_attempts: u32,
+) -> AttachErrorAction {
+    if aborted {
+        return if is_core_closing {
+            AttachErrorAction::DetachWithoutCancel
+        } else {
+            AttachErrorAction::CancelAndAbort
+        };
+    }
+    if let Some(new_gen) = reconnected_generation
+        && new_gen != tracked_generation
+    {
+        return if matches!(status_on_reconnect, Some(JobState::Exited { .. })) {
+            AttachErrorAction::SettleExited
+        } else {
+            AttachErrorAction::SettleLostOnRestart
+        };
+    }
+    if attempt.saturating_add(1) >= max_attempts {
+        AttachErrorAction::FailAttach
+    } else {
+        AttachErrorAction::RetryAttach
+    }
+}
+
+/// Pure terminal outcome classifier for a detached executor job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TerminalJobOutcome {
+    LostOnRestart,
+    Exited {
+        exit_code: Option<i32>,
+        timed_out: bool,
+        is_error: bool,
+    },
+}
+
+pub fn decide_terminal_job_outcome(state: &JobState, timed_out: bool) -> TerminalJobOutcome {
+    match state {
+        JobState::LostOnExecutorRestart { .. } => TerminalJobOutcome::LostOnRestart,
+        JobState::Exited { exit_code, .. } => TerminalJobOutcome::Exited {
+            exit_code: *exit_code,
+            timed_out,
+            is_error: *exit_code != Some(0) || timed_out,
+        },
+        JobState::Running { .. } => TerminalJobOutcome::Exited {
+            exit_code: None,
+            timed_out,
+            is_error: true,
+        },
+    }
+}
+
+/// Pure monotonic output-cursor accumulator that deduplicates full AND partially overlapping
+/// chunks across `job_attach(cursor)` reconnects without losing or duplicating bytes.
+pub fn apply_output_chunk(
+    cursor: &mut u64,
+    accumulated: &mut String,
+    offset: u64,
+    data: &str,
+    cap_bytes: usize,
+) -> bool {
+    let chunk_bytes = data.len() as u64;
+    let next_cursor = offset.saturating_add(chunk_bytes);
+    if next_cursor <= *cursor {
+        return false;
+    }
+    let slice_start = if offset < *cursor {
+        let overlap = usize::try_from((*cursor).saturating_sub(offset)).unwrap_or(data.len());
+        let mut idx = overlap.min(data.len());
+        while idx < data.len() && !data.is_char_boundary(idx) {
+            idx += 1;
+        }
+        idx
+    } else {
+        0
+    };
+    *cursor = next_cursor;
+    if slice_start < data.len() {
+        append_utf8_bounded(accumulated, &data[slice_start..], cap_bytes);
+    }
+    true
 }
 
 /// Ready-to-use `ExecExtensionDeps` backed by `AtomicU64` epoch and `AtomicBool` closing state.
@@ -296,121 +483,179 @@ pub async fn run_detached_exec_job(
         .and_then(|st| st.items.get(&ctx.call_id))
         .cloned();
 
-    if let Some(ref prior) = tracked {
-        if prior.executor_generation != hello.generation {
-            let status_record = exec_client.job_status(&prior.job_id).await.ok();
-            let is_exited = status_record
-                .as_ref()
-                .is_some_and(|r| matches!(r.state, JobState::Exited { .. }));
-            if !is_exited {
-                let conv_id = ctx.conversation_id;
-                let call_id = ctx.call_id.clone();
-                ctx.session
-                    .commit(
-                        move |tx| {
-                            let call_id = call_id.clone();
-                            async move {
-                                let mut doc = tx.conversation_doc(c1_jobs_doc(), conv_id).await?;
-                                if let Some(item) = doc.items.get_mut(&call_id) {
-                                    item.state = "lost_on_executor_restart".to_owned();
-                                    doc.flush()?;
-                                }
-                                Ok(())
-                            }
-                        },
-                        &ctx.context,
-                    )
-                    .await?;
-
-                let msg = format!(
-                    "Job {} was running when executor {} restarted (prior generation {}, current {}). Outcome is uncertain; command was NOT replayed.",
-                    prior.job_id, prior.executor_id, prior.executor_generation, hello.generation
-                );
-                return Ok(
-                    ToolExecutionResult::error_text(msg).with_details(serde_json::json!({
-                        "jobId": prior.job_id,
-                        "status": "lost_on_executor_restart",
-                        "exitCode": null,
-                        "output": prior.accumulated_output,
-                        "truncated": false,
-                        "timedOut": false,
-                    })),
-                );
-            }
-        }
-    } else {
-        let approvals = ctx
-            .session
-            .snapshot_conversation(approvals_doc(), ctx.conversation_id, &ctx.context)
-            .await?;
-        let approval_digest = approvals
-            .as_ref()
-            .and_then(|st| st.items.get(&ctx.call_id))
-            .map(|e| e.scope_digest.clone())
-            .unwrap_or_else(|| format!("approved:{}", ctx.call_id));
-
-        let mut allow_sensitive = false;
-        if params.allow_secrets == Some(true) {
-            if !has_explicit_sensitive_approval(ctx, epoch, &hello).await? {
-                let msg = "Refusing exec_job with allowSecrets=true without an explicit sensitive-access approval for this call";
-                return Ok(ToolExecutionResult::error_text(msg));
-            }
-            allow_sensitive = true;
-        }
-
-        let started = match exec_client
-            .job_start(JobStartParams {
-                project_id: deps.project_id().to_owned(),
-                epoch,
-                idempotency_key: idempotency_key.clone(),
-                command: params.command.clone(),
-                cwd: params.cwd.clone(),
-                sandbox,
-                timeout_ms,
-                allow_sensitive,
-                capabilities: None,
-                expected_hello: Some(hello.clone()),
-            })
+    let prior_exec_status = if let Some(ref prior) = tracked
+        && prior.state != "exited"
+        && prior.state != "lost_on_executor_restart"
+        && prior.executor_generation != hello.generation
+    {
+        exec_client
+            .job_status(&prior.job_id)
             .await
-        {
-            Ok(res) => res,
-            Err(err) => return Ok(format_exec_error_result("job_start_failed", err)),
-        };
+            .ok()
+            .map(|r| r.state)
+    } else {
+        None
+    };
 
-        let record = StoredJobRecord {
-            call_id: ctx.call_id.clone(),
-            idempotency_key: idempotency_key.clone(),
-            job_id: started.job.job_id.clone(),
-            executor_id: started.hello.executor_id,
-            executor_generation: started.hello.generation,
-            started_at_epoch: epoch,
-            cursor: 0,
-            state: "running".to_owned(),
-            exit_code: None,
-            truncated: false,
-            approved_scope_digest: approval_digest,
-            accumulated_output: String::new(),
-        };
+    match decide_job_entry_action(tracked.as_ref(), &hello.generation, prior_exec_status.as_ref()) {
+        JobEntryAction::SettleLostOnRestart {
+            job_id,
+            prior_generation,
+        } => {
+            let conv_id = ctx.conversation_id;
+            let call_id = ctx.call_id.clone();
+            ctx.session
+                .commit(
+                    move |tx| {
+                        let call_id = call_id.clone();
+                        async move {
+                            let mut doc = tx.conversation_doc(c1_jobs_doc(), conv_id).await?;
+                            if let Some(item) = doc.items.get_mut(&call_id) {
+                                item.state = "lost_on_executor_restart".to_owned();
+                                doc.flush()?;
+                            }
+                            Ok(())
+                        }
+                    },
+                    &ctx.context,
+                )
+                .await?;
 
-        let conv_id = ctx.conversation_id;
-        let call_id = ctx.call_id.clone();
-        let record_for_tx = record.clone();
-        ctx.session
-            .commit(
-                move |tx| {
-                    let call_id = call_id.clone();
-                    let rec = record_for_tx.clone();
-                    async move {
-                        let mut doc = tx.conversation_doc(c1_jobs_doc(), conv_id).await?;
-                        doc.items.insert(call_id, rec);
-                        doc.flush()?;
-                        Ok(())
-                    }
-                },
-                &ctx.context,
-            )
-            .await?;
-        tracked = Some(record);
+            let prior_out = tracked
+                .as_ref()
+                .map(|p| p.accumulated_output.clone())
+                .unwrap_or_default();
+            let prior_exec_id = tracked
+                .as_ref()
+                .map(|p| p.executor_id.as_str())
+                .unwrap_or(hello.executor_id.as_str());
+            let msg = format!(
+                "Job {job_id} was running when executor {prior_exec_id} restarted (prior generation {prior_generation}, current {}). Outcome is uncertain; command was NOT replayed.",
+                hello.generation
+            );
+            return Ok(
+                ToolExecutionResult::error_text(msg).with_details(serde_json::json!({
+                    "jobId": job_id,
+                    "status": "lost_on_executor_restart",
+                    "exitCode": null,
+                    "output": prior_out,
+                    "truncated": false,
+                    "timedOut": false,
+                })),
+            );
+        }
+        JobEntryAction::AlreadyExited {
+            job_id,
+            exit_code,
+            truncated,
+        } => {
+            let prior_out = tracked
+                .as_ref()
+                .map(|p| p.accumulated_output.clone())
+                .unwrap_or_default();
+            let normalized_out = if params.trim_output {
+                prior_out.trim()
+            } else {
+                prior_out.as_str()
+            };
+            let exit_label = exit_code.map_or_else(|| "null".to_owned(), |c| c.to_string());
+            let display_out = if !normalized_out.is_empty() {
+                normalized_out.to_owned()
+            } else {
+                format!("(Command completed with no output; exit_code={exit_label})")
+            };
+            let is_err = exit_code != Some(0);
+            let mut res = if is_err {
+                ToolExecutionResult::error_text(display_out)
+            } else {
+                ToolExecutionResult::text(display_out)
+            };
+            res.details = Some(serde_json::json!({
+                "jobId": job_id,
+                "status": "exited",
+                "exitCode": exit_code,
+                "output": prior_out,
+                "truncated": truncated,
+                "timedOut": false,
+            }));
+            return Ok(res);
+        }
+        JobEntryAction::AttachExisting { .. } => {}
+        JobEntryAction::StartNew => {
+            let approvals = ctx
+                .session
+                .snapshot_conversation(approvals_doc(), ctx.conversation_id, &ctx.context)
+                .await?;
+            let approval_digest = approvals
+                .as_ref()
+                .and_then(|st| st.items.get(&ctx.call_id))
+                .map(|e| e.scope_digest.clone())
+                .unwrap_or_else(|| format!("approved:{}", ctx.call_id));
+
+            let mut allow_sensitive = false;
+            if params.allow_secrets == Some(true) {
+                if !has_explicit_sensitive_approval(ctx, epoch, &hello).await? {
+                    let msg = "Refusing exec_job with allowSecrets=true without an explicit sensitive-access approval for this call";
+                    return Ok(ToolExecutionResult::error_text(msg));
+                }
+                allow_sensitive = true;
+            }
+
+            #[allow(clippy::disallowed_methods)]
+            let started = match exec_client
+                .job_start(JobStartParams {
+                    project_id: deps.project_id().to_owned(),
+                    epoch,
+                    idempotency_key: idempotency_key.clone(),
+                    command: params.command.clone(),
+                    cwd: params.cwd.clone(),
+                    sandbox,
+                    timeout_ms,
+                    allow_sensitive,
+                    capabilities: None,
+                    expected_hello: Some(hello.clone()),
+                })
+                .await
+            {
+                Ok(res) => res,
+                Err(err) => return Ok(format_exec_error_result("job_start_failed", err)),
+            };
+
+            let record = StoredJobRecord {
+                call_id: ctx.call_id.clone(),
+                idempotency_key: idempotency_key.clone(),
+                job_id: started.job.job_id.clone(),
+                executor_id: started.hello.executor_id,
+                executor_generation: started.hello.generation,
+                started_at_epoch: epoch,
+                cursor: 0,
+                state: "running".to_owned(),
+                exit_code: None,
+                truncated: false,
+                approved_scope_digest: approval_digest,
+                accumulated_output: String::new(),
+            };
+
+            let conv_id = ctx.conversation_id;
+            let call_id = ctx.call_id.clone();
+            let record_for_tx = record.clone();
+            ctx.session
+                .commit(
+                    move |tx| {
+                        let call_id = call_id.clone();
+                        let rec = record_for_tx.clone();
+                        async move {
+                            let mut doc = tx.conversation_doc(c1_jobs_doc(), conv_id).await?;
+                            doc.items.insert(call_id, rec);
+                            doc.flush()?;
+                            Ok(())
+                        }
+                    },
+                    &ctx.context,
+                )
+                .await?;
+            tracked = Some(record);
+        }
     }
 
     let Some(tracked_job) = tracked else {
@@ -434,8 +679,10 @@ pub async fn run_detached_exec_job(
         });
     }
 
+    const MAX_ATTACH_ATTEMPTS: u32 = 20;
     let mut final_job: Option<JobRecord> = None;
-    for attempt in 0..20 {
+    for attempt in 0..MAX_ATTACH_ATTEMPTS {
+        #[allow(clippy::disallowed_methods)]
         let attach_res = exec_client
             .job_attach(
                 JobAttachParams {
@@ -445,12 +692,14 @@ pub async fn run_detached_exec_job(
                     signal: ctx.context.abort_signal().cloned(),
                 },
                 |offset, data| {
-                    let chunk_bytes = data.len() as u64;
-                    let next_cursor = offset.saturating_add(chunk_bytes);
-                    let should_apply = next_cursor > cursor;
+                    let should_apply = apply_output_chunk(
+                        &mut cursor,
+                        &mut accumulated,
+                        offset,
+                        &data,
+                        MAX_IN_DOC_OUTPUT_BYTES,
+                    );
                     if should_apply {
-                        cursor = next_cursor;
-                        append_utf8_bounded(&mut accumulated, &data, MAX_IN_DOC_OUTPUT_BYTES);
                         ctx.emit_update(rpi_durable::ToolUpdate {
                             content: Some(vec![ToolResultContentBlock::Text(TextContent::new(
                                 accumulated.clone(),
@@ -511,51 +760,88 @@ pub async fn run_detached_exec_job(
             }
             Err(err) => {
                 if ctx.context.is_aborted() {
-                    if !deps.is_core_closing()
-                        && let Ok(live_hello) = exec_client.hello().await
-                    {
-                        let _ = exec_client
-                            .job_cancel(JobCancelParams {
-                                project_id: deps.project_id().to_owned(),
-                                epoch: deps.get_epoch(),
-                                job_id: tracked_job.job_id.clone(),
-                                idempotency_key: idempotency_key.clone(),
-                                expected_hello: Some(live_hello),
-                            })
-                            .await;
+                    match decide_attach_error_action(
+                        true,
+                        deps.is_core_closing(),
+                        &tracked_job.executor_generation,
+                        None,
+                        None,
+                        attempt,
+                        MAX_ATTACH_ATTEMPTS,
+                    ) {
+                        AttachErrorAction::CancelAndAbort => {
+                            if let Ok(live_hello) = exec_client.hello().await {
+                                let _ = exec_client
+                                    .job_cancel(JobCancelParams {
+                                        project_id: deps.project_id().to_owned(),
+                                        epoch: deps.get_epoch(),
+                                        job_id: tracked_job.job_id.clone(),
+                                        idempotency_key: idempotency_key.clone(),
+                                        expected_hello: Some(live_hello),
+                                    })
+                                    .await;
+                            }
+                            return Err(DurableError::Aborted(err.message));
+                        }
+                        _ => {
+                            return Err(DurableError::Aborted(err.message));
+                        }
                     }
-                    return Err(DurableError::Aborted(err.message));
                 }
 
                 tokio::time::sleep(Duration::from_millis(250)).await;
-                if let Ok(re_hello) = exec_client.reconnect().await
-                    && re_hello.generation != tracked_job.executor_generation
-                {
-                    let status = exec_client.job_status(&tracked_job.job_id).await.ok();
-                    final_job = Some(status.unwrap_or(JobRecord {
-                        job_id: tracked_job.job_id.clone(),
-                        project_id: deps.project_id().to_owned(),
-                        idempotency_key: idempotency_key.clone(),
-                        generation: re_hello.generation,
-                        owner_epoch: deps.get_epoch(),
-                        command: params.command.clone(),
-                        cwd: params.cwd.clone().unwrap_or_default(),
-                        sandbox,
-                        started_at_ms: 0,
-                        bytes_written: cursor,
-                        truncated: false,
-                        cancel_requested: false,
-                        timed_out: false,
-                        capability_violations: Vec::new(),
-                        state: JobState::LostOnExecutorRestart {
-                            prior_generation: tracked_job.executor_generation.clone(),
-                        },
-                    }));
-                    break;
-                }
+                let re_hello = exec_client.reconnect().await.ok();
+                let re_gen = re_hello.as_ref().map(|h| h.generation.as_str());
+                let status_on_reconnect = if re_gen.is_some_and(|g| g != tracked_job.executor_generation) {
+                    exec_client.job_status(&tracked_job.job_id).await.ok()
+                } else {
+                    None
+                };
 
-                if attempt == 19 {
-                    return Ok(format_exec_error_result("job_attach_failed", err));
+                match decide_attach_error_action(
+                    false,
+                    deps.is_core_closing(),
+                    &tracked_job.executor_generation,
+                    re_gen,
+                    status_on_reconnect.as_ref().map(|r| &r.state),
+                    attempt,
+                    MAX_ATTACH_ATTEMPTS,
+                ) {
+                    AttachErrorAction::SettleExited => {
+                        final_job = status_on_reconnect;
+                        break;
+                    }
+                    AttachErrorAction::SettleLostOnRestart => {
+                        let gen_str = re_hello
+                            .map(|h| h.generation)
+                            .unwrap_or_else(|| tracked_job.executor_generation.clone());
+                        final_job = Some(JobRecord {
+                            job_id: tracked_job.job_id.clone(),
+                            project_id: deps.project_id().to_owned(),
+                            idempotency_key: idempotency_key.clone(),
+                            generation: gen_str,
+                            owner_epoch: deps.get_epoch(),
+                            command: params.command.clone(),
+                            cwd: params.cwd.clone().unwrap_or_default(),
+                            sandbox,
+                            started_at_ms: 0,
+                            bytes_written: cursor,
+                            truncated: false,
+                            cancel_requested: false,
+                            timed_out: false,
+                            capability_violations: Vec::new(),
+                            state: JobState::LostOnExecutorRestart {
+                                prior_generation: tracked_job.executor_generation.clone(),
+                            },
+                        });
+                        break;
+                    }
+                    AttachErrorAction::FailAttach => {
+                        return Ok(format_exec_error_result("job_attach_failed", err));
+                    }
+                    AttachErrorAction::RetryAttach
+                    | AttachErrorAction::DetachWithoutCancel
+                    | AttachErrorAction::CancelAndAbort => {}
                 }
             }
         }
@@ -568,52 +854,56 @@ pub async fn run_detached_exec_job(
         )));
     };
 
-    if matches!(completed_job.state, JobState::LostOnExecutorRestart { .. }) {
-        let conv_id = ctx.conversation_id;
-        let call_id = ctx.call_id.clone();
-        let final_cursor = cursor;
-        let final_acc = accumulated.clone();
-        ctx.session
-            .commit(
-                move |tx| {
-                    let call_id = call_id.clone();
-                    let final_acc = final_acc.clone();
-                    async move {
-                        let mut doc = tx.conversation_doc(c1_jobs_doc(), conv_id).await?;
-                        if let Some(item) = doc.items.get_mut(&call_id) {
-                            item.state = "lost_on_executor_restart".to_owned();
-                            item.cursor = final_cursor;
-                            item.accumulated_output = final_acc;
-                            doc.flush()?;
+    let (exit_code, timed_out, is_err) = match decide_terminal_job_outcome(
+        &completed_job.state,
+        completed_job.timed_out,
+    ) {
+        TerminalJobOutcome::LostOnRestart => {
+            let conv_id = ctx.conversation_id;
+            let call_id = ctx.call_id.clone();
+            let final_cursor = cursor;
+            let final_acc = accumulated.clone();
+            ctx.session
+                .commit(
+                    move |tx| {
+                        let call_id = call_id.clone();
+                        let final_acc = final_acc.clone();
+                        async move {
+                            let mut doc = tx.conversation_doc(c1_jobs_doc(), conv_id).await?;
+                            if let Some(item) = doc.items.get_mut(&call_id) {
+                                item.state = "lost_on_executor_restart".to_owned();
+                                item.cursor = final_cursor;
+                                item.accumulated_output = final_acc;
+                                doc.flush()?;
+                            }
+                            Ok(())
                         }
-                        Ok(())
-                    }
-                },
-                &ctx.context,
-            )
-            .await?;
+                    },
+                    &ctx.context,
+                )
+                .await?;
 
-        let msg = format!(
-            "Job {} lost on executor restart; outcome is uncertain. Command was NOT replayed.",
-            completed_job.job_id
-        );
-        return Ok(
-            ToolExecutionResult::error_text(msg).with_details(serde_json::json!({
-                "jobId": completed_job.job_id,
-                "status": "lost_on_executor_restart",
-                "exitCode": null,
-                "output": accumulated,
-                "truncated": completed_job.truncated,
-                "timedOut": false,
-            })),
-        );
-    }
-
-    let exit_code = match completed_job.state {
-        JobState::Exited { exit_code, .. } => exit_code,
-        _ => None,
+            let msg = format!(
+                "Job {} lost on executor restart; outcome is uncertain. Command was NOT replayed.",
+                completed_job.job_id
+            );
+            return Ok(
+                ToolExecutionResult::error_text(msg).with_details(serde_json::json!({
+                    "jobId": completed_job.job_id,
+                    "status": "lost_on_executor_restart",
+                    "exitCode": null,
+                    "output": accumulated,
+                    "truncated": completed_job.truncated,
+                    "timedOut": false,
+                })),
+            );
+        }
+        TerminalJobOutcome::Exited {
+            exit_code,
+            timed_out,
+            is_error,
+        } => (exit_code, timed_out, is_error),
     };
-    let timed_out = completed_job.timed_out;
     let truncated = completed_job.truncated;
 
     {
@@ -662,7 +952,6 @@ pub async fn run_detached_exec_job(
     }
 
     let status_str = if timed_out { "timed_out" } else { "exited" };
-    let is_err = exit_code != Some(0) || timed_out;
     let mut details_map = serde_json::Map::new();
     details_map.insert(
         "jobId".to_owned(),

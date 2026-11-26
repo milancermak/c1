@@ -28,7 +28,8 @@ use c1_cored::malleability::{
 };
 use c1_cored::memory::{MemoryLinkInput, MemoryQueryOptions, MemoryUpsertInput, ProjectMemoryStore};
 use c1_cored::module_share::{export_module_bundle, parse_module_bundle_or_link};
-use c1_cored::shared::{BoxFuture, C1_JOBS_DOC_KIND, ExecTemplateRunner, extract_message_text};
+use c1_cored::remote_job::{DetachedExecJobParams, DetachedJobRunner};
+use c1_cored::shared::{BoxFuture, C1_JOBS_DOC_KIND, extract_message_text};
 use c1_proto::core::{ModelSelection, OperatorPreferenceView};
 use c1_proto::exec::SandboxTier;
 use rpi_ai::{
@@ -1121,34 +1122,30 @@ async fn glossary_scanning_rendering_and_module_share_c1mod_roundtrip_and_tamper
 
 #[derive(Clone)]
 struct MockExecRecord {
-    project_id: String,
-    epoch: u64,
     command: String,
     sandbox: SandboxTier,
+    idempotency_prefix: Option<String>,
 }
 
 struct LockFreeMockExecRunner {
     tx: mpsc::UnboundedSender<MockExecRecord>,
 }
 
-impl ExecTemplateRunner for LockFreeMockExecRunner {
-    fn run_template_command<'a>(
+impl DetachedJobRunner for LockFreeMockExecRunner {
+    fn run_detached_job<'a>(
         &'a self,
-        project_id: &'a str,
-        epoch: u64,
-        _idempotency_key: &'a str,
-        command: &'a str,
-        sandbox: SandboxTier,
-        _timeout_ms: Option<u64>,
-    ) -> BoxFuture<'a, Result<(Option<i32>, String), String>> {
+        params: DetachedExecJobParams,
+        _ctx: &'a rpi_durable::ToolExecuteContext,
+    ) -> BoxFuture<'a, Result<ToolExecutionResult, rpi_durable::DurableError>> {
+        let sandbox = c1_cored::exec_client::parse_sandbox_tier(params.sandbox.as_deref())
+            .unwrap_or(SandboxTier::WorkspaceWrite);
         let _ = self.tx.send(MockExecRecord {
-            project_id: project_id.to_owned(),
-            epoch,
-            command: command.to_owned(),
+            command: params.command.clone(),
             sandbox,
+            idempotency_prefix: params.idempotency_prefix.clone(),
         });
-        let reply = format!("mock_exec_ok: {command}");
-        Box::pin(async move { Ok((Some(0), reply)) })
+        let reply = format!("mock_exec_ok: {}", params.command);
+        Box::pin(async move { Ok(ToolExecutionResult::text(reply)) })
     }
 }
 
@@ -1163,7 +1160,7 @@ async fn malleability_harness_ask_questions_park_resume_council_verifier_and_exe
     let (faux, models, model_ref) = setup_plain_faux_models();
 
     let (exec_tx, mut exec_rx) = mpsc::unbounded_channel::<MockExecRecord>();
-    let exec_runner: Arc<dyn ExecTemplateRunner> = Arc::new(LockFreeMockExecRunner { tx: exec_tx });
+    let exec_runner: Arc<dyn DetachedJobRunner> = Arc::new(LockFreeMockExecRunner { tx: exec_tx });
 
     let (mod_changed_tx, mut mod_changed_rx) = mpsc::unbounded_channel::<()>();
     let mut deps = ModuleRuntimeDeps::new(
@@ -1331,8 +1328,10 @@ async fn malleability_harness_ask_questions_park_resume_council_verifier_and_exe
         .unwrap();
     assert!(!exec_out.result.is_error);
     let captured_exec = exec_rx.try_recv().unwrap();
-    assert_eq!(captured_exec.project_id, "proj-alpha");
-    assert_eq!(captured_exec.epoch, 7);
+    assert_eq!(
+        captured_exec.idempotency_prefix.as_deref(),
+        Some("mod:pkg-tester")
+    );
     assert_eq!(captured_exec.sandbox, SandboxTier::WorkspaceWrite);
     assert_eq!(
         captured_exec.command,

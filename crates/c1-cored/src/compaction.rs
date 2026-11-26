@@ -22,9 +22,10 @@ use rpi_ai::{
     resolve_tier_rates,
 };
 use rpi_durable::{
-    BoxFuture, COMPACTION_ENTRY, CompactionCheckContext, CompactionOutcome, CompactionRunContext,
-    CompactionStrategy, ContextEdit, ContextView, DocSpec, DocToken, DocumentForkPolicy,
-    DurableError, EntryId, EntryRecord, ROOT_CONVERSATION_ID, SYSTEM_ENTRY, USER_ENTRY, agent_doc,
+    BoxFuture, COMPACTION_ENTRY, CompactionCheckContext, CompactionOutcome,
+    CompactionPolicyOverrides, CompactionRunContext, CompactionStrategy, ContextEdit, ContextView,
+    ConversationId, DocSpec, DocToken, DocumentForkPolicy, DurableError, EntryId, EntryRecord,
+    HarnessSettings, ROOT_CONVERSATION_ID, SYSTEM_ENTRY, Session, USER_ENTRY, agent_doc,
     latest_semantics, select_cut,
 };
 use rpi_foundation::{JsonObject, JsonValue};
@@ -389,6 +390,7 @@ pub struct ShouldCompactInput {
     pub cache_retention: Option<CacheRetention>,
     pub cache_observed: bool,
     pub reserve_tokens: Option<u64>,
+    pub background_tokens: Option<u64>,
     pub summary_output_tokens: Option<u64>,
     pub reread_risk_tokens: Option<u64>,
     pub has_override_model: bool,
@@ -416,6 +418,7 @@ impl ShouldCompactInput {
             cache_retention: None,
             cache_observed: false,
             reserve_tokens: None,
+            background_tokens: None,
             summary_output_tokens: None,
             reread_risk_tokens: None,
             has_override_model: false,
@@ -665,6 +668,28 @@ pub fn should_compact(input: &ShouldCompactInput) -> ShouldCompactDecision {
             ),
             metrics,
         };
+    }
+
+    if let Some(bg_tokens) = input.background_tokens
+        && input.reason == "threshold"
+        && input.model.context_window > 0
+    {
+        let bg_trigger = input
+            .model
+            .context_window
+            .saturating_sub(reserve_tokens)
+            .saturating_sub(bg_tokens);
+        if context_tokens < bg_trigger {
+            return ShouldCompactDecision {
+                compact: false,
+                strategy: CompactionGateStrategy::Decline,
+                reason_code: ShouldCompactReasonCode::NegativeRoiDeclined,
+                explanation: format!(
+                    "Declined compaction: active context ({context_tokens} tokens) is below configured background threshold ({bg_trigger} tokens)."
+                ),
+                metrics,
+            };
+        }
     }
 
     if !warmth.warm && cache_discount_ratio < 0.9 && !input.phase_boundary {
@@ -2617,6 +2642,27 @@ impl C1CompactionStrategy {
 }
 
 impl CompactionStrategy for C1CompactionStrategy {
+    fn resolve_overrides<'a>(
+        &'a self,
+        session: &'a Session,
+        conversation_id: ConversationId,
+        _model: &'a Model,
+        _settings: &'a HarnessSettings,
+        context: &'a rpi_foundation::Context,
+    ) -> BoxFuture<'a, Result<Option<CompactionPolicyOverrides>, DurableError>> {
+        Box::pin(async move {
+            let doc = session
+                .snapshot_conversation(c1_compaction_doc(), conversation_id, context)
+                .await?;
+            Ok(doc.map(|d| CompactionPolicyOverrides {
+                enabled: d.enabled,
+                reserve_tokens: d.reserve_tokens,
+                keep_recent_tokens: d.keep_recent_tokens,
+                background_tokens: d.background_tokens,
+            }))
+        })
+    }
+
     fn should_compact(&self, ctx: &CompactionCheckContext) -> bool {
         if ctx.overflow_triggered {
             return true;
@@ -2692,6 +2738,7 @@ impl CompactionStrategy for C1CompactionStrategy {
         gate_input.cache_retention = self.cache_retention;
         gate_input.cache_observed = metrics.cache_observed;
         gate_input.reserve_tokens = Some(ctx.reserve_tokens);
+        gate_input.background_tokens = ctx.background_tokens;
 
         should_compact(&gate_input).compact
     }
@@ -2762,6 +2809,9 @@ impl CompactionStrategy for C1CompactionStrategy {
             let reserve_tokens = compaction_doc
                 .reserve_tokens
                 .unwrap_or(ctx.settings.compaction_reserve_tokens);
+            let background_tokens = compaction_doc
+                .background_tokens
+                .or(ctx.settings.compaction_background_tokens);
 
             let mut gate_input = ShouldCompactInput::new(
                 ctx.model.clone(),
@@ -2775,6 +2825,7 @@ impl CompactionStrategy for C1CompactionStrategy {
             gate_input.cache_retention = Some(cache_retention);
             gate_input.cache_observed = scan.cache_observed;
             gate_input.reserve_tokens = Some(reserve_tokens);
+            gate_input.background_tokens = background_tokens;
             gate_input.has_override_model = override_model.is_some();
 
             let gate = should_compact(&gate_input);

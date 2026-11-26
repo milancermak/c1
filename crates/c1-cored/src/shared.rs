@@ -107,19 +107,6 @@ pub fn extract_message_text(message: &Message) -> String {
     }
 }
 
-/// Abstract runner allowing `malleability` `exec_template` module tools to run commands via `c1-execd`.
-pub trait ExecTemplateRunner: Send + Sync {
-    fn run_template_command<'a>(
-        &'a self,
-        project_id: &'a str,
-        epoch: u64,
-        idempotency_key: &'a str,
-        command: &'a str,
-        sandbox: SandboxTier,
-        timeout_ms: Option<u64>,
-    ) -> BoxFuture<'a, Result<(Option<i32>, String), String>>;
-}
-
 /// Event emitted from a sandboxed `c1-execd` `mcp_stdio_start` session.
 #[derive(Debug, Clone)]
 pub enum StdioMcpEvent {

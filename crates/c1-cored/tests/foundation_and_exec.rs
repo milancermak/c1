@@ -37,7 +37,6 @@ use c1_cored::security::{
     EscalationContext, EscalationPolicy, ExecClientSecurityPolicy, ExecutorIdentitySnapshot,
     GrantScope, PolicyScopeKind, approvals_doc, c1_policy_rules_doc, decide_parked_approval,
 };
-use c1_cored::shared::ExecTemplateRunner;
 use c1_proto::core::{AuthorityState, ModelSelection, MovedTarget};
 use c1_proto::exec::{CapabilityKind, JobState, SandboxTier};
 use rpi_ai::{
@@ -913,7 +912,8 @@ async fn live_exec_client_c1_execd_ed25519_tickets_and_security_gate() {
     assert_eq!(search_res.matches.len(), 1);
     assert_eq!(search_res.matches[0].line, 2);
 
-    // Streaming `job_start` + `job_attach` over `attach_client` + `ExecTemplateRunner`.
+    // Low-level wire streaming `job_start` + `job_attach` over `attach_client` / `direct_client`.
+    #[allow(clippy::disallowed_methods)]
     let started_job = attach_client
         .job_start(JobStartParams {
             project_id: "proj-live".to_owned(),
@@ -931,6 +931,7 @@ async fn live_exec_client_c1_execd_ed25519_tickets_and_security_gate() {
         .unwrap();
 
     let (chunk_tx, chunk_rx) = watch::channel(String::new());
+    #[allow(clippy::disallowed_methods)]
     let done_job = direct_client
         .job_attach(
             JobAttachParams {
@@ -954,20 +955,6 @@ async fn live_exec_client_c1_execd_ed25519_tickets_and_security_gate() {
         }
     ));
     assert_eq!(chunk_rx.borrow().as_str(), "chunk-one\nchunk-two\n");
-
-    let (tpl_code, tpl_out) = direct_client
-        .run_template_command(
-            "proj-live",
-            1,
-            "idem-tpl-1",
-            "echo template-ok",
-            SandboxTier::ReadOnly,
-            Some(10_000),
-        )
-        .await
-        .unwrap();
-    assert_eq!(tpl_code, Some(0));
-    assert_eq!(tpl_out.trim(), "template-ok");
 
     // 3. `.env` `SecretPath` structured `CapabilityDenied` propagation + `EscalationPolicy`!
     let env_err = direct_client

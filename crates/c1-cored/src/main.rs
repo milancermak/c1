@@ -9,6 +9,9 @@ use c1_cored::paths::{load_or_create_core_keypair, resolve_c1_paths};
 use c1_cored::server::{C1CoreDaemon, CoreDaemonConfig, DaemonMode};
 use c1_cored::web_gateway::{C1WebGateway, WebGatewayConfig};
 use c1_proto::identity::ComponentKeypair;
+use c1_proto::transport::{
+    RpcConnection, RpcConnector, StdioRpcConnection, UnixRpcConnector, bridge_streams,
+};
 use serde::Serialize;
 
 #[derive(Debug, Clone)]
@@ -50,6 +53,11 @@ fn parse_listen_address(raw: &str) -> Result<ParsedListenAddr, String> {
     })
 }
 
+enum CliCommand {
+    Serve(Box<CliArgs>),
+    Attach { socket: PathBuf },
+}
+
 struct CliArgs {
     socket_path: PathBuf,
     config_dir: PathBuf,
@@ -72,7 +80,31 @@ struct CliArgs {
     web_pair_token: Option<String>,
 }
 
-fn parse_args() -> Result<CliArgs, String> {
+fn parse_args() -> Result<CliCommand, String> {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    parse_args_from(&argv)
+}
+
+fn parse_args_from(argv: &[String]) -> Result<CliCommand, String> {
+    if argv.first().map(String::as_str) == Some("attach") {
+        let mut socket: Option<PathBuf> = None;
+        let mut idx = 1;
+        while idx < argv.len() {
+            let arg = argv[idx].as_str();
+            let Some(value) = argv.get(idx + 1) else {
+                return Err(format!("missing value for attach argument {arg}"));
+            };
+            match arg {
+                "--socket" => socket = Some(PathBuf::from(value)),
+                other => return Err(format!("unknown attach argument {other}")),
+            }
+            idx += 2;
+        }
+        return Ok(CliCommand::Attach {
+            socket: socket.ok_or_else(|| "attach requires --socket <path>".to_owned())?,
+        });
+    }
+
     let default_paths = resolve_c1_paths();
     let mut socket_path: Option<PathBuf> = None;
     let mut config_dir: Option<PathBuf> = None;
@@ -95,7 +127,6 @@ fn parse_args() -> Result<CliArgs, String> {
     let mut web_origin: Option<String> = None;
     let mut web_allow_remote_proxy = false;
 
-    let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut idx = 0;
     while idx < argv.len() {
         let arg = argv[idx].as_str();
@@ -155,7 +186,7 @@ fn parse_args() -> Result<CliArgs, String> {
         .ok()
         .filter(|s| !s.trim().is_empty());
 
-    Ok(CliArgs {
+    Ok(CliCommand::Serve(Box::new(CliArgs {
         socket_path: resolved_socket,
         config_dir: resolved_config_dir,
         data_dir: resolved_data_dir,
@@ -179,7 +210,7 @@ fn parse_args() -> Result<CliArgs, String> {
         web_origin,
         web_allow_remote_proxy,
         web_pair_token,
-    })
+    })))
 }
 
 #[derive(Serialize)]
@@ -202,7 +233,23 @@ struct ReadyBanner {
 }
 
 async fn run() -> Result<(), String> {
-    let args = parse_args()?;
+    let args = match parse_args()? {
+        CliCommand::Attach { socket } => {
+            let uid = rustix::process::getuid().as_raw();
+            let remote = UnixRpcConnector::new(&socket)
+                .with_expected_uid(uid)
+                .connect()
+                .await
+                .map_err(|err| format!("failed attaching to Core socket {}: {err}", socket.display()))?;
+            let (_peer, remote_in, remote_out) = remote.into_split();
+            let (_stdio_peer, local_in, local_out) = StdioRpcConnection::stdio().into_split();
+            bridge_streams(local_in, local_out, remote_in, remote_out)
+                .await
+                .map_err(|err| format!("attach stdio bridge failed: {err}"))?;
+            return Ok(());
+        }
+        CliCommand::Serve(serve_args) => *serve_args,
+    };
     let keypair = match &args.core_seed_hex {
         Some(seed_hex) => ComponentKeypair::from_seed_hex(seed_hex.trim())?,
         None => load_or_create_core_keypair(&args.config_dir)?,
@@ -299,5 +346,52 @@ async fn main() {
         let mut stderr = std::io::stderr().lock();
         let _ = writeln!(stderr, "c1-cored fatal: {err}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_args_supports_attach_subcommand() {
+        let cmd = parse_args_from(&[
+            "attach".to_owned(),
+            "--socket".to_owned(),
+            "/tmp/c1-core.sock".to_owned(),
+        ]);
+        assert!(matches!(
+            cmd,
+            Ok(CliCommand::Attach { ref socket }) if socket == &PathBuf::from("/tmp/c1-core.sock")
+        ));
+
+        let err = parse_args_from(&["attach".to_owned()]);
+        assert!(err.is_err());
+
+        let err = parse_args_from(&[
+            "attach".to_owned(),
+            "--socket".to_owned(),
+            "/tmp/c1-core.sock".to_owned(),
+            "--bogus".to_owned(),
+        ]);
+        assert!(err.is_err());
+    }
+
+    #[test]
+    fn parse_args_defaults_to_serve() {
+        assert!(parse_args_from(&["--faux".to_owned()]).is_err());
+
+        let cmd = parse_args_from(&[
+            "--faux".to_owned(),
+            "--mode".to_owned(),
+            "standby".to_owned(),
+            "--execd-socket".to_owned(),
+            "/tmp/c1-execd.sock".to_owned(),
+        ]);
+        assert!(matches!(
+            cmd,
+            Ok(CliCommand::Serve(ref args))
+                if args.mode == DaemonMode::Standby && args.model_mode == C1ModelMode::Faux
+        ));
     }
 }

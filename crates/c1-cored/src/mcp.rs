@@ -309,6 +309,172 @@ pub fn has_unacknowledged_schema_change(server: &StoredMcpServerConfig) -> bool 
         .is_some_and(|cat| server.acknowledged_catalog_digest.as_ref() != Some(cat))
 }
 
+/// Normalized input fields for `apply_mcp_upsert_transition`.
+#[derive(Debug, Clone)]
+pub struct McpUpsertTransitionInput {
+    pub server_id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub transport: McpTransportKind,
+    pub url: Option<String>,
+    pub headers: BTreeMap<String, String>,
+    pub allow_private_network: bool,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub cwd: Option<String>,
+    pub env: BTreeMap<String, String>,
+    pub sandbox: SandboxTier,
+    pub now_ms: u64,
+}
+
+/// Side-effect flags emitted by `apply_mcp_upsert_transition` so `server.rs` and `stateright`
+/// Model #3 enforce identical session closing, catalog wiping, and policy revocation rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpUpsertTransitionOutcome {
+    pub server: StoredMcpServerConfig,
+    pub close_session: bool,
+    pub clear_catalog: bool,
+    pub revoke_policy_rules: bool,
+}
+
+/// Pure transition for `mcp.upsert`:
+/// - Changing transport, URL, command, or args closes the active MCP session/subprocess,
+///   wipes stale `mcp_catalog` rows & catalog digests, and revokes matching `mcp_server_write` rules.
+/// - Changing headers, env, cwd, sandbox, or private-network settings closes the active session,
+///   clears `acknowledged_catalog_digest` (forcing re-acknowledgment), and revokes matching write rules.
+/// - Disabling an enabled server closes the active session and revokes matching write rules.
+pub fn apply_mcp_upsert_transition(
+    prev: Option<&StoredMcpServerConfig>,
+    input: McpUpsertTransitionInput,
+) -> McpUpsertTransitionOutcome {
+    let has_secret = prev.is_some_and(|p| p.has_secret);
+    let has_bearer = prev.is_some_and(|p| p.has_bearer_token);
+    let sec_headers = prev
+        .map(|p| p.secret_header_names.clone())
+        .unwrap_or_default();
+    let sec_envs = prev.map(|p| p.secret_env_keys.clone()).unwrap_or_default();
+    let sec_rev = prev.map_or(0, |p| p.secret_revision);
+
+    let endpoint_or_binary_changed = prev.is_some_and(|p| {
+        p.transport != input.transport
+            || p.url != input.url
+            || p.command != input.command
+            || p.args != input.args
+    });
+    let runtime_config_changed = endpoint_or_binary_changed
+        || prev.is_some_and(|p| {
+            p.headers != input.headers
+                || p.allow_private_network != input.allow_private_network
+                || p.cwd != input.cwd
+                || p.env != input.env
+                || p.sandbox != input.sandbox
+        });
+
+    let config_digest = compute_mcp_server_config_digest(&McpServerConfigDigestSpec {
+        server_id: &input.server_id,
+        transport: input.transport,
+        url: input.url.as_deref(),
+        headers: &input.headers,
+        allow_private_network: input.allow_private_network,
+        command: input.command.as_deref(),
+        args: &input.args,
+        cwd: input.cwd.as_deref(),
+        env: &input.env,
+        sandbox: input.sandbox,
+        has_bearer_token: has_bearer,
+        secret_header_names: &sec_headers,
+        secret_env_keys: &sec_envs,
+        secret_revision: sec_rev,
+    });
+
+    let (
+        catalog_digest,
+        acknowledged_catalog_digest,
+        schema_changed_at_ms,
+        schema_changed_summary,
+        tool_count,
+        protocol_version,
+        last_synced_at_ms,
+        last_error,
+    ) = if endpoint_or_binary_changed {
+        (None, None, None, None, 0, None, None, None)
+    } else if runtime_config_changed {
+        let prev_cat = prev.and_then(|p| p.catalog_digest.clone());
+        let (changed_at, changed_summary) = if prev_cat.is_some() {
+            (
+                Some(input.now_ms),
+                Some(
+                    "MCP runtime configuration changed; re-sync or acknowledge before trusting writes."
+                        .to_owned(),
+                ),
+            )
+        } else {
+            (None, None)
+        };
+        (
+            prev_cat,
+            None,
+            changed_at,
+            changed_summary,
+            prev.map_or(0, |p| p.tool_count),
+            prev.and_then(|p| p.protocol_version.clone()),
+            prev.and_then(|p| p.last_synced_at_ms),
+            prev.and_then(|p| p.last_error.clone()),
+        )
+    } else {
+        (
+            prev.and_then(|p| p.catalog_digest.clone()),
+            prev.and_then(|p| p.acknowledged_catalog_digest.clone()),
+            prev.and_then(|p| p.schema_changed_at_ms),
+            prev.and_then(|p| p.schema_changed_summary.clone()),
+            prev.map_or(0, |p| p.tool_count),
+            prev.and_then(|p| p.protocol_version.clone()),
+            prev.and_then(|p| p.last_synced_at_ms),
+            prev.and_then(|p| p.last_error.clone()),
+        )
+    };
+
+    let server = StoredMcpServerConfig {
+        server_id: input.server_id,
+        name: input.name,
+        enabled: input.enabled,
+        transport: input.transport,
+        url: input.url,
+        headers: input.headers,
+        allow_private_network: input.allow_private_network,
+        command: input.command,
+        args: input.args,
+        cwd: input.cwd,
+        env: input.env,
+        sandbox: input.sandbox,
+        has_secret,
+        has_bearer_token: has_bearer,
+        secret_header_names: sec_headers,
+        secret_env_keys: sec_envs,
+        secret_revision: sec_rev,
+        config_digest,
+        catalog_digest,
+        acknowledged_catalog_digest,
+        schema_changed_at_ms,
+        schema_changed_summary,
+        tool_count,
+        protocol_version,
+        last_synced_at_ms,
+        last_error,
+        auth_required: prev.is_some_and(|p| p.auth_required),
+        created_at_ms: prev.map_or(input.now_ms, |p| p.created_at_ms),
+        updated_at_ms: input.now_ms,
+    };
+
+    let disabled_now = !server.enabled;
+    McpUpsertTransitionOutcome {
+        server,
+        close_session: disabled_now || runtime_config_changed,
+        clear_catalog: endpoint_or_binary_changed,
+        revoke_policy_rules: disabled_now || runtime_config_changed,
+    }
+}
+
 /// Applies a `ServerCatalogDiff` onto `StoredMcpServerConfig`, automatically acknowledging the
 /// initial sync while flagging subsequent rug-pull / schema mutations until explicitly acknowledged.
 pub fn apply_sync_diff_to_server(

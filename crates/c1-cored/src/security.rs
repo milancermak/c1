@@ -20,9 +20,14 @@ use rpi_schema::{lit, obj, req, str_schema, union_of};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tokio::sync::watch;
 use uuid::Uuid;
 
 use crate::exec_client::{ExecClient, parse_sandbox_tier};
+use crate::mcp::{
+    MCP_HTTP_EXECUTOR_SENTINEL, StoredMcpServerConfig, c1_mcp_servers_doc,
+    has_unacknowledged_schema_change,
+};
 use crate::shared::{BoxFuture, C1_JOBS_DOC_KIND};
 
 pub const APPROVALS_DOC_KIND: &str = "c1.approvals";
@@ -342,6 +347,288 @@ pub fn policy_rule_matches_context(rule: &StoredPolicyRule, ctx: &PolicyMatchCon
             && rule.mcp_catalog_digest.as_deref() == ctx.mcp_catalog_digest;
     }
     true
+}
+
+// ─── Pure Policy Invalidation, Approval Decision & Rebind Transitions ───────
+
+/// Filter selecting which active `StoredPolicyRule` entries to revoke.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyRevokeFilter {
+    /// Revokes every active rule (used on `project.set_executor` to close A -> B -> A switch-back resurrection).
+    AllActive,
+    /// Revokes active rules matching a specific epoch (`policy.revoke` without `rule_id`).
+    CurrentEpoch(u64),
+    /// Revokes a single rule by `rule_id`.
+    RuleId(String),
+    /// Revokes active `McpServerWrite` rules bound to `server_id` (used on MCP edit, rug-pull, secret rotation, delete).
+    McpServer(String),
+}
+
+/// Pure policy revocation transition used by `server.rs` AND `stateright` Model #3.
+/// Returns the number of rules newly marked revoked.
+pub fn revoke_policy_rules(
+    state: &mut PolicyRulesState,
+    filter: &PolicyRevokeFilter,
+    now_ms: u64,
+) -> usize {
+    let mut revoked = 0usize;
+    for rule in state.items.values_mut() {
+        if rule.revoked_at_ms.is_some() {
+            continue;
+        }
+        let matches = match filter {
+            PolicyRevokeFilter::AllActive => true,
+            PolicyRevokeFilter::CurrentEpoch(epoch) => rule.epoch == *epoch,
+            PolicyRevokeFilter::RuleId(id) => rule.rule_id == *id,
+            PolicyRevokeFilter::McpServer(sid) => {
+                rule.scope_kind == PolicyScopeKind::McpServerWrite
+                    && rule.mcp_server_id.as_deref() == Some(sid.as_str())
+            }
+        };
+        if matches {
+            rule.revoked_at_ms = Some(now_ms);
+            revoked += 1;
+        }
+    }
+    revoked
+}
+
+/// Pure live-MCP server check executed before approving a parked MCP tool call (`Once` or `Epoch`)
+/// and during Option B cross-epoch approval rebinding.
+pub fn validate_live_mcp_server_for_approval(
+    entry: &StoredApprovalEntry,
+    live_server: Option<&StoredMcpServerConfig>,
+) -> Result<(), String> {
+    let Some(ref server_id) = entry.mcp_server_id else {
+        return Ok(());
+    };
+    let Some(srv) = live_server else {
+        return Err(format!(
+            "Refusing MCP approval: server \"{server_id}\" no longer exists"
+        ));
+    };
+    if !srv.enabled {
+        return Err(format!(
+            "Refusing MCP approval: server \"{server_id}\" is disabled"
+        ));
+    }
+    if srv.auth_required {
+        return Err(format!(
+            "Refusing MCP approval: server \"{server_id}\" requires credentials (authRequired=true)"
+        ));
+    }
+    if has_unacknowledged_schema_change(srv) {
+        return Err(format!(
+            "Refusing MCP approval: server \"{server_id}\" has an unacknowledged schema change (rug-pull protection)"
+        ));
+    }
+    if entry.mcp_config_digest.as_deref() != Some(srv.config_digest.as_str()) {
+        return Err(format!(
+            "Refusing MCP approval: server \"{server_id}\" configuration or credentials changed since approval was requested"
+        ));
+    }
+    let Some(ref live_cat) = srv.catalog_digest else {
+        return Err(format!(
+            "Refusing MCP approval: server \"{server_id}\" catalog was reset and must be re-synced"
+        ));
+    };
+    if entry.mcp_catalog_digest.as_deref() != Some(live_cat.as_str()) {
+        return Err(format!(
+            "Refusing MCP approval: server \"{server_id}\" catalog digest changed since approval was requested"
+        ));
+    }
+    Ok(())
+}
+
+/// Pure input to `evaluate_approval_decision`.
+#[derive(Debug, Clone)]
+pub struct ApprovalDecisionInput<'a> {
+    pub project_id: &'a str,
+    pub call_id: &'a str,
+    pub approve: bool,
+    pub scope_digest: &'a str,
+    pub current_epoch: u64,
+    pub grant_scope: GrantScope,
+    pub live_executor: Option<&'a ExecutorIdentitySnapshot>,
+    pub live_mcp_server: Option<&'a StoredMcpServerConfig>,
+}
+
+/// Pure outcome produced by `evaluate_approval_decision`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalDecisionPlan {
+    pub next_status: &'static str,
+    pub mint_policy_scope: Option<PolicyScopeKind>,
+}
+
+/// Pure approval decision validator shared by `decide_parked_approval` and `stateright` Model #3.
+pub fn evaluate_approval_decision(
+    existing: Option<&StoredApprovalEntry>,
+    input: &ApprovalDecisionInput<'_>,
+) -> Result<ApprovalDecisionPlan, String> {
+    if input.grant_scope == GrantScope::Epoch && !input.approve {
+        return Err("grantScope 'epoch' is only allowed when decision is 'approve'".to_owned());
+    }
+    let Some(existing) = existing else {
+        return Err(format!("Unknown approval callId {}", input.call_id));
+    };
+    if existing.status != "pending" {
+        return Err(format!(
+            "Approval {} is already {}",
+            input.call_id, existing.status
+        ));
+    }
+    if existing.scope_digest != input.scope_digest {
+        return Err(format!(
+            "Refusing approval: scopeDigest mismatch for {}",
+            input.call_id
+        ));
+    }
+    if existing.epoch != input.current_epoch {
+        return Err(format!(
+            "Approval entry epoch {} does not match current epoch {}",
+            existing.epoch, input.current_epoch
+        ));
+    }
+
+    if !input.approve {
+        return Ok(ApprovalDecisionPlan {
+            next_status: "denied",
+            mint_policy_scope: None,
+        });
+    }
+
+    // Re-verify live MCP server state BEFORE accepting `"once"` OR minting `"epoch"`!
+    if existing.mcp_server_id.is_some() {
+        validate_live_mcp_server_for_approval(existing, input.live_mcp_server)?;
+    }
+
+    // Re-verify live executor identity/generation when provided (applies to BOTH Once and Epoch!).
+    if let Some(live) = input.live_executor
+        && (live.executor_id != existing.executor_id
+            || live.executor_generation != existing.executor_generation
+            || live.workspace_root != existing.workspace_root)
+    {
+        return Err(
+            "Refusing approval: active executor identity or generation changed since approval was created"
+                .to_owned(),
+        );
+    }
+
+    let mint_policy_scope = if input.grant_scope == GrantScope::Epoch {
+        let Some(scope_kind) = existing.policy_scope_kind else {
+            return Err(format!(
+                "Tool call {} ({}) is Tier 3 and cannot grant an epoch policy rule",
+                existing.tool_name, input.call_id
+            ));
+        };
+        if !existing.can_grant_epoch || existing.allow_sensitive {
+            return Err(format!(
+                "Tool call {} ({}) cannot grant an epoch policy rule",
+                existing.tool_name, input.call_id
+            ));
+        }
+        Some(scope_kind)
+    } else {
+        None
+    };
+
+    Ok(ApprovalDecisionPlan {
+        next_status: "approved",
+        mint_policy_scope,
+    })
+}
+
+/// Pure outcome of Option B cross-epoch / cross-generation rebind for a parked approval.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CrossEpochRebindDecision {
+    Unchanged,
+    Rebound(Box<StoredApprovalEntry>),
+    InvalidateAndDeny { reason: String },
+}
+
+/// Pure Option B rebind transition shared by `server.rs` and `stateright` Model #3:
+/// - Invalidates and settles parked MCP approvals whose server became missing, disabled,
+///   `auth_required` (e.g. `"skip"`-secrets move), rug-pulled, or config/catalog-edited so
+///   no zombie `"pending"` entry can ever wedge.
+/// - Rebinds stale-epoch or stale-executor-generation pending entries to the live epoch &
+///   executor with a freshly recomputed `scope_digest` so stale approvals can never succeed.
+pub fn plan_cross_epoch_rebind(
+    project_id: &str,
+    entry: &StoredApprovalEntry,
+    current_epoch: u64,
+    live_executor: Option<&ExecutorIdentitySnapshot>,
+    live_mcp_server: Option<&StoredMcpServerConfig>,
+) -> CrossEpochRebindDecision {
+    if entry.status != "pending" {
+        return CrossEpochRebindDecision::Unchanged;
+    }
+
+    if entry.mcp_server_id.is_some()
+        && let Err(reason) = validate_live_mcp_server_for_approval(entry, live_mcp_server)
+    {
+        return CrossEpochRebindDecision::InvalidateAndDeny { reason };
+    }
+
+    let is_http_mcp = entry.executor_id == MCP_HTTP_EXECUTOR_SENTINEL;
+    let target_exec = if is_http_mcp {
+        ExecutorIdentitySnapshot {
+            executor_id: MCP_HTTP_EXECUTOR_SENTINEL.to_owned(),
+            executor_generation: MCP_HTTP_EXECUTOR_SENTINEL.to_owned(),
+            workspace_root: String::new(),
+        }
+    } else if let Some(live) = live_executor {
+        live.clone()
+    } else {
+        return CrossEpochRebindDecision::Unchanged;
+    };
+
+    let epoch_changed = entry.epoch != current_epoch;
+    let exec_changed = target_exec.executor_id != entry.executor_id
+        || target_exec.executor_generation != entry.executor_generation
+        || target_exec.workspace_root != entry.workspace_root;
+
+    if !epoch_changed && !exec_changed {
+        return CrossEpochRebindDecision::Unchanged;
+    }
+
+    let mut updated = entry.clone();
+    if updated.mcp_server_id.is_none() {
+        let cls = classify_tool_call(
+            &updated.tool_name,
+            &updated.args,
+            Some(&target_exec.workspace_root),
+            None,
+        );
+        updated.tier = cls.tier;
+        updated.sandbox = cls.sandbox;
+        updated.allow_sensitive = cls.allow_sensitive;
+        updated.risk_reason = cls.risk_reason;
+        updated.can_grant_epoch = cls.can_grant_epoch;
+        updated.policy_scope_kind = cls.policy_scope_kind;
+    }
+
+    let next_digest = compute_scope_digest(&ScopeDigestParams {
+        project_id,
+        epoch: current_epoch,
+        executor_id: &target_exec.executor_id,
+        executor_generation: &target_exec.executor_generation,
+        workspace_root: &target_exec.workspace_root,
+        task_id: &updated.task_id,
+        call_id: &updated.call_id,
+        tool_name: &updated.tool_name,
+        args: &updated.args,
+        allow_sensitive: updated.allow_sensitive,
+        mcp_server_id: updated.mcp_server_id.as_deref(),
+        mcp_config_digest: updated.mcp_config_digest.as_deref(),
+        mcp_catalog_digest: updated.mcp_catalog_digest.as_deref(),
+    });
+
+    updated.epoch = current_epoch;
+    updated.scope_digest = next_digest;
+    updated.executor_id = target_exec.executor_id;
+    updated.executor_generation = target_exec.executor_generation;
+    updated.workspace_root = target_exec.workspace_root;
+    CrossEpochRebindDecision::Rebound(Box::new(updated))
 }
 
 #[derive(Debug, Clone)]
@@ -1102,7 +1389,7 @@ fn find_tool_extension_name(registry: Option<&RegistryReader>, tool_name: &str) 
 pub struct C1SecurityGate {
     policy: Arc<dyn SecurityPolicyContext>,
     escalation: Arc<dyn EscalationPolicy>,
-    registry: Option<RegistryReader>,
+    registry_rx: Option<watch::Receiver<Option<RegistryReader>>>,
 }
 
 impl C1SecurityGate {
@@ -1110,12 +1397,18 @@ impl C1SecurityGate {
         Self {
             policy,
             escalation: Arc::new(DefaultEscalationPolicy),
-            registry: None,
+            registry_rx: None,
         }
     }
 
     pub fn with_registry(mut self, registry: RegistryReader) -> Self {
-        self.registry = Some(registry);
+        let (_tx, rx) = watch::channel(Some(registry));
+        self.registry_rx = Some(rx);
+        self
+    }
+
+    pub fn with_registry_watch(mut self, registry_rx: watch::Receiver<Option<RegistryReader>>) -> Self {
+        self.registry_rx = Some(registry_rx);
         self
     }
 
@@ -1130,6 +1423,10 @@ impl C1SecurityGate {
 
     pub fn escalation(&self) -> &Arc<dyn EscalationPolicy> {
         &self.escalation
+    }
+
+    fn current_registry(&self) -> Option<RegistryReader> {
+        self.registry_rx.as_ref().and_then(|rx| rx.borrow().clone())
     }
 }
 
@@ -1149,7 +1446,8 @@ impl MandatoryToolGateway for C1SecurityGate {
                 });
             }
 
-            let ext_name = find_tool_extension_name(self.registry.as_ref(), &ctx.tool_name);
+            let live_reg = self.current_registry();
+            let ext_name = find_tool_extension_name(live_reg.as_ref(), &ctx.tool_name);
             if is_approval_exempt_tool(ext_name.as_deref(), &ctx.tool_name) {
                 return Ok(GatewayDecision::Allow {
                     modified_args: None,
@@ -1549,53 +1847,47 @@ pub async fn decide_parked_approval(
                     let mut approvals = tx
                         .conversation_doc(approvals_doc(), p.conversation_id)
                         .await?;
-                    let Some(existing) = approvals.items.get(&p.call_id).cloned() else {
+                    let existing = approvals.items.get(&p.call_id).cloned();
+
+                    let live_mcp_server = if p.approve
+                        && let Some(ref ex) = existing
+                        && let Some(ref sid) = ex.mcp_server_id
+                    {
+                        if tx.conversation(ROOT_CONVERSATION_ID).await?.is_some() {
+                            let mcp_doc = tx
+                                .conversation_doc(c1_mcp_servers_doc(), ROOT_CONVERSATION_ID)
+                                .await?;
+                            mcp_doc.items.get(sid).cloned()
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    let plan = match evaluate_approval_decision(
+                        existing.as_ref(),
+                        &ApprovalDecisionInput {
+                            project_id: &p.project_id,
+                            call_id: &p.call_id,
+                            approve: p.approve,
+                            scope_digest: &p.scope_digest,
+                            current_epoch: p.current_epoch,
+                            grant_scope: p.grant_scope,
+                            live_executor: p.live_executor.as_ref(),
+                            live_mcp_server: live_mcp_server.as_ref(),
+                        },
+                    ) {
+                        Ok(plan) => plan,
+                        Err(msg) => return Ok(Err(msg)),
+                    };
+
+                    let Some(existing) = existing else {
                         return Ok(Err(format!("Unknown approval callId {}", p.call_id)));
                     };
-                    if existing.status != "pending" {
-                        return Ok(Err(format!(
-                            "Approval {} is already {}",
-                            p.call_id, existing.status
-                        )));
-                    }
-                    if existing.scope_digest != p.scope_digest {
-                        return Ok(Err(format!(
-                            "Refusing approval: scopeDigest mismatch for {}",
-                            p.call_id
-                        )));
-                    }
-                    if existing.epoch != p.current_epoch {
-                        return Ok(Err(format!(
-                            "Approval entry epoch {} does not match current epoch {}",
-                            existing.epoch, p.current_epoch
-                        )));
-                    }
 
                     let mut created_rule: Option<StoredPolicyRule> = None;
-                    if p.grant_scope == GrantScope::Epoch {
-                        let Some(scope_kind) = existing.policy_scope_kind else {
-                            return Ok(Err(format!(
-                                "Tool call {} ({}) is Tier 3 and cannot grant an epoch policy rule",
-                                existing.tool_name, p.call_id
-                            )));
-                        };
-                        if !existing.can_grant_epoch || existing.allow_sensitive {
-                            return Ok(Err(format!(
-                                "Tool call {} ({}) cannot grant an epoch policy rule",
-                                existing.tool_name, p.call_id
-                            )));
-                        }
-                        if let Some(ref live) = p.live_executor
-                            && (live.executor_id != existing.executor_id
-                                || live.executor_generation != existing.executor_generation
-                                || live.workspace_root != existing.workspace_root)
-                        {
-                            return Ok(Err(
-                                "Refusing epoch policy grant: active executor identity or generation changed since approval was created"
-                                    .to_owned(),
-                            ));
-                        }
-
+                    if let Some(scope_kind) = plan.mint_policy_scope {
                         // Ensure ROOT_CONVERSATION_ID exists before opening `c1_policy_rules_doc`.
                         if tx.conversation(ROOT_CONVERSATION_ID).await?.is_none() {
                             tx.create_root_conversation().await?;
@@ -1649,7 +1941,7 @@ pub async fn decide_parked_approval(
                         }
                     }
 
-                    let next_status = if p.approve { "approved" } else { "denied" }.to_owned();
+                    let next_status = plan.next_status.to_owned();
                     let mut updated = existing;
                     updated.status = next_status.clone();
                     updated.grant_source = ApprovalGrantSource::Explicit;

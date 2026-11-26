@@ -11,7 +11,6 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
-use std::sync::Arc;
 
 use c1_proto::exec::{
     CapabilityDenied, ExecRequest, ExecResponse, FsListEntry, FsSearchMatch, JobRecord, JobState,
@@ -33,8 +32,7 @@ use tokio::sync::{mpsc, oneshot};
 use url::Url;
 
 use crate::shared::{
-    BoxFuture, ExecTemplateRunner, StdioMcpEvent, StdioMcpSessionHandle, StdioMcpSpawner,
-    StdioMcpStartRequest,
+    BoxFuture, StdioMcpEvent, StdioMcpSessionHandle, StdioMcpSpawner, StdioMcpStartRequest,
 };
 
 pub fn parse_sandbox_tier(raw: Option<&str>) -> Option<SandboxTier> {
@@ -1593,73 +1591,6 @@ impl ExecClient {
             pid,
             input_tx,
             events_rx,
-        })
-    }
-}
-
-impl ExecTemplateRunner for ExecClient {
-    fn run_template_command<'a>(
-        &'a self,
-        project_id: &'a str,
-        epoch: u64,
-        idempotency_key: &'a str,
-        command: &'a str,
-        sandbox: SandboxTier,
-        timeout_ms: Option<u64>,
-    ) -> BoxFuture<'a, Result<(Option<i32>, String), String>> {
-        Box::pin(async move {
-            let started = self
-                .job_start(JobStartParams {
-                    project_id: project_id.to_owned(),
-                    epoch,
-                    idempotency_key: idempotency_key.to_owned(),
-                    command: command.to_owned(),
-                    cwd: None,
-                    sandbox,
-                    timeout_ms,
-                    allow_sensitive: false,
-                    capabilities: None,
-                    expected_hello: None,
-                })
-                .await
-                .map_err(|e| e.to_string())?;
-
-            let output = Arc::new(tokio::sync::watch::channel(String::new()).0);
-            let output_writer = Arc::clone(&output);
-            let final_job = self
-                .job_attach(
-                    JobAttachParams {
-                        job_id: started.job.job_id,
-                        epoch,
-                        cursor: 0,
-                        signal: None,
-                    },
-                    move |_offset, chunk| {
-                        let writer = Arc::clone(&output_writer);
-                        async move {
-                            writer.send_modify(|acc| {
-                                if acc.len() < 256 * 1024 {
-                                    let rem = (256 * 1024) - acc.len();
-                                    let take_bytes = chunk
-                                        .char_indices()
-                                        .take_while(|(i, _)| *i < rem)
-                                        .last()
-                                        .map_or(0, |(i, c)| i + c.len_utf8());
-                                    acc.push_str(&chunk[..take_bytes]);
-                                }
-                            });
-                        }
-                    },
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-
-            let exit_code = match final_job.state {
-                JobState::Exited { exit_code, .. } => exit_code,
-                _ => None,
-            };
-            let collected = output.borrow().clone();
-            Ok((exit_code, collected))
         })
     }
 }

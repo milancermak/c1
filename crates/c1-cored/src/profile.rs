@@ -170,6 +170,26 @@ pub struct ProfileSyncSnapshot {
     pub preferences: Vec<PreferenceEntry>,
 }
 
+/// Linear wrapper returned by `ProfileStore::import_sync_snapshot_for_reconcile` forcing callers
+/// to reconcile higher-epoch remote project summaries (auto-fencing stale local slots) before
+/// accessing the merged `ProfileSyncSnapshot`.
+#[must_use = "merged profile sync snapshots must be reconciled against local project slots to prevent split-brain"]
+#[derive(Debug, Clone)]
+pub struct PendingProfileSyncReconciliation {
+    merged: ProfileSyncSnapshot,
+}
+
+impl PendingProfileSyncReconciliation {
+    pub async fn reconcile_with<F, Fut>(self, fence_fn: F) -> ProfileSyncSnapshot
+    where
+        F: FnOnce(Vec<ProjectSummary>) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        fence_fn(self.merged.projects.clone()).await;
+        self.merged
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct StoredOpPrefPayload {
     #[serde(default)]
@@ -1271,6 +1291,14 @@ impl ProfileStore {
     ) -> Result<ProfileSyncSnapshot, String> {
         self.call_async(|reply| ProfileCmd::ImportSyncSnapshot { remote, reply })
             .await
+    }
+
+    pub async fn import_sync_snapshot_for_reconcile(
+        &self,
+        remote: ProfileSyncSnapshot,
+    ) -> Result<PendingProfileSyncReconciliation, String> {
+        let merged = self.import_sync_snapshot(remote).await?;
+        Ok(PendingProfileSyncReconciliation { merged })
     }
 
     pub fn import_sync_snapshot_sync(

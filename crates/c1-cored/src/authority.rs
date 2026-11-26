@@ -6,7 +6,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use c1_proto::core::{AuthorityRecord, AuthorityState, MovedTarget};
+use c1_proto::core::{AuthorityRecord, AuthorityState, MovedTarget, ProjectSummary};
 use rpi_durable::{SqliteOpenOptions, SqliteStorage};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use rustix::io::Errno;
@@ -585,4 +585,540 @@ pub fn stage_snapshot_sync(
     })?;
 
     read_authority_sync(db_path)?.ok_or_else(|| "Failed to read staged authority record".to_owned())
+}
+
+// ─── Pure Authority State Transitions (Production + Stateright Model #1) ────
+
+/// Deterministic open-slot authority decision derived from on-disk `c1_authority`
+/// and optional `profile.sqlite` higher-epoch knowledge.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenSlotAuthorityPlan {
+    OpenReadOnly(Option<AuthorityRecord>),
+    AutoFenceAndOpenReadOnly {
+        moved_to: MovedTarget,
+        source_epoch: u64,
+    },
+    PromoteFreezingToActive {
+        epoch: u64,
+    },
+    OpenWritable(AuthorityRecord),
+    InitActive {
+        epoch: u64,
+    },
+}
+
+/// Pure single-writer open-slot authority planner.
+///
+/// Guarantees:
+/// - `Fenced` NEVER opens writable.
+/// - `Staging` ALWAYS opens read-only (even in `Active` daemon mode; only explicit
+///   `move_activate` or confirmed `project.takeover` promotes `Staging -> Active`).
+/// - ONLY `Freezing` (guaranteed pre-fence because `move_commit` fsyncs `Fenced`
+///   before `transfer.activate` is ever sent) auto-recovers to `Active`.
+/// - If `profile.sqlite` already observed a strictly higher epoch owned by another Core,
+///   auto-fences on disk before opening read-only.
+pub fn plan_open_slot_authority(
+    existing: Option<&AuthorityRecord>,
+    profile_summary: Option<&ProjectSummary>,
+    local_owner_id: &str,
+    is_standby_mode: bool,
+    force_read_only: bool,
+) -> Result<OpenSlotAuthorityPlan, String> {
+    if force_read_only {
+        return Ok(OpenSlotAuthorityPlan::OpenReadOnly(existing.cloned()));
+    }
+
+    if let Some(auth) = existing {
+        if let Some(prof) = profile_summary
+            && let Some(fenced) = transition_profile_sync_fence(auth, local_owner_id, prof)
+            && let Some(moved_to) = fenced.moved_to
+        {
+            return Ok(OpenSlotAuthorityPlan::AutoFenceAndOpenReadOnly {
+                moved_to,
+                source_epoch: auth.epoch,
+            });
+        }
+
+        match auth.state {
+            AuthorityState::Fenced | AuthorityState::Staging => {
+                Ok(OpenSlotAuthorityPlan::OpenReadOnly(Some(auth.clone())))
+            }
+            AuthorityState::Freezing => Ok(OpenSlotAuthorityPlan::PromoteFreezingToActive {
+                epoch: auth.epoch,
+            }),
+            AuthorityState::Active => Ok(OpenSlotAuthorityPlan::OpenWritable(auth.clone())),
+        }
+    } else if is_standby_mode {
+        Err("Standby project has no staged snapshot yet".to_owned())
+    } else {
+        Ok(OpenSlotAuthorityPlan::InitActive { epoch: 1 })
+    }
+}
+
+/// Pure Phase-1 (`Active -> Freezing`) authority transition.
+pub fn transition_move_prepare(
+    current: &AuthorityRecord,
+    local_owner_id: &str,
+) -> Result<AuthorityRecord, String> {
+    if current.state != AuthorityState::Active {
+        return Err(format!(
+            "Cannot prepare move for {}: state is {:?}, expected Active",
+            current.project_id, current.state
+        ));
+    }
+    Ok(AuthorityRecord {
+        project_id: current.project_id.clone(),
+        state: AuthorityState::Freezing,
+        epoch: current.epoch,
+        owner_id: local_owner_id.to_owned(),
+        moved_to: None,
+        updated_at_ms: current.updated_at_ms,
+    })
+}
+
+/// Pure pre-fence rollback (`Freezing -> Active`). Never permits rolling back `Fenced`.
+pub fn transition_move_rollback(
+    current: &AuthorityRecord,
+    local_owner_id: &str,
+) -> Result<AuthorityRecord, String> {
+    if current.state != AuthorityState::Freezing {
+        return Err(format!(
+            "Cannot roll back {}: state is {:?}, expected Freezing",
+            current.project_id, current.state
+        ));
+    }
+    Ok(AuthorityRecord {
+        project_id: current.project_id.clone(),
+        state: AuthorityState::Active,
+        epoch: current.epoch,
+        owner_id: local_owner_id.to_owned(),
+        moved_to: None,
+        updated_at_ms: current.updated_at_ms,
+    })
+}
+
+/// Pure Phase-4a source fence (`Freezing -> Fenced` with strictly higher `moved_to.epoch`).
+pub fn transition_move_commit_fence(
+    current: &AuthorityRecord,
+    local_owner_id: &str,
+    moved_to: MovedTarget,
+) -> Result<AuthorityRecord, String> {
+    if current.state != AuthorityState::Freezing {
+        return Err(format!(
+            "Cannot commit fence for {}: state is {:?}, expected Freezing",
+            current.project_id, current.state
+        ));
+    }
+    if moved_to.epoch <= current.epoch {
+        return Err(format!(
+            "Refusing non-monotonic move fence for {}: target epoch {} <= source epoch {}",
+            current.project_id, moved_to.epoch, current.epoch
+        ));
+    }
+    Ok(AuthorityRecord {
+        project_id: current.project_id.clone(),
+        state: AuthorityState::Fenced,
+        epoch: current.epoch,
+        owner_id: local_owner_id.to_owned(),
+        moved_to: Some(moved_to),
+        updated_at_ms: current.updated_at_ms,
+    })
+}
+
+/// Pure Phase-3 (`MoveStage`) transition on destination Core.
+/// Rejects staging over a `Freezing` project or any state that already witnessed `>= new_epoch`.
+pub fn transition_move_stage(
+    current: Option<&AuthorityRecord>,
+    project_id: &str,
+    new_epoch: u64,
+    target_owner_id: &str,
+) -> Result<AuthorityRecord, String> {
+    if new_epoch == 0 {
+        return Err(format!(
+            "Refusing stage for {project_id} with invalid epoch 0"
+        ));
+    }
+    if let Some(existing) = current {
+        if existing.state == AuthorityState::Freezing {
+            return Err(format!("Project {project_id} is currently freezing"));
+        }
+        let highest_seen = existing
+            .moved_to
+            .as_ref()
+            .map_or(existing.epoch, |m| existing.epoch.max(m.epoch));
+        if existing.state == AuthorityState::Active && existing.epoch >= new_epoch {
+            return Err(format!(
+                "Refusing stage on active project {project_id} at epoch {} >= {new_epoch}",
+                existing.epoch
+            ));
+        }
+        if existing.state == AuthorityState::Fenced && highest_seen >= new_epoch {
+            return Err(format!(
+                "Refusing stale stage for fenced project {project_id}: highest seen epoch {highest_seen} >= {new_epoch}"
+            ));
+        }
+        if existing.state == AuthorityState::Staging && existing.epoch > new_epoch {
+            return Err(format!(
+                "Refusing stale stage for staged project {project_id}: staged epoch {} > {new_epoch}",
+                existing.epoch
+            ));
+        }
+    }
+    Ok(AuthorityRecord {
+        project_id: project_id.to_owned(),
+        state: AuthorityState::Staging,
+        epoch: new_epoch,
+        owner_id: target_owner_id.to_owned(),
+        moved_to: None,
+        updated_at_ms: 0,
+    })
+}
+
+/// Pure Phase-4b (`Staging -> Active`) destination activation at exact `expected_epoch`.
+/// Permits idempotent retry if already `Active` at `expected_epoch` for `local_owner_id`.
+pub fn transition_move_activate(
+    current: Option<&AuthorityRecord>,
+    expected_epoch: u64,
+    local_owner_id: &str,
+) -> Result<AuthorityRecord, String> {
+    let Some(existing) = current else {
+        return Err("No staged database found to activate".to_owned());
+    };
+    if existing.epoch != expected_epoch {
+        return Err(format!(
+            "Staged epoch mismatch for {}: expected {expected_epoch}, found {}",
+            existing.project_id, existing.epoch
+        ));
+    }
+    match &existing.state {
+        AuthorityState::Staging => Ok(AuthorityRecord {
+            project_id: existing.project_id.clone(),
+            state: AuthorityState::Active,
+            epoch: expected_epoch,
+            owner_id: local_owner_id.to_owned(),
+            moved_to: None,
+            updated_at_ms: existing.updated_at_ms,
+        }),
+        AuthorityState::Active if existing.owner_id == local_owner_id => Ok(existing.clone()),
+        other => Err(format!(
+            "Cannot activate {}: authority state is {:?}, expected Staging",
+            existing.project_id, other
+        )),
+    }
+}
+
+/// Pure explicit disaster-recovery takeover (`project.takeover`), strictly incrementing above
+/// both local `epoch` and any known `moved_to.epoch`.
+pub fn transition_takeover(
+    current: Option<&AuthorityRecord>,
+    local_owner_id: &str,
+) -> Result<AuthorityRecord, String> {
+    let Some(existing) = current else {
+        return Err("No local database found to take over".to_owned());
+    };
+    if existing.state == AuthorityState::Freezing {
+        return Err(format!("Project {} is currently freezing", existing.project_id));
+    }
+    let highest_known = existing
+        .moved_to
+        .as_ref()
+        .map_or(existing.epoch, |m| existing.epoch.max(m.epoch));
+    let next_epoch = highest_known.saturating_add(1);
+    Ok(AuthorityRecord {
+        project_id: existing.project_id.clone(),
+        state: AuthorityState::Active,
+        epoch: next_epoch,
+        owner_id: local_owner_id.to_owned(),
+        moved_to: None,
+        updated_at_ms: existing.updated_at_ms,
+    })
+}
+
+/// Pure non-fencing standby snapshot validation (`transfer.standby_receive`).
+pub fn transition_standby_receive(
+    current: Option<&AuthorityRecord>,
+    project_id: &str,
+    incoming_epoch: u64,
+    local_owner_id: &str,
+) -> Result<AuthorityRecord, String> {
+    if let Some(existing) = current {
+        if existing.state == AuthorityState::Active {
+            return Err(format!(
+                "Refusing standby_receive over writable active project {project_id}"
+            ));
+        }
+        if existing.state == AuthorityState::Freezing {
+            return Err(format!("Project {project_id} is freezing"));
+        }
+        let highest_seen = existing
+            .moved_to
+            .as_ref()
+            .map_or(existing.epoch, |m| existing.epoch.max(m.epoch));
+        if highest_seen > incoming_epoch {
+            return Err(format!(
+                "Refusing stale standby snapshot for {project_id}: incoming epoch {incoming_epoch} < local epoch {highest_seen}"
+            ));
+        }
+    }
+    Ok(AuthorityRecord {
+        project_id: project_id.to_owned(),
+        state: AuthorityState::Staging,
+        epoch: incoming_epoch,
+        owner_id: local_owner_id.to_owned(),
+        moved_to: None,
+        updated_at_ms: 0,
+    })
+}
+
+/// Pure split-brain reconciliation rule executed whenever `profile.sync` delivers a merged
+/// `ProjectSummary`. If another Core owns `local.project_id` at a strictly higher epoch
+/// (or a newer epoch than an already-fenced redirect), returns the updated `Fenced` record.
+pub fn transition_profile_sync_fence(
+    local: &AuthorityRecord,
+    local_owner_id: &str,
+    remote_summary: &ProjectSummary,
+) -> Option<AuthorityRecord> {
+    if remote_summary.project_id != local.project_id {
+        return None;
+    }
+    if remote_summary.owner_id == local_owner_id {
+        return None;
+    }
+    let known_redirect_epoch = local
+        .moved_to
+        .as_ref()
+        .map_or(local.epoch, |m| local.epoch.max(m.epoch));
+    let must_fence = match local.state {
+        AuthorityState::Active | AuthorityState::Freezing | AuthorityState::Staging => {
+            remote_summary.epoch > local.epoch
+        }
+        AuthorityState::Fenced => remote_summary.epoch > known_redirect_epoch,
+    };
+    if !must_fence {
+        return None;
+    }
+    Some(AuthorityRecord {
+        project_id: local.project_id.clone(),
+        state: AuthorityState::Fenced,
+        epoch: local.epoch,
+        owner_id: local_owner_id.to_owned(),
+        moved_to: Some(MovedTarget {
+            owner_id: remote_summary.owner_id.clone(),
+            socket: remote_summary.owner_socket.clone(),
+            epoch: remote_summary.epoch,
+        }),
+        updated_at_ms: local.updated_at_ms.max(remote_summary.updated_at_ms),
+    })
+}
+
+// ─── Compile-Time Typestate 4-Phase Move Protocol ────────────────────────────
+
+/// Linear typestate tokens enforcing Non-Negotiable Invariant #1 at compile time:
+///
+/// ```text
+/// MoveFrozen ──► MoveSnapshotted ──► MoveStaged ──(fsync Fenced)──► MoveFenced ──► TransferActivateWire
+///     │                 │                 │                              │
+///     └── rollback      └── rollback      └── rollback                   └── NO rollback() exists!
+/// ```
+///
+/// `TransferActivateWire` has private fields and can ONLY be constructed by consuming a
+/// `MoveFenced` token produced after committing `AuthorityState::Fenced` to disk.
+pub mod move_protocol {
+    use c1_proto::core::{AuthorityRecord, AuthorityState, MovedTarget};
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    pub struct TransferActivateWire {
+        #[serde(rename = "type")]
+        kind: String,
+        project_id: String,
+        expected_epoch: u64,
+    }
+
+    impl TransferActivateWire {
+        pub fn project_id(&self) -> &str {
+            &self.project_id
+        }
+
+        pub fn expected_epoch(&self) -> u64 {
+            self.expected_epoch
+        }
+    }
+
+    /// Phase 1 token: source Core is durably in `AuthorityState::Freezing`.
+    #[derive(Debug)]
+    pub struct MoveFrozen {
+        project_id: String,
+        source_epoch: u64,
+    }
+
+    /// Phase 2 token: WAL checkpointed and snapshot captured while still `Freezing`.
+    #[derive(Debug)]
+    pub struct MoveSnapshotted {
+        project_id: String,
+        source_epoch: u64,
+        new_epoch: u64,
+    }
+
+    /// Phase 3 token: destination Core verified SHA-256 and wrote `AuthorityState::Staging`.
+    #[derive(Debug)]
+    pub struct MoveStaged {
+        project_id: String,
+        source_epoch: u64,
+        new_epoch: u64,
+        target_owner_id: String,
+        target_socket: String,
+    }
+
+    /// Phase 4a token: source Core has durably committed `AuthorityState::Fenced` + `fsync`.
+    /// Intentionally exposes NO rollback method.
+    #[derive(Debug)]
+    pub struct MoveFenced {
+        project_id: String,
+        source_epoch: u64,
+        moved_to: MovedTarget,
+    }
+
+    impl MoveFrozen {
+        pub fn from_freezing_authority(auth: &AuthorityRecord) -> Result<Self, String> {
+            if auth.state != AuthorityState::Freezing {
+                return Err(format!(
+                    "MoveFrozen requires Freezing authority for {}, found {:?}",
+                    auth.project_id, auth.state
+                ));
+            }
+            Ok(Self {
+                project_id: auth.project_id.clone(),
+                source_epoch: auth.epoch,
+            })
+        }
+
+        pub fn project_id(&self) -> &str {
+            &self.project_id
+        }
+
+        pub fn source_epoch(&self) -> u64 {
+            self.source_epoch
+        }
+
+        pub fn into_snapshotted(self) -> MoveSnapshotted {
+            MoveSnapshotted {
+                project_id: self.project_id,
+                source_epoch: self.source_epoch,
+                new_epoch: self.source_epoch.saturating_add(1),
+            }
+        }
+
+        pub fn into_rollback_project_id(self) -> String {
+            self.project_id
+        }
+    }
+
+    impl MoveSnapshotted {
+        pub fn project_id(&self) -> &str {
+            &self.project_id
+        }
+
+        pub fn source_epoch(&self) -> u64 {
+            self.source_epoch
+        }
+
+        pub fn new_epoch(&self) -> u64 {
+            self.new_epoch
+        }
+
+        pub fn into_staged(self, target_owner_id: String, target_socket: String) -> MoveStaged {
+            MoveStaged {
+                project_id: self.project_id,
+                source_epoch: self.source_epoch,
+                new_epoch: self.new_epoch,
+                target_owner_id,
+                target_socket,
+            }
+        }
+
+        pub fn into_rollback_project_id(self) -> String {
+            self.project_id
+        }
+    }
+
+    impl MoveStaged {
+        pub fn project_id(&self) -> &str {
+            &self.project_id
+        }
+
+        pub fn source_epoch(&self) -> u64 {
+            self.source_epoch
+        }
+
+        pub fn new_epoch(&self) -> u64 {
+            self.new_epoch
+        }
+
+        pub fn target_owner_id(&self) -> &str {
+            &self.target_owner_id
+        }
+
+        pub fn target_socket(&self) -> &str {
+            &self.target_socket
+        }
+
+        /// Transitions `MoveStaged -> MoveFenced` ONLY with proof that `Fenced` + `MovedTarget`
+        /// at `new_epoch` has been durably persisted on the source Core.
+        pub fn into_fenced(self, fenced_proof: &AuthorityRecord) -> Result<MoveFenced, String> {
+            if fenced_proof.project_id != self.project_id {
+                return Err(format!(
+                    "MoveFenced proof project mismatch: expected {}, got {}",
+                    self.project_id, fenced_proof.project_id
+                ));
+            }
+            if fenced_proof.state != AuthorityState::Fenced {
+                return Err(format!(
+                    "MoveFenced proof requires Fenced authority for {}, got {:?}",
+                    self.project_id, fenced_proof.state
+                ));
+            }
+            let Some(ref moved_to) = fenced_proof.moved_to else {
+                return Err(format!(
+                    "MoveFenced proof for {} is missing MovedTarget",
+                    self.project_id
+                ));
+            };
+            if moved_to.epoch != self.new_epoch || moved_to.epoch <= self.source_epoch {
+                return Err(format!(
+                    "MoveFenced proof epoch mismatch for {}: moved_to.epoch={}, expected {}",
+                    self.project_id, moved_to.epoch, self.new_epoch
+                ));
+            }
+            Ok(MoveFenced {
+                project_id: self.project_id,
+                source_epoch: self.source_epoch,
+                moved_to: moved_to.clone(),
+            })
+        }
+
+        pub fn into_rollback_project_id(self) -> String {
+            self.project_id
+        }
+    }
+
+    impl MoveFenced {
+        pub fn source_epoch(&self) -> u64 {
+            self.source_epoch
+        }
+
+        pub fn moved_to(&self) -> &MovedTarget {
+            &self.moved_to
+        }
+
+        /// Consumes the `MoveFenced` proof to build the sole authorized `transfer.activate` wire frame.
+        pub fn into_activate_wire(self) -> TransferActivateWire {
+            TransferActivateWire {
+                kind: "transfer.activate".to_owned(),
+                project_id: self.project_id,
+                expected_epoch: self.moved_to.epoch,
+            }
+        }
+    }
 }
