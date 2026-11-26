@@ -28,11 +28,11 @@ pub mod view;
 
 pub use agent::{AGENT_DOC_KIND, add_agent_tools, agent_doc, configure_agent, resolve_agent};
 pub use compaction::{
-    COMPACTION_TASK_NAME, CompactionCheckContext, CompactionOutcome, CompactionRunContext,
-    CompactionStrategy, CompactionTaskInput, DefaultColdSerializedCompaction, SUMMARY_PREFIX,
-    SUMMARY_SUFFIX, commit_compaction_entry, compaction_task, estimate_active_context_tokens,
-    format_compaction_summary, run_compaction_with_strategy, select_cut, serialize_conversation,
-    summarized_messages,
+    COMPACTION_TASK_NAME, CompactionCheckContext, CompactionOutcome, CompactionPolicyOverrides,
+    CompactionRunContext, CompactionStrategy, CompactionTaskInput,
+    DefaultColdSerializedCompaction, SUMMARY_PREFIX, SUMMARY_SUFFIX, commit_compaction_entry,
+    compaction_task, estimate_active_context_tokens, format_compaction_summary,
+    run_compaction_with_strategy, select_cut, serialize_conversation, summarized_messages,
 };
 pub use context::{
     MISSING_TOOL_RESULT_TEXT, build_context_view, derive_context_messages, order_tool_results,
@@ -47,7 +47,7 @@ pub use gateway::{
     ToolGatewayContext,
 };
 pub use generation::{GENERATION_TASK_NAME, GenerationTaskInput, generation_task};
-pub use harness::{Conversation, Harness, HarnessOptions};
+pub use harness::{Conversation, Harness, HarnessOptions, SubmitInTxOutcome};
 pub use inbox::{INBOX_DOC_KIND, InboxItem, InboxItemKind, inbox_doc};
 pub use json::{canonicalize_json_object, canonicalize_json_value, json_equal};
 pub use live::{
@@ -80,8 +80,8 @@ pub use types::{
     ModelRef, NestedToolCallInput, NestedToolExecutionResult, PromptSection, PromptSectionContext,
     PromptSectionFn, Report, ReportFn, ResolvedAgent, SchedulerInspection, SubmissionOutcome,
     SubmitContinueOptions, SubmitInputOptions, SubmitWriteOptions, TaskExecutionContext,
-    TaskRunFn, TaskSleepOptions, TaskStepResult, TaskWaitOptions, ToolControl, ToolDiagnostic,
-    ToolExecuteContext, ToolExecutionOutcome, ToolExecutionResult, ToolExecutorFn,
+    TaskRunFn, TaskSleepOptions, TaskStepResult, TaskWaitOptions, ToolCaller, ToolControl,
+    ToolDiagnostic, ToolExecuteContext, ToolExecutionOutcome, ToolExecutionResult, ToolExecutorFn,
     ToolRegistration, ToolReplayPolicy, ToolUpdate, WhenBusy, WhenIdle,
 };
 pub use usage::{

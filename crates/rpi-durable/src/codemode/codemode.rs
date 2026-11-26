@@ -27,8 +27,9 @@ use crate::harness::gateway::ToolCallSource;
 use crate::harness::telemetry::record_span_event;
 use crate::harness::tool::decode_child_parked_error;
 use crate::harness::types::{
-    Extension, HarnessSettings, NestedToolCallInput, NestedToolExecutionResult, ToolExecuteContext,
-    ToolExecutionOutcome, ToolExecutionResult, ToolRegistration, ToolReplayPolicy, ToolUpdate,
+    Extension, HarnessSettings, NestedToolCallInput, NestedToolExecutionResult, ToolCaller,
+    ToolExecuteContext, ToolExecutionOutcome, ToolExecutionResult, ToolRegistration,
+    ToolReplayPolicy, ToolUpdate,
 };
 use crate::harness::usage::add_usage;
 use crate::ids::ConversationId;
@@ -349,6 +350,7 @@ pub fn create_codemode_tool(options: DurableCodemodeOptions) -> ToolRegistration
         )),
         replay: ToolReplayPolicy::Safe,
         default_active: true,
+        callers: Some(vec![ToolCaller::Model]),
         execute: Arc::new(move |raw_args: JsonValue, ctx: ToolExecuteContext| {
             let sandbox = Arc::clone(&sandbox);
             let globals_map = Arc::clone(&globals_arc);
@@ -381,7 +383,7 @@ pub fn create_codemode_tool(options: DurableCodemodeOptions) -> ToolRegistration
                 let mut declared_tools: Vec<CodemodeDeclaredTool> = resolved_agent
                     .all_tools
                     .values()
-                    .filter(|t| t.name != CODEMODE_TOOL_NAME)
+                    .filter(|t| t.name != CODEMODE_TOOL_NAME && t.allows_tool_caller())
                     .map(|t| {
                         CodemodeDeclaredTool::new(t.name.clone())
                             .with_js_name(to_codemode_identifier(&t.name))

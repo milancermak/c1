@@ -33,6 +33,7 @@ where
         constrained_sampling: None,
         replay: ToolReplayPolicy::Unsafe,
         default_active: true,
+        callers: None,
         execute: Arc::new(move |raw_args: JsonValue, ctx: ToolExecuteContext| {
             let exec = Arc::clone(&exec);
             Box::pin(async move {

@@ -15,7 +15,7 @@ pub fn render_codemode_prompt_section(
 ) -> String {
     let mut tool_decls: Vec<ToolDeclaration> = tools
         .iter()
-        .filter(|t| t.name != CODEMODE_TOOL_NAME)
+        .filter(|t| t.name != CODEMODE_TOOL_NAME && t.allows_tool_caller())
         .map(|t| {
             ToolDeclaration::new(t.name.clone())
                 .with_description(t.description.clone())

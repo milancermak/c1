@@ -47,6 +47,16 @@ pub struct CompactionTaskInput {
     pub instructions: Option<String>,
 }
 
+/// Optional per-conversation compaction overrides resolved by a `CompactionStrategy`
+/// before checking thresholds or selecting the compaction cut point.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompactionPolicyOverrides {
+    pub enabled: Option<bool>,
+    pub reserve_tokens: Option<u64>,
+    pub keep_recent_tokens: Option<u64>,
+    pub background_tokens: Option<u64>,
+}
+
 /// Context passed to `CompactionStrategy::should_compact`.
 #[derive(Clone)]
 pub struct CompactionCheckContext {
@@ -57,6 +67,7 @@ pub struct CompactionCheckContext {
     pub estimated_context_tokens: u64,
     pub reserve_tokens: u64,
     pub keep_recent_tokens: u64,
+    pub background_tokens: Option<u64>,
     pub usage: UsageState,
     pub overflow_triggered: bool,
 }
@@ -99,6 +110,17 @@ pub enum CompactionOutcome {
 
 /// Pluggable compaction strategy trait (`HarnessOptions.compaction`).
 pub trait CompactionStrategy: Send + Sync + 'static {
+    fn resolve_overrides<'a>(
+        &'a self,
+        _session: &'a Session,
+        _conversation_id: ConversationId,
+        _model: &'a Model,
+        _settings: &'a HarnessSettings,
+        _context: &'a Context,
+    ) -> BoxFuture<'a, Result<Option<CompactionPolicyOverrides>, DurableError>> {
+        Box::pin(async { Ok(None) })
+    }
+
     fn should_compact(&self, ctx: &CompactionCheckContext) -> bool;
 
     fn compact<'a>(
@@ -506,9 +528,25 @@ pub async fn run_compaction_with_strategy(
             ))
         })?;
 
+    let overrides = strategy
+        .resolve_overrides(session, conversation_id, &model, settings, context)
+        .await?;
+    let mut effective_settings = settings.clone();
+    if let Some(ref ovr) = overrides {
+        if let Some(reserve) = ovr.reserve_tokens {
+            effective_settings.compaction_reserve_tokens = reserve;
+        }
+        if let Some(keep_recent) = ovr.keep_recent_tokens {
+            effective_settings.compaction_keep_recent_tokens = keep_recent;
+        }
+        if let Some(bg) = ovr.background_tokens {
+            effective_settings.compaction_background_tokens = Some(bg);
+        }
+    }
+
     let view = read_context_session(session, conversation_id, context).await?;
     let transcript = ResolvedTranscript::from_messages(view.messages.clone());
-    let cut = select_cut(&view, settings.compaction_keep_recent_tokens);
+    let cut = select_cut(&view, effective_settings.compaction_keep_recent_tokens);
     let first_kept_entry_id = cut.and_then(|idx| view.entries.get(idx).map(|e| e.id));
     let msgs_to_summarize = match cut {
         Some(idx) => summarized_messages(&view, idx),
@@ -536,7 +574,7 @@ pub async fn run_compaction_with_strategy(
         first_kept_entry_id,
         summarized_messages: msgs_to_summarize,
         usage,
-        settings: settings.clone(),
+        settings: effective_settings,
         custom_instructions,
         provider_session_id: Some(provider_session_id),
         session: session.clone(),

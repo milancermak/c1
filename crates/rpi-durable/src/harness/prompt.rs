@@ -62,6 +62,7 @@ pub async fn render_prompt_state(
     let mut tools: Vec<Tool> = agent
         .active_tools
         .iter()
+        .filter(|t| t.allows_model_caller())
         .map(crate::harness::types::ToolRegistration::to_declaration)
         .collect();
     tools.sort_by(|a, b| a.name.cmp(&b.name));

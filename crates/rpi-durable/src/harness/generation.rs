@@ -270,55 +270,87 @@ pub fn generation_task() -> ExecutableTask {
 
                 // 4. Check `CompactionStrategy::should_compact` before streaming.
                 if ctx.settings.auto_compact && !cp.compacted_this_turn {
-                    let usage_snap = ctx
-                        .session
-                        .snapshot_conversation(usage_doc(), conv_id, &ctx.context)
-                        .await?
-                        .unwrap_or_default();
-                    let transcript_snap = ResolvedTranscript::from_messages(view.messages.clone());
-                    let est_tokens = estimate_active_context_tokens(&transcript_snap.messages);
-                    let check_ctx = CompactionCheckContext {
-                        conversation_id: conv_id,
-                        model: model.clone(),
-                        transcript: transcript_snap,
-                        entries: view.entries.clone(),
-                        estimated_context_tokens: est_tokens,
-                        reserve_tokens: ctx.settings.compaction_reserve_tokens,
-                        keep_recent_tokens: ctx.settings.compaction_keep_recent_tokens,
-                        usage: usage_snap,
-                        overflow_triggered: false,
-                    };
-                    if ctx.compaction.should_compact(&check_ctx) {
-                        let compacted_entry = run_compaction_with_strategy(
+                    let overrides = ctx
+                        .compaction
+                        .resolve_overrides(
                             &ctx.session,
-                            &ctx.models,
-                            &ctx.registry,
-                            ctx.compaction.as_ref(),
-                            &ctx.settings,
                             conv_id,
-                            "threshold",
-                            None,
+                            &model,
+                            &ctx.settings,
                             &ctx.context,
                         )
                         .await?;
-                        cp.compacted_this_turn = true;
-                        if compacted_entry.is_some() {
-                            view = read_context_session(&ctx.session, conv_id, &ctx.context).await?;
-                            // Ensure post-compaction window still leads with canonical `pi.system` baseline!
-                            if let Some(sys_draft) =
-                                plan_system_entry(&view.messages, &rendered, ctx.session.now_ms())
-                            {
-                                ctx.session
-                                    .commit(
-                                        move |tx| {
-                                            let draft = sys_draft.clone();
-                                            async move { tx.append_entry(conv_id, draft).await }
-                                        },
-                                        &ctx.context,
-                                    )
+                    let auto_enabled = overrides.as_ref().and_then(|o| o.enabled).unwrap_or(true);
+                    if auto_enabled {
+                        let reserve_tokens = overrides
+                            .as_ref()
+                            .and_then(|o| o.reserve_tokens)
+                            .unwrap_or(ctx.settings.compaction_reserve_tokens);
+                        let keep_recent_tokens = overrides
+                            .as_ref()
+                            .and_then(|o| o.keep_recent_tokens)
+                            .unwrap_or(ctx.settings.compaction_keep_recent_tokens);
+                        let background_tokens = overrides
+                            .as_ref()
+                            .and_then(|o| o.background_tokens)
+                            .or(ctx.settings.compaction_background_tokens);
+
+                        let usage_snap = ctx
+                            .session
+                            .snapshot_conversation(usage_doc(), conv_id, &ctx.context)
+                            .await?
+                            .unwrap_or_default();
+                        let transcript_snap =
+                            ResolvedTranscript::from_messages(view.messages.clone());
+                        let est_tokens = estimate_active_context_tokens(&transcript_snap.messages);
+                        let check_ctx = CompactionCheckContext {
+                            conversation_id: conv_id,
+                            model: model.clone(),
+                            transcript: transcript_snap,
+                            entries: view.entries.clone(),
+                            estimated_context_tokens: est_tokens,
+                            reserve_tokens,
+                            keep_recent_tokens,
+                            background_tokens,
+                            usage: usage_snap,
+                            overflow_triggered: false,
+                        };
+                        if ctx.compaction.should_compact(&check_ctx) {
+                            let compacted_entry = run_compaction_with_strategy(
+                                &ctx.session,
+                                &ctx.models,
+                                &ctx.registry,
+                                ctx.compaction.as_ref(),
+                                &ctx.settings,
+                                conv_id,
+                                "threshold",
+                                None,
+                                &ctx.context,
+                            )
+                            .await?;
+                            cp.compacted_this_turn = true;
+                            if compacted_entry.is_some() {
+                                view = read_context_session(&ctx.session, conv_id, &ctx.context)
                                     .await?;
-                                view =
-                                    read_context_session(&ctx.session, conv_id, &ctx.context).await?;
+                                // Ensure post-compaction window still leads with canonical `pi.system` baseline!
+                                if let Some(sys_draft) = plan_system_entry(
+                                    &view.messages,
+                                    &rendered,
+                                    ctx.session.now_ms(),
+                                ) {
+                                    ctx.session
+                                        .commit(
+                                            move |tx| {
+                                                let draft = sys_draft.clone();
+                                                async move { tx.append_entry(conv_id, draft).await }
+                                            },
+                                            &ctx.context,
+                                        )
+                                        .await?;
+                                    view =
+                                        read_context_session(&ctx.session, conv_id, &ctx.context)
+                                            .await?;
+                                }
                             }
                         }
                     }

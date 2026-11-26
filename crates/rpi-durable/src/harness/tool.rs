@@ -419,6 +419,17 @@ pub fn tool_task() -> ExecutableTask {
                     .unwrap_or_else(|| input.arguments.clone());
 
                 if phase == "gate" {
+                    // 0. Enforce tool caller restrictions (`callers: ["model"]` blocks nested/codemode calls).
+                    if (input.nested || input.source == ToolCallSource::Codemode)
+                        && !tool_reg.allows_tool_caller()
+                    {
+                        let res = ToolExecutionResult::error_text(format!(
+                            "Tool \"{}\" is not callable from codemode or nested tool execution",
+                            input.tool_name
+                        ));
+                        return finalize_tool_result(&ctx, &input, res, None, 0).await;
+                    }
+
                     // 1. Validate & coerce arguments via `rpi-schema`.
                     let coerced = match validate_and_coerce(
                         &tool_reg.name,

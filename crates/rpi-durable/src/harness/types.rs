@@ -284,6 +284,14 @@ pub type ToolExecutorFn = Arc<
         + Sync,
 >;
 
+/// Allowed invocation origins for a registered tool (`"model"` direct calls vs `"tools"` nested/codemode calls).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolCaller {
+    Model,
+    Tools,
+}
+
 /// Registered tool definition with schema validation, replay classification, and async executor.
 #[derive(Clone)]
 pub struct ToolRegistration {
@@ -293,6 +301,7 @@ pub struct ToolRegistration {
     pub constrained_sampling: Option<ConstrainedSamplingSetting>,
     pub replay: ToolReplayPolicy,
     pub default_active: bool,
+    pub callers: Option<Vec<ToolCaller>>,
     pub execute: ToolExecutorFn,
 }
 
@@ -302,11 +311,29 @@ impl std::fmt::Debug for ToolRegistration {
             .field("name", &self.name)
             .field("replay", &self.replay)
             .field("default_active", &self.default_active)
+            .field("callers", &self.callers)
             .finish()
     }
 }
 
 impl ToolRegistration {
+    pub fn with_callers(mut self, callers: Vec<ToolCaller>) -> Self {
+        self.callers = Some(callers);
+        self
+    }
+
+    pub fn allows_model_caller(&self) -> bool {
+        self.callers
+            .as_ref()
+            .is_none_or(|allowed| allowed.contains(&ToolCaller::Model))
+    }
+
+    pub fn allows_tool_caller(&self) -> bool {
+        self.callers
+            .as_ref()
+            .is_none_or(|allowed| allowed.contains(&ToolCaller::Tools))
+    }
+
     pub fn to_declaration(&self) -> Tool {
         Tool {
             name: self.name.clone(),
@@ -495,6 +522,7 @@ pub struct HarnessSettings {
     pub live_flush_interval_ms: u64,
     pub compaction_reserve_tokens: u64,
     pub compaction_keep_recent_tokens: u64,
+    pub compaction_background_tokens: Option<u64>,
     pub auto_compact: bool,
     pub default_parallel_tool_calls: bool,
     pub default_model: Option<ModelRef>,
@@ -516,6 +544,7 @@ impl Default for HarnessSettings {
             live_flush_interval_ms: 25,
             compaction_reserve_tokens: 16_384,
             compaction_keep_recent_tokens: 20_000,
+            compaction_background_tokens: None,
             auto_compact: true,
             default_parallel_tool_calls: true,
             default_model: None,

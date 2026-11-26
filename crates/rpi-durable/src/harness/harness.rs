@@ -32,14 +32,14 @@ use crate::harness::types::{
 use crate::harness::usage::usage_doc;
 use crate::harness::view::{ConversationSnapshot, build_conversation_snapshot, watch_conversation};
 use crate::ids::{ConversationId, EntryId, ROOT_CONVERSATION_ID, TaskId};
-use crate::session::{Session, SessionOptions, create_session};
+use crate::session::{Session, SessionOptions, Tx, create_session};
 use crate::signals::SignalResult;
 use crate::storage::Storage;
 use crate::timers::HostTimers;
 use crate::types::{
     CommitChange, ConversationOwnership, ConversationRecord, EntryDraft, EntryHeadDraft,
-    EntryRecord, SubmissionCreate, SubmissionState, TaskOptions, TaskOutcome, TaskQuery,
-    TaskStatus,
+    EntryRecord, SubmissionCreate, SubmissionRecord, SubmissionState, TaskOptions, TaskOutcome,
+    TaskQuery, TaskStatus,
 };
 
 /// Options passed to `Harness::open`.
@@ -399,6 +399,18 @@ impl Harness {
     }
 }
 
+/// Outcome of calling `Conversation::submit_in_tx` inside a caller-managed `Session::commit` transaction.
+#[derive(Debug, Clone)]
+pub enum SubmitInTxOutcome {
+    Admitted {
+        submission: SubmissionRecord,
+        wake_scheduler: bool,
+        deduplicated: bool,
+    },
+    RejectedBusy,
+    RejectedIdle,
+}
+
 /// Ergonomic handle to a single durable conversation inside a `Harness`.
 #[derive(Clone)]
 pub struct Conversation {
@@ -452,12 +464,14 @@ impl Conversation {
             .await
     }
 
-    /// Submits user input to the conversation, handling `WhenBusy` / `WhenIdle` admission atomically.
-    pub async fn submit(
+    /// Admits user input inside an existing `Tx` so callers can atomically combine submission
+    /// admission with auxiliary conversation documents (e.g. draft compare-and-clear or turn-tail state).
+    pub async fn submit_in_tx(
         &self,
+        tx: &Tx,
         options: SubmitInputOptions,
         context: &Context,
-    ) -> Result<SubmissionHandle, DurableError> {
+    ) -> Result<SubmitInTxOutcome, SessionError> {
         let cid = self.id;
         let now_ms = self.harness.session.now_ms();
         let trace_carrier = self
@@ -466,165 +480,193 @@ impl Conversation {
             .propagation()
             .and_then(|p| p.inject(context.telemetry()));
 
-        enum AdmitResult {
-            Admitted(crate::types::SubmissionRecord, bool),
-            RejectedBusy,
-            RejectedIdle,
+        if let Some(ref req_id) = options.request_id
+            && let Some(existing) = tx.submission_by_request(cid, req_id).await?
+        {
+            return Ok(SubmitInTxOutcome::Admitted {
+                submission: existing,
+                wake_scheduler: false,
+                deduplicated: true,
+            });
         }
 
+        let tasks_page = tx
+            .scan_tasks(
+                TaskQuery {
+                    conversation_id: Some(cid),
+                    background: Some(false),
+                    ..TaskQuery::default()
+                },
+                64,
+                None,
+            )
+            .await?;
+        let busy = tasks_page
+            .items
+            .iter()
+            .any(|t| t.state.status() != TaskStatus::Terminal);
+
+        if busy {
+            if options.when_busy == WhenBusy::Reject {
+                return Ok(SubmitInTxOutcome::RejectedBusy);
+            }
+            let sub = tx
+                .create_submission(SubmissionCreate {
+                    trace: trace_carrier,
+                    conversation_id: cid,
+                    request_id: options.request_id.clone(),
+                    notify: None,
+                    state: SubmissionState::InputQueued,
+                })
+                .await?;
+            enqueue_inbox_item(
+                tx,
+                cid,
+                InboxItem {
+                    submission_id: sub.id,
+                    kind: InboxItemKind::Input,
+                    when_busy: options.when_busy,
+                    content: Some(options.content),
+                    draft_kind: None,
+                    draft_model: None,
+                    data: options.data,
+                    model_override: options.model_override,
+                    created_at: now_ms,
+                },
+            )
+            .await?;
+            return Ok(SubmitInTxOutcome::Admitted {
+                submission: sub,
+                wake_scheduler: false,
+                deduplicated: false,
+            });
+        }
+
+        match options.when_idle {
+            WhenIdle::Reject => Ok(SubmitInTxOutcome::RejectedIdle),
+            WhenIdle::Queue => {
+                let sub = tx
+                    .create_submission(SubmissionCreate {
+                        trace: trace_carrier,
+                        conversation_id: cid,
+                        request_id: options.request_id,
+                        notify: None,
+                        state: SubmissionState::InputQueued,
+                    })
+                    .await?;
+                enqueue_inbox_item(
+                    tx,
+                    cid,
+                    InboxItem {
+                        submission_id: sub.id,
+                        kind: InboxItemKind::Input,
+                        when_busy: options.when_busy,
+                        content: Some(options.content),
+                        draft_kind: None,
+                        draft_model: None,
+                        data: options.data,
+                        model_override: options.model_override,
+                        created_at: now_ms,
+                    },
+                )
+                .await?;
+                Ok(SubmitInTxOutcome::Admitted {
+                    submission: sub,
+                    wake_scheduler: false,
+                    deduplicated: false,
+                })
+            }
+            WhenIdle::Run => {
+                let mut draft = EntryDraft::new(USER_ENTRY.kind).with_model(vec![Message::User(
+                    UserMessage {
+                        content: options.content,
+                        timestamp: now_ms,
+                    },
+                )]);
+                if let Some(d) = options.data {
+                    draft = draft.with_data(d);
+                }
+                let entry = tx.append_entry(cid, draft).await?;
+                let sub = tx
+                    .create_submission(SubmissionCreate {
+                        trace: trace_carrier,
+                        conversation_id: cid,
+                        request_id: options.request_id,
+                        notify: None,
+                        state: SubmissionState::InputPlaced { entry: entry.id },
+                    })
+                    .await?;
+                let gen_spec = generation_task_spec();
+                let mut task_opts = TaskOptions::conversation_owned(cid);
+                task_opts.submission_ids = Some(vec![sub.id]);
+                tx.create_task(
+                    &gen_spec,
+                    GenerationTaskInput {
+                        trigger: "input".to_owned(),
+                        submission_ids: vec![sub.id],
+                        model_override: options.model_override,
+                    },
+                    task_opts,
+                )
+                .await?;
+                Ok(SubmitInTxOutcome::Admitted {
+                    submission: sub,
+                    wake_scheduler: true,
+                    deduplicated: false,
+                })
+            }
+        }
+    }
+
+    /// Submits user input to the conversation, handling `WhenBusy` / `WhenIdle` admission atomically.
+    pub async fn submit(
+        &self,
+        options: SubmitInputOptions,
+        context: &Context,
+    ) -> Result<SubmissionHandle, DurableError> {
+        let cid = self.id;
+        let conv_clone = self.clone();
+        let ctx_clone = context.clone();
         let res = self
             .harness
             .session
             .commit(
-                |tx| {
+                move |tx| {
                     let opts = options.clone();
-                    let carrier = trace_carrier.clone();
-                    async move {
-                        if let Some(ref req_id) = opts.request_id
-                            && let Some(existing) = tx.submission_by_request(cid, req_id).await?
-                        {
-                            return Ok(AdmitResult::Admitted(existing, false));
-                        }
-
-                        let tasks_page = tx
-                            .scan_tasks(
-                                TaskQuery {
-                                    conversation_id: Some(cid),
-                                    background: Some(false),
-                                    ..TaskQuery::default()
-                                },
-                                64,
-                                None,
-                            )
-                            .await?;
-                        let busy = tasks_page
-                            .items
-                            .iter()
-                            .any(|t| t.state.status() != TaskStatus::Terminal);
-
-                        if busy {
-                            if opts.when_busy == WhenBusy::Reject {
-                                return Ok(AdmitResult::RejectedBusy);
-                            }
-                            let sub = tx
-                                .create_submission(SubmissionCreate {
-                                    trace: carrier,
-                                    conversation_id: cid,
-                                    request_id: opts.request_id.clone(),
-                                    notify: None,
-                                    state: SubmissionState::InputQueued,
-                                })
-                                .await?;
-                            enqueue_inbox_item(
-                                &tx,
-                                cid,
-                                InboxItem {
-                                    submission_id: sub.id,
-                                    kind: InboxItemKind::Input,
-                                    when_busy: opts.when_busy,
-                                    content: Some(opts.content),
-                                    draft_kind: None,
-                                    draft_model: None,
-                                    data: opts.data,
-                                    model_override: opts.model_override,
-                                    created_at: now_ms,
-                                },
-                            )
-                            .await?;
-                            return Ok(AdmitResult::Admitted(sub, false));
-                        }
-
-                        match opts.when_idle {
-                            WhenIdle::Reject => Ok(AdmitResult::RejectedIdle),
-                            WhenIdle::Queue => {
-                                let sub = tx
-                                    .create_submission(SubmissionCreate {
-                                        trace: carrier,
-                                        conversation_id: cid,
-                                        request_id: opts.request_id,
-                                        notify: None,
-                                        state: SubmissionState::InputQueued,
-                                    })
-                                    .await?;
-                                enqueue_inbox_item(
-                                    &tx,
-                                    cid,
-                                    InboxItem {
-                                        submission_id: sub.id,
-                                        kind: InboxItemKind::Input,
-                                        when_busy: opts.when_busy,
-                                        content: Some(opts.content),
-                                        draft_kind: None,
-                                        draft_model: None,
-                                        data: opts.data,
-                                        model_override: opts.model_override,
-                                        created_at: now_ms,
-                                    },
-                                )
-                                .await?;
-                                Ok(AdmitResult::Admitted(sub, false))
-                            }
-                            WhenIdle::Run => {
-                                let mut draft = EntryDraft::new(USER_ENTRY.kind).with_model(vec![
-                                    Message::User(UserMessage {
-                                        content: opts.content,
-                                        timestamp: now_ms,
-                                    }),
-                                ]);
-                                if let Some(d) = opts.data {
-                                    draft = draft.with_data(d);
-                                }
-                                let entry = tx.append_entry(cid, draft).await?;
-                                let sub = tx
-                                    .create_submission(SubmissionCreate {
-                                        trace: carrier,
-                                        conversation_id: cid,
-                                        request_id: opts.request_id,
-                                        notify: None,
-                                        state: SubmissionState::InputPlaced { entry: entry.id },
-                                    })
-                                    .await?;
-                                let gen_spec = generation_task_spec();
-                                let mut task_opts = TaskOptions::conversation_owned(cid);
-                                task_opts.submission_ids = Some(vec![sub.id]);
-                                tx.create_task(
-                                    &gen_spec,
-                                    GenerationTaskInput {
-                                        trigger: "input".to_owned(),
-                                        submission_ids: vec![sub.id],
-                                        model_override: opts.model_override,
-                                    },
-                                    task_opts,
-                                )
-                                .await?;
-                                Ok(AdmitResult::Admitted(sub, true))
-                            }
-                        }
-                    }
+                    let conv = conv_clone.clone();
+                    let ctx = ctx_clone.clone();
+                    async move { conv.submit_in_tx(&tx, opts, &ctx).await }
                 },
                 context,
             )
             .await?;
 
         match res {
-            AdmitResult::RejectedBusy => {
+            SubmitInTxOutcome::RejectedBusy => {
                 record_submit_metric(&self.harness.telemetry, "input", "rejected_busy");
                 Err(DurableError::Busy(ConversationBusy {
                     conversation_id: cid,
                 }))
             }
-            AdmitResult::RejectedIdle => {
+            SubmitInTxOutcome::RejectedIdle => {
                 record_submit_metric(&self.harness.telemetry, "input", "rejected_idle");
                 Err(DurableError::Idle(ConversationIdle {
                     conversation_id: cid,
                 }))
             }
-            AdmitResult::Admitted(sub, wake) => {
+            SubmitInTxOutcome::Admitted {
+                submission,
+                wake_scheduler,
+                ..
+            } => {
                 record_submit_metric(&self.harness.telemetry, "input", "admitted");
-                if wake {
+                if wake_scheduler {
                     self.harness.scheduler.wake();
                 }
-                Ok(SubmissionHandle::new(sub, self.harness.session.clone()))
+                Ok(SubmissionHandle::new(
+                    submission,
+                    self.harness.session.clone(),
+                ))
             }
         }
     }
