@@ -10,6 +10,7 @@ pub mod authority_sim;
 pub mod core_sim;
 pub mod durable_sim;
 pub mod execd;
+pub mod fs_crash_sim;
 pub mod network;
 pub mod rng;
 pub mod shrink;

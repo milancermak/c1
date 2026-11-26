@@ -19,6 +19,7 @@ use c1_sim::configured_seeds;
 use c1_sim::core_sim::run_core_daemon_simulation;
 use c1_sim::durable_sim::run_durable_simulation;
 use c1_sim::execd::{SimExecdNode, SimJobScript};
+use c1_sim::fs_crash_sim::run_fs_crash_simulation;
 use c1_sim::network::{FaultProfile, SimNetwork};
 use c1_sim::rng::SimRng;
 use c1_sim::shrink::shrink_trace;
@@ -335,6 +336,38 @@ async fn dst_full_core_daemon_cluster_mobility_restarts_and_faults() {
             total_exec_verifies > 0,
             "must exercise real C1CoreDaemon <-> SimExecdNode verification over SimNetwork"
         );
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dst_filesystem_and_sqlite_crash_fault_recovery() {
+    // Default: 60 seeds exercising corrupt/truncated stages, stale locks, torn WAL tails,
+    // leftover execd jobs.json.tmp, corrupt jobs.json fail-closed, and EACCES directory faults.
+    let seeds = configured_seeds(60);
+    let mut total_corrupt_rejected = 0usize;
+    let mut total_locks_recovered = 0usize;
+    let mut total_torn_wal = 0usize;
+    let mut total_execd_tmp = 0usize;
+    let mut total_ro_faults = 0usize;
+
+    let seed_count = seeds.len();
+    for seed in seeds {
+        let report = run_fs_crash_simulation(seed)
+            .await
+            .unwrap_or_else(|err| panic!("DST fs/SQLite crash failure on seed {seed}: {err}"));
+        total_corrupt_rejected += report.corrupt_stages_rejected;
+        total_locks_recovered += report.stale_locks_recovered;
+        total_torn_wal += report.torn_wal_recoveries;
+        total_execd_tmp += report.execd_tmp_cleanups;
+        total_ro_faults += report.readonly_dir_faults_handled;
+    }
+
+    if seed_count >= 10 {
+        assert!(total_corrupt_rejected > 0, "must exercise corrupt snapshot rejection");
+        assert!(total_locks_recovered > 0, "must exercise stale ProjectLock recovery");
+        assert!(total_torn_wal > 0, "must exercise torn WAL recovery");
+        assert!(total_execd_tmp > 0, "must exercise execd tmp cleanup & 0600 durability");
+        assert!(total_ro_faults > 0, "must exercise EACCES read-only directory faults");
     }
 }
 
