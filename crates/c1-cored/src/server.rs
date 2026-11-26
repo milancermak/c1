@@ -4484,14 +4484,31 @@ impl C1CoreDaemon {
             .await
         {
             Ok(slot) => {
+                let epoch = slot.current_epoch();
+                let summary = self
+                    .inner
+                    .profile
+                    .upsert_project(UpsertProjectInput {
+                        project_id: pid.clone(),
+                        name: clean_name.to_owned(),
+                        workspace_path: canon_ws.clone(),
+                        owner_id: self.inner.config.owner_id.clone(),
+                        owner_socket: self.inner.socket_str.clone(),
+                        epoch,
+                        created_at_ms: None,
+                        updated_at_ms: None,
+                    })
+                    .await
+                    .ok();
                 let _ = self.inner.active_project_tx.send(pid.clone());
                 self.note_mutation();
                 C1Response::Ok {
                     data: Some(serde_json::json!({
+                        "project": summary,
                         "projectId": pid,
                         "name": clean_name,
                         "workspacePath": canon_ws,
-                        "epoch": slot.current_epoch(),
+                        "epoch": epoch,
                     })),
                 }
             }
