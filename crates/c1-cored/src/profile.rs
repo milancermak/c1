@@ -447,19 +447,33 @@ impl ProfileDbWorker {
         let created_at_ms = input.created_at_ms.unwrap_or(now);
         let updated_at_ms = input.updated_at_ms.unwrap_or(now);
 
+        let mut merged_created_at_ms = created_at_ms;
         if let Some(existing) = self.get_project(&input.project_id)? {
+            merged_created_at_ms = existing.created_at_ms.min(created_at_ms);
             let incoming_wins = input.epoch > existing.epoch
                 || (input.epoch == existing.epoch
                     && (updated_at_ms > existing.updated_at_ms
                         || (updated_at_ms == existing.updated_at_ms
                             && input.owner_id >= existing.owner_id)));
             if !incoming_wins {
+                if merged_created_at_ms < existing.created_at_ms {
+                    let created_i64 = i64::try_from(merged_created_at_ms).unwrap_or(i64::MAX);
+                    self.conn
+                        .execute(
+                            "UPDATE projects SET created_at_ms = ?1 WHERE project_id = ?2",
+                            params![created_i64, input.project_id],
+                        )
+                        .map_err(|e| format!("failed to merge created_at_ms: {e}"))?;
+                    let mut updated = existing;
+                    updated.created_at_ms = merged_created_at_ms;
+                    return Ok(updated);
+                }
                 return Ok(existing);
             }
         }
 
         let epoch_i64 = i64::try_from(input.epoch).unwrap_or(i64::MAX);
-        let created_i64 = i64::try_from(created_at_ms).unwrap_or(i64::MAX);
+        let created_i64 = i64::try_from(merged_created_at_ms).unwrap_or(i64::MAX);
         let updated_i64 = i64::try_from(updated_at_ms).unwrap_or(i64::MAX);
 
         self.conn
@@ -472,6 +486,7 @@ impl ProfileDbWorker {
                    owner_id = excluded.owner_id,
                    owner_socket = excluded.owner_socket,
                    epoch = excluded.epoch,
+                   created_at_ms = MIN(projects.created_at_ms, excluded.created_at_ms),
                    updated_at_ms = excluded.updated_at_ms",
                 params![
                     input.project_id,

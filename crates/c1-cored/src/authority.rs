@@ -751,9 +751,9 @@ pub fn transition_move_stage(
             .moved_to
             .as_ref()
             .map_or(existing.epoch, |m| existing.epoch.max(m.epoch));
-        if existing.state == AuthorityState::Active && existing.epoch >= new_epoch {
+        if existing.state == AuthorityState::Active {
             return Err(format!(
-                "Refusing stage on active project {project_id} at epoch {} >= {new_epoch}",
+                "Refusing stage over writable active project {project_id} at epoch {}",
                 existing.epoch
             ));
         }
@@ -859,6 +859,11 @@ pub fn transition_standby_receive(
             .moved_to
             .as_ref()
             .map_or(existing.epoch, |m| existing.epoch.max(m.epoch));
+        if existing.state == AuthorityState::Fenced && highest_seen >= incoming_epoch {
+            return Err(format!(
+                "Refusing standby_receive over fenced project {project_id}: highest seen epoch {highest_seen} >= incoming epoch {incoming_epoch}"
+            ));
+        }
         if highest_seen > incoming_epoch {
             return Err(format!(
                 "Refusing stale standby snapshot for {project_id}: incoming epoch {incoming_epoch} < local epoch {highest_seen}"
@@ -893,9 +898,13 @@ pub fn transition_profile_sync_fence(
         .moved_to
         .as_ref()
         .map_or(local.epoch, |m| local.epoch.max(m.epoch));
+    let remote_wins_equal_epoch = remote_summary.epoch == local.epoch
+        && (remote_summary.updated_at_ms > local.updated_at_ms
+            || (remote_summary.updated_at_ms == local.updated_at_ms
+                && remote_summary.owner_id.as_str() > local_owner_id));
     let must_fence = match local.state {
         AuthorityState::Active | AuthorityState::Freezing | AuthorityState::Staging => {
-            remote_summary.epoch > local.epoch
+            remote_summary.epoch > local.epoch || remote_wins_equal_epoch
         }
         AuthorityState::Fenced => remote_summary.epoch > known_redirect_epoch,
     };
