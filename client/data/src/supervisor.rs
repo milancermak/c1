@@ -465,11 +465,9 @@ pub fn ensure_local_daemons_for_paths(
     Ok(started_any)
 }
 
-/// Opens an `https://` OAuth authorization URL in the user's system browser.
-/// Strictly refuses non-HTTPS schemes and control characters.
-pub fn open_https_url(url: &str) -> Result<(), String> {
+fn validate_oauth_open_url(url: &str, allow_loopback_http: bool) -> Result<&str, String> {
     let trimmed = url.trim();
-    if !trimmed.starts_with("https://")
+    if trimmed.is_empty()
         || trimmed.len() > 4096
         || trimmed
             .chars()
@@ -477,6 +475,62 @@ pub fn open_https_url(url: &str) -> Result<(), String> {
     {
         return Err("Refusing to open non-HTTPS or malformed authorization URL".to_owned());
     }
+
+    let (is_https, rest) = if let Some(rest) = trimmed.strip_prefix("https://") {
+        (true, rest)
+    } else if allow_loopback_http {
+        let Some(rest) = trimmed.strip_prefix("http://") else {
+            return Err("Refusing to open non-HTTPS or malformed authorization URL".to_owned());
+        };
+        (false, rest)
+    } else {
+        return Err("Refusing to open non-HTTPS or malformed authorization URL".to_owned());
+    };
+
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return Err("Refusing to open non-HTTPS or malformed authorization URL".to_owned());
+    }
+
+    if !is_https {
+        let is_valid_loopback = if let Some(after_v6) = authority.strip_prefix("[::1]") {
+            after_v6.is_empty()
+                || after_v6
+                    .strip_prefix(':')
+                    .and_then(|p| p.parse::<u16>().ok())
+                    .is_some_and(|p| p > 0)
+        } else {
+            let (host, port_opt) = match authority.split_once(':') {
+                Some((h, p)) => (h, Some(p)),
+                None => (authority, None),
+            };
+            let host_ok = host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1";
+            let port_ok = match port_opt {
+                None => true,
+                Some(p) => p.parse::<u16>().ok().is_some_and(|n| n > 0),
+            };
+            host_ok && port_ok
+        };
+        if !is_valid_loopback {
+            return Err("Refusing to open non-HTTPS or malformed authorization URL".to_owned());
+        }
+    }
+
+    Ok(trimmed)
+}
+
+/// Opens an `https://` OAuth authorization URL in the user's system browser.
+/// Strictly refuses non-HTTPS schemes and control characters.
+pub fn open_https_url(url: &str) -> Result<(), String> {
+    open_oauth_url(url, false)
+}
+
+/// Opens an OAuth authorization URL in the user's system browser.
+/// Strictly requires `https://` for external hosts; `http://127.0.0.1:...` / `http://localhost:...`
+/// is permitted only when `allow_loopback_http` is true (private-net local MCP OAuth servers).
+pub fn open_oauth_url(url: &str, allow_loopback_http: bool) -> Result<(), String> {
+    let trimmed = validate_oauth_open_url(url, allow_loopback_http)?;
     #[cfg(target_os = "macos")]
     let launcher = "/usr/bin/open";
     #[cfg(not(target_os = "macos"))]
@@ -550,6 +604,17 @@ mod tests {
         assert!(open_https_url("file:///etc/passwd").is_err());
         assert!(open_https_url("javascript:alert(1)").is_err());
         assert!(open_https_url("https://example.com/a b").is_err());
+        assert!(open_https_url("http://127.0.0.1:8080/authorize").is_err());
+        assert!(validate_oauth_open_url("https://auth.example.com/authorize", false).is_ok());
+        assert!(validate_oauth_open_url("https://user@auth.example.com/authorize", false).is_err());
+        assert!(validate_oauth_open_url("http://127.0.0.1:8080/authorize", true).is_ok());
+        assert!(validate_oauth_open_url("http://localhost:8080/authorize", true).is_ok());
+        assert!(validate_oauth_open_url("http://[::1]:8080/authorize", true).is_ok());
+        assert!(validate_oauth_open_url("http://localhost:pass@evil.com/phish", true).is_err());
+        assert!(validate_oauth_open_url("http://127.0.0.1:80@evil.com/phish", true).is_err());
+        assert!(validate_oauth_open_url("http://127.0.0.1.evil.com:8080/phish", true).is_err());
+        assert!(validate_oauth_open_url("http://127.0.0.1:0/authorize", true).is_err());
+        assert!(validate_oauth_open_url("http://169.254.169.254/latest", true).is_err());
     }
 
     #[test]

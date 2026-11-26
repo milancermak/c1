@@ -409,6 +409,7 @@ pub(crate) fn answer_web(
         },
         "startOAuth" => C1Request::AuthOAuthStart {
             provider_id: arg_str(args, 0, source)?.to_owned(),
+            redirect_uri: None,
         },
         "pollOAuth" => C1Request::AuthOAuthStatus {
             flow_id: arg_str(args, 0, source)?.to_owned(),
@@ -419,6 +420,30 @@ pub(crate) fn answer_web(
         },
         "cancelOAuth" => C1Request::AuthOAuthCancel {
             flow_id: arg_str(args, 0, source)?.to_owned(),
+        },
+        "startMcpOAuth" => C1Request::McpOAuthStart {
+            project_id: arg_str(args, 0, source)?.to_owned(),
+            server_id: arg_str(args, 1, source)?.trim().to_lowercase(),
+            redirect_uri: None,
+            extra_scopes: Vec::new(),
+        },
+        "pollMcpOAuth" => C1Request::McpOAuthStatus {
+            project_id: arg_str(args, 0, source)?.to_owned(),
+            flow_id: arg_str(args, 1, source)?.to_owned(),
+        },
+        "submitMcpOAuth" => C1Request::McpOAuthSubmit {
+            project_id: arg_str(args, 0, source)?.to_owned(),
+            flow_id: arg_str(args, 1, source)?.to_owned(),
+            callback_url: arg_str(args, 2, source)?.to_owned(),
+        },
+        "cancelMcpOAuth" => C1Request::McpOAuthCancel {
+            project_id: arg_str(args, 0, source)?.to_owned(),
+            flow_id: arg_str(args, 1, source)?.to_owned(),
+        },
+        "disconnectMcpOAuth" => C1Request::McpOAuthDisconnect {
+            project_id: arg_str(args, 0, source)?.to_owned(),
+            server_id: arg_str(args, 1, source)?.trim().to_lowercase(),
+            confirmed: true,
         },
         "scanGlossary" => C1Request::GlossaryScan {
             project_id: arg_str(args, 0, source)?.to_owned(),
@@ -652,6 +677,10 @@ pub(crate) fn parse_web(
                     url: s.url,
                     headers: s.headers,
                     allow_private_network: Some(s.allow_private_network),
+                    auth_mode: Some(s.auth_mode),
+                    oauth_client_id: s.oauth_client_id,
+                    oauth_client_metadata_url: s.oauth_client_metadata_url,
+                    oauth_scopes: s.oauth_scopes,
                     command: s.command,
                     args: s.args,
                     cwd: s.cwd,

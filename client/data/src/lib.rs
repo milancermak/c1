@@ -24,10 +24,15 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use c1_proto::core::{
     AuthorityState, C1Request, C1Response, CouncilParticipantInput, McpCatalogToolView,
-    McpMoveSecretServiceView, McpServerView, McpSyncResultView, MovedTarget, OAuthFlowView,
-    PolicyRuleView, ProjectModuleHookSpec, ProjectModuleToolSpec, find_curated_egress_pack,
+    McpMoveSecretServiceView, McpOAuthFlowView, McpServerView, McpSyncResultView, MovedTarget,
+    OAuthFlowView, PolicyRuleView, ProjectModuleHookSpec, ProjectModuleToolSpec,
+    find_curated_egress_pack,
 };
 use c1_proto::exec::CapabilityKind;
+#[cfg(not(target_arch = "wasm32"))]
+use c1_proto::oauth_loopback::{
+    OAuthLoopbackCancelHandle, OAuthLoopbackListener, extract_query_param_from_url,
+};
 #[cfg(target_arch = "wasm32")]
 use exact_runner::Outcome;
 use exact_runner::{Answer, DataError, DataSource, Native, Store, Value};
@@ -42,10 +47,10 @@ use shapes::FeedbackAttachmentRow;
 use shapes::{
     Ack, ApprovalItem, BackupRow, BlockedEgressItem, ChatRow, ContractValue, CouncilRow,
     EgressPackRow, ExplainReply, GlossaryCandidateRow, HostRow, JobItem, LiveToolItem,
-    McpCatalogToolRow, McpServerRow, McpSyncReply, MemoryRow, MessageItem, ModelRow, ModuleRow,
-    MoveProjectReply, MoveSecretService, OAuthFlowReply, PolicyRuleRow, PreferenceRow, PresetRow,
-    ProjectRow, ProviderRow, QuestionItem, QuestionOption, RecoveryItem, ScheduleRow, TimelineRow,
-    VerificationRow, VerifyReply, WorkspaceSnapshot,
+    McpCatalogToolRow, McpOAuthFlowReply, McpServerRow, McpSyncReply, MemoryRow, MessageItem,
+    ModelRow, ModuleRow, MoveProjectReply, MoveSecretService, OAuthFlowReply, PolicyRuleRow,
+    PreferenceRow, PresetRow, ProjectRow, ProviderRow, QuestionItem, QuestionOption, RecoveryItem,
+    ScheduleRow, TimelineRow, VerificationRow, VerifyReply, WorkspaceSnapshot,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -75,6 +80,18 @@ pub struct C1Client {
     pub(crate) move_secret_services: Vec<MoveSecretService>,
     #[cfg(not(target_arch = "wasm32"))]
     feedback_attachments: Vec<feedback::CapturedAttachment>,
+    #[cfg(not(target_arch = "wasm32"))]
+    active_llm_oauth_loopback: Option<OAuthLoopbackCancelHandle>,
+    #[cfg(not(target_arch = "wasm32"))]
+    active_mcp_oauth_loopback: Option<OAuthLoopbackCancelHandle>,
+    #[cfg(not(target_arch = "wasm32"))]
+    oauth_loopback_done_tx: Option<mpsc::Sender<(String, Option<String>)>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    oauth_loopback_done_rx: Option<mpsc::Receiver<(String, Option<String>)>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    last_completed_oauth_flow_id: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    last_completed_oauth_error: String,
     request_seq: u64,
     #[allow(dead_code)]
     pub(crate) web: web::WebState,
@@ -155,6 +172,8 @@ pub(crate) fn empty_snapshot() -> WorkspaceSnapshot {
         recovery_items: Vec::new(),
         preferences: Vec::new(),
         feedback_attachments: Vec::new(),
+        completed_oauth_flow_id: String::new(),
+        completed_oauth_error: String::new(),
     }
 }
 
@@ -447,10 +466,41 @@ fn format_secret_summary(s: &McpServerView) -> String {
     }
 }
 
+fn format_oauth_status_label(s: &McpServerView) -> String {
+    if !s.oauth_connected {
+        return String::new();
+    }
+    let mut parts = Vec::new();
+    if let Some(ref scope) = s.oauth_granted_scope {
+        let trimmed = scope.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed.to_owned());
+        }
+    }
+    if let Some(ref issuer) = s.oauth_issuer {
+        let trimmed = issuer.trim();
+        if !trimmed.is_empty() {
+            parts.push(trimmed.to_owned());
+        }
+    }
+    if parts.is_empty() {
+        "Connected".to_owned()
+    } else {
+        parts.join(" · ")
+    }
+}
+
 fn mcp_server_view_to_row(s: McpServerView) -> McpServerRow {
     let secret_summary = format_secret_summary(&s);
+    let oauth_status_label = format_oauth_status_label(&s);
     let (status_label, status_tone) = if !s.enabled {
         ("Disabled".to_owned(), "muted".to_owned())
+    } else if s
+        .oauth_required_scope
+        .as_deref()
+        .is_some_and(|sc| !sc.trim().is_empty())
+    {
+        ("Scope required".to_owned(), "warning".to_owned())
     } else if s.auth_required {
         ("Auth required".to_owned(), "danger".to_owned())
     } else if s.schema_change_pending {
@@ -462,6 +512,8 @@ fn mcp_server_view_to_row(s: McpServerView) -> McpServerRow {
             format!("Synced · {} tool(s)", s.tool_count),
             "success".to_owned(),
         )
+    } else if s.auth_mode == "oauth" && s.oauth_connected {
+        ("OAuth connected".to_owned(), "success".to_owned())
     } else {
         ("Not synced".to_owned(), "muted".to_owned())
     };
@@ -469,11 +521,15 @@ fn mcp_server_view_to_row(s: McpServerView) -> McpServerRow {
     let args_text = format_mcp_args(&s.args);
     let detail_label = if s.transport == "streamable_http" {
         let url = s.url.as_deref().unwrap_or("");
-        if s.allow_private_network {
-            format!("HTTP · {url} · private net")
-        } else {
-            format!("HTTP · {url}")
+        let mut parts = vec!["HTTP".to_owned()];
+        if s.auth_mode == "oauth" {
+            parts.push("OAuth 2.1".to_owned());
         }
+        parts.push(url.to_owned());
+        if s.allow_private_network {
+            parts.push("private net".to_owned());
+        }
+        parts.join(" · ")
     } else {
         let cmd = s.command.as_deref().unwrap_or("");
         if args_text.is_empty() {
@@ -491,6 +547,15 @@ fn mcp_server_view_to_row(s: McpServerView) -> McpServerRow {
         url: s.url.unwrap_or_default(),
         headers_text: format_header_lines(&s.headers),
         allow_private_network: s.allow_private_network,
+        auth_mode: s.auth_mode,
+        oauth_client_id: s.oauth_client_id.unwrap_or_default(),
+        oauth_client_metadata_url: s.oauth_client_metadata_url.unwrap_or_default(),
+        oauth_scopes_text: s.oauth_scopes.join(" "),
+        oauth_connected: s.oauth_connected,
+        oauth_issuer: s.oauth_issuer.unwrap_or_default(),
+        oauth_granted_scope: s.oauth_granted_scope.unwrap_or_default(),
+        oauth_required_scope: s.oauth_required_scope.unwrap_or_default(),
+        oauth_status_label,
         command: s.command.unwrap_or_default(),
         args_text,
         cwd: s.cwd.unwrap_or_default(),
@@ -1407,12 +1472,49 @@ pub(crate) fn err_oauth(message: impl Into<String>) -> Value {
     .to_value()
 }
 
+fn mcp_oauth_reply_from_view(flow: McpOAuthFlowView) -> Value {
+    McpOAuthFlowReply {
+        ok: flow.status != "failed",
+        error: flow.error.unwrap_or_default(),
+        flow_id: flow.flow_id,
+        server_id: flow.server_id,
+        status: flow.status,
+        auth_url: flow.auth_url.unwrap_or_default(),
+        redirect_uri: flow.redirect_uri.unwrap_or_default(),
+        issuer: flow.issuer.unwrap_or_default(),
+        scope: flow.scope.unwrap_or_default(),
+        instructions: flow.instructions.unwrap_or_default(),
+        prompt_message: flow.prompt_message.unwrap_or_default(),
+    }
+    .to_value()
+}
+
+pub(crate) fn err_mcp_oauth(message: impl Into<String>) -> Value {
+    McpOAuthFlowReply {
+        ok: false,
+        error: message.into(),
+        flow_id: String::new(),
+        server_id: String::new(),
+        status: String::new(),
+        auth_url: String::new(),
+        redirect_uri: String::new(),
+        issuer: String::new(),
+        scope: String::new(),
+        instructions: String::new(),
+        prompt_message: String::new(),
+    }
+    .to_value()
+}
+
 pub(crate) fn error_for_source(source: &str, message: &str) -> Value {
     match source {
         "explainPassage" => err_explain(message),
         "moveProject" => err_move_project(message),
         "syncMcpServer" => err_mcp_sync(message),
         "startOAuth" | "pollOAuth" | "submitOAuthCode" | "cancelOAuth" => err_oauth(message),
+        "startMcpOAuth" | "pollMcpOAuth" | "submitMcpOAuth" | "cancelMcpOAuth" => {
+            err_mcp_oauth(message)
+        }
         "scanGlossary"
         | "syncGlossaryFile"
         | "verifyHost"
@@ -1864,6 +1966,25 @@ impl C1Client {
         let env_raw = arg_str(args, 11, source)?;
         let sandbox_raw = arg_str(args, 12, source)?.trim().to_owned();
         let allowed_hosts_raw = args.get(13).and_then(Value::as_str).unwrap_or("");
+        let auth_mode_raw = args
+            .get(14)
+            .and_then(Value::as_str)
+            .unwrap_or("static")
+            .trim()
+            .to_owned();
+        let oauth_client_id_raw = args
+            .get(15)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let oauth_cimd_raw = args
+            .get(16)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let oauth_scopes_raw = args.get(17).and_then(Value::as_str).unwrap_or("");
 
         let headers = if transport == "streamable_http" {
             match parse_header_lines(headers_raw) {
@@ -1887,6 +2008,17 @@ impl C1Client {
             (Vec::new(), BTreeMap::new(), Vec::new())
         };
 
+        let is_oauth = transport == "streamable_http" && auth_mode_raw == "oauth";
+        let oauth_scopes: Vec<String> = if is_oauth {
+            oauth_scopes_raw
+                .split_whitespace()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         Ok(Ok(C1Request::McpUpsert {
             project_id,
             server_id,
@@ -1904,6 +2036,26 @@ impl C1Client {
             } else {
                 None
             },
+            auth_mode: if transport == "streamable_http" {
+                Some(if is_oauth {
+                    "oauth".to_owned()
+                } else {
+                    "static".to_owned()
+                })
+            } else {
+                None
+            },
+            oauth_client_id: if is_oauth && !oauth_client_id_raw.is_empty() {
+                Some(oauth_client_id_raw)
+            } else {
+                None
+            },
+            oauth_client_metadata_url: if is_oauth && !oauth_cimd_raw.is_empty() {
+                Some(oauth_cimd_raw)
+            } else {
+                None
+            },
+            oauth_scopes,
             command: if transport == "stdio" && !cmd_raw.is_empty() {
                 Some(cmd_raw)
             } else {
@@ -1939,6 +2091,12 @@ impl C1Client {
         let headers_raw = arg_str(args, 3, source)?;
         let env_raw = arg_str(args, 4, source)?;
         let allowed_hosts_raw = args.get(5).and_then(Value::as_str).unwrap_or("");
+        let oauth_client_secret_raw = args
+            .get(6)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
 
         let headers = match parse_header_lines(headers_raw) {
             Ok(h) => h,
@@ -1948,9 +2106,13 @@ impl C1Client {
             Ok(e) => e,
             Err(msg) => return Ok(Err(msg)),
         };
-        if bearer_raw.is_empty() && headers.is_empty() && env.is_empty() {
+        if bearer_raw.is_empty()
+            && headers.is_empty()
+            && env.is_empty()
+            && oauth_client_secret_raw.is_empty()
+        {
             return Ok(Err(
-                "Enter at least one bearer token, secret header, or secret env var".to_owned(),
+                "Enter at least one bearer token, secret header, secret env var, or OAuth client secret".to_owned(),
             ));
         }
         Ok(Ok(C1Request::McpSetSecret {
@@ -1964,6 +2126,11 @@ impl C1Client {
             headers,
             env,
             allowed_hosts: parse_allowed_hosts_input(allowed_hosts_raw),
+            oauth_client_secret: if oauth_client_secret_raw.is_empty() {
+                None
+            } else {
+                Some(oauth_client_secret_raw)
+            },
         }))
     }
 
@@ -2131,6 +2298,17 @@ impl C1Client {
                 Ok(_) => err_oauth("Unexpected response from Core"),
                 Err(err) => err_oauth(err),
             }),
+            "startMcpOAuth" | "pollMcpOAuth" | "submitMcpOAuth" | "cancelMcpOAuth" => {
+                Some(match response {
+                    Ok(C1Response::McpOAuthOk { flow, .. }) => {
+                        mcp_oauth_reply_from_view((**flow).clone())
+                    }
+                    Ok(C1Response::Error { message, .. })
+                    | Ok(C1Response::ProjectMoved { message, .. }) => err_mcp_oauth(message),
+                    Ok(_) => err_mcp_oauth("Unexpected response from Core"),
+                    Err(err) => err_mcp_oauth(err),
+                })
+            }
             "scanGlossary" => Some(match response {
                 Ok(C1Response::GlossaryScanOk {
                     candidates,
@@ -2400,7 +2578,27 @@ impl C1Client {
         });
     }
 
-    fn attach_client_local_state(&self, mut snap: WorkspaceSnapshot) -> WorkspaceSnapshot {
+    fn ensure_oauth_loopback_done_tx(&mut self) -> mpsc::Sender<(String, Option<String>)> {
+        if let Some(ref tx) = self.oauth_loopback_done_tx {
+            return tx.clone();
+        }
+        let (tx, rx) = mpsc::channel();
+        self.oauth_loopback_done_tx = Some(tx.clone());
+        self.oauth_loopback_done_rx = Some(rx);
+        tx
+    }
+
+    fn drain_oauth_loopback_completions(&mut self) {
+        if let Some(ref rx) = self.oauth_loopback_done_rx {
+            while let Ok((flow_id, err)) = rx.try_recv() {
+                self.last_completed_oauth_flow_id = flow_id;
+                self.last_completed_oauth_error = err.unwrap_or_default();
+            }
+        }
+    }
+
+    fn attach_client_local_state(&mut self, mut snap: WorkspaceSnapshot) -> WorkspaceSnapshot {
+        self.drain_oauth_loopback_completions();
         snap.glossary_candidates = self.glossary_candidates.clone();
         snap.mcp_catalog_tools = self.mcp_catalog_tools.clone();
         snap.move_secret_services = self.move_secret_services.clone();
@@ -2414,6 +2612,8 @@ impl C1Client {
                 size_label: format_bytes(a.size_bytes),
             })
             .collect();
+        snap.completed_oauth_flow_id = self.last_completed_oauth_flow_id.clone();
+        snap.completed_oauth_error = self.last_completed_oauth_error.clone();
         snap
     }
 
@@ -2683,6 +2883,10 @@ impl C1Client {
                     url: s.url,
                     headers: s.headers,
                     allow_private_network: Some(s.allow_private_network),
+                    auth_mode: Some(s.auth_mode),
+                    oauth_client_id: s.oauth_client_id,
+                    oauth_client_metadata_url: s.oauth_client_metadata_url,
+                    oauth_scopes: s.oauth_scopes,
                     command: s.command,
                     args: s.args,
                     cwd: s.cwd,
@@ -2862,12 +3066,89 @@ impl C1Client {
             }
             "startOAuth" => {
                 let provider_id = arg_str(args, 0, source)?.to_owned();
+                if let Some(prev) = self.active_llm_oauth_loopback.take() {
+                    prev.cancel();
+                }
+                let use_loopback = std::env::var("C1_NO_LOOPBACK").ok().as_deref() != Some("1");
+                let bound_listener = if use_loopback {
+                    match provider_id.as_str() {
+                        "google-gemini-cli" | "google-antigravity" => {
+                            OAuthLoopbackListener::bind("/oauth2callback", None).ok()
+                        }
+                        "openai-codex" => {
+                            OAuthLoopbackListener::bind_localhost("/auth/callback", Some(1455)).ok()
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let redirect_uri = bound_listener.as_ref().map(OAuthLoopbackListener::redirect_uri);
                 return match rpc::send_request(
                     endpoint,
-                    &C1Request::AuthOAuthStart { provider_id },
+                    &C1Request::AuthOAuthStart {
+                        provider_id,
+                        redirect_uri,
+                    },
                 ) {
                     Ok(C1Response::AuthOAuthOk { flow }) => {
-                        if std::env::var("C1_NO_BROWSER").ok().as_deref() != Some("1") {
+                        if let Some(listener) = bound_listener {
+                            if flow.status == "pending" {
+                                if let Some(ref auth_url) = flow.auth_url {
+                                    if let Some(expected_state) =
+                                        extract_query_param_from_url(auth_url, "state")
+                                    {
+                                        if let Ok(handle) = listener
+                                            .start(expected_state, Duration::from_secs(300))
+                                        {
+                                            self.active_llm_oauth_loopback =
+                                                Some(handle.cancel_handle());
+                                            let ep_owned = endpoint.to_owned();
+                                            let flow_id_owned = flow.flow_id.clone();
+                                            let native_notify = self.native.clone();
+                                            let done_tx = self.ensure_oauth_loopback_done_tx();
+                                            let _ = std::thread::Builder::new()
+                                                .name("c1-llm-oauth-finish".to_owned())
+                                                .spawn(move || match handle.wait() {
+                                                    Ok(cb) => {
+                                                        let err = match rpc::send_request(
+                                                            &ep_owned,
+                                                            &C1Request::AuthOAuthSubmit {
+                                                                flow_id: flow_id_owned.clone(),
+                                                                response: cb.callback_url,
+                                                            },
+                                                        ) {
+                                                            Ok(C1Response::AuthOAuthOk { flow }) => {
+                                                                flow.error
+                                                            }
+                                                            Ok(C1Response::Error {
+                                                                message, ..
+                                                            }) => Some(message),
+                                                            Ok(_) => Some(
+                                                                "Unexpected response from Core"
+                                                                    .to_owned(),
+                                                            ),
+                                                            Err(err) => Some(err),
+                                                        };
+                                                        let _ = done_tx.send((flow_id_owned, err));
+                                                        native_notify.changed(TOPIC_WORKSPACE);
+                                                    }
+                                                    Err(err)
+                                                        if err
+                                                            .to_ascii_lowercase()
+                                                            .contains("cancel") => {}
+                                                    Err(err) => {
+                                                        let _ = done_tx
+                                                            .send((flow_id_owned, Some(err)));
+                                                        native_notify.changed(TOPIC_WORKSPACE);
+                                                    }
+                                                });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !cfg!(test) && std::env::var("C1_NO_BROWSER").ok().as_deref() != Some("1") {
                             if let Some(ref url) = flow.auth_url {
                                 let _ = supervisor::open_https_url(url);
                             }
@@ -2884,6 +3165,11 @@ impl C1Client {
                 let flow_id = arg_str(args, 0, source)?.to_owned();
                 return match rpc::send_request(endpoint, &C1Request::AuthOAuthStatus { flow_id }) {
                     Ok(C1Response::AuthOAuthOk { flow }) => {
+                        if flow.status != "pending" {
+                            if let Some(prev) = self.active_llm_oauth_loopback.take() {
+                                prev.cancel();
+                            }
+                        }
                         self.native.changed(TOPIC_WORKSPACE);
                         Ok(oauth_reply_from_view(flow))
                     }
@@ -2895,6 +3181,9 @@ impl C1Client {
             "submitOAuthCode" => {
                 let flow_id = arg_str(args, 0, source)?.to_owned();
                 let response = arg_str(args, 1, source)?.to_owned();
+                if let Some(prev) = self.active_llm_oauth_loopback.take() {
+                    prev.cancel();
+                }
                 return match rpc::send_request(
                     endpoint,
                     &C1Request::AuthOAuthSubmit { flow_id, response },
@@ -2910,6 +3199,9 @@ impl C1Client {
             }
             "cancelOAuth" => {
                 let flow_id = arg_str(args, 0, source)?.to_owned();
+                if let Some(prev) = self.active_llm_oauth_loopback.take() {
+                    prev.cancel();
+                }
                 return match rpc::send_request(endpoint, &C1Request::AuthOAuthCancel { flow_id }) {
                     Ok(C1Response::AuthOAuthOk { flow }) => {
                         self.native.changed(TOPIC_WORKSPACE);
@@ -2920,9 +3212,199 @@ impl C1Client {
                     Err(err) => Ok(err_oauth(err)),
                 };
             }
+            "startMcpOAuth" => {
+                let project_id = arg_str(args, 0, source)?.to_owned();
+                let server_id = arg_str(args, 1, source)?.trim().to_lowercase();
+                if let Some(prev) = self.active_mcp_oauth_loopback.take() {
+                    prev.cancel();
+                }
+                let use_loopback = std::env::var("C1_NO_LOOPBACK").ok().as_deref() != Some("1");
+                let bound_listener = if use_loopback {
+                    OAuthLoopbackListener::bind("/oauth/callback", None).ok()
+                } else {
+                    None
+                };
+                let redirect_uri = bound_listener.as_ref().map(OAuthLoopbackListener::redirect_uri);
+                return match rpc::send_request(
+                    endpoint,
+                    &C1Request::McpOAuthStart {
+                        project_id: project_id.clone(),
+                        server_id,
+                        redirect_uri,
+                        extra_scopes: Vec::new(),
+                    },
+                ) {
+                    Ok(C1Response::McpOAuthOk { flow, .. }) => {
+                        let flow = *flow;
+                        if let Some(listener) = bound_listener {
+                            if flow.status == "pending" {
+                                if let Some(ref auth_url) = flow.auth_url {
+                                    if let Some(expected_state) =
+                                        extract_query_param_from_url(auth_url, "state")
+                                    {
+                                        if let Ok(handle) = listener
+                                            .start(expected_state, Duration::from_secs(300))
+                                        {
+                                            self.active_mcp_oauth_loopback =
+                                                Some(handle.cancel_handle());
+                                            let ep_owned = endpoint.to_owned();
+                                            let pid_owned = project_id;
+                                            let flow_id_owned = flow.flow_id.clone();
+                                            let native_notify = self.native.clone();
+                                            let done_tx = self.ensure_oauth_loopback_done_tx();
+                                            let _ = std::thread::Builder::new()
+                                                .name("c1-mcp-oauth-finish".to_owned())
+                                                .spawn(move || match handle.wait() {
+                                                    Ok(cb) => {
+                                                        let err = match rpc::send_request(
+                                                            &ep_owned,
+                                                            &C1Request::McpOAuthSubmit {
+                                                                project_id: pid_owned,
+                                                                flow_id: flow_id_owned.clone(),
+                                                                callback_url: cb.callback_url,
+                                                            },
+                                                        ) {
+                                                            Ok(C1Response::McpOAuthOk {
+                                                                flow, ..
+                                                            }) => flow.error,
+                                                            Ok(C1Response::Error {
+                                                                message, ..
+                                                            })
+                                                            | Ok(C1Response::ProjectMoved {
+                                                                message,
+                                                                ..
+                                                            }) => Some(message),
+                                                            Ok(_) => Some(
+                                                                "Unexpected response from Core"
+                                                                    .to_owned(),
+                                                            ),
+                                                            Err(err) => Some(err),
+                                                        };
+                                                        let _ = done_tx.send((flow_id_owned, err));
+                                                        native_notify.changed(TOPIC_WORKSPACE);
+                                                    }
+                                                    Err(err)
+                                                        if err
+                                                            .to_ascii_lowercase()
+                                                            .contains("cancel") => {}
+                                                    Err(err) => {
+                                                        let _ = done_tx
+                                                            .send((flow_id_owned, Some(err)));
+                                                        native_notify.changed(TOPIC_WORKSPACE);
+                                                    }
+                                                });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !cfg!(test) && std::env::var("C1_NO_BROWSER").ok().as_deref() != Some("1") {
+                            if let Some(ref url) = flow.auth_url {
+                                let _ = supervisor::open_oauth_url(url, true);
+                            }
+                        }
+                        self.native.changed(TOPIC_WORKSPACE);
+                        Ok(mcp_oauth_reply_from_view(flow))
+                    }
+                    Ok(C1Response::Error { message, .. })
+                    | Ok(C1Response::ProjectMoved { message, .. }) => Ok(err_mcp_oauth(message)),
+                    Ok(_) => Ok(err_mcp_oauth("Unexpected response from Core")),
+                    Err(err) => Ok(err_mcp_oauth(err)),
+                };
+            }
+            "pollMcpOAuth" => {
+                let project_id = arg_str(args, 0, source)?.to_owned();
+                let flow_id = arg_str(args, 1, source)?.to_owned();
+                return match rpc::send_request(
+                    endpoint,
+                    &C1Request::McpOAuthStatus {
+                        project_id,
+                        flow_id,
+                    },
+                ) {
+                    Ok(C1Response::McpOAuthOk { flow, .. }) => {
+                        let flow = *flow;
+                        if flow.status != "pending" {
+                            if let Some(prev) = self.active_mcp_oauth_loopback.take() {
+                                prev.cancel();
+                            }
+                        }
+                        self.native.changed(TOPIC_WORKSPACE);
+                        Ok(mcp_oauth_reply_from_view(flow))
+                    }
+                    Ok(C1Response::Error { message, .. })
+                    | Ok(C1Response::ProjectMoved { message, .. }) => Ok(err_mcp_oauth(message)),
+                    Ok(_) => Ok(err_mcp_oauth("Unexpected response from Core")),
+                    Err(err) => Ok(err_mcp_oauth(err)),
+                };
+            }
+            "submitMcpOAuth" => {
+                let project_id = arg_str(args, 0, source)?.to_owned();
+                let flow_id = arg_str(args, 1, source)?.to_owned();
+                let callback_url = arg_str(args, 2, source)?.to_owned();
+                if let Some(prev) = self.active_mcp_oauth_loopback.take() {
+                    prev.cancel();
+                }
+                return match rpc::send_request(
+                    endpoint,
+                    &C1Request::McpOAuthSubmit {
+                        project_id,
+                        flow_id,
+                        callback_url,
+                    },
+                ) {
+                    Ok(C1Response::McpOAuthOk { flow, .. }) => {
+                        self.native.changed(TOPIC_WORKSPACE);
+                        Ok(mcp_oauth_reply_from_view(*flow))
+                    }
+                    Ok(C1Response::Error { message, .. })
+                    | Ok(C1Response::ProjectMoved { message, .. }) => Ok(err_mcp_oauth(message)),
+                    Ok(_) => Ok(err_mcp_oauth("Unexpected response from Core")),
+                    Err(err) => Ok(err_mcp_oauth(err)),
+                };
+            }
+            "cancelMcpOAuth" => {
+                let project_id = arg_str(args, 0, source)?.to_owned();
+                let flow_id = arg_str(args, 1, source)?.to_owned();
+                if let Some(prev) = self.active_mcp_oauth_loopback.take() {
+                    prev.cancel();
+                }
+                return match rpc::send_request(
+                    endpoint,
+                    &C1Request::McpOAuthCancel {
+                        project_id,
+                        flow_id,
+                    },
+                ) {
+                    Ok(C1Response::McpOAuthOk { flow, .. }) => {
+                        self.native.changed(TOPIC_WORKSPACE);
+                        Ok(mcp_oauth_reply_from_view(*flow))
+                    }
+                    Ok(C1Response::Error { message, .. })
+                    | Ok(C1Response::ProjectMoved { message, .. }) => Ok(err_mcp_oauth(message)),
+                    Ok(_) => Ok(err_mcp_oauth("Unexpected response from Core")),
+                    Err(err) => Ok(err_mcp_oauth(err)),
+                };
+            }
+            "disconnectMcpOAuth" => {
+                let project_id = arg_str(args, 0, source)?.to_owned();
+                let server_id = arg_str(args, 1, source)?.trim().to_lowercase();
+                if let Some(prev) = self.active_mcp_oauth_loopback.take() {
+                    prev.cancel();
+                }
+                let resp = rpc::send_request(
+                    endpoint,
+                    &C1Request::McpOAuthDisconnect {
+                        project_id,
+                        server_id,
+                        confirmed: true,
+                    },
+                );
+                return Ok(self.apply_standard_rpc_response(source, resp));
+            }
             "openOAuthUrl" => {
                 let url = arg_str(args, 0, source)?;
-                return match supervisor::open_https_url(url) {
+                return match supervisor::open_oauth_url(url, true) {
                     Ok(()) => Ok(ok_ack()),
                     Err(err) => Ok(err_ack(err)),
                 };
@@ -4860,5 +5342,381 @@ mod tests {
             C1Request::McpSetSecret { ref allowed_hosts, .. }
             if allowed_hosts == &vec!["api.github.com".to_owned()]
         ));
+    }
+
+    #[test]
+    fn web_mcp_oauth_flow_and_toggle_preserves_oauth_config() {
+        use exact_runner::{Outcome, Response};
+
+        let mut client = C1Client::default();
+        client.web.origin = Some("http://127.0.0.1:4173".to_owned());
+        client.web.csrf_token = Some("csrf-xyz".to_owned());
+
+        // 1. Upsert OAuth 2.1 MCP server request builder
+        let upsert = C1Client::build_mcp_upsert_request(&[
+            Value::from("proj-1"),
+            Value::from("linear"),
+            Value::from("Linear"),
+            Value::Bool(true),
+            Value::from("streamable_http"),
+            Value::from("https://mcp.linear.app/mcp"),
+            Value::from(""),
+            Value::Bool(false),
+            Value::from(""),
+            Value::from(""),
+            Value::from(""),
+            Value::from(""),
+            Value::from("read_only"),
+            Value::from(""),
+            Value::from("oauth"),
+            Value::from("linear-client"),
+            Value::from("https://c1.example/client.json"),
+            Value::from("read write"),
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            upsert,
+            C1Request::McpUpsert {
+                auth_mode: Some(ref m),
+                oauth_client_id: Some(ref cid),
+                ref oauth_scopes,
+                oauth_client_metadata_url: Some(ref cimd),
+                ..
+            } if m == "oauth"
+                && cid == "linear-client"
+                && oauth_scopes == &vec!["read".to_owned(), "write".to_owned()]
+                && cimd == "https://c1.example/client.json"
+        ));
+
+        // 2. OAuth client secret builder
+        let secret = C1Client::build_mcp_set_secret_request(&[
+            Value::from("proj-1"),
+            Value::from("linear"),
+            Value::from(""),
+            Value::from(""),
+            Value::from(""),
+            Value::from(""),
+            Value::from("s3cr3t-client"),
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            secret,
+            C1Request::McpSetSecret {
+                oauth_client_secret: Some(ref s),
+                ..
+            } if s == "s3cr3t-client"
+        ));
+
+        // 3. Web startMcpOAuth -> submitMcpOAuth -> disconnectMcpOAuth
+        let start_args = [Value::from("proj-1"), Value::from("linear")];
+        let Answer::Later(start_req) =
+            web::answer_web(&mut client, "startMcpOAuth", &start_args).unwrap()
+        else {
+            panic!("expected Answer::Later for startMcpOAuth");
+        };
+        let start_body: serde_json::Value = serde_json::from_slice(&start_req.body).unwrap();
+        assert_eq!(start_body["type"], "mcp.oauth_start");
+        assert_eq!(start_body["serverId"], "linear");
+        assert!(start_body.get("redirectUri").is_none());
+
+        let Answer::Now(started_val) = web::parse_web(
+            &mut client,
+            "startMcpOAuth",
+            &start_args,
+            Outcome::Response(Response {
+                status: 200,
+                headers: Vec::new(),
+                body: br#"{"type":"mcp.oauth.ok","flow":{"flowId":"mcp-oauth-web-1","projectId":"proj-1","serverId":"linear","status":"pending","authUrl":"https://auth.linear.app/authorize?state=s1","redirectUri":"http://127.0.0.1/oauth/callback","issuer":"https://auth.linear.app","scope":"read","instructions":"Open browser and paste redirect URL"}}"#.to_vec(),
+            }),
+        )
+        .unwrap()
+        else {
+            panic!("expected Answer::Now for startMcpOAuth");
+        };
+        let started = McpOAuthFlowReply::from_value(&started_val).unwrap();
+        assert!(started.ok);
+        assert_eq!(started.flow_id, "mcp-oauth-web-1");
+        assert_eq!(started.status, "pending");
+
+        let submit_args = [
+            Value::from("proj-1"),
+            Value::from("mcp-oauth-web-1"),
+            Value::from("http://127.0.0.1/oauth/callback?code=abc&state=s1"),
+        ];
+        let Answer::Later(submit_req) =
+            web::answer_web(&mut client, "submitMcpOAuth", &submit_args).unwrap()
+        else {
+            panic!("expected Answer::Later for submitMcpOAuth");
+        };
+        let submit_body: serde_json::Value = serde_json::from_slice(&submit_req.body).unwrap();
+        assert_eq!(submit_body["type"], "mcp.oauth_submit");
+        assert_eq!(submit_body["flowId"], "mcp-oauth-web-1");
+
+        let Answer::Now(completed_val) = web::parse_web(
+            &mut client,
+            "submitMcpOAuth",
+            &submit_args,
+            Outcome::Response(Response {
+                status: 200,
+                headers: Vec::new(),
+                body: br#"{"type":"mcp.oauth.ok","flow":{"flowId":"mcp-oauth-web-1","projectId":"proj-1","serverId":"linear","status":"completed"}}"#.to_vec(),
+            }),
+        )
+        .unwrap()
+        else {
+            panic!("expected Answer::Now for submitMcpOAuth");
+        };
+        let completed = McpOAuthFlowReply::from_value(&completed_val).unwrap();
+        assert!(completed.ok);
+        assert_eq!(completed.status, "completed");
+
+        let disc_args = [Value::from("proj-1"), Value::from("linear")];
+        let Answer::Later(disc_req) =
+            web::answer_web(&mut client, "disconnectMcpOAuth", &disc_args).unwrap()
+        else {
+            panic!("expected Answer::Later for disconnectMcpOAuth");
+        };
+        let disc_body: serde_json::Value = serde_json::from_slice(&disc_req.body).unwrap();
+        assert_eq!(disc_body["type"], "mcp.oauth_disconnect");
+        assert_eq!(disc_body["confirmed"], true);
+
+        // 4. Web toggleMcpServer preserves OAuth fields across list -> upsert
+        let tog_args = [
+            Value::from("proj-1"),
+            Value::from("linear"),
+            Value::Bool(false),
+        ];
+        let _ = web::answer_web(&mut client, "toggleMcpServer", &tog_args).unwrap();
+        let Answer::Later(upsert_req) = web::parse_web(
+            &mut client,
+            "toggleMcpServer",
+            &tog_args,
+            Outcome::Response(Response {
+                status: 200,
+                headers: Vec::new(),
+                body: br#"{"type":"mcp.list.ok","servers":[{"serverId":"linear","name":"Linear","enabled":true,"transport":"streamable_http","url":"https://mcp.linear.app/mcp","headers":{},"allowPrivateNetwork":false,"authMode":"oauth","oauthClientId":"linear-client","oauthClientMetadataUrl":"https://c1.example/client.json","oauthScopes":["read","write"],"oauthConnected":true,"args":[],"env":{},"sandbox":"read_only","hasSecret":true,"hasBearerToken":false,"secretHeaderNames":[],"secretEnvKeys":[],"authRequired":false,"configDigest":"c","schemaChangePending":false,"toolCount":1,"createdAtMs":1,"updatedAtMs":2}]}"#.to_vec(),
+            }),
+        )
+        .unwrap()
+        else {
+            panic!("expected Answer::Later for toggleMcpServer upsert");
+        };
+        let upsert_body: serde_json::Value = serde_json::from_slice(&upsert_req.body).unwrap();
+        assert_eq!(upsert_body["type"], "mcp.upsert");
+        assert_eq!(upsert_body["enabled"], false);
+        assert_eq!(upsert_body["authMode"], "oauth");
+        assert_eq!(upsert_body["oauthClientId"], "linear-client");
+        assert_eq!(
+            upsert_body["oauthClientMetadataUrl"],
+            "https://c1.example/client.json"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_shared_loopback_completes_mcp_and_llm_oauth_over_unix_socket() {
+        use std::io::Read;
+        use std::net::TcpStream;
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let sock_str = format!("/tmp/c1-client-oauth-loopback-{now}.sock");
+        let _ = std::fs::remove_file(&sock_str);
+        let listener = UnixListener::bind(&sock_str).unwrap();
+
+        let (submitted_tx, submitted_rx) = mpsc::channel::<serde_json::Value>();
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming().take(4) {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let req: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                let reply = match req["type"].as_str().unwrap_or("") {
+                    "mcp.oauth_start" => {
+                        let redirect_uri = req["redirectUri"].as_str().unwrap().to_owned();
+                        assert!(
+                            redirect_uri.starts_with("http://127.0.0.1:")
+                                && redirect_uri.ends_with("/oauth/callback"),
+                            "expected ephemeral loopback redirect URI, got {redirect_uri}"
+                        );
+                        serde_json::json!({
+                            "type": "mcp.oauth.ok",
+                            "flow": {
+                                "flowId": "mcp-oauth-loopback-1",
+                                "projectId": "proj-1",
+                                "serverId": "linear",
+                                "status": "pending",
+                                "authUrl": format!("https://auth.linear.example/authorize?state=st-mcp-1&redirect_uri={redirect_uri}"),
+                                "redirectUri": redirect_uri,
+                                "issuer": "https://auth.linear.example",
+                                "scope": "read"
+                            }
+                        })
+                        .to_string()
+                    }
+                    "mcp.oauth_submit" => {
+                        let _ = submitted_tx.send(req);
+                        serde_json::json!({
+                            "type": "mcp.oauth.ok",
+                            "flow": {
+                                "flowId": "mcp-oauth-loopback-1",
+                                "projectId": "proj-1",
+                                "serverId": "linear",
+                                "status": "completed"
+                            }
+                        })
+                        .to_string()
+                    }
+                    "auth.oauth_start" => {
+                        let redirect_uri = req["redirectUri"].as_str().unwrap().to_owned();
+                        assert!(
+                            redirect_uri.starts_with("http://127.0.0.1:")
+                                && redirect_uri.ends_with("/oauth2callback"),
+                            "expected ephemeral loopback redirect URI for LLM OAuth, got {redirect_uri}"
+                        );
+                        serde_json::json!({
+                            "type": "auth.oauth.ok",
+                            "flow": {
+                                "flowId": "oauth-llm-loopback-1",
+                                "providerId": "google-gemini-cli",
+                                "status": "pending",
+                                "authUrl": format!("https://accounts.google.com/o/oauth2/v2/auth?state=st-llm-1&redirect_uri={redirect_uri}"),
+                                "redirectUri": redirect_uri
+                            }
+                        })
+                        .to_string()
+                    }
+                    "auth.oauth_submit" => {
+                        let _ = submitted_tx.send(req);
+                        serde_json::json!({
+                            "type": "auth.oauth.ok",
+                            "flow": {
+                                "flowId": "oauth-llm-loopback-1",
+                                "providerId": "google-gemini-cli",
+                                "status": "completed"
+                            }
+                        })
+                        .to_string()
+                    }
+                    other => panic!("unexpected rpc type: {other}"),
+                };
+                stream.write_all(reply.as_bytes()).unwrap();
+                stream.write_all(b"\n").unwrap();
+            }
+        });
+
+        let mut client = C1Client::default();
+
+        // Part A: MCP OAuth automatic loopback callback
+        let mcp_flow = McpOAuthFlowReply::from_value(
+            &client
+                .dispatch_mutation_to(
+                    &sock_str,
+                    "startMcpOAuth",
+                    &[Value::from("proj-1"), Value::from("linear")],
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(mcp_flow.ok);
+        assert_eq!(mcp_flow.flow_id, "mcp-oauth-loopback-1");
+        let mcp_addr = mcp_flow
+            .redirect_uri
+            .strip_prefix("http://")
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap();
+        {
+            let mut tcp = TcpStream::connect(mcp_addr).unwrap();
+            tcp.write_all(
+                b"GET /oauth/callback?code=mcp-code-42&state=st-mcp-1&iss=https%3A%2F%2Fauth.linear.example HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+            let mut http_resp = String::new();
+            tcp.read_to_string(&mut http_resp).unwrap();
+            assert!(http_resp.starts_with("HTTP/1.1 200 OK"));
+            assert!(http_resp.contains("Content-Security-Policy"));
+            assert!(!http_resp.contains("mcp-code-42"));
+        }
+        let mcp_submit = submitted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(mcp_submit["type"], "mcp.oauth_submit");
+        assert_eq!(mcp_submit["flowId"], "mcp-oauth-loopback-1");
+        assert!(
+            mcp_submit["callbackUrl"]
+                .as_str()
+                .unwrap()
+                .contains("code=mcp-code-42&state=st-mcp-1")
+        );
+
+        let mut snap = empty_snapshot();
+        for _ in 0..40 {
+            snap = client.attach_client_local_state(empty_snapshot());
+            if snap.completed_oauth_flow_id == "mcp-oauth-loopback-1" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(snap.completed_oauth_flow_id, "mcp-oauth-loopback-1");
+        assert!(snap.completed_oauth_error.is_empty());
+
+        // Part B: LLM provider OAuth automatic loopback callback (reusing the same listener!)
+        let llm_flow = OAuthFlowReply::from_value(
+            &client
+                .dispatch_mutation_to(
+                    &sock_str,
+                    "startOAuth",
+                    &[Value::from("google-gemini-cli")],
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(llm_flow.ok);
+        assert_eq!(llm_flow.flow_id, "oauth-llm-loopback-1");
+        let llm_redirect = extract_query_param_from_url(&llm_flow.auth_url, "redirect_uri").unwrap();
+        let llm_addr = llm_redirect
+            .strip_prefix("http://")
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap();
+        {
+            let mut tcp = TcpStream::connect(llm_addr).unwrap();
+            tcp.write_all(
+                b"GET /oauth2callback?code=llm-code-77&state=st-llm-1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+            let mut http_resp = String::new();
+            tcp.read_to_string(&mut http_resp).unwrap();
+            assert!(http_resp.starts_with("HTTP/1.1 200 OK"));
+            assert!(!http_resp.contains("llm-code-77"));
+        }
+        let llm_submit = submitted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(llm_submit["type"], "auth.oauth_submit");
+        assert_eq!(llm_submit["flowId"], "oauth-llm-loopback-1");
+        assert!(
+            llm_submit["response"]
+                .as_str()
+                .unwrap()
+                .contains("code=llm-code-77&state=st-llm-1")
+        );
+
+        for _ in 0..40 {
+            snap = client.attach_client_local_state(empty_snapshot());
+            if snap.completed_oauth_flow_id == "oauth-llm-loopback-1" {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(snap.completed_oauth_flow_id, "oauth-llm-loopback-1");
+        assert!(snap.completed_oauth_error.is_empty());
+
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&sock_str);
     }
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import http from "node:http";
 import { createConnection } from "node:net";
@@ -251,6 +251,195 @@ async function startMockMcpServer(expectedToken) {
 	};
 }
 
+async function startMockOAuthMcpServer() {
+	let baseUrl = "";
+	let resourceUrl = "";
+	const registeredClients = new Map();
+	const pendingCodes = new Map();
+	const validAccessTokens = new Set();
+
+	const readRawBody = (req) =>
+		new Promise((resolvePromise, reject) => {
+			const chunks = [];
+			req.on("data", (c) => chunks.push(c));
+			req.on("end", () => resolvePromise(Buffer.concat(chunks).toString("utf8")));
+			req.on("error", reject);
+		});
+
+	const server = http.createServer(async (req, res) => {
+		const url = new URL(req.url ?? "/", baseUrl || "http://127.0.0.1");
+		if (req.method === "GET" && url.pathname === "/.well-known/oauth-protected-resource/mcp") {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					resource: resourceUrl,
+					authorization_servers: [baseUrl],
+					scopes_supported: ["mcp:read"],
+				}),
+			);
+			return;
+		}
+		if (req.method === "GET" && url.pathname === "/.well-known/oauth-authorization-server") {
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					issuer: baseUrl,
+					authorization_endpoint: `${baseUrl}/authorize`,
+					token_endpoint: `${baseUrl}/token`,
+					registration_endpoint: `${baseUrl}/register`,
+					response_types_supported: ["code"],
+					grant_types_supported: ["authorization_code", "refresh_token"],
+					code_challenge_methods_supported: ["S256"],
+					authorization_response_iss_parameter_supported: true,
+				}),
+			);
+			return;
+		}
+		if (req.method === "POST" && url.pathname === "/register") {
+			const body = JSON.parse((await readRawBody(req)) || "{}");
+			const clientId = `dcr-web-${registeredClients.size + 1}`;
+			registeredClients.set(clientId, {
+				redirectUris: body.redirect_uris ?? [],
+			});
+			res.writeHead(201, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					client_id: clientId,
+					redirect_uris: body.redirect_uris ?? [],
+					token_endpoint_auth_method: "none",
+				}),
+			);
+			return;
+		}
+		if (req.method === "POST" && url.pathname === "/token") {
+			const params = new URLSearchParams(await readRawBody(req));
+			const code = params.get("code") ?? "";
+			const codeVerifier = params.get("code_verifier") ?? "";
+			const resource = params.get("resource") ?? "";
+			const clientId = params.get("client_id") ?? "";
+			const rec = pendingCodes.get(code);
+			if (!rec || rec.clientId !== clientId || resource !== resourceUrl) {
+				res.writeHead(400, { "content-type": "application/json" });
+				res.end(JSON.stringify({ error: "invalid_grant" }));
+				return;
+			}
+			const expectedChallenge = createHash("sha256").update(codeVerifier).digest("base64url");
+			if (expectedChallenge !== rec.codeChallenge) {
+				res.writeHead(400, { "content-type": "application/json" });
+				res.end(JSON.stringify({ error: "invalid_grant", error_description: "PKCE mismatch" }));
+				return;
+			}
+			pendingCodes.delete(code);
+			const accessToken = `oauth-web-access-${Date.now()}`;
+			validAccessTokens.add(accessToken);
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(
+				JSON.stringify({
+					access_token: accessToken,
+					refresh_token: "oauth-web-refresh-1",
+					token_type: "Bearer",
+					expires_in: 3600,
+					scope: "mcp:read",
+				}),
+			);
+			return;
+		}
+		if (url.pathname === "/mcp") {
+			const auth = req.headers.authorization ?? "";
+			const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
+			if (!validAccessTokens.has(token)) {
+				res.writeHead(401, {
+					"content-type": "application/json",
+					"www-authenticate": `Bearer resource_metadata="${baseUrl}/.well-known/oauth-protected-resource/mcp", scope="mcp:read"`,
+				});
+				res.end(JSON.stringify({ error: "unauthorized" }));
+				return;
+			}
+			if (req.method === "DELETE") {
+				res.writeHead(204);
+				res.end();
+				return;
+			}
+			const msg = JSON.parse((await readRawBody(req)) || "{}");
+			if (msg.method === "server/discover") {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Not found" } }));
+				return;
+			}
+			if (msg.method === "initialize") {
+				res.writeHead(200, { "content-type": "application/json", "mcp-session-id": "oauth-web-sess-1" });
+				res.end(
+					JSON.stringify({
+						jsonrpc: "2.0",
+						id: msg.id,
+						result: {
+							protocolVersion: "2025-11-25",
+							capabilities: { tools: {} },
+							serverInfo: { name: "web-e2e-oauth-mcp", version: "1.0.0" },
+						},
+					}),
+				);
+				return;
+			}
+			if (msg.method === "notifications/initialized") {
+				res.writeHead(202);
+				res.end();
+				return;
+			}
+			if (msg.method === "tools/list") {
+				res.writeHead(200, { "content-type": "application/json" });
+				res.end(
+					JSON.stringify({
+						jsonrpc: "2.0",
+						id: msg.id,
+						result: {
+							tools: [
+								{
+									name: "getOAuthStatus",
+									title: "OAuth Status",
+									description: "Verify authenticated OAuth 2.1 MCP tool access.",
+									inputSchema: { type: "object", properties: {} },
+									annotations: { readOnlyHint: true, destructiveHint: false },
+								},
+							],
+						},
+					}),
+				);
+				return;
+			}
+		}
+		res.writeHead(404);
+		res.end();
+	});
+
+	await new Promise((resolvePromise) => server.listen(0, "127.0.0.1", resolvePromise));
+	const addr = server.address();
+	baseUrl = `http://127.0.0.1:${addr.port}`;
+	resourceUrl = `${baseUrl}/mcp`;
+	return {
+		issuer: baseUrl,
+		url: resourceUrl,
+		approveAuthUrl: (authUrlStr) => {
+			const parsed = new URL(authUrlStr);
+			assert.equal(parsed.searchParams.get("code_challenge_method"), "S256");
+			assert.equal(parsed.searchParams.get("resource"), resourceUrl);
+			const clientId = parsed.searchParams.get("client_id");
+			const state = parsed.searchParams.get("state");
+			const redirectUri = parsed.searchParams.get("redirect_uri");
+			const codeChallenge = parsed.searchParams.get("code_challenge");
+			assert.ok(clientId && state && redirectUri && codeChallenge);
+			const code = `web-oauth-code-${pendingCodes.size + 1}`;
+			pendingCodes.set(code, { clientId, codeChallenge });
+			const cb = new URL(redirectUri);
+			cb.searchParams.set("code", code);
+			cb.searchParams.set("state", state);
+			cb.searchParams.set("iss", baseUrl);
+			return cb.toString();
+		},
+		close: () => new Promise((resolvePromise) => server.close(() => resolvePromise())),
+	};
+}
+
 async function main() {
 	assert.ok(existsSync(WEB_DIST), `Missing production web build at ${WEB_DIST}`);
 	assert.ok(existsSync(EXECD_BIN), `Missing c1-execd at ${EXECD_BIN}`);
@@ -276,6 +465,7 @@ async function main() {
 	const core2Sock = join(runDir, "core2.sock");
 	const MCP_TOKEN = "web-e2e-mcp-secret-token-42";
 	const mockMcp = await startMockMcpServer(MCP_TOKEN);
+	const mockOAuthMcp = await startMockOAuthMcpServer();
 
 	const execd = spawn(
 		EXECD_BIN,
@@ -559,6 +749,54 @@ async function main() {
 		await page
 			.locator('[data-testid="mcp-status-weather-api"]', { hasText: "Synced · 2 tool(s)" })
 			.waitFor({ timeout: 10_000 });
+
+		// 7c2. MCP OAuth 2.1 UI flow (DCR + PKCE S256 + RFC 8707 + RFC 9207 + manual callback paste + Sync + Disconnect)!
+		await page.locator('[data-testid="mcp-transport-select"]').selectOption("streamable_http");
+		await page.locator('[data-testid="mcp-id-input"]').fill("oauth-demo");
+		await page.locator('[data-testid="mcp-name-input"]').fill("OAuth Demo");
+		await page.locator('[data-testid="mcp-url-input"]').fill(mockOAuthMcp.url);
+		await page.locator('[data-testid="mcp-auth-mode-select"]').selectOption("oauth");
+		await page.locator('[data-testid="mcp-oauth-scopes-input"]').fill("mcp:read");
+		await page.locator('[data-testid="mcp-private-net-btn"]').click();
+		await page.locator('[data-testid="mcp-save-btn"]').click();
+		await page.locator('[data-testid="mcp-srv-oauth-demo"]').waitFor({ timeout: 10_000 });
+		await page.locator('[data-testid="mcp-auth-req-oauth-demo"]').waitFor({ timeout: 10_000 });
+
+		// Start OAuth 2.1 flow -> RFC 9728 PRM discovery -> RFC 8414 AS discovery -> DCR -> pending flow card!
+		await page.locator('[data-testid="oauth-connect-mcp-oauth-demo"]').click();
+		await page.locator('[data-testid="mcp-oauth-active-flow"]').waitFor({ timeout: 15_000 });
+		const oauthAuthUrl = (await page.locator('[data-testid="mcp-oauth-auth-url"]').textContent())?.trim() ?? "";
+		assert.ok(oauthAuthUrl.includes("code_challenge_method=S256"), `Expected PKCE S256 in auth URL: ${oauthAuthUrl}`);
+		await sleep(200);
+		await page.screenshot({ path: join(SCREENSHOT_DIR, "web-mcp-oauth-pending.png") });
+
+		// Complete OAuth via manual redirect callback URL paste -> verify Connected badge & authenticated Sync!
+		const callbackUrl = mockOAuthMcp.approveAuthUrl(oauthAuthUrl);
+		await page.locator('[data-testid="mcp-oauth-callback-input"]').fill(callbackUrl);
+		await page.locator('[data-testid="mcp-oauth-submit-btn"]').click();
+		await page.locator('[data-testid="mcp-oauth-active-flow"]').waitFor({ state: "detached", timeout: 15_000 });
+		await page.locator('[data-testid="mcp-oauth-meta-oauth-demo"]').waitFor({ timeout: 10_000 });
+		await page.locator('[data-testid="sync-mcp-oauth-demo"]').click();
+		await page
+			.locator('[data-testid="mcp-status-oauth-demo"]', { hasText: "Synced · 1 tool(s)" })
+			.waitFor({ timeout: 10_000 });
+		await page.locator('[data-testid="mcp-tool-oauth-demo-getOAuthStatus"]').waitFor({ timeout: 10_000 });
+		await sleep(200);
+		await page.screenshot({ path: join(SCREENSHOT_DIR, "web-mcp-oauth-connected.png") });
+
+		// Disconnect OAuth -> clears Keychain tokens & returns to authRequired!
+		await page.locator('[data-testid="oauth-disconnect-mcp-oauth-demo"]').click();
+		await page.locator('[data-testid="confirm-disconnect-mcp-oauth-ok"]').waitFor({ timeout: 10_000 });
+		await page.locator('[data-testid="confirm-disconnect-mcp-oauth-ok"]').click();
+		await page.locator('[data-testid="mcp-oauth-meta-oauth-demo"]').waitFor({ state: "detached", timeout: 10_000 });
+		await page.locator('[data-testid="mcp-auth-req-oauth-demo"]').waitFor({ timeout: 10_000 });
+
+		// Clean up oauth-demo before step 7e (which verifies weather-api move prompt).
+		await page.locator('[data-testid="remove-mcp-oauth-demo"]').click();
+		await page.locator('[data-testid="confirm-remove-mcp-ok"]').waitFor({ timeout: 10_000 });
+		await page.locator('[data-testid="confirm-remove-mcp-ok"]').click();
+		await page.locator('[data-testid="mcp-srv-oauth-demo"]').waitFor({ state: "detached", timeout: 10_000 });
+
 		await page.locator('[data-testid="project-os-close"]').click();
 		await page.locator('[data-testid="composer"]').waitFor({ timeout: 10_000 });
 
@@ -867,7 +1105,7 @@ async function main() {
 		await page.locator('[data-testid="web-pair-gate"]').waitFor({ timeout: 10_000 });
 
 		assert.deepEqual(pageErrors, [], `Unexpected page errors: ${pageErrors.join("; ")}`);
-		console.log("PASS: verify-web-e2e.mjs (pair gate, HttpOnly cookie, 12-theme persistence, Unix->Web SSE, Tier 2/3 approvals + [credentials], MCP tab + stdio zero-secret editor + rug-pull ack, blocked egress 1-click allow/packs + red SecretHostMismatch Dismiss-only card, two-step move secrets prompt, and logout)");
+		console.log("PASS: verify-web-e2e.mjs (pair gate, HttpOnly cookie, 12-theme persistence, Unix->Web SSE, Tier 2/3 approvals + [credentials], MCP tab + OAuth 2.1 DCR/PKCE/disconnect + stdio zero-secret editor + rug-pull ack, blocked egress 1-click allow/packs + red SecretHostMismatch Dismiss-only card, two-step move secrets prompt, and logout)");
 	} finally {
 		if (browser) await browser.close();
 		if (coreChild) {
@@ -881,6 +1119,7 @@ async function main() {
 			if (core2Child.exitCode === null) core2Child.kill("SIGKILL");
 		}
 		await mockMcp.close();
+		await mockOAuthMcp.close();
 		execd.kill("SIGTERM");
 		await sleep(100);
 		if (execd.exitCode === null) execd.kill("SIGKILL");

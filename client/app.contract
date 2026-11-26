@@ -210,6 +210,15 @@ shape McpServerRow
   url: string
   headersText: string
   allowPrivateNetwork: bool
+  authMode: string
+  oauthClientId: string
+  oauthClientMetadataUrl: string
+  oauthScopesText: string
+  oauthConnected: bool
+  oauthIssuer: string
+  oauthGrantedScope: string
+  oauthRequiredScope: string
+  oauthStatusLabel: string
   command: string
   argsText: string
   cwd: string
@@ -299,6 +308,8 @@ shape WorkspaceSnapshot
   recoveryItems: RecoveryItem[]
   preferences: PreferenceRow[]
   feedbackAttachments: FeedbackAttachmentRow[]
+  completedOauthFlowId: string
+  completedOauthError: string
 
 shape Ack
   ok: bool
@@ -339,6 +350,19 @@ shape OAuthFlowReply
   authUrl: string
   instructions: string
   deviceCode: string
+  promptMessage: string
+
+shape McpOAuthFlowReply
+  ok: bool
+  error: string
+  flowId: string
+  serverId: string
+  status: string
+  authUrl: string
+  redirectUri: string
+  issuer: string
+  scope: string
+  instructions: string
   promptMessage: string
 
 component C1App
@@ -388,6 +412,10 @@ component C1App
   state mcpUrlInput = ""
   state mcpHeadersInput = ""
   state mcpAllowPrivateNet = false
+  state mcpAuthModeInput = "static"
+  state mcpOAuthClientIdInput = ""
+  state mcpOAuthScopesInput = ""
+  state mcpOAuthCimdUrlInput = ""
   state mcpCmdInput = ""
   state mcpArgsInput = ""
   state mcpCwdInput = ""
@@ -396,15 +424,25 @@ component C1App
   state mcpAllowedHostsInput = ""
   state pendingRemoveMcpId = ""
   state pendingAckMcpId = ""
+  state pendingDisconnectMcpOAuthId = ""
+  state mcpOAuthFlowId = ""
+  state mcpOAuthServerId = ""
+  state mcpOAuthStatus = ""
+  state mcpOAuthAuthUrl = ""
+  state mcpOAuthRedirectUri = ""
+  state mcpOAuthInstructions = ""
+  state mcpOAuthCallbackInput = ""
   state mcpSecretServerId = ""
   state mcpSecretServerName = ""
   state mcpSecretTransport = "streamable_http"
+  state mcpSecretAuthMode = "static"
   state mcpSecretCurrentSummary = ""
   state mcpSecretAuthRequired = false
   state mcpSecretBearerInput = ""
   state mcpSecretHeadersInput = ""
   state mcpSecretEnvInput = ""
   state mcpSecretAllowedHostsInput = ""
+  state mcpSecretClientSecretInput = ""
   state egressHostInput = ""
   state egressGrantFromInput = false
   state pendingDeleteMcpSecretId = ""
@@ -501,6 +539,8 @@ component C1App
   mutation mcpSynced as shape McpSyncReply refreshes workspace then afterMcpSync
   mutation mcpSecretSaved as shape Ack refreshes workspace then afterMcpSecretSave
   mutation mcpSecretRemoved as shape Ack refreshes workspace then afterMcpSecretRemove
+  mutation mcpOAuthState as shape McpOAuthFlowReply refreshes workspace then afterMcpOAuthUpdate
+  mutation mcpOAuthDisconnected as shape Ack refreshes workspace then afterMcpOAuthDisconnect
   mutation mcpCatalogSearched as shape Ack refreshes workspace then afterMcpCatalogSearch
   mutation presetInstalled as shape Ack refreshes workspace then afterPresetInstall
   mutation glossaryScanned as shape VerifyReply refreshes workspace then afterGlossaryScan
@@ -533,6 +573,7 @@ component C1App
   derive confirmRemoveMcpLabel = pendingRemoveMcpId == "" ? "Remove MCP server?" : `Remove MCP server ${pendingRemoveMcpId}?`
   derive confirmAckMcpLabel = pendingAckMcpId == "" ? "Acknowledge schema change?" : `Acknowledge updated schemas for ${pendingAckMcpId}?`
   derive confirmDeleteMcpSecretLabel = pendingDeleteMcpSecretId == "" ? "Remove MCP credentials?" : `Remove stored credentials for ${pendingDeleteMcpSecretId}?`
+  derive confirmDisconnectMcpOAuthLabel = pendingDisconnectMcpOAuthId == "" ? "Disconnect OAuth?" : `Disconnect OAuth for ${pendingDisconnectMcpOAuthId}?`
   derive confirmRemoveMemLabel = pendingRemoveMemId == "" ? "Delete memory entry?" : `Delete memory entry ${pendingRemoveMemId}?`
   derive confirmCancelSchedLabel = pendingCancelSchedId == "" ? "Cancel schedule?" : `Cancel schedule ${pendingCancelSchedId}?`
   derive confirmRestoreLabel = pendingRestoreBackupId == "" ? "Restore backup?" : `Restore backup ${pendingRestoreBackupId}?`
@@ -544,7 +585,7 @@ component C1App
   derive canAddHost = newHostId.trim() != "" and newHostName.trim() != "" and newHostEndpoint.trim() != "" and not pending(hostSaved)
   derive canAddModule = modIdInput.trim() != "" and modNameInput.trim() != "" and not pending(moduleSaved)
   derive canSaveMcp = mcpServerIdInput.trim() != "" and mcpNameInput.trim() != "" and ((mcpTransportInput == "streamable_http" and mcpUrlInput.trim() != "") or (mcpTransportInput == "stdio" and mcpCmdInput.trim() != "")) and not pending(mcpSaved)
-  derive canSaveMcpSecret = mcpSecretServerId != "" and (mcpSecretBearerInput.trim() != "" or mcpSecretHeadersInput.trim() != "" or mcpSecretEnvInput.trim() != "") and not pending(mcpSecretSaved)
+  derive canSaveMcpSecret = mcpSecretServerId != "" and (mcpSecretBearerInput.trim() != "" or mcpSecretHeadersInput.trim() != "" or mcpSecretEnvInput.trim() != "" or mcpSecretClientSecretInput.trim() != "") and not pending(mcpSecretSaved)
   derive canAddMemory = memTitleInput.trim() != "" and memBodyInput.trim() != "" and not pending(memSaved)
   derive canAddSchedule = schedTitleInput.trim() != "" and schedPayloadInput.trim() != "" and not pending(schedCreated)
   derive canAddPref = prefKeyInput.trim() != "" and prefValueInput.trim() != "" and not pending(prefSaved)
@@ -613,12 +654,22 @@ component C1App
     mcpStatusWarning = false
     mcpCatalogQuery = ""
     mcpCatalogServer = ""
+    clearMcpOAuthUiState()
     cancelEditMcp()
     closeMcpSecretEditor()
     moveSecretsTargetId = ""
     moveSecretsTargetSocket = ""
     moveSecretsHostName = ""
     moveSecretsSummary = ""
+
+  action clearMcpOAuthUiState
+    mcpOAuthFlowId = ""
+    mcpOAuthServerId = ""
+    mcpOAuthStatus = ""
+    mcpOAuthAuthUrl = ""
+    mcpOAuthRedirectUri = ""
+    mcpOAuthInstructions = ""
+    mcpOAuthCallbackInput = ""
 
   action pickProject(projectId: string, ownerSocket: string)
     actionError = ""
@@ -1045,6 +1096,18 @@ component C1App
   action toggleMcpPrivateNet
     mcpAllowPrivateNet = not mcpAllowPrivateNet
 
+  action pickMcpAuthMode(v: string)
+    mcpAuthModeInput = v
+
+  action editMcpOAuthClientId(v: string)
+    mcpOAuthClientIdInput = v
+
+  action editMcpOAuthScopes(v: string)
+    mcpOAuthScopesInput = v
+
+  action editMcpOAuthCimdUrl(v: string)
+    mcpOAuthCimdUrlInput = v
+
   action editMcpCmd(v: string)
     mcpCmdInput = v
 
@@ -1063,7 +1126,7 @@ component C1App
   action editMcpAllowedHosts(v: string)
     mcpAllowedHostsInput = v
 
-  action startEditMcp(serverId: string, name: string, enabled: bool, transport: string, url: string, headersText: string, allowPrivateNet: bool, command: string, argsText: string, cwd: string, envText: string, allowedHostsText: string, sandbox: string)
+  action startEditMcp(serverId: string, name: string, enabled: bool, transport: string, url: string, headersText: string, allowPrivateNet: bool, authMode: string, oauthClientId: string, oauthScopesText: string, oauthCimdUrl: string, command: string, argsText: string, cwd: string, envText: string, allowedHostsText: string, sandbox: string)
     actionError = ""
     mcpStatus = ""
     mcpEditing = true
@@ -1074,6 +1137,10 @@ component C1App
     mcpUrlInput = url
     mcpHeadersInput = headersText
     mcpAllowPrivateNet = allowPrivateNet
+    mcpAuthModeInput = authMode == "" ? "static" : authMode
+    mcpOAuthClientIdInput = oauthClientId
+    mcpOAuthScopesInput = oauthScopesText
+    mcpOAuthCimdUrlInput = oauthCimdUrl
     mcpCmdInput = command
     mcpArgsInput = argsText
     mcpCwdInput = cwd
@@ -1090,6 +1157,10 @@ component C1App
     mcpUrlInput = ""
     mcpHeadersInput = ""
     mcpAllowPrivateNet = false
+    mcpAuthModeInput = "static"
+    mcpOAuthClientIdInput = ""
+    mcpOAuthScopesInput = ""
+    mcpOAuthCimdUrlInput = ""
     mcpCmdInput = ""
     mcpArgsInput = ""
     mcpCwdInput = ""
@@ -1101,7 +1172,7 @@ component C1App
     if canSaveMcp
       actionError = ""
       mcpStatus = ""
-      send mcpSaved = upsertMcpServer(workspace.projectId, mcpServerIdInput.trim(), mcpNameInput.trim(), mcpEnabledInput, mcpTransportInput, mcpUrlInput.trim(), mcpHeadersInput, mcpAllowPrivateNet, mcpCmdInput.trim(), mcpArgsInput, mcpCwdInput.trim(), mcpEnvInput, mcpSandboxInput, mcpAllowedHostsInput)
+      send mcpSaved = upsertMcpServer(workspace.projectId, mcpServerIdInput.trim(), mcpNameInput.trim(), mcpEnabledInput, mcpTransportInput, mcpUrlInput.trim(), mcpHeadersInput, mcpAllowPrivateNet, mcpCmdInput.trim(), mcpArgsInput, mcpCwdInput.trim(), mcpEnvInput, mcpSandboxInput, mcpAllowedHostsInput, mcpAuthModeInput, mcpOAuthClientIdInput.trim(), mcpOAuthCimdUrlInput.trim(), mcpOAuthScopesInput.trim())
 
   action afterMcpSave
     let err = match mcpSaved { case some(r) => r.error, case none => "" }
@@ -1179,28 +1250,32 @@ component C1App
     else
       send mcpCatalogSearched = searchMcpCatalog(workspace.projectId, mcpCatalogQuery, mcpCatalogServer)
 
-  action openMcpSecretEditor(serverId: string, name: string, transport: string, secretSummary: string, secretAllowedHostsText: string, authRequired: bool)
+  action openMcpSecretEditor(serverId: string, name: string, transport: string, authMode: string, secretSummary: string, secretAllowedHostsText: string, authRequired: bool)
     actionError = ""
     mcpStatus = ""
     mcpSecretServerId = serverId
     mcpSecretServerName = name
     mcpSecretTransport = transport
+    mcpSecretAuthMode = authMode == "" ? "static" : authMode
     mcpSecretCurrentSummary = secretSummary
     mcpSecretAuthRequired = authRequired
     mcpSecretBearerInput = ""
     mcpSecretHeadersInput = ""
     mcpSecretEnvInput = ""
     mcpSecretAllowedHostsInput = secretAllowedHostsText
+    mcpSecretClientSecretInput = ""
 
   action closeMcpSecretEditor
     mcpSecretServerId = ""
     mcpSecretServerName = ""
+    mcpSecretAuthMode = "static"
     mcpSecretCurrentSummary = ""
     mcpSecretAuthRequired = false
     mcpSecretBearerInput = ""
     mcpSecretHeadersInput = ""
     mcpSecretEnvInput = ""
     mcpSecretAllowedHostsInput = ""
+    mcpSecretClientSecretInput = ""
 
   action editMcpSecretBearer(v: string)
     mcpSecretBearerInput = v
@@ -1214,11 +1289,86 @@ component C1App
   action editMcpSecretAllowedHosts(v: string)
     mcpSecretAllowedHostsInput = v
 
+  action editMcpSecretClientSecret(v: string)
+    mcpSecretClientSecretInput = v
+
   action saveMcpSecretAction
     if canSaveMcpSecret
       actionError = ""
       mcpStatus = ""
-      send mcpSecretSaved = setMcpSecret(workspace.projectId, mcpSecretServerId, mcpSecretBearerInput, mcpSecretHeadersInput, mcpSecretEnvInput, mcpSecretAllowedHostsInput)
+      send mcpSecretSaved = setMcpSecret(workspace.projectId, mcpSecretServerId, mcpSecretBearerInput, mcpSecretHeadersInput, mcpSecretEnvInput, mcpSecretAllowedHostsInput, mcpSecretClientSecretInput)
+
+  action startMcpOAuthAction(serverId: string)
+    actionError = ""
+    mcpStatus = ""
+    mcpOAuthCallbackInput = ""
+    send mcpOAuthState = startMcpOAuth(workspace.projectId, serverId)
+
+  action pollMcpOAuthAction
+    if mcpOAuthFlowId != ""
+      actionError = ""
+      send mcpOAuthState = pollMcpOAuth(workspace.projectId, mcpOAuthFlowId)
+
+  action editMcpOAuthCallback(v: string)
+    mcpOAuthCallbackInput = v
+
+  action submitMcpOAuthAction
+    if mcpOAuthFlowId != "" and mcpOAuthCallbackInput.trim() != ""
+      actionError = ""
+      send mcpOAuthState = submitMcpOAuth(workspace.projectId, mcpOAuthFlowId, mcpOAuthCallbackInput.trim())
+
+  action cancelMcpOAuthAction
+    if mcpOAuthFlowId != ""
+      actionError = ""
+      send mcpOAuthState = cancelMcpOAuth(workspace.projectId, mcpOAuthFlowId)
+
+  action openMcpOAuthBrowserAction
+    if mcpOAuthAuthUrl != ""
+      if workspace.isWeb
+        openURL(mcpOAuthAuthUrl)
+      else
+        send oauthUrlOpened = openOAuthUrl(mcpOAuthAuthUrl)
+
+  action afterMcpOAuthUpdate
+    let err = match mcpOAuthState { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+    let nextStatus = match mcpOAuthState { case some(r) => r.status, case none => "" }
+    let nextSrv = match mcpOAuthState { case some(r) => r.serverId, case none => "" }
+    if nextStatus == "completed"
+      mcpStatusWarning = false
+      mcpStatus = nextSrv == "" ? "OAuth connected" : `Connected OAuth for ${nextSrv}`
+      clearMcpOAuthUiState()
+    else if nextStatus == "cancelled"
+      clearMcpOAuthUiState()
+    else if nextStatus != ""
+      mcpOAuthFlowId = match mcpOAuthState { case some(r) => r.flowId, case none => "" }
+      mcpOAuthServerId = nextSrv
+      mcpOAuthStatus = nextStatus
+      mcpOAuthAuthUrl = match mcpOAuthState { case some(r) => r.authUrl, case none => "" }
+      mcpOAuthRedirectUri = match mcpOAuthState { case some(r) => r.redirectUri, case none => "" }
+      mcpOAuthInstructions = match mcpOAuthState { case some(r) => r.instructions, case none => "" }
+
+  action askDisconnectMcpOAuth(serverId: string)
+    pendingDisconnectMcpOAuthId = serverId
+    showModal("confirm-disconnect-mcp-oauth")
+
+  action confirmDisconnectMcpOAuth
+    if pendingDisconnectMcpOAuthId != ""
+      actionError = ""
+      mcpStatus = ""
+      if mcpOAuthServerId == pendingDisconnectMcpOAuthId
+        clearMcpOAuthUiState()
+      send mcpOAuthDisconnected = disconnectMcpOAuth(workspace.projectId, pendingDisconnectMcpOAuthId)
+      pendingDisconnectMcpOAuthId = ""
+
+  action afterMcpOAuthDisconnect
+    let err = match mcpOAuthDisconnected { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+    else
+      mcpStatusWarning = false
+      mcpStatus = "Disconnected OAuth credentials"
 
   action afterMcpSecretSave
     let err = match mcpSecretSaved { case some(r) => r.error, case none => "" }
@@ -2079,7 +2229,7 @@ component C1App
                     input type="password" value=apiKeyInput input=editApiKey submit=saveKey placeholder="API key" aria-label="API key" testId="api-key-input" flex=1 min-width=0
                     button press=saveKey disabled=(apiKeyInput.trim() == "" or pending(keySaved)) appearance="none" padding="6px 12px" border-radius=8 background-color="accent.fill" opacity=(apiKeyInput.trim() == "" ? 0.35 : 1) testId="save-key-btn"
                       text "Save Key" font="-exact-subheadline" color="text.on-accent"
-                  if oauthFlowId != ""
+                  if oauthFlowId != "" and oauthFlowId != workspace.completedOauthFlowId
                     column gap=8 padding="8px 4px" testId="oauth-active-flow"
                       row gap=8 align-items="center"
                         text `Sign-In (${oauthProviderId}): ${oauthStatus}` font="-exact-subheadline" color="accent.text" flex=1 min-width=0
@@ -2101,6 +2251,9 @@ component C1App
                           input value=oauthCodeInput input=editOAuthCode submit=submitOAuthCodeAction placeholder=oauthPromptMessage aria-label="OAuth authorization code" testId="oauth-code-input" flex=1 min-width=0
                           button press=submitOAuthCodeAction disabled=(oauthCodeInput.trim() == "" or pending(oauthState)) appearance="none" padding="6px 12px" border-radius=8 background-color="accent.fill" opacity=(oauthCodeInput.trim() == "" ? 0.35 : 1) testId="oauth-submit-code-btn"
                             text "Submit" font="-exact-subheadline" color="text.on-accent"
+                  if oauthFlowId != "" and oauthFlowId == workspace.completedOauthFlowId and workspace.completedOauthError != ""
+                    row testId="oauth-loopback-error"
+                      text workspace.completedOauthError font="-exact-footnote" color="text.danger" flex=1 min-width=0
                   for p in workspace.providers key=p.providerId
                     row gap=8 align-items="center" testId=`cred-${p.providerId}`
                       text p.providerId flex=1 min-width=0
@@ -2486,6 +2639,33 @@ component C1App
                       row testId="mcp-status-banner"
                         text mcpStatus font="-exact-footnote" color=(mcpStatusWarning ? "text.warning" : "text.success") flex=1 min-width=0
 
+                  if mcpOAuthFlowId != "" and mcpOAuthFlowId == workspace.completedOauthFlowId and workspace.completedOauthError != ""
+                    section
+                      row testId="mcp-oauth-loopback-error"
+                        text workspace.completedOauthError font="-exact-footnote" color="text.danger" flex=1 min-width=0
+
+                  if mcpOAuthFlowId != "" and mcpOAuthFlowId != workspace.completedOauthFlowId and not workspace.readOnly
+                    section
+                      header
+                        text `OAuth · ${mcpOAuthServerId}`
+                      row testId="mcp-oauth-active-flow"
+                        column flex=1 min-width=0 gap=8 padding="4px 0"
+                          row gap=8 align-items="center"
+                            text mcpOAuthStatus font="-exact-subheadline" color="accent.text" flex=1 min-width=0 testId="mcp-oauth-flow-status"
+                            button press=pollMcpOAuthAction disabled=pending(mcpOAuthState) buttonStyle="bordered" testId="mcp-oauth-check-btn"
+                              text "Check"
+                            button press=cancelMcpOAuthAction disabled=pending(mcpOAuthState) buttonStyle="bordered" destructive=true testId="mcp-oauth-cancel-btn"
+                              text "Cancel"
+                          if mcpOAuthAuthUrl != ""
+                            row gap=8 align-items="center"
+                              text mcpOAuthAuthUrl font="-exact-caption1" color="text.secondary" line-clamp=1 flex=1 min-width=0 testId="mcp-oauth-auth-url"
+                              button press=openMcpOAuthBrowserAction buttonStyle="bordered" testId="mcp-oauth-open-browser-btn"
+                                text "Open Browser"
+                          row gap=8 align-items="center"
+                            input value=mcpOAuthCallbackInput input=editMcpOAuthCallback submit=submitMcpOAuthAction placeholder="Paste redirect URL" aria-label="MCP OAuth redirect URL" testId="mcp-oauth-callback-input" flex=1 min-width=0
+                            button press=submitMcpOAuthAction disabled=(mcpOAuthCallbackInput.trim() == "" or pending(mcpOAuthState)) appearance="none" padding="6px 12px" border-radius=8 background-color="accent.fill" opacity=(mcpOAuthCallbackInput.trim() == "" ? 0.35 : 1) testId="mcp-oauth-submit-btn"
+                              text "Complete" font="-exact-subheadline" color="text.on-accent"
+
                   section
                     header
                       text "Connected Servers"
@@ -2501,11 +2681,16 @@ component C1App
                           text `${s.serverId} · ${s.detailLabel}` font="-exact-footnote" color="text.secondary" line-clamp=2
                           if s.allowedHostsText != ""
                             text `Egress: ${s.allowedHostsText}` font="-exact-caption1" color="text.secondary" line-clamp=1 testId=`mcp-egress-${s.serverId}`
-                          if s.hasSecret and not s.authRequired
+                          if s.authMode == "oauth" and s.oauthConnected and not s.authRequired
+                            text `OAuth: ${s.oauthStatusLabel}` font="-exact-caption1" color="text.success" testId=`mcp-oauth-meta-${s.serverId}`
+                          if s.authMode != "oauth" and s.hasSecret and not s.authRequired
                             text `Keychain: ${s.secretSummary}` font="-exact-caption1" color="text.success" testId=`mcp-secret-meta-${s.serverId}`
-                          if s.authRequired
+                          if s.oauthRequiredScope != ""
+                            row padding="6px 10px" border-radius=8 background-color="surface.warn" border="1px solid text.warning" testId=`mcp-oauth-scope-${s.serverId}`
+                              text `Scope required: ${s.oauthRequiredScope}` font="-exact-caption1" color="text.warning" flex=1 min-width=0
+                          if s.authRequired and s.oauthRequiredScope == ""
                             row padding="6px 10px" border-radius=8 background-color="surface.danger" border="1px solid text.danger" testId=`mcp-auth-req-${s.serverId}`
-                              text (s.lastError == "" ? "Credentials required on this Core host" : s.lastError) font="-exact-caption1" color="text.danger" flex=1 min-width=0
+                              text (s.lastError == "" ? (s.authMode == "oauth" ? "OAuth sign-in required" : "Credentials required on this Core host") : s.lastError) font="-exact-caption1" color="text.danger" flex=1 min-width=0
                           if s.schemaChangePending
                             row padding="6px 10px" border-radius=8 background-color="surface.warn" border="1px solid text.warning" testId=`mcp-rugpull-${s.serverId}`
                               text (s.schemaChangedSummary == "" ? "Tool schemas changed — review and acknowledge before read-only auto-run resumes" : s.schemaChangedSummary) font="-exact-caption1" color="text.warning" flex=1 min-width=0
@@ -2513,8 +2698,18 @@ component C1App
                             text s.lastError font="-exact-caption1" color="text.danger" line-clamp=2 testId=`mcp-err-${s.serverId}`
                           row gap=6 align-items="center" flex-wrap="wrap"
                             if not workspace.readOnly
-                              if s.authRequired
-                                button press=openMcpSecretEditor(s.serverId, s.name, s.transport, s.secretSummary, s.secretAllowedHostsText, s.authRequired) appearance="none" padding="6px 12px" border-radius=8 background-color="accent.fill" testId=`secrets-mcp-${s.serverId}`
+                              if s.authMode == "oauth"
+                                if s.authRequired or not s.oauthConnected
+                                  button press=startMcpOAuthAction(s.serverId) disabled=pending(mcpOAuthState) appearance="none" padding="6px 12px" border-radius=8 background-color="accent.fill" opacity=(pending(mcpOAuthState) ? 0.35 : 1) testId=`oauth-connect-mcp-${s.serverId}`
+                                    text (s.oauthConnected or s.oauthRequiredScope != "" ? "Reconnect OAuth" : "Connect OAuth") font="-exact-subheadline" color="text.on-accent"
+                                else
+                                  button press=startMcpOAuthAction(s.serverId) disabled=pending(mcpOAuthState) buttonStyle="bordered" testId=`oauth-connect-mcp-${s.serverId}`
+                                    text "Reconnect OAuth"
+                                if s.oauthConnected
+                                  button press=askDisconnectMcpOAuth(s.serverId) disabled=pending(mcpOAuthDisconnected) buttonStyle="bordered" destructive=true testId=`oauth-disconnect-mcp-${s.serverId}`
+                                    text "Disconnect"
+                              else if s.authRequired
+                                button press=openMcpSecretEditor(s.serverId, s.name, s.transport, s.authMode, s.secretSummary, s.secretAllowedHostsText, s.authRequired) appearance="none" padding="6px 12px" border-radius=8 background-color="accent.fill" testId=`secrets-mcp-${s.serverId}`
                                   text "Set Secret" font="-exact-subheadline" color="text.on-accent"
                               if s.schemaChangePending
                                 if s.authRequired
@@ -2530,10 +2725,13 @@ component C1App
                               button press=inspectMcpServerTools(s.serverId) buttonStyle="bordered" testId=`tools-mcp-${s.serverId}`
                                 text "Tools"
                             if not workspace.readOnly
-                              if not s.authRequired
-                                button press=openMcpSecretEditor(s.serverId, s.name, s.transport, s.secretSummary, s.secretAllowedHostsText, s.authRequired) buttonStyle="bordered" testId=`secrets-mcp-${s.serverId}`
+                              if s.authMode == "oauth" and s.oauthClientId != ""
+                                button press=openMcpSecretEditor(s.serverId, s.name, s.transport, s.authMode, s.secretSummary, s.secretAllowedHostsText, s.authRequired) buttonStyle="bordered" testId=`secrets-mcp-${s.serverId}`
+                                  text "Client Secret"
+                              else if s.authMode != "oauth" and not s.authRequired
+                                button press=openMcpSecretEditor(s.serverId, s.name, s.transport, s.authMode, s.secretSummary, s.secretAllowedHostsText, s.authRequired) buttonStyle="bordered" testId=`secrets-mcp-${s.serverId}`
                                   text "Secrets"
-                              button press=startEditMcp(s.serverId, s.name, s.enabled, s.transport, s.url, s.headersText, s.allowPrivateNetwork, s.command, s.argsText, s.cwd, s.envText, s.allowedHostsText, s.sandbox) buttonStyle="bordered" testId=`edit-mcp-${s.serverId}`
+                              button press=startEditMcp(s.serverId, s.name, s.enabled, s.transport, s.url, s.headersText, s.allowPrivateNetwork, s.authMode, s.oauthClientId, s.oauthScopesText, s.oauthClientMetadataUrl, s.command, s.argsText, s.cwd, s.envText, s.allowedHostsText, s.sandbox) buttonStyle="bordered" testId=`edit-mcp-${s.serverId}`
                                 text "Edit"
                               button press=flipMcpEnabled(s.serverId, s.enabled) disabled=pending(mcpToggled) buttonStyle="bordered" testId=`toggle-mcp-${s.serverId}`
                                 text (s.enabled ? "Disable" : "Enable")
@@ -2549,21 +2747,26 @@ component C1App
                           text (mcpSecretAuthRequired ? `Missing on this host: ${mcpSecretCurrentSummary}` : `Keychain: ${mcpSecretCurrentSummary}`) font="-exact-footnote" color=(mcpSecretAuthRequired ? "text.danger" : "text.success") flex=1 min-width=0
                           button press=askDeleteMcpSecret(mcpSecretServerId) disabled=pending(mcpSecretRemoved) buttonStyle="bordered" destructive=true testId="mcp-secret-delete-btn"
                             text "Clear Secret"
-                      if mcpSecretTransport == "stdio"
+                      if mcpSecretAuthMode == "oauth"
+                        row gap=8 align-items="center"
+                          text "Client Secret" width="6rem"
+                          input type="password" value=mcpSecretClientSecretInput input=editMcpSecretClientSecret submit=saveMcpSecretAction placeholder="Optional OAuth client secret" aria-label="OAuth client secret" testId="mcp-secret-client-secret-input" flex=1 min-width=0
+                      else
+                        if mcpSecretTransport == "stdio"
+                          row
+                            column flex=1 min-width=0 gap=4 padding="2px 0"
+                              text "Secret Env" font="-exact-footnote" color="text.secondary"
+                              textarea value=mcpSecretEnvInput input=editMcpSecretEnv rows=3 placeholder="API_TOKEN=secret" aria-label="Secret environment variables" testId="mcp-secret-env-input" width="100%" appearance="none" outline="none" border="none" background-color="transparent"
+                        row gap=8 align-items="center"
+                          text "Bearer" width="6rem"
+                          input type="password" value=mcpSecretBearerInput input=editMcpSecretBearer submit=saveMcpSecretAction placeholder="Bearer token" aria-label="Bearer token" testId="mcp-secret-bearer-input" flex=1 min-width=0
                         row
                           column flex=1 min-width=0 gap=4 padding="2px 0"
-                            text "Secret Env" font="-exact-footnote" color="text.secondary"
-                            textarea value=mcpSecretEnvInput input=editMcpSecretEnv rows=3 placeholder="API_TOKEN=secret" aria-label="Secret environment variables" testId="mcp-secret-env-input" width="100%" appearance="none" outline="none" border="none" background-color="transparent"
-                      row gap=8 align-items="center"
-                        text "Bearer" width="6rem"
-                        input type="password" value=mcpSecretBearerInput input=editMcpSecretBearer submit=saveMcpSecretAction placeholder="Bearer token" aria-label="Bearer token" testId="mcp-secret-bearer-input" flex=1 min-width=0
-                      row
-                        column flex=1 min-width=0 gap=4 padding="2px 0"
-                          text "Secret Headers" font="-exact-footnote" color="text.secondary"
-                          textarea value=mcpSecretHeadersInput input=editMcpSecretHeaders rows=2 placeholder="X-Api-Key: secret" aria-label="Secret headers" testId="mcp-secret-headers-input" width="100%" appearance="none" outline="none" border="none" background-color="transparent"
-                      row gap=8 align-items="center"
-                        text "Allowed Hosts" width="6rem"
-                        input value=mcpSecretAllowedHostsInput input=editMcpSecretAllowedHosts submit=saveMcpSecretAction placeholder="api.github.com, api.openai.com" aria-label="Zero-secret credential allowed hosts" testId="mcp-secret-allowed-hosts-input" flex=1 min-width=0
+                            text "Secret Headers" font="-exact-footnote" color="text.secondary"
+                            textarea value=mcpSecretHeadersInput input=editMcpSecretHeaders rows=2 placeholder="X-Api-Key: secret" aria-label="Secret headers" testId="mcp-secret-headers-input" width="100%" appearance="none" outline="none" border="none" background-color="transparent"
+                        row gap=8 align-items="center"
+                          text "Allowed Hosts" width="6rem"
+                          input value=mcpSecretAllowedHostsInput input=editMcpSecretAllowedHosts submit=saveMcpSecretAction placeholder="api.github.com, api.openai.com" aria-label="Zero-secret credential allowed hosts" testId="mcp-secret-allowed-hosts-input" flex=1 min-width=0
                       row justify-content="flex-end" gap=8 testId="mcp-secret-section"
                         button press=closeMcpSecretEditor buttonStyle="bordered" testId="mcp-secret-cancel-btn"
                           text "Cancel"
@@ -2618,6 +2821,21 @@ component C1App
                         row gap=8 align-items="center"
                           text "URL" width="6rem"
                           input value=mcpUrlInput input=editMcpUrl submit=saveMcpAction placeholder="https://mcp.example.com/mcp" aria-label="MCP server URL" testId="mcp-url-input" flex=1 min-width=0
+                        row gap=8 align-items="center"
+                          text "Auth" width="6rem"
+                          select value=mcpAuthModeInput change=pickMcpAuthMode aria-label="MCP authentication mode" testId="mcp-auth-mode-select"
+                            option "Static / None" value="static"
+                            option "OAuth 2.1" value="oauth"
+                        if mcpAuthModeInput == "oauth"
+                          row gap=8 align-items="center"
+                            text "Client ID" width="6rem"
+                            input value=mcpOAuthClientIdInput input=editMcpOAuthClientId placeholder="Optional (uses DCR if empty)" aria-label="OAuth client ID" testId="mcp-oauth-client-id-input" flex=1 min-width=0
+                          row gap=8 align-items="center"
+                            text "Scopes" width="6rem"
+                            input value=mcpOAuthScopesInput input=editMcpOAuthScopes placeholder="Optional (space-separated)" aria-label="OAuth scopes" testId="mcp-oauth-scopes-input" flex=1 min-width=0
+                          row gap=8 align-items="center"
+                            text "CIMD URL" width="6rem"
+                            input value=mcpOAuthCimdUrlInput input=editMcpOAuthCimdUrl placeholder="Optional https://…/client.json" aria-label="OAuth CIMD metadata URL" testId="mcp-oauth-cimd-input" flex=1 min-width=0
                         row
                           column flex=1 min-width=0 gap=4 padding="2px 0"
                             text "Headers" font="-exact-footnote" color="text.secondary"
@@ -2937,6 +3155,13 @@ component C1App
               button press=confirmDeleteMcpSecret destructive=true commandfor="confirm-delete-mcp-secret" command="close" testId="confirm-delete-mcp-secret-ok"
                 text "Delete"
               button commandfor="confirm-delete-mcp-secret" command="close" testId="confirm-delete-mcp-secret-cancel"
+                text "Cancel"
+
+            dialog id="confirm-disconnect-mcp-oauth" role="alertdialog" aria-label=confirmDisconnectMcpOAuthLabel
+              text "Disconnect OAuth and remove stored OAuth tokens for this MCP server from the host-local Keychain?"
+              button press=confirmDisconnectMcpOAuth destructive=true commandfor="confirm-disconnect-mcp-oauth" command="close" testId="confirm-disconnect-mcp-oauth-ok"
+                text "Disconnect"
+              button commandfor="confirm-disconnect-mcp-oauth" command="close" testId="confirm-disconnect-mcp-oauth-cancel"
                 text "Cancel"
 
         if e.name == "attention"
