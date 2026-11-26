@@ -542,17 +542,15 @@ pub fn stage_snapshot_sync(
     }
 
     for suffix in ["-wal", "-shm"] {
-        let sidecar = PathBuf::from(format!("{}{suffix}", db_path.display()));
-        if sidecar.exists() {
-            let _ = std::fs::remove_file(&sidecar);
-        }
         let stage_sidecar = PathBuf::from(format!("{}{suffix}", stage_path.display()));
         if stage_sidecar.exists() {
             let _ = std::fs::remove_file(&stage_sidecar);
         }
     }
 
-    {
+    // Validate, stamp, and checkpoint `stage_path` BEFORE touching `db_path` or its WAL/SHM
+    // sidecars so corrupt snapshots or mid-stage crashes never damage an existing database.
+    let stamp_res: Result<(), String> = (|| {
         let conn = open_rw_conn(&stage_path)?;
         ensure_authority_table(&conn)?;
         let now_i64 = i64::try_from(now_unix_ms()).unwrap_or(i64::MAX);
@@ -573,12 +571,32 @@ pub fn stage_snapshot_sync(
         .map_err(|e| format!("failed to stamp staged c1_authority: {e}"))?;
         conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
             .map_err(|e| format!("failed to checkpoint staged snapshot: {e}"))?;
-    }
+        Ok(())
+    })();
 
     for suffix in ["-wal", "-shm"] {
         let stage_sidecar = PathBuf::from(format!("{}{suffix}", stage_path.display()));
         if stage_sidecar.exists() {
             let _ = std::fs::remove_file(&stage_sidecar);
+        }
+    }
+
+    if let Err(err) = stamp_res {
+        let _ = std::fs::remove_file(&stage_path);
+        return Err(err);
+    }
+
+    std::fs::File::open(&stage_path)
+        .and_then(|f| f.sync_all())
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&stage_path);
+            format!("failed to fsync staged snapshot {}: {e}", stage_path.display())
+        })?;
+
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = PathBuf::from(format!("{}{suffix}", db_path.display()));
+        if sidecar.exists() {
+            let _ = std::fs::remove_file(&sidecar);
         }
     }
 
@@ -588,6 +606,13 @@ pub fn stage_snapshot_sync(
             db_path.display()
         )
     })?;
+
+    if let Some(parent) = db_path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Ok(dir) = std::fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
+    }
 
     read_authority_sync(db_path)?.ok_or_else(|| "Failed to read staged authority record".to_owned())
 }

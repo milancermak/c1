@@ -219,6 +219,11 @@ impl RegistryActor {
         let mut jobs = HashMap::new();
         let mut idempotency = HashMap::new();
 
+        let tmp_state_file = state_dir.join("jobs.json.tmp");
+        if tmp_state_file.exists() {
+            let _ = std::fs::remove_file(&tmp_state_file);
+        }
+
         let state_file = state_dir.join("jobs.json");
         let mut dirty = false;
         if state_file.exists() {
@@ -670,7 +675,13 @@ impl RegistryActor {
         let tmp_path = self.state_dir.join("jobs.json.tmp");
         let final_path = self.state_dir.join("jobs.json");
         {
-            let mut f = std::fs::File::create(&tmp_path)
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp_path)
                 .map_err(|err| format!("failed to create tmp jobs file: {err}"))?;
             std::io::Write::write_all(&mut f, &json)
                 .map_err(|err| format!("failed to write tmp jobs file: {err}"))?;
@@ -679,6 +690,9 @@ impl RegistryActor {
         }
         std::fs::rename(&tmp_path, &final_path)
             .map_err(|err| format!("failed to rename jobs.json: {err}"))?;
+        if let Ok(dir) = std::fs::File::open(&self.state_dir) {
+            let _ = dir.sync_all();
+        }
         Ok(())
     }
 }
