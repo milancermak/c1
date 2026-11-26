@@ -592,6 +592,73 @@ async function main() {
 		await page.locator('[data-testid^="revoke-policy-"]').first().click();
 		await page.locator('[data-testid="policy-rules-bar"]').waitFor({ state: "detached", timeout: 10_000 });
 
+		// Wait until Core is idle before Phase 8 egress UI verification.
+		for (let i = 0; i < 40; i++) {
+			const st = await sendJsonLine(coreSock, { type: "project.status", projectId: betaProjectId });
+			if (st.type === "project.status.ok" && st.isIdle) break;
+			await sleep(150);
+		}
+
+		// 7d2. Phase 8 Egress Allowlist UI: real blocked outbound HTTPS card -> 1-click Allow -> Project OS Egress tab packs & custom domain -> Revoke!
+		await sendJsonLine(coreSock, {
+			type: "work.submit",
+			projectId: betaProjectId,
+			requestId: `web-e2e-egress-${Date.now()}`,
+			content:
+				'CALL_TOOL: exec_job {"command":"/usr/bin/curl -sS --fail --max-time 4 https://blocked.e2e.test/ping","sandbox":"workspace_write"}',
+		});
+		const egressExecApprove = page.locator('[data-testid^="approve-"]').first();
+		await egressExecApprove.waitFor({ timeout: 10_000 });
+		await egressExecApprove.click();
+
+		await page.locator('[data-testid="blocked-egress-queue"]').waitFor({ timeout: 15_000 });
+		const blockedQueueText =
+			(await page.locator('[data-testid="blocked-egress-queue"]').textContent()) ?? "";
+		assert.ok(
+			blockedQueueText.includes("Blocked outbound HTTPS to blocked.e2e.test"),
+			`Expected blocked egress card headline, got: ${blockedQueueText}`,
+		);
+		await sleep(200);
+		await page.screenshot({ path: join(SCREENSHOT_DIR, "web-blocked-egress-card.png") });
+
+		// 1-click Allow domain on the blocked card -> card clears and Session grants bar shows Egress · blocked.e2e.test!
+		await page.locator('[data-testid^="allow-egress-"]').first().click();
+		await page.locator('[data-testid="blocked-egress-queue"]').waitFor({
+			state: "detached",
+			timeout: 10_000,
+		});
+		await page.locator('[data-testid="policy-rules-bar"]').waitFor({ timeout: 10_000 });
+		const egressPolicyText =
+			(await page.locator('[data-testid="policy-rules-bar"]').textContent()) ?? "";
+		assert.ok(
+			egressPolicyText.includes("Egress · blocked.e2e.test"),
+			`Expected egress policy rule in Session grants bar, got: ${egressPolicyText}`,
+		);
+
+		// Open Project OS -> Egress tab -> toggle Rust / Cargo pack + custom domain -> revoke cleanly!
+		await page.locator('[data-testid="project-os-btn"]').click();
+		await page.locator('[data-testid="tab-egress"]').waitFor({ timeout: 10_000 });
+		await page.locator('[data-testid="tab-egress"]').click();
+		await page.locator('[data-testid="grant-pack-rust"]').waitFor({ timeout: 10_000 });
+		await page.locator('[data-testid="grant-pack-rust"]').click();
+		await page.locator('[data-testid="revoke-pack-rust"]').waitFor({ timeout: 10_000 });
+
+		await page.locator('[data-testid="egress-host-input"]').fill("api.custom.test");
+		await page.locator('[data-testid="egress-allow-host-btn"]').click();
+		await page
+			.locator('[data-testid="project-os-list"]', { hasText: "Egress · api.custom.test" })
+			.waitFor({ timeout: 10_000 });
+		await sleep(200);
+		await page.screenshot({ path: join(SCREENSHOT_DIR, "web-egress-tab.png") });
+
+		await page.locator('[data-testid="project-os-close"]').click();
+		await page.locator('[data-testid="revoke-all-policies"]').waitFor({ timeout: 10_000 });
+		await page.locator('[data-testid="revoke-all-policies"]').click();
+		await page.locator('[data-testid="policy-rules-bar"]').waitFor({
+			state: "detached",
+			timeout: 10_000,
+		});
+
 		// Wait until Core is idle before moving the project.
 		for (let i = 0; i < 40; i++) {
 			const st = await sendJsonLine(coreSock, { type: "project.status", projectId: betaProjectId });

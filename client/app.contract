@@ -53,6 +53,26 @@ shape PolicyRuleRow
   epoch: number
   executorId: string
 
+shape BlockedEgressItem
+  violationId: string
+  kind: string
+  target: string
+  headline: string
+  reason: string
+  source: string
+  suggestedPack: string
+  suggestedPackName: string
+  canAllow: bool
+  isDanger: bool
+  epoch: number
+
+shape EgressPackRow
+  packId: string
+  name: string
+  hostsLabel: string
+  active: bool
+  ruleId: string
+
 shape LiveToolItem
   callId: string
   name: string
@@ -193,9 +213,11 @@ shape McpServerRow
   argsText: string
   cwd: string
   envText: string
+  allowedHostsText: string
   sandbox: string
   hasSecret: bool
   secretSummary: string
+  secretAllowedHostsText: string
   authRequired: bool
   schemaChangePending: bool
   schemaChangedSummary: string
@@ -253,6 +275,8 @@ shape WorkspaceSnapshot
   messages: MessageItem[]
   approvals: ApprovalItem[]
   policyRules: PolicyRuleRow[]
+  blockedEgress: BlockedEgressItem[]
+  egressPacks: EgressPackRow[]
   questions: QuestionItem[]
   liveTools: LiveToolItem[]
   jobs: JobItem[]
@@ -368,6 +392,7 @@ component C1App
   state mcpCwdInput = ""
   state mcpSandboxInput = "read_only"
   state mcpEnvInput = ""
+  state mcpAllowedHostsInput = ""
   state pendingRemoveMcpId = ""
   state pendingAckMcpId = ""
   state mcpSecretServerId = ""
@@ -378,6 +403,8 @@ component C1App
   state mcpSecretBearerInput = ""
   state mcpSecretHeadersInput = ""
   state mcpSecretEnvInput = ""
+  state mcpSecretAllowedHostsInput = ""
+  state egressHostInput = ""
   state pendingDeleteMcpSecretId = ""
   state mcpCatalogQuery = ""
   state mcpCatalogServer = ""
@@ -433,6 +460,8 @@ component C1App
   mutation draftSaved as shape Ack
   mutation decided as shape Ack refreshes workspace then afterDecide
   mutation policyRevoked as shape Ack refreshes workspace then afterPolicyRevoke
+  mutation egressGranted as shape Ack refreshes workspace then afterEgressGrant
+  mutation egressDismissed as shape Ack refreshes workspace then afterEgressDismiss
   mutation aborted as shape Ack refreshes workspace then afterAbort
   mutation keySaved as shape Ack refreshes workspace then afterKeySave
   mutation keyRemoved as shape Ack refreshes workspace then afterKeyRemove
@@ -508,6 +537,8 @@ component C1App
   derive coreHosts = workspace.hosts.filter(h => h.kind == "core")
   derive executorHosts = workspace.hosts.filter(h => h.kind == "executor")
   derive visibleJobs = workspace.jobs.filter(j => j.state == "running" or j.uncertain)
+  derive egressRules = workspace.policyRules.filter(r => r.scopeKind == "egress_host" or r.scopeKind == "egress_pack")
+  derive canGrantCustomEgress = egressHostInput.trim() != "" and not workspace.readOnly and not pending(egressGranted)
   derive canAddHost = newHostId.trim() != "" and newHostName.trim() != "" and newHostEndpoint.trim() != "" and not pending(hostSaved)
   derive canAddModule = modIdInput.trim() != "" and modNameInput.trim() != "" and not pending(moduleSaved)
   derive canSaveMcp = mcpServerIdInput.trim() != "" and mcpNameInput.trim() != "" and ((mcpTransportInput == "streamable_http" and mcpUrlInput.trim() != "") or (mcpTransportInput == "stdio" and mcpCmdInput.trim() != "")) and not pending(mcpSaved)
@@ -643,6 +674,38 @@ component C1App
   action revokeAllPolicies
     actionError = ""
     send policyRevoked = revokePolicy(workspace.projectId, "")
+
+  action allowBlockedEgress(host: string, violationId: string)
+    actionError = ""
+    send egressGranted = grantEgressHost(workspace.projectId, host, violationId)
+
+  action allowEgressPack(packId: string, violationId: string)
+    actionError = ""
+    send egressGranted = grantEgressPack(workspace.projectId, packId, violationId)
+
+  action editEgressHost(v: string)
+    egressHostInput = v
+
+  action grantCustomEgressHost
+    if canGrantCustomEgress
+      actionError = ""
+      send egressGranted = grantEgressHost(workspace.projectId, egressHostInput.trim(), "")
+
+  action afterEgressGrant
+    let err = match egressGranted { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+    else
+      egressHostInput = ""
+
+  action dismissBlockedEgressAction(violationId: string)
+    actionError = ""
+    send egressDismissed = dismissBlockedEgress(workspace.projectId, violationId)
+
+  action afterEgressDismiss
+    let err = match egressDismissed { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
 
   action confirmAbort
     actionError = ""
@@ -989,7 +1052,10 @@ component C1App
   action editMcpEnv(v: string)
     mcpEnvInput = v
 
-  action startEditMcp(serverId: string, name: string, enabled: bool, transport: string, url: string, headersText: string, allowPrivateNet: bool, command: string, argsText: string, cwd: string, envText: string, sandbox: string)
+  action editMcpAllowedHosts(v: string)
+    mcpAllowedHostsInput = v
+
+  action startEditMcp(serverId: string, name: string, enabled: bool, transport: string, url: string, headersText: string, allowPrivateNet: bool, command: string, argsText: string, cwd: string, envText: string, allowedHostsText: string, sandbox: string)
     actionError = ""
     mcpStatus = ""
     mcpEditing = true
@@ -1004,6 +1070,7 @@ component C1App
     mcpArgsInput = argsText
     mcpCwdInput = cwd
     mcpEnvInput = envText
+    mcpAllowedHostsInput = allowedHostsText
     mcpSandboxInput = sandbox == "" ? "read_only" : sandbox
 
   action cancelEditMcp
@@ -1020,12 +1087,13 @@ component C1App
     mcpCwdInput = ""
     mcpSandboxInput = "read_only"
     mcpEnvInput = ""
+    mcpAllowedHostsInput = ""
 
   action saveMcpAction
     if canSaveMcp
       actionError = ""
       mcpStatus = ""
-      send mcpSaved = upsertMcpServer(workspace.projectId, mcpServerIdInput.trim(), mcpNameInput.trim(), mcpEnabledInput, mcpTransportInput, mcpUrlInput.trim(), mcpHeadersInput, mcpAllowPrivateNet, mcpCmdInput.trim(), mcpArgsInput, mcpCwdInput.trim(), mcpEnvInput, mcpSandboxInput)
+      send mcpSaved = upsertMcpServer(workspace.projectId, mcpServerIdInput.trim(), mcpNameInput.trim(), mcpEnabledInput, mcpTransportInput, mcpUrlInput.trim(), mcpHeadersInput, mcpAllowPrivateNet, mcpCmdInput.trim(), mcpArgsInput, mcpCwdInput.trim(), mcpEnvInput, mcpSandboxInput, mcpAllowedHostsInput)
 
   action afterMcpSave
     let err = match mcpSaved { case some(r) => r.error, case none => "" }
@@ -1103,7 +1171,7 @@ component C1App
     else
       send mcpCatalogSearched = searchMcpCatalog(workspace.projectId, mcpCatalogQuery, mcpCatalogServer)
 
-  action openMcpSecretEditor(serverId: string, name: string, transport: string, secretSummary: string, authRequired: bool)
+  action openMcpSecretEditor(serverId: string, name: string, transport: string, secretSummary: string, secretAllowedHostsText: string, authRequired: bool)
     actionError = ""
     mcpStatus = ""
     mcpSecretServerId = serverId
@@ -1114,6 +1182,7 @@ component C1App
     mcpSecretBearerInput = ""
     mcpSecretHeadersInput = ""
     mcpSecretEnvInput = ""
+    mcpSecretAllowedHostsInput = secretAllowedHostsText
 
   action closeMcpSecretEditor
     mcpSecretServerId = ""
@@ -1123,6 +1192,7 @@ component C1App
     mcpSecretBearerInput = ""
     mcpSecretHeadersInput = ""
     mcpSecretEnvInput = ""
+    mcpSecretAllowedHostsInput = ""
 
   action editMcpSecretBearer(v: string)
     mcpSecretBearerInput = v
@@ -1133,11 +1203,14 @@ component C1App
   action editMcpSecretEnv(v: string)
     mcpSecretEnvInput = v
 
+  action editMcpSecretAllowedHosts(v: string)
+    mcpSecretAllowedHostsInput = v
+
   action saveMcpSecretAction
     if canSaveMcpSecret
       actionError = ""
       mcpStatus = ""
-      send mcpSecretSaved = setMcpSecret(workspace.projectId, mcpSecretServerId, mcpSecretBearerInput, mcpSecretHeadersInput, mcpSecretEnvInput)
+      send mcpSecretSaved = setMcpSecret(workspace.projectId, mcpSecretServerId, mcpSecretBearerInput, mcpSecretHeadersInput, mcpSecretEnvInput, mcpSecretAllowedHostsInput)
 
   action afterMcpSecretSave
     let err = match mcpSecretSaved { case some(r) => r.error, case none => "" }
@@ -1829,6 +1902,27 @@ component C1App
                       row width="100%" max-width="48rem"
                         text workspace.runFailure font="-exact-footnote" color="text.danger"
 
+                  if workspace.blockedEgress.length > 0
+                    column align-items="center" padding="8px 24px" gap=8 testId="blocked-egress-queue"
+                      for b in workspace.blockedEgress key=b.violationId
+                        column width="100%" max-width="48rem" box-sizing="border-box" padding="12px 14px" gap=8 border-radius=12 border=(b.isDanger ? "1px solid text.danger" : "1px solid text.warning") background-color=(b.isDanger ? "surface.danger" : "surface.warn") testId=`blocked-egress-${b.violationId}`
+                          row gap=8 align-items="center"
+                            text b.headline font="-exact-headline" color=(b.isDanger ? "text.danger" : "text.warning") flex=1 min-width=0
+                            if b.source != ""
+                              text b.source font="-exact-caption1" color="text.secondary"
+                            text `e${b.epoch}` font="-exact-footnote" color="text.secondary" font-variant-numeric="tabular-nums"
+                          if b.reason != ""
+                            text b.reason font="-exact-footnote" color="text.primary" line-clamp=2 user-select="text"
+                          row gap=8 justify-content="flex-end" flex-wrap="wrap"
+                            button press=dismissBlockedEgressAction(b.violationId) disabled=(workspace.readOnly or pending(egressDismissed)) buttonStyle="bordered" testId=`dismiss-egress-${b.violationId}`
+                              text "Dismiss"
+                            if b.canAllow and b.suggestedPack != "" and not workspace.readOnly
+                              button press=allowEgressPack(b.suggestedPack, b.violationId) disabled=pending(egressGranted) buttonStyle="bordered" testId=`allow-pack-${b.violationId}`
+                                text `Allow ${b.suggestedPackName}`
+                            if b.canAllow and not workspace.readOnly
+                              button press=allowBlockedEgress(b.target, b.violationId) disabled=pending(egressGranted) appearance="none" padding="6px 14px" border-radius=8 background-color="accent.fill" color="text.on-accent" opacity=(pending(egressGranted) ? 0.35 : 1) testId=`allow-egress-${b.violationId}`
+                                text `Allow ${b.target}` font="-exact-subheadline" color="text.on-accent"
+
                   if workspace.policyRules.length > 0
                     column align-items="center" padding="6px 24px" gap=6 testId="policy-rules-bar"
                       column width="100%" max-width="48rem" box-sizing="border-box" padding="8px 12px" gap=6 border-radius=10 border="1px solid border.subtle" background-color="surface.elevated"
@@ -2282,6 +2376,8 @@ component C1App
                 text "Modules" font="-exact-footnote" color=(osTab == "modules" ? "text.on-accent" : "text.primary")
               button press=pickOsTab("mcp") appearance="none" padding="5px 9px" border-radius=8 background-color=(osTab == "mcp" ? "accent.fill" : "transparent") testId="tab-mcp"
                 text "MCP" font="-exact-footnote" color=(osTab == "mcp" ? "text.on-accent" : "text.primary")
+              button press=pickOsTab("egress") appearance="none" padding="5px 9px" border-radius=8 background-color=(osTab == "egress" ? "accent.fill" : "transparent") testId="tab-egress"
+                text "Egress" font="-exact-footnote" color=(osTab == "egress" ? "text.on-accent" : "text.primary")
               button press=pickOsTab("memory") appearance="none" padding="5px 9px" border-radius=8 background-color=(osTab == "memory" ? "accent.fill" : "transparent") testId="tab-memory"
                 text "Memory" font="-exact-footnote" color=(osTab == "memory" ? "text.on-accent" : "text.primary")
               button press=pickOsTab("timeline") appearance="none" padding="5px 9px" border-radius=8 background-color=(osTab == "timeline" ? "accent.fill" : "transparent") testId="tab-timeline"
@@ -2395,6 +2491,8 @@ component C1App
                             text s.name font="-exact-body" color="text.primary" flex=1 min-width=0 line-clamp=1
                             text s.statusLabel font="-exact-caption1" color=(s.statusTone == "danger" ? "text.danger" : (s.statusTone == "warning" ? "text.warning" : (s.statusTone == "success" ? "text.success" : "text.secondary"))) testId=`mcp-status-${s.serverId}`
                           text `${s.serverId} · ${s.detailLabel}` font="-exact-footnote" color="text.secondary" line-clamp=2
+                          if s.allowedHostsText != ""
+                            text `Egress: ${s.allowedHostsText}` font="-exact-caption1" color="text.secondary" line-clamp=1 testId=`mcp-egress-${s.serverId}`
                           if s.hasSecret and not s.authRequired
                             text `Keychain: ${s.secretSummary}` font="-exact-caption1" color="text.success" testId=`mcp-secret-meta-${s.serverId}`
                           if s.authRequired
@@ -2408,7 +2506,7 @@ component C1App
                           row gap=6 align-items="center" flex-wrap="wrap"
                             if not workspace.readOnly
                               if s.authRequired
-                                button press=openMcpSecretEditor(s.serverId, s.name, s.transport, s.secretSummary, s.authRequired) appearance="none" padding="6px 12px" border-radius=8 background-color="accent.fill" testId=`secrets-mcp-${s.serverId}`
+                                button press=openMcpSecretEditor(s.serverId, s.name, s.transport, s.secretSummary, s.secretAllowedHostsText, s.authRequired) appearance="none" padding="6px 12px" border-radius=8 background-color="accent.fill" testId=`secrets-mcp-${s.serverId}`
                                   text "Set Secret" font="-exact-subheadline" color="text.on-accent"
                               if s.schemaChangePending
                                 if s.authRequired
@@ -2425,9 +2523,9 @@ component C1App
                                 text "Tools"
                             if not workspace.readOnly
                               if not s.authRequired
-                                button press=openMcpSecretEditor(s.serverId, s.name, s.transport, s.secretSummary, s.authRequired) buttonStyle="bordered" testId=`secrets-mcp-${s.serverId}`
+                                button press=openMcpSecretEditor(s.serverId, s.name, s.transport, s.secretSummary, s.secretAllowedHostsText, s.authRequired) buttonStyle="bordered" testId=`secrets-mcp-${s.serverId}`
                                   text "Secrets"
-                              button press=startEditMcp(s.serverId, s.name, s.enabled, s.transport, s.url, s.headersText, s.allowPrivateNetwork, s.command, s.argsText, s.cwd, s.envText, s.sandbox) buttonStyle="bordered" testId=`edit-mcp-${s.serverId}`
+                              button press=startEditMcp(s.serverId, s.name, s.enabled, s.transport, s.url, s.headersText, s.allowPrivateNetwork, s.command, s.argsText, s.cwd, s.envText, s.allowedHostsText, s.sandbox) buttonStyle="bordered" testId=`edit-mcp-${s.serverId}`
                                 text "Edit"
                               button press=flipMcpEnabled(s.serverId, s.enabled) disabled=pending(mcpToggled) buttonStyle="bordered" testId=`toggle-mcp-${s.serverId}`
                                 text (s.enabled ? "Disable" : "Enable")
@@ -2456,6 +2554,9 @@ component C1App
                           column flex=1 min-width=0 gap=4 padding="2px 0"
                             text "Secret Env" font="-exact-footnote" color="text.secondary"
                             textarea value=mcpSecretEnvInput input=editMcpSecretEnv rows=3 placeholder="API_TOKEN=secret" aria-label="Secret environment variables" testId="mcp-secret-env-input" width="100%" appearance="none" outline="none" border="none" background-color="transparent"
+                        row gap=8 align-items="center"
+                          text "Allowed Hosts" width="6rem"
+                          input value=mcpSecretAllowedHostsInput input=editMcpSecretAllowedHosts submit=saveMcpSecretAction placeholder="api.github.com, api.openai.com" aria-label="Zero-secret credential allowed hosts" testId="mcp-secret-allowed-hosts-input" flex=1 min-width=0
                       row justify-content="flex-end" gap=8 testId="mcp-secret-section"
                         button press=closeMcpSecretEditor buttonStyle="bordered" testId="mcp-secret-cancel-btn"
                           text "Cancel"
@@ -2534,6 +2635,9 @@ component C1App
                             option "Read-only" value="read_only"
                             option "Workspace write" value="workspace_write"
                             option "Workspace write + net" value="workspace_write_net"
+                        row gap=8 align-items="center"
+                          text "Allowed Hosts" width="6rem"
+                          input value=mcpAllowedHostsInput input=editMcpAllowedHosts placeholder="api.github.com, registry.npmjs.org" aria-label="MCP stdio allowed outbound hosts" testId="mcp-allowed-hosts-input" flex=1 min-width=0
                         row
                           column flex=1 min-width=0 gap=4 padding="2px 0"
                             text "Env" font="-exact-footnote" color="text.secondary"
@@ -2544,6 +2648,67 @@ component C1App
                             text "Cancel"
                         button press=saveMcpAction disabled=(not canSaveMcp) appearance="none" padding="6px 14px" border-radius=8 background-color="accent.fill" opacity=(canSaveMcp ? 1 : 0.35) testId="mcp-save-btn"
                           text (mcpEditing ? "Update Server" : "Add Server") font="-exact-subheadline" color="text.on-accent"
+
+                if osTab == "egress"
+                  if workspace.blockedEgress.length > 0
+                    section
+                      header
+                        text "Blocked Outbound Requests"
+                      for b in workspace.blockedEgress key=b.violationId
+                        row testId=`os-blocked-egress-${b.violationId}`
+                          column flex=1 min-width=0 gap=6 padding="4px 0"
+                            row gap=8 align-items="center"
+                              text b.headline font="-exact-body" color=(b.isDanger ? "text.danger" : "text.warning") flex=1 min-width=0
+                              if b.source != ""
+                                text b.source font="-exact-caption1" color="text.secondary"
+                            if b.reason != ""
+                              text b.reason font="-exact-footnote" color="text.secondary" line-clamp=2
+                            row gap=6 justify-content="flex-end" flex-wrap="wrap"
+                              button press=dismissBlockedEgressAction(b.violationId) disabled=(workspace.readOnly or pending(egressDismissed)) buttonStyle="bordered" testId=`os-dismiss-egress-${b.violationId}`
+                                text "Dismiss"
+                              if b.canAllow and b.suggestedPack != "" and not workspace.readOnly
+                                button press=allowEgressPack(b.suggestedPack, b.violationId) disabled=pending(egressGranted) buttonStyle="bordered" testId=`os-allow-pack-${b.violationId}`
+                                  text `Allow ${b.suggestedPackName}`
+                              if b.canAllow and not workspace.readOnly
+                                button press=allowBlockedEgress(b.target, b.violationId) disabled=pending(egressGranted) appearance="none" padding="6px 12px" border-radius=8 background-color="accent.fill" opacity=(pending(egressGranted) ? 0.35 : 1) testId=`os-allow-egress-${b.violationId}`
+                                  text `Allow ${b.target}` font="-exact-subheadline" color="text.on-accent"
+
+                  section
+                    header
+                      text "Ecosystem Packs"
+                    for pk in workspace.egressPacks key=pk.packId
+                      row gap=8 align-items="center" testId=`egress-pack-${pk.packId}`
+                        column flex=1 min-width=0 gap=2
+                          text pk.name font="-exact-body" color="text.primary"
+                          text pk.hostsLabel font="-exact-footnote" color="text.secondary" line-clamp=2
+                        if pk.active
+                          if not workspace.readOnly
+                            button press=revokePolicyRule(pk.ruleId) disabled=pending(policyRevoked) buttonStyle="bordered" destructive=true testId=`revoke-pack-${pk.packId}`
+                              text "Revoke"
+                          else
+                            text "Active" font="-exact-footnote" color="text.success"
+                        else if not workspace.readOnly
+                          button press=allowEgressPack(pk.packId, "") disabled=pending(egressGranted) buttonStyle="bordered" testId=`grant-pack-${pk.packId}`
+                            text "Allow"
+
+                  section
+                    header
+                      text "Session Egress Grants"
+                    if not workspace.readOnly
+                      row gap=8 align-items="center" testId="egress-custom-row"
+                        input value=egressHostInput input=editEgressHost submit=grantCustomEgressHost placeholder="api.example.com" aria-label="Allow outbound HTTPS domain" testId="egress-host-input" flex=1 min-width=0
+                        button press=grantCustomEgressHost disabled=(not canGrantCustomEgress) appearance="none" padding="6px 12px" border-radius=8 background-color="accent.fill" opacity=(canGrantCustomEgress ? 1 : 0.35) testId="egress-allow-host-btn"
+                          text "Allow Domain" font="-exact-subheadline" color="text.on-accent"
+                    if egressRules.length == 0
+                      row testId="egress-rules-empty"
+                        text "Outbound HTTPS blocked by default" font="-exact-footnote" color="text.secondary"
+                    for r in egressRules key=r.ruleId
+                      row gap=8 align-items="center" testId=`os-egress-rule-${r.ruleId}`
+                        text r.scopeLabel font="-exact-body" color="text.primary" flex=1 min-width=0
+                        text `e${r.epoch}` font="-exact-caption1" color="text.secondary" font-variant-numeric="tabular-nums"
+                        if not workspace.readOnly
+                          button press=revokePolicyRule(r.ruleId) disabled=pending(policyRevoked) buttonStyle="bordered" destructive=true testId=`os-revoke-egress-${r.ruleId}`
+                            text "Revoke"
 
                 if osTab == "memory"
                   section

@@ -25,8 +25,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use c1_proto::core::{
     AuthorityState, C1Request, C1Response, CouncilParticipantInput, McpCatalogToolView,
     McpMoveSecretServiceView, McpServerView, McpSyncResultView, MovedTarget, OAuthFlowView,
-    ProjectModuleHookSpec, ProjectModuleToolSpec,
+    PolicyRuleView, ProjectModuleHookSpec, ProjectModuleToolSpec, find_curated_egress_pack,
 };
+use c1_proto::exec::CapabilityKind;
 #[cfg(target_arch = "wasm32")]
 use exact_runner::Outcome;
 use exact_runner::{Answer, DataError, DataSource, Native, Store, Value};
@@ -39,11 +40,11 @@ pub(crate) mod shapes {
 #[cfg(not(target_arch = "wasm32"))]
 use shapes::FeedbackAttachmentRow;
 use shapes::{
-    Ack, ApprovalItem, BackupRow, ChatRow, ContractValue, CouncilRow, ExplainReply,
-    GlossaryCandidateRow, HostRow, JobItem, LiveToolItem, McpCatalogToolRow, McpServerRow,
-    McpSyncReply, MemoryRow, MessageItem, ModelRow, ModuleRow, MoveProjectReply,
-    MoveSecretService, OAuthFlowReply, PolicyRuleRow, PreferenceRow, PresetRow, ProjectRow,
-    ProviderRow, QuestionItem, QuestionOption, RecoveryItem, ScheduleRow, TimelineRow,
+    Ack, ApprovalItem, BackupRow, BlockedEgressItem, ChatRow, ContractValue, CouncilRow,
+    EgressPackRow, ExplainReply, GlossaryCandidateRow, HostRow, JobItem, LiveToolItem,
+    McpCatalogToolRow, McpServerRow, McpSyncReply, MemoryRow, MessageItem, ModelRow, ModuleRow,
+    MoveProjectReply, MoveSecretService, OAuthFlowReply, PolicyRuleRow, PreferenceRow, PresetRow,
+    ProjectRow, ProviderRow, QuestionItem, QuestionOption, RecoveryItem, ScheduleRow, TimelineRow,
     VerificationRow, VerifyReply, WorkspaceSnapshot,
 };
 
@@ -131,6 +132,8 @@ pub(crate) fn empty_snapshot() -> WorkspaceSnapshot {
         messages: Vec::new(),
         approvals: Vec::new(),
         policy_rules: Vec::new(),
+        blocked_egress: Vec::new(),
+        egress_packs: Vec::new(),
         questions: Vec::new(),
         live_tools: Vec::new(),
         jobs: Vec::new(),
@@ -203,16 +206,50 @@ fn format_approval_grant_label(policy_scope_kind: Option<&str>) -> String {
     }
 }
 
-fn format_policy_scope_label(scope_kind: &str, mcp_server_id: Option<&str>) -> String {
-    match scope_kind {
+fn format_policy_scope_label(rule: &PolicyRuleView) -> String {
+    match rule.scope_kind.as_str() {
         "workspace_write_files" => "Workspace file writes (no secrets/.git)".to_owned(),
         "exec_workspace_write" => "Sandboxed workspace commands (no net/secrets)".to_owned(),
-        "mcp_server_write" => match mcp_server_id.map(str::trim).filter(|s| !s.is_empty()) {
+        "mcp_server_write" => match rule
+            .mcp_server_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(server_id) => format!("MCP {server_id} · Trust server & allow writes"),
             None => "MCP · Trust server & allow writes".to_owned(),
         },
+        "egress_host" => match rule
+            .egress_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(host) => format!("Egress · {host}"),
+            None => "Egress · domain".to_owned(),
+        },
+        "egress_pack" => {
+            let pack_id = rule.egress_pack.as_deref().unwrap_or("");
+            let pack_name = find_curated_egress_pack(pack_id)
+                .map(|p| p.name)
+                .unwrap_or(if pack_id.is_empty() { "pack" } else { pack_id });
+            let count = rule.egress_hosts.len();
+            if count > 0 {
+                format!("Egress pack · {pack_name} ({count} hosts)")
+            } else {
+                format!("Egress pack · {pack_name}")
+            }
+        }
         other => other.to_owned(),
     }
+}
+
+pub(crate) fn parse_allowed_hosts_input(raw: &str) -> Vec<String> {
+    raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
 }
 
 fn summarize_args(args: &serde_json::Value) -> String {
@@ -385,6 +422,9 @@ fn format_secret_summary(s: &McpServerView) -> String {
     if !s.secret_env_keys.is_empty() {
         parts.push(format!("Env ({})", s.secret_env_keys.join(", ")));
     }
+    if !s.secret_allowed_hosts.is_empty() {
+        parts.push(format!("Proxy hosts ({})", s.secret_allowed_hosts.join(", ")));
+    }
     if parts.is_empty() {
         "Configured".to_owned()
     } else {
@@ -440,9 +480,11 @@ fn mcp_server_view_to_row(s: McpServerView) -> McpServerRow {
         args_text,
         cwd: s.cwd.unwrap_or_default(),
         env_text: format_env_lines(&s.env),
+        allowed_hosts_text: s.allowed_hosts.join(", "),
         sandbox: s.sandbox,
         has_secret: s.has_secret,
         secret_summary,
+        secret_allowed_hosts_text: s.secret_allowed_hosts.join(", "),
         auth_required: s.auth_required,
         schema_change_pending: s.schema_change_pending,
         schema_changed_summary: s.schema_changed_summary.unwrap_or_default(),
@@ -954,15 +996,76 @@ pub(crate) fn assemble_workspace_from_responses(
                 }
             })
             .collect();
+        let active_pack_rules: BTreeMap<String, String> = st
+            .policy_rules
+            .iter()
+            .filter(|r| r.scope_kind == "egress_pack")
+            .filter_map(|r| {
+                r.egress_pack
+                    .as_ref()
+                    .map(|pid| (pid.clone(), r.rule_id.clone()))
+            })
+            .collect();
         snap.policy_rules = st
             .policy_rules
             .into_iter()
             .map(|r| PolicyRuleRow {
+                scope_label: format_policy_scope_label(&r),
                 rule_id: r.rule_id,
-                scope_label: format_policy_scope_label(&r.scope_kind, r.mcp_server_id.as_deref()),
                 scope_kind: r.scope_kind,
                 epoch: r.epoch as f64,
                 executor_id: r.executor_id,
+            })
+            .collect();
+        snap.blocked_egress = st
+            .blocked_egress
+            .into_iter()
+            .map(|b| {
+                let is_danger = b.kind == CapabilityKind::SecretHostMismatch;
+                let headline = match b.kind {
+                    CapabilityKind::SecretHostMismatch => {
+                        format!("Blocked secret transmission to {}", b.target)
+                    }
+                    CapabilityKind::NetworkHost => {
+                        format!("Blocked outbound HTTPS to {}", b.target)
+                    }
+                    _ => format!("Blocked capability access to {}", b.target),
+                };
+                let suggested_pack = b.suggested_pack.unwrap_or_default();
+                let suggested_pack_name = find_curated_egress_pack(&suggested_pack)
+                    .map(|p| p.name.to_owned())
+                    .unwrap_or_else(|| suggested_pack.clone());
+                BlockedEgressItem {
+                    violation_id: b.violation_id,
+                    kind: b.kind.as_str().to_owned(),
+                    target: b.target,
+                    headline,
+                    reason: b.reason,
+                    source: b.source,
+                    suggested_pack,
+                    suggested_pack_name,
+                    can_allow: b.can_allow && !is_danger,
+                    is_danger,
+                    epoch: b.epoch as f64,
+                }
+            })
+            .collect();
+        snap.egress_packs = st
+            .egress_packs
+            .into_iter()
+            .map(|p| {
+                let rule_id = active_pack_rules
+                    .get(&p.pack_id)
+                    .cloned()
+                    .unwrap_or_default();
+                let active = !rule_id.is_empty();
+                EgressPackRow {
+                    pack_id: p.pack_id,
+                    name: p.name,
+                    hosts_label: p.hosts.join(", "),
+                    active,
+                    rule_id,
+                }
             })
             .collect();
         snap.questions = st
@@ -1453,6 +1556,48 @@ impl C1Client {
                     },
                 }
             }
+            "grantEgressHost" => {
+                let host = arg_str(args, 1, source)?.trim().to_owned();
+                let violation_id = args
+                    .get(2)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                C1Request::EgressGrant {
+                    project_id: arg_str(args, 0, source)?.to_owned(),
+                    host: Some(host),
+                    pack_id: None,
+                    violation_id,
+                }
+            }
+            "grantEgressPack" => {
+                let pack_id = arg_str(args, 1, source)?.trim().to_owned();
+                let violation_id = args
+                    .get(2)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                C1Request::EgressGrant {
+                    project_id: arg_str(args, 0, source)?.to_owned(),
+                    host: None,
+                    pack_id: Some(pack_id),
+                    violation_id,
+                }
+            }
+            "dismissBlockedEgress" => {
+                let violation_id = args
+                    .get(1)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                C1Request::EgressDismiss {
+                    project_id: arg_str(args, 0, source)?.to_owned(),
+                    violation_id,
+                }
+            }
             "abortWork" => C1Request::WorkAbort {
                 project_id: arg_str(args, 0, source)?.to_owned(),
                 conversation_id: active_conv,
@@ -1700,6 +1845,7 @@ impl C1Client {
         let cwd_raw = arg_str(args, 10, source)?.trim().to_owned();
         let env_raw = arg_str(args, 11, source)?;
         let sandbox_raw = arg_str(args, 12, source)?.trim().to_owned();
+        let allowed_hosts_raw = args.get(13).and_then(Value::as_str).unwrap_or("");
 
         let headers = if transport == "streamable_http" {
             match parse_header_lines(headers_raw) {
@@ -1709,7 +1855,7 @@ impl C1Client {
         } else {
             BTreeMap::new()
         };
-        let (parsed_args, env) = if transport == "stdio" {
+        let (parsed_args, env, allowed_hosts) = if transport == "stdio" {
             let parsed_args = match parse_mcp_args(args_raw) {
                 Ok(a) => a,
                 Err(msg) => return Ok(Err(msg)),
@@ -1718,9 +1864,9 @@ impl C1Client {
                 Ok(e) => e,
                 Err(msg) => return Ok(Err(msg)),
             };
-            (parsed_args, env)
+            (parsed_args, env, parse_allowed_hosts_input(allowed_hosts_raw))
         } else {
-            (Vec::new(), BTreeMap::new())
+            (Vec::new(), BTreeMap::new(), Vec::new())
         };
 
         Ok(Ok(C1Request::McpUpsert {
@@ -1752,6 +1898,7 @@ impl C1Client {
                 None
             },
             env,
+            allowed_hosts,
             sandbox: if transport == "stdio" {
                 Some(if sandbox_raw.is_empty() {
                     "read_only".to_owned()
@@ -1773,6 +1920,7 @@ impl C1Client {
         let bearer_raw = arg_str(args, 2, source)?.trim().to_owned();
         let headers_raw = arg_str(args, 3, source)?;
         let env_raw = arg_str(args, 4, source)?;
+        let allowed_hosts_raw = args.get(5).and_then(Value::as_str).unwrap_or("");
 
         let headers = match parse_header_lines(headers_raw) {
             Ok(h) => h,
@@ -1797,6 +1945,7 @@ impl C1Client {
             },
             headers,
             env,
+            allowed_hosts: parse_allowed_hosts_input(allowed_hosts_raw),
         }))
     }
 
@@ -2520,6 +2669,7 @@ impl C1Client {
                     args: s.args,
                     cwd: s.cwd,
                     env: s.env,
+                    allowed_hosts: s.allowed_hosts,
                     sandbox: Some(s.sandbox),
                 };
                 let resp = rpc::send_request(endpoint, &req);
@@ -4477,5 +4627,208 @@ mod tests {
         let seen = server.join().unwrap();
         assert_eq!(seen.len(), 12);
         let _ = std::fs::remove_file(&sock_str);
+    }
+
+    #[test]
+    fn egress_snapshot_projection_and_rpc_builders() {
+        let hello: C1Response = serde_json::from_str(
+            r#"{"type":"hello.ok","ownerId":"core-1","projectId":"proj-1","protocolVersion":1,"pid":123,"mode":"active","authority":{"projectId":"proj-1","ownerId":"core-1","epoch":3,"state":"active","updatedAtMs":10}}"#,
+        )
+        .unwrap();
+        let status: C1Response = serde_json::from_str(
+            r#"{
+              "type":"project.status.ok",
+              "authority":{"projectId":"proj-1","ownerId":"core-1","epoch":3,"state":"active","updatedAtMs":10},
+              "readOnly":false,
+              "conversationId":"0",
+              "draft":"",
+              "approvals":[],
+              "policyRules":[
+                {"ruleId":"egr-1","scopeKind":"egress_host","epoch":3,"executorId":"exec-1","executorGeneration":"gen-1","workspaceRoot":"/ws","egressHost":"api.example.com","egressHosts":["api.example.com"],"createdAtMs":10},
+                {"ruleId":"egr-2","scopeKind":"egress_pack","epoch":3,"executorId":"exec-1","executorGeneration":"gen-1","workspaceRoot":"/ws","egressPack":"rust","egressHosts":["crates.io","static.crates.io","index.crates.io"],"createdAtMs":11}
+              ],
+              "blockedEgress":[
+                {"violationId":"v-net","kind":"network_host","target":"crates.io","reason":"host not allowed","source":"exec_job","suggestedGrant":"crates.io","suggestedPack":"rust","canAllow":true,"epoch":3,"createdAtMs":20},
+                {"violationId":"v-sec","kind":"secret_host_mismatch","target":"evil.test","reason":"placeholder leak blocked","source":"mcp:vendor","canAllow":true,"epoch":3,"createdAtMs":21}
+              ],
+              "egressPacks":[
+                {"packId":"rust","name":"Rust / Cargo","hosts":["crates.io","static.crates.io","index.crates.io"]},
+                {"packId":"node","name":"Node / npm","hosts":["registry.npmjs.org"]}
+              ],
+              "questions":[],
+              "jobs":[],
+              "messages":[],
+              "liveAssistantText":"",
+              "liveTools":[],
+              "isIdle":true,
+              "sleepingTasks":[],
+              "submissions":[],
+              "chats":[],
+              "modules":[],
+              "mcpServers":[
+                {"serverId":"vendor","name":"Vendor","enabled":true,"transport":"stdio","headers":{},"allowPrivateNetwork":false,"command":"/bin/sh","args":[],"env":{},"allowedHosts":["api.vendor.test"],"sandbox":"read_only","hasSecret":true,"hasBearerToken":false,"secretHeaderNames":[],"secretEnvKeys":["API_KEY"],"secretAllowedHosts":["api.vendor.test"],"authRequired":false,"configDigest":"d","schemaChangePending":false,"toolCount":1,"createdAtMs":1,"updatedAtMs":2}
+              ],
+              "memoryNodes":[],
+              "timeline":[],
+              "schedules":[],
+              "verifications":[],
+              "councils":[],
+              "backups":[]
+            }"#,
+        )
+        .unwrap();
+
+        let snap = assemble_workspace_from_responses(
+            WorkspaceBundleResponses {
+                hello: Some(hello),
+                projects: None,
+                hosts: None,
+                credentials: None,
+                preferences: None,
+                recovery: None,
+                status: Some(status),
+                models: None,
+                presets: None,
+            },
+            Some("proj-1"),
+        );
+
+        assert_eq!(snap.policy_rules.len(), 2);
+        assert_eq!(snap.policy_rules[0].scope_label, "Egress · api.example.com");
+        assert_eq!(
+            snap.policy_rules[1].scope_label,
+            "Egress pack · Rust / Cargo (3 hosts)"
+        );
+
+        assert_eq!(snap.blocked_egress.len(), 2);
+        assert_eq!(
+            snap.blocked_egress[0].headline,
+            "Blocked outbound HTTPS to crates.io"
+        );
+        assert_eq!(snap.blocked_egress[0].suggested_pack, "rust");
+        assert_eq!(snap.blocked_egress[0].suggested_pack_name, "Rust / Cargo");
+        assert!(snap.blocked_egress[0].can_allow);
+        assert!(!snap.blocked_egress[0].is_danger);
+
+        assert_eq!(
+            snap.blocked_egress[1].headline,
+            "Blocked secret transmission to evil.test"
+        );
+        assert!(snap.blocked_egress[1].is_danger);
+        assert!(
+            !snap.blocked_egress[1].can_allow,
+            "SecretHostMismatch must force can_allow=false client-side as defense-in-depth"
+        );
+
+        assert_eq!(snap.egress_packs.len(), 2);
+        assert!(snap.egress_packs[0].active);
+        assert_eq!(snap.egress_packs[0].rule_id, "egr-2");
+        assert!(!snap.egress_packs[1].active);
+        assert!(snap.egress_packs[1].rule_id.is_empty());
+
+        assert_eq!(snap.mcp_servers[0].allowed_hosts_text, "api.vendor.test");
+        assert_eq!(
+            snap.mcp_servers[0].secret_allowed_hosts_text,
+            "api.vendor.test"
+        );
+        assert!(snap.mcp_servers[0].secret_summary.contains("Proxy hosts (api.vendor.test)"));
+
+        // Verify egress RPC builders & MCP allowed_hosts parsing:
+        let mut client = C1Client::default();
+        let grant_host = client
+            .build_standard_rpc_request(
+                "grantEgressHost",
+                &[
+                    Value::from("proj-1"),
+                    Value::from("api.example.com"),
+                    Value::from("v-net"),
+                ],
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(matches!(
+            grant_host,
+            C1Request::EgressGrant {
+                host: Some(ref h),
+                pack_id: None,
+                violation_id: Some(ref v),
+                ..
+            } if h == "api.example.com" && v == "v-net"
+        ));
+
+        let grant_pack = client
+            .build_standard_rpc_request(
+                "grantEgressPack",
+                &[Value::from("proj-1"), Value::from("rust"), Value::from("")],
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(matches!(
+            grant_pack,
+            C1Request::EgressGrant {
+                host: None,
+                pack_id: Some(ref p),
+                violation_id: None,
+                ..
+            } if p == "rust"
+        ));
+
+        let dismiss = client
+            .build_standard_rpc_request(
+                "dismissBlockedEgress",
+                &[Value::from("proj-1"), Value::from("v-sec")],
+                None,
+                None,
+            )
+            .unwrap();
+        assert!(matches!(
+            dismiss,
+            C1Request::EgressDismiss {
+                violation_id: Some(ref v),
+                ..
+            } if v == "v-sec"
+        ));
+
+        let upsert = C1Client::build_mcp_upsert_request(&[
+            Value::from("proj-1"),
+            Value::from("gh"),
+            Value::from("GitHub"),
+            Value::Bool(true),
+            Value::from("stdio"),
+            Value::from(""),
+            Value::from(""),
+            Value::Bool(false),
+            Value::from("npx"),
+            Value::from("-y mcp-gh"),
+            Value::from(""),
+            Value::from(""),
+            Value::from("read_only"),
+            Value::from("api.github.com, uploads.github.com"),
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            upsert,
+            C1Request::McpUpsert { ref allowed_hosts, .. }
+            if allowed_hosts == &vec!["api.github.com".to_owned(), "uploads.github.com".to_owned()]
+        ));
+
+        let secret = C1Client::build_mcp_set_secret_request(&[
+            Value::from("proj-1"),
+            Value::from("gh"),
+            Value::from(""),
+            Value::from(""),
+            Value::from("GH_TOKEN=secret"),
+            Value::from("api.github.com"),
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            secret,
+            C1Request::McpSetSecret { ref allowed_hosts, .. }
+            if allowed_hosts == &vec!["api.github.com".to_owned()]
+        ));
     }
 }

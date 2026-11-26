@@ -656,6 +656,7 @@ pub(crate) fn parse_web(
                     args: s.args,
                     cwd: s.cwd,
                     env: s.env,
+                    allowed_hosts: s.allowed_hosts,
                     sandbox: Some(s.sandbox),
                 };
                 let json = serde_json::to_string(&req)
