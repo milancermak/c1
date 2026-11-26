@@ -24,9 +24,10 @@ use crate::mcp_catalog::{
     CatalogSearchOptions, CatalogToolRecord, McpCatalogStore, ServerCatalogDiff,
 };
 use crate::mcp_client::{
-    McpClientError, McpClientManager, McpConnectConfig, McpContentItem, McpTransportKind,
-    format_mcp_capability_denied_line, is_mcp_auth_error,
+    McpAuthMode, McpClientError, McpClientManager, McpConnectConfig, McpContentItem,
+    McpTransportKind, format_mcp_capability_denied_line, is_mcp_auth_error,
 };
+use crate::mcp_oauth::{McpOAuthManager, McpOAuthRefreshError};
 use crate::mcp_secrets::McpSecretStore;
 use crate::shared::BoxFuture;
 
@@ -64,6 +65,26 @@ pub struct StoredMcpServerConfig {
     pub headers: BTreeMap<String, String>,
     #[serde(default)]
     pub allow_private_network: bool,
+    #[serde(default)]
+    pub auth_mode: McpAuthMode,
+    #[serde(default)]
+    pub oauth_client_id: Option<String>,
+    #[serde(default)]
+    pub oauth_client_metadata_url: Option<String>,
+    #[serde(default)]
+    pub oauth_scopes: Vec<String>,
+    #[serde(default)]
+    pub oauth_connected: bool,
+    #[serde(default)]
+    pub oauth_issuer: Option<String>,
+    #[serde(default)]
+    pub oauth_granted_scope: Option<String>,
+    #[serde(default)]
+    pub oauth_required_scope: Option<String>,
+    #[serde(default)]
+    pub oauth_expires_at_ms: Option<u64>,
+    #[serde(default)]
+    pub oauth_resource_metadata_url: Option<String>,
     pub command: Option<String>,
     #[serde(default)]
     pub args: Vec<String>,
@@ -235,6 +256,12 @@ pub struct McpServerConfigDigestSpec<'a> {
     pub url: Option<&'a str>,
     pub headers: &'a BTreeMap<String, String>,
     pub allow_private_network: bool,
+    pub auth_mode: McpAuthMode,
+    pub oauth_client_id: Option<&'a str>,
+    pub oauth_client_metadata_url: Option<&'a str>,
+    pub oauth_scopes: &'a [String],
+    pub oauth_connected: bool,
+    pub oauth_issuer: Option<&'a str>,
     pub command: Option<&'a str>,
     pub args: &'a [String],
     pub cwd: Option<&'a str>,
@@ -267,6 +294,8 @@ pub fn compute_mcp_server_config_digest(spec: &McpServerConfigDigestSpec<'_>) ->
     allowed_hosts.sort();
     let mut secret_allowed_hosts = spec.secret_allowed_hosts.to_vec();
     secret_allowed_hosts.sort();
+    let mut oauth_scopes = spec.oauth_scopes.to_vec();
+    oauth_scopes.sort();
 
     let payload = rpi_durable::canonicalize_json_value(&serde_json::json!({
         "v": "c1.mcp.config/1",
@@ -275,6 +304,12 @@ pub fn compute_mcp_server_config_digest(spec: &McpServerConfigDigestSpec<'_>) ->
         "url": spec.url,
         "headers": canonical_headers,
         "allowPrivateNetwork": spec.allow_private_network,
+        "authMode": spec.auth_mode.as_str(),
+        "oauthClientId": spec.oauth_client_id,
+        "oauthClientMetadataUrl": spec.oauth_client_metadata_url,
+        "oauthScopes": oauth_scopes,
+        "oauthConnected": spec.oauth_connected,
+        "oauthIssuer": spec.oauth_issuer,
         "command": spec.command,
         "args": spec.args,
         "cwd": spec.cwd,
@@ -289,6 +324,33 @@ pub fn compute_mcp_server_config_digest(spec: &McpServerConfigDigestSpec<'_>) ->
     }));
     let encoded = serde_json::to_string(&payload).unwrap_or_default();
     hex::encode(Sha256::digest(encoded.as_bytes()))
+}
+
+pub fn recompute_server_config_digest(server: &StoredMcpServerConfig) -> String {
+    compute_mcp_server_config_digest(&McpServerConfigDigestSpec {
+        server_id: &server.server_id,
+        transport: server.transport,
+        url: server.url.as_deref(),
+        headers: &server.headers,
+        allow_private_network: server.allow_private_network,
+        auth_mode: server.auth_mode,
+        oauth_client_id: server.oauth_client_id.as_deref(),
+        oauth_client_metadata_url: server.oauth_client_metadata_url.as_deref(),
+        oauth_scopes: &server.oauth_scopes,
+        oauth_connected: server.oauth_connected,
+        oauth_issuer: server.oauth_issuer.as_deref(),
+        command: server.command.as_deref(),
+        args: &server.args,
+        cwd: server.cwd.as_deref(),
+        env: &server.env,
+        sandbox: server.sandbox,
+        allowed_hosts: &server.allowed_hosts,
+        has_bearer_token: server.has_bearer_token,
+        secret_header_names: &server.secret_header_names,
+        secret_env_keys: &server.secret_env_keys,
+        secret_allowed_hosts: &server.secret_allowed_hosts,
+        secret_revision: server.secret_revision,
+    })
 }
 
 pub fn mcp_server_to_connect_config(
@@ -311,6 +373,7 @@ pub fn mcp_server_to_connect_config_with_egress(
         server_id: server.server_id.clone(),
         name: server.name.clone(),
         transport: server.transport,
+        auth_mode: server.auth_mode,
         url: server.url.clone(),
         headers: server.headers.clone(),
         allow_private_network: server.allow_private_network,
@@ -343,6 +406,10 @@ pub struct McpUpsertTransitionInput {
     pub url: Option<String>,
     pub headers: BTreeMap<String, String>,
     pub allow_private_network: bool,
+    pub auth_mode: McpAuthMode,
+    pub oauth_client_id: Option<String>,
+    pub oauth_client_metadata_url: Option<String>,
+    pub oauth_scopes: Vec<String>,
     pub command: Option<String>,
     pub args: Vec<String>,
     pub cwd: Option<String>,
@@ -360,12 +427,13 @@ pub struct McpUpsertTransitionOutcome {
     pub close_session: bool,
     pub clear_catalog: bool,
     pub revoke_policy_rules: bool,
+    pub clear_oauth_tokens: bool,
 }
 
 /// Pure transition for `mcp.upsert`:
 /// - Changing transport, URL, command, or args closes the active MCP session/subprocess,
 ///   wipes stale `mcp_catalog` rows & catalog digests, and revokes matching `mcp_server_write` rules.
-/// - Changing headers, env, cwd, sandbox, or private-network settings closes the active session,
+/// - Changing headers, env, cwd, sandbox, OAuth settings, or private-network settings closes the active session,
 ///   clears `acknowledged_catalog_digest` (forcing re-acknowledgment), and revokes matching write rules.
 /// - Disabling an enabled server closes the active session and revokes matching write rules.
 pub fn apply_mcp_upsert_transition(
@@ -389,7 +457,15 @@ pub fn apply_mcp_upsert_transition(
             || p.command != input.command
             || p.args != input.args
     });
+    let oauth_identity_changed = prev.is_some_and(|p| {
+        p.auth_mode != input.auth_mode
+            || p.oauth_client_id != input.oauth_client_id
+            || p.oauth_client_metadata_url != input.oauth_client_metadata_url
+    });
+    let oauth_config_changed =
+        oauth_identity_changed || prev.is_some_and(|p| p.oauth_scopes != input.oauth_scopes);
     let runtime_config_changed = endpoint_or_binary_changed
+        || oauth_config_changed
         || prev.is_some_and(|p| {
             p.headers != input.headers
                 || p.allow_private_network != input.allow_private_network
@@ -399,12 +475,52 @@ pub fn apply_mcp_upsert_transition(
                 || p.allowed_hosts != input.allowed_hosts
         });
 
+    let reset_oauth = endpoint_or_binary_changed || oauth_identity_changed;
+    let (
+        oauth_connected,
+        oauth_issuer,
+        oauth_granted_scope,
+        oauth_required_scope,
+        oauth_expires_at_ms,
+        oauth_resource_metadata_url,
+    ) = if reset_oauth || input.auth_mode != McpAuthMode::OAuth {
+        (false, None, None, None, None, None)
+    } else {
+        (
+            prev.is_some_and(|p| p.oauth_connected),
+            prev.and_then(|p| p.oauth_issuer.clone()),
+            prev.and_then(|p| p.oauth_granted_scope.clone()),
+            prev.and_then(|p| p.oauth_required_scope.clone()),
+            prev.and_then(|p| p.oauth_expires_at_ms),
+            prev.and_then(|p| p.oauth_resource_metadata_url.clone()),
+        )
+    };
+    let next_has_secret = if reset_oauth && prev.is_some_and(|p| p.auth_mode == McpAuthMode::OAuth)
+    {
+        has_bearer || !sec_headers.is_empty() || !sec_envs.is_empty()
+    } else {
+        has_secret
+    };
+    let next_auth_required = if input.auth_mode == McpAuthMode::OAuth && !oauth_connected {
+        true
+    } else if reset_oauth {
+        false
+    } else {
+        prev.is_some_and(|p| p.auth_required)
+    };
+
     let config_digest = compute_mcp_server_config_digest(&McpServerConfigDigestSpec {
         server_id: &input.server_id,
         transport: input.transport,
         url: input.url.as_deref(),
         headers: &input.headers,
         allow_private_network: input.allow_private_network,
+        auth_mode: input.auth_mode,
+        oauth_client_id: input.oauth_client_id.as_deref(),
+        oauth_client_metadata_url: input.oauth_client_metadata_url.as_deref(),
+        oauth_scopes: &input.oauth_scopes,
+        oauth_connected,
+        oauth_issuer: oauth_issuer.as_deref(),
         command: input.command.as_deref(),
         args: &input.args,
         cwd: input.cwd.as_deref(),
@@ -473,13 +589,23 @@ pub fn apply_mcp_upsert_transition(
         url: input.url,
         headers: input.headers,
         allow_private_network: input.allow_private_network,
+        auth_mode: input.auth_mode,
+        oauth_client_id: input.oauth_client_id,
+        oauth_client_metadata_url: input.oauth_client_metadata_url,
+        oauth_scopes: input.oauth_scopes,
+        oauth_connected,
+        oauth_issuer,
+        oauth_granted_scope,
+        oauth_required_scope,
+        oauth_expires_at_ms,
+        oauth_resource_metadata_url,
         command: input.command,
         args: input.args,
         cwd: input.cwd,
         env: input.env,
         sandbox: input.sandbox,
         allowed_hosts: input.allowed_hosts,
-        has_secret,
+        has_secret: next_has_secret,
         has_bearer_token: has_bearer,
         secret_header_names: sec_headers,
         secret_env_keys: sec_envs,
@@ -494,17 +620,19 @@ pub fn apply_mcp_upsert_transition(
         protocol_version,
         last_synced_at_ms,
         last_error,
-        auth_required: prev.is_some_and(|p| p.auth_required),
+        auth_required: next_auth_required,
         created_at_ms: prev.map_or(input.now_ms, |p| p.created_at_ms),
         updated_at_ms: input.now_ms,
     };
 
     let disabled_now = !server.enabled;
+    let clear_oauth_tokens = reset_oauth && prev.is_some_and(|p| p.oauth_connected);
     McpUpsertTransitionOutcome {
         server,
         close_session: disabled_now || runtime_config_changed,
         clear_catalog: endpoint_or_binary_changed,
         revoke_policy_rules: disabled_now || runtime_config_changed,
+        clear_oauth_tokens,
     }
 }
 
@@ -565,6 +693,15 @@ pub fn mcp_server_to_view(server: &StoredMcpServerConfig) -> McpServerView {
         url: server.url.clone(),
         headers: server.headers.clone(),
         allow_private_network: server.allow_private_network,
+        auth_mode: server.auth_mode.as_str().to_owned(),
+        oauth_client_id: server.oauth_client_id.clone(),
+        oauth_client_metadata_url: server.oauth_client_metadata_url.clone(),
+        oauth_scopes: server.oauth_scopes.clone(),
+        oauth_connected: server.oauth_connected,
+        oauth_issuer: server.oauth_issuer.clone(),
+        oauth_granted_scope: server.oauth_granted_scope.clone(),
+        oauth_required_scope: server.oauth_required_scope.clone(),
+        oauth_expires_at_ms: server.oauth_expires_at_ms,
         command: server.command.clone(),
         args: server.args.clone(),
         cwd: server.cwd.clone(),
@@ -616,9 +753,8 @@ pub fn catalog_tool_to_view(tool: &CatalogToolRecord) -> McpCatalogToolView {
 pub fn mcp_server_to_move_secret_view(
     server: &StoredMcpServerConfig,
 ) -> Option<McpMoveSecretServiceView> {
-    if !server.has_secret {
-        return None;
-    }
+    // OAuth 2.1 tokens stay strictly host-local (never cloned across hosts);
+    // only static bearer/header/env secrets participate in explicit move transfer.
     let mut secret_kinds = Vec::new();
     if server.has_bearer_token {
         secret_kinds.push("bearer_token".to_owned());
@@ -628,6 +764,9 @@ pub fn mcp_server_to_move_secret_view(
     }
     if !server.secret_env_keys.is_empty() {
         secret_kinds.push("env".to_owned());
+    }
+    if secret_kinds.is_empty() {
+        return None;
     }
     Some(McpMoveSecretServiceView {
         server_id: server.server_id.clone(),
@@ -1069,6 +1208,11 @@ pub type GetTurnTailModulesFn =
     Arc<dyn Fn() -> BoxFuture<'static, BTreeMap<String, TurnTailModuleInput>> + Send + Sync>;
 pub type MarkServerAuthRequiredFn =
     Arc<dyn Fn(String, String) -> BoxFuture<'static, ()> + Send + Sync>;
+pub type MarkServerOAuthStepUpFn = Arc<
+    dyn Fn(String, Option<String>, Option<String>, String) -> BoxFuture<'static, ()> + Send + Sync,
+>;
+pub type OnOAuthTokenRefreshedFn =
+    Arc<dyn Fn(String, Option<u64>, Option<String>) -> BoxFuture<'static, ()> + Send + Sync>;
 pub type GetEgressHostsFn = Arc<dyn Fn() -> BoxFuture<'static, Vec<String>> + Send + Sync>;
 
 #[derive(Clone)]
@@ -1078,9 +1222,12 @@ pub struct C1McpExtensionDeps {
     pub catalog: McpCatalogStore,
     pub clients: McpClientManager,
     pub secrets: Arc<dyn McpSecretStore>,
+    pub oauth_manager: Option<McpOAuthManager>,
     pub get_servers: GetMcpServersFn,
     pub get_modules: GetTurnTailModulesFn,
     pub mark_server_auth_required: Option<MarkServerAuthRequiredFn>,
+    pub mark_server_oauth_step_up: Option<MarkServerOAuthStepUpFn>,
+    pub on_oauth_token_refreshed: Option<OnOAuthTokenRefreshedFn>,
     pub get_egress_hosts: Option<GetEgressHostsFn>,
 }
 
@@ -1870,22 +2017,95 @@ pub fn create_c1_mcp_extension(deps: C1McpExtensionDeps) -> Extension {
                         }
                     };
 
-                let secret_bundle = match deps
-                    .secrets
-                    .get_secret(&deps.project_id, &prepared.server.server_id)
-                    .await
-                {
-                    Ok(b) => b,
-                    Err(err) => {
-                        return Ok(error_result_with_diagnostic(
-                            "mcp_secret_error",
-                            format!(
-                                "Failed reading host-local secret for MCP server \"{}\": {err}",
-                                prepared.server.server_id
-                            ),
-                        ));
+                let mut secret_bundle = if prepared.server.auth_mode == McpAuthMode::OAuth {
+                    if let Some(ref oauth_mgr) = deps.oauth_manager {
+                        match oauth_mgr
+                            .ensure_valid_bundle(
+                                &deps.project_id,
+                                &prepared.server.server_id,
+                                prepared.server.allow_private_network,
+                                None,
+                            )
+                            .await
+                        {
+                            Ok(outcome) => {
+                                if outcome.refreshed
+                                    && let Some(ref on_refreshed) = deps.on_oauth_token_refreshed
+                                {
+                                    on_refreshed(
+                                        prepared.server.server_id.clone(),
+                                        outcome.expires_at_ms,
+                                        outcome.scope.clone(),
+                                    )
+                                    .await;
+                                }
+                                Some(outcome.bundle)
+                            }
+                            Err(McpOAuthRefreshError::AuthRequired(msg)) => {
+                                if let Some(ref mark_fn) = deps.mark_server_auth_required {
+                                    mark_fn(prepared.server.server_id.clone(), msg.clone()).await;
+                                }
+                                return Ok(error_result_with_diagnostic("mcp_auth_required", msg));
+                            }
+                            Err(McpOAuthRefreshError::Transient(msg)) => {
+                                return Ok(error_result_with_diagnostic(
+                                    "mcp_oauth_refresh_failed",
+                                    msg,
+                                ));
+                            }
+                        }
+                    } else {
+                        match deps
+                            .secrets
+                            .get_secret(&deps.project_id, &prepared.server.server_id)
+                            .await
+                        {
+                            Ok(b) => b,
+                            Err(err) => {
+                                return Ok(error_result_with_diagnostic(
+                                    "mcp_secret_error",
+                                    format!(
+                                        "Failed reading host-local secret for MCP server \"{}\": {err}",
+                                        prepared.server.server_id
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                } else {
+                    match deps
+                        .secrets
+                        .get_secret(&deps.project_id, &prepared.server.server_id)
+                        .await
+                    {
+                        Ok(b) => b,
+                        Err(err) => {
+                            return Ok(error_result_with_diagnostic(
+                                "mcp_secret_error",
+                                format!(
+                                    "Failed reading host-local secret for MCP server \"{}\": {err}",
+                                    prepared.server.server_id
+                                ),
+                            ));
+                        }
                     }
                 };
+
+                if prepared.server.auth_mode == McpAuthMode::OAuth
+                    && !secret_bundle
+                        .as_ref()
+                        .and_then(|b| b.oauth.as_ref())
+                        .is_some_and(|o| o.has_access_token())
+                {
+                    let msg = format!(
+                        "MCP server \"{}\" requires OAuth 2.1 authorization on this Core host",
+                        prepared.server.server_id
+                    );
+                    if let Some(ref mark_fn) = deps.mark_server_auth_required {
+                        mark_fn(prepared.server.server_id.clone(), msg.clone()).await;
+                    }
+                    return Ok(error_result_with_diagnostic("mcp_auth_required", msg));
+                }
 
                 if prepared.server.has_secret && secret_bundle.is_none() {
                     if let Some(ref mark_fn) = deps.mark_server_auth_required {
@@ -1916,17 +2136,71 @@ pub fn create_c1_mcp_extension(deps: C1McpExtensionDeps) -> Extension {
                     egress_hosts,
                 );
 
-                match deps
+                let args_val = JsonValue::Object(prepared.validated_args.clone());
+                let mut call_outcome = deps
                     .clients
                     .call_tool(
-                        connect_cfg,
-                        secret_bundle,
+                        connect_cfg.clone(),
+                        secret_bundle.clone(),
                         &prepared.tool.tool_name,
-                        JsonValue::Object(prepared.validated_args),
+                        args_val.clone(),
                         None,
                     )
-                    .await
+                    .await;
+
+                // On HTTP 401 for OAuth servers, attempt one serialized refresh and retry once.
+                if let Err(ref first_err) = call_outcome
+                    && first_err.is_http_401()
+                    && prepared.server.auth_mode == McpAuthMode::OAuth
+                    && let Some(ref oauth_mgr) = deps.oauth_manager
                 {
+                    let failed_token = secret_bundle
+                        .as_ref()
+                        .and_then(|b| b.oauth.as_ref())
+                        .and_then(|o| o.access_token.clone());
+                    match oauth_mgr
+                        .ensure_valid_bundle(
+                            &deps.project_id,
+                            &prepared.server.server_id,
+                            prepared.server.allow_private_network,
+                            failed_token,
+                        )
+                        .await
+                    {
+                        Ok(refreshed) => {
+                            if refreshed.refreshed
+                                && let Some(ref on_refreshed) = deps.on_oauth_token_refreshed
+                            {
+                                on_refreshed(
+                                    prepared.server.server_id.clone(),
+                                    refreshed.expires_at_ms,
+                                    refreshed.scope.clone(),
+                                )
+                                .await;
+                            }
+                            secret_bundle = Some(refreshed.bundle);
+                            call_outcome = deps
+                                .clients
+                                .call_tool(
+                                    connect_cfg,
+                                    secret_bundle,
+                                    &prepared.tool.tool_name,
+                                    args_val,
+                                    None,
+                                )
+                                .await;
+                        }
+                        Err(McpOAuthRefreshError::AuthRequired(msg)) => {
+                            if let Some(ref mark_fn) = deps.mark_server_auth_required {
+                                mark_fn(prepared.server.server_id.clone(), msg.clone()).await;
+                            }
+                            return Ok(error_result_with_diagnostic("mcp_auth_required", msg));
+                        }
+                        Err(McpOAuthRefreshError::Transient(_)) => {}
+                    }
+                }
+
+                match call_outcome {
                     Ok(call_res) => {
                         let mut text_parts = Vec::new();
                         for item in &call_res.content {
@@ -2094,8 +2368,52 @@ pub fn create_c1_mcp_extension(deps: C1McpExtensionDeps) -> Extension {
                     }
                     Err(err) => {
                         let msg = err.to_string();
+                        if let Some(req_scope) = err.insufficient_scope() {
+                            let scope_owned = req_scope.map(ToOwned::to_owned);
+                            let rm_url = err
+                                .www_authenticate()
+                                .and_then(|c| c.resource_metadata.clone());
+                            let detail = match scope_owned.as_deref() {
+                                Some(sc) => format!(
+                                    "Additional OAuth scope required ({sc}); reconnect OAuth to grant step-up scope"
+                                ),
+                                None => {
+                                    "Additional OAuth scope required (insufficient_scope); reconnect OAuth"
+                                        .to_owned()
+                                }
+                            };
+                            if let Some(ref step_up_fn) = deps.mark_server_oauth_step_up {
+                                step_up_fn(
+                                    prepared.server.server_id.clone(),
+                                    scope_owned,
+                                    rm_url,
+                                    detail.clone(),
+                                )
+                                .await;
+                            } else if let Some(ref mark_fn) = deps.mark_server_auth_required {
+                                mark_fn(prepared.server.server_id.clone(), detail.clone()).await;
+                            }
+                            return Ok(error_result_with_diagnostic(
+                                "mcp_insufficient_scope",
+                                format!(
+                                    "MCP server \"{}\" requires elevated OAuth scope: {detail}",
+                                    prepared.server.server_id
+                                ),
+                            ));
+                        }
                         if is_mcp_auth_error(&err) {
-                            if let Some(ref mark_fn) = deps.mark_server_auth_required {
+                            let rm_url = err
+                                .www_authenticate()
+                                .and_then(|c| c.resource_metadata.clone());
+                            if let Some(ref step_up_fn) = deps.mark_server_oauth_step_up {
+                                step_up_fn(
+                                    prepared.server.server_id.clone(),
+                                    None,
+                                    rm_url,
+                                    msg.clone(),
+                                )
+                                .await;
+                            } else if let Some(ref mark_fn) = deps.mark_server_auth_required {
                                 mark_fn(prepared.server.server_id.clone(), msg.clone()).await;
                             }
                             return Ok(error_result_with_diagnostic(

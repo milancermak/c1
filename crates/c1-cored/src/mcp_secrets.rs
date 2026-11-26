@@ -17,6 +17,132 @@ use crate::shared::BoxFuture;
 
 pub const DEFAULT_BASE_SERVICE: &str = "dev.c1.credentials";
 
+/// OAuth 2.1 tokens and dynamic/manual client credentials for an MCP server,
+/// zeroized on drop and redacted in `Debug`. Stored strictly in host-local Keychain.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpOAuthCredentials {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_endpoint_auth_method: Option<String>,
+}
+
+impl McpOAuthCredentials {
+    pub fn is_empty(&self) -> bool {
+        self.access_token.is_none()
+            && self.refresh_token.is_none()
+            && self.client_id.is_none()
+            && self.client_secret.is_none()
+    }
+
+    pub fn has_access_token(&self) -> bool {
+        self.access_token
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty())
+    }
+}
+
+impl Zeroize for McpOAuthCredentials {
+    fn zeroize(&mut self) {
+        if let Some(ref mut v) = self.access_token {
+            v.zeroize();
+        }
+        self.access_token = None;
+        if let Some(ref mut v) = self.refresh_token {
+            v.zeroize();
+        }
+        self.refresh_token = None;
+        self.expires_at_ms = None;
+        if let Some(ref mut v) = self.token_type {
+            v.zeroize();
+        }
+        self.token_type = None;
+        if let Some(ref mut v) = self.scope {
+            v.zeroize();
+        }
+        self.scope = None;
+        if let Some(ref mut v) = self.issuer {
+            v.zeroize();
+        }
+        self.issuer = None;
+        if let Some(ref mut v) = self.token_endpoint {
+            v.zeroize();
+        }
+        self.token_endpoint = None;
+        if let Some(ref mut v) = self.resource {
+            v.zeroize();
+        }
+        self.resource = None;
+        if let Some(ref mut v) = self.client_id {
+            v.zeroize();
+        }
+        self.client_id = None;
+        if let Some(ref mut v) = self.client_secret {
+            v.zeroize();
+        }
+        self.client_secret = None;
+        if let Some(ref mut v) = self.token_endpoint_auth_method {
+            v.zeroize();
+        }
+        self.token_endpoint_auth_method = None;
+    }
+}
+
+impl Drop for McpOAuthCredentials {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl fmt::Debug for McpOAuthCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("McpOAuthCredentials")
+            .field(
+                "access_token",
+                &self.access_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "refresh_token",
+                &self.refresh_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("token_type", &self.token_type)
+            .field("scope", &self.scope)
+            .field("issuer", &self.issuer)
+            .field("token_endpoint", &self.token_endpoint)
+            .field("resource", &self.resource)
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "token_endpoint_auth_method",
+                &self.token_endpoint_auth_method,
+            )
+            .finish()
+    }
+}
+
 /// Secret material for a single project MCP server, zeroized on drop and redacted in `Debug`.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,11 +155,22 @@ pub struct McpSecretBundle {
     pub env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth: Option<McpOAuthCredentials>,
 }
 
 impl McpSecretBundle {
     pub fn has_http_secrets(&self) -> bool {
-        self.bearer_token.is_some() || !self.headers.is_empty()
+        self.bearer_token.is_some()
+            || !self.headers.is_empty()
+            || self
+                .oauth
+                .as_ref()
+                .is_some_and(McpOAuthCredentials::has_access_token)
+    }
+
+    pub fn has_static_secrets(&self) -> bool {
+        self.bearer_token.is_some() || !self.headers.is_empty() || !self.env.is_empty()
     }
 }
 
@@ -55,6 +192,10 @@ impl Zeroize for McpSecretBundle {
         for mut h in std::mem::take(&mut self.allowed_hosts) {
             h.zeroize();
         }
+        if let Some(ref mut oauth) = self.oauth {
+            oauth.zeroize();
+        }
+        self.oauth = None;
     }
 }
 
@@ -84,6 +225,7 @@ impl fmt::Debug for McpSecretBundle {
             .field("headers", &redacted_headers)
             .field("env", &redacted_env)
             .field("allowed_hosts", &self.allowed_hosts)
+            .field("oauth", &self.oauth)
             .finish()
     }
 }
@@ -97,6 +239,10 @@ pub struct McpSecretMetadata {
     pub secret_env_keys: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_hosts: Vec<String>,
+    #[serde(default)]
+    pub has_oauth_tokens: bool,
+    #[serde(default)]
+    pub has_oauth_client_secret: bool,
 }
 
 /// In-memory transfer entry used when an operator explicitly opts into `"include"` during `project.move`.
@@ -170,6 +316,27 @@ struct StoredSecretEnvelope {
     env: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     allowed_hosts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    oauth: Option<McpOAuthCredentials>,
+}
+
+impl Drop for StoredSecretEnvelope {
+    fn drop(&mut self) {
+        if let Some(ref mut token) = self.bearer_token {
+            token.zeroize();
+        }
+        for (mut k, mut v) in std::mem::take(&mut self.headers) {
+            k.zeroize();
+            v.zeroize();
+        }
+        for (mut k, mut v) in std::mem::take(&mut self.env) {
+            k.zeroize();
+            v.zeroize();
+        }
+        if let Some(ref mut oauth) = self.oauth {
+            oauth.zeroize();
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -420,26 +587,83 @@ pub fn normalize_secret_bundle(
         env.insert(key.to_owned(), raw_val.clone());
     }
 
-    if bearer_token.is_none() && headers.is_empty() && env.is_empty() {
+    fn clean_oauth_field(raw: Option<&String>, label: &str) -> Result<Option<String>, String> {
+        let Some(val) = raw else {
+            return Ok(None);
+        };
+        let trimmed = val.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        if trimmed.chars().any(|c| matches!(c, '\r' | '\n' | '\0')) {
+            return Err(format!("Invalid control characters in MCP OAuth {label}"));
+        }
+        Ok(Some(trimmed.to_owned()))
+    }
+
+    let oauth = match &bundle.oauth {
+        Some(raw_oauth) => {
+            let norm = McpOAuthCredentials {
+                access_token: clean_oauth_field(raw_oauth.access_token.as_ref(), "access_token")?,
+                refresh_token: clean_oauth_field(
+                    raw_oauth.refresh_token.as_ref(),
+                    "refresh_token",
+                )?,
+                expires_at_ms: raw_oauth.expires_at_ms,
+                token_type: clean_oauth_field(raw_oauth.token_type.as_ref(), "token_type")?,
+                scope: clean_oauth_field(raw_oauth.scope.as_ref(), "scope")?,
+                issuer: clean_oauth_field(raw_oauth.issuer.as_ref(), "issuer")?,
+                token_endpoint: clean_oauth_field(
+                    raw_oauth.token_endpoint.as_ref(),
+                    "token_endpoint",
+                )?,
+                resource: clean_oauth_field(raw_oauth.resource.as_ref(), "resource")?,
+                client_id: clean_oauth_field(raw_oauth.client_id.as_ref(), "client_id")?,
+                client_secret: clean_oauth_field(
+                    raw_oauth.client_secret.as_ref(),
+                    "client_secret",
+                )?,
+                token_endpoint_auth_method: clean_oauth_field(
+                    raw_oauth.token_endpoint_auth_method.as_ref(),
+                    "token_endpoint_auth_method",
+                )?,
+            };
+            if norm.is_empty() { None } else { Some(norm) }
+        }
+        None => None,
+    };
+
+    if bearer_token.is_none() && headers.is_empty() && env.is_empty() && oauth.is_none() {
         return Err(
-            "At least one non-empty bearerToken, header, or env secret is required".to_owned(),
+            "At least one non-empty bearerToken, header, env, or OAuth secret is required"
+                .to_owned(),
         );
     }
 
     let secret_header_names: Vec<String> = headers.keys().cloned().collect();
     let secret_env_keys: Vec<String> = env.keys().cloned().collect();
+    let has_oauth_tokens = oauth
+        .as_ref()
+        .is_some_and(McpOAuthCredentials::has_access_token);
+    let has_oauth_client_secret = oauth
+        .as_ref()
+        .and_then(|o| o.client_secret.as_ref())
+        .is_some();
 
     let metadata = McpSecretMetadata {
         has_bearer_token: bearer_token.is_some(),
         secret_header_names,
         secret_env_keys,
         allowed_hosts: allowed_hosts.clone(),
+        has_oauth_tokens,
+        has_oauth_client_secret,
     };
     let normalized = McpSecretBundle {
         bearer_token,
         headers,
         env,
         allowed_hosts,
+        oauth,
     };
     Ok((normalized, metadata))
 }
@@ -458,11 +682,21 @@ pub fn fingerprint_secret_bundle(bundle: Option<&McpSecretBundle>) -> String {
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
+    let oauth_fp = b.oauth.as_ref().map(|o| {
+        serde_json::json!({
+            "accessToken": o.access_token,
+            "expiresAtMs": o.expires_at_ms,
+            "scope": o.scope,
+            "issuer": o.issuer,
+            "clientId": o.client_id,
+        })
+    });
     let payload = serde_json::json!({
         "bearerToken": b.bearer_token,
         "headers": canonical_headers,
         "env": canonical_env,
         "allowedHosts": b.allowed_hosts,
+        "oauth": oauth_fp,
     });
     let serialized = serde_json::to_string(&payload).unwrap_or_default();
     let digest = hex::encode(Sha256::digest(serialized.as_bytes()));
@@ -501,7 +735,7 @@ pub trait McpSecretStore: Send + Sync {
 enum InMemorySecretCmd {
     Set {
         account_key: String,
-        bundle: McpSecretBundle,
+        bundle: Box<McpSecretBundle>,
         reply: oneshot::Sender<()>,
     },
     Delete {
@@ -537,7 +771,7 @@ impl InMemoryMcpSecretStore {
                         bundle,
                         reply,
                     } => {
-                        map.insert(account_key, bundle);
+                        map.insert(account_key, *bundle);
                         let _ = snap_tx.send(Arc::new(map.clone()));
                         let _ = reply.send(());
                     }
@@ -595,7 +829,7 @@ impl McpSecretStore for InMemoryMcpSecretStore {
             self.cmd_tx
                 .send(InMemorySecretCmd::Set {
                     account_key: key,
-                    bundle: normalized,
+                    bundle: Box::new(normalized),
                     reply: tx,
                 })
                 .map_err(|_| "InMemoryMcpSecretStore actor terminated".to_owned())?;
@@ -656,7 +890,7 @@ enum KeychainSecretCmd {
         project_id: String,
         server_id: String,
         account_key: String,
-        bundle: McpSecretBundle,
+        bundle: Box<McpSecretBundle>,
         reply: oneshot::Sender<Result<(), String>>,
     },
     Delete {
@@ -782,10 +1016,11 @@ impl KeychainActorState {
         raw_json.zeroize();
 
         let bundle = McpSecretBundle {
-            bearer_token: parsed.bearer_token,
-            headers: parsed.headers,
-            env: parsed.env,
-            allowed_hosts: parsed.allowed_hosts,
+            bearer_token: parsed.bearer_token.clone(),
+            headers: parsed.headers.clone(),
+            env: parsed.env.clone(),
+            allowed_hosts: parsed.allowed_hosts.clone(),
+            oauth: parsed.oauth.clone(),
         };
         self.cache.insert(account_key, Some(bundle.clone()));
         Ok(Some(bundle))
@@ -806,6 +1041,7 @@ impl KeychainActorState {
             headers: bundle.headers.clone(),
             env: bundle.env.clone(),
             allowed_hosts: bundle.allowed_hosts.clone(),
+            oauth: bundle.oauth.clone(),
         };
         let mut credential_json = serde_json::to_string(&envelope)
             .map_err(|err| format!("Failed serializing MCP secret envelope: {err}"))?;
@@ -880,7 +1116,7 @@ impl KeychainMcpSecretStore {
                     } => {
                         let _ = reply.send(
                             state
-                                .handle_set(project_id, server_id, account_key, bundle)
+                                .handle_set(project_id, server_id, account_key, *bundle)
                                 .await,
                         );
                     }
@@ -950,7 +1186,7 @@ impl McpSecretStore for KeychainMcpSecretStore {
                     project_id: project_owned,
                     server_id: server_owned,
                     account_key,
-                    bundle: normalized,
+                    bundle: Box::new(normalized),
                     reply: tx,
                 })
                 .map_err(|_| "KeychainMcpSecretStore actor terminated".to_owned())?;
@@ -1023,6 +1259,7 @@ mod tests {
                 headers: BTreeMap::new(),
                 env: BTreeMap::new(),
                 allowed_hosts: vec![bad.to_owned()],
+                oauth: None,
             };
             assert!(
                 normalize_secret_bundle(&bundle).is_err(),
@@ -1038,6 +1275,7 @@ mod tests {
                 "[0:0:0:0:0:0:0:1]".to_owned(),
                 "*.Vendor.Test.".to_owned(),
             ],
+            oauth: None,
         };
         let (norm, meta) = normalize_secret_bundle(&good_bundle).unwrap();
         assert_eq!(meta.allowed_hosts, vec!["*.vendor.test", "::1"]);
@@ -1052,7 +1290,36 @@ mod tests {
             headers: BTreeMap::new(),
             env: BTreeMap::from([("API_TOKEN".to_owned(), "tok\r\nX-Injected: 1".to_owned())]),
             allowed_hosts: vec!["api.vendor.test".to_owned()],
+            oauth: None,
         };
         assert!(normalize_secret_bundle(&crlf_env_bundle).is_err());
+
+        // OAuth credentials normalize cleanly and redact secrets in Debug.
+        let oauth_bundle = McpSecretBundle {
+            bearer_token: None,
+            headers: BTreeMap::new(),
+            env: BTreeMap::new(),
+            allowed_hosts: vec!["mcp.example.com".to_owned()],
+            oauth: Some(McpOAuthCredentials {
+                access_token: Some("mcp-at-secret".to_owned()),
+                refresh_token: Some("mcp-rt-secret".to_owned()),
+                expires_at_ms: None,
+                token_type: Some("Bearer".to_owned()),
+                scope: Some("read".to_owned()),
+                issuer: Some("https://auth.example.com".to_owned()),
+                token_endpoint: None,
+                resource: None,
+                client_id: Some("cid-1".to_owned()),
+                client_secret: Some("mcp-cs-secret".to_owned()),
+                token_endpoint_auth_method: None,
+            }),
+        };
+        let (norm_oauth, oauth_meta) = normalize_secret_bundle(&oauth_bundle).unwrap();
+        assert!(oauth_meta.has_oauth_tokens);
+        assert!(oauth_meta.has_oauth_client_secret);
+        let dbg = format!("{norm_oauth:?}");
+        assert!(!dbg.contains("mcp-at-secret"));
+        assert!(!dbg.contains("mcp-rt-secret"));
+        assert!(!dbg.contains("mcp-cs-secret"));
     }
 }

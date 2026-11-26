@@ -10,6 +10,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use c1_proto::core::OAuthFlowView;
+use c1_proto::oauth_loopback::validate_loopback_redirect_uri;
 use rpi_ai::{
     AnthropicAuthorizationRequest, AnthropicOAuth, AuthContext, Credential, CredentialStore,
     GitHubCopilotOAuth, GoogleAntigravityOAuth, GoogleAuthorizationRequest, GoogleGeminiCliOAuth,
@@ -106,6 +107,7 @@ struct ActiveOAuthFlow {
     abort: AbortController,
     status: String,
     auth_url: Option<String>,
+    redirect_uri: Option<String>,
     instructions: Option<String>,
     device_code: Option<String>,
     verification_uri: Option<String>,
@@ -122,6 +124,7 @@ impl ActiveOAuthFlow {
             provider_id: self.provider_id.clone(),
             status: self.status.clone(),
             auth_url: self.auth_url.clone(),
+            redirect_uri: self.redirect_uri.clone(),
             instructions: self.instructions.clone(),
             device_code: self.device_code.clone(),
             verification_uri: self.verification_uri.clone(),
@@ -330,12 +333,28 @@ impl OAuthFlowManager {
     }
 
     pub async fn start(&self, provider_id: &str) -> Result<OAuthFlowView, String> {
+        self.start_with_redirect_uri(provider_id, None).await
+    }
+
+    pub async fn start_with_redirect_uri(
+        &self,
+        provider_id: &str,
+        custom_redirect_uri: Option<&str>,
+    ) -> Result<OAuthFlowView, String> {
         let provider = provider_id.trim();
         if !supports_oauth(provider) {
             return Err(format!(
                 "Provider {provider} does not support OAuth sign-in"
             ));
         }
+        let validated_redirect_uri = match custom_redirect_uri
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(ru) => Some(validate_loopback_redirect_uri(ru)?),
+            None => None,
+        };
+        let has_loopback = validated_redirect_uri.is_some();
 
         let short_uuid = &Uuid::now_v7().simple().to_string()[..12];
         let flow_id = format!("oauth-{short_uuid}");
@@ -344,18 +363,23 @@ impl OAuthFlowManager {
 
         let flow = match provider {
             "anthropic" => {
-                let auth_req = AnthropicOAuth::build_authorization_request(true, None)
-                    .map_err(|e| e.message)?;
+                let auth_req = AnthropicOAuth::build_authorization_request(
+                    !has_loopback,
+                    validated_redirect_uri.as_deref(),
+                )
+                .map_err(|e| e.message)?;
                 ActiveOAuthFlow {
                     flow_id,
                     provider_id: provider.to_owned(),
                     abort,
                     status: "pending".to_owned(),
                     auth_url: Some(auth_req.url.clone()),
-                    instructions: Some(
-                        "Open the authorization URL in your browser and paste the authorization code."
-                            .to_owned(),
-                    ),
+                    redirect_uri: Some(auth_req.redirect_uri.clone()),
+                    instructions: Some(if has_loopback {
+                        "Authorize in your browser — C1 will complete automatically on redirect (or paste the callback URL / code below).".to_owned()
+                    } else {
+                        "Open the authorization URL in your browser and paste the authorization code.".to_owned()
+                    }),
                     device_code: None,
                     verification_uri: None,
                     prompt_message: Some("Paste the authorization code (code#state):".to_owned()),
@@ -365,18 +389,23 @@ impl OAuthFlowManager {
                 }
             }
             "openai-codex" => {
-                let auth_req = OpenAiCodexOAuth::build_authorization_request(Some("c1"), None)
-                    .map_err(|e| e.message)?;
+                let auth_req = OpenAiCodexOAuth::build_authorization_request(
+                    Some("c1"),
+                    validated_redirect_uri.as_deref(),
+                )
+                .map_err(|e| e.message)?;
                 ActiveOAuthFlow {
                     flow_id,
                     provider_id: provider.to_owned(),
                     abort,
                     status: "pending".to_owned(),
                     auth_url: Some(auth_req.url.clone()),
-                    instructions: Some(
-                        "Authorize in your browser and paste the redirect URL or authorization code."
-                            .to_owned(),
-                    ),
+                    redirect_uri: Some(auth_req.redirect_uri.clone()),
+                    instructions: Some(if has_loopback {
+                        "Authorize in your browser — C1 will complete automatically on redirect (or paste the callback URL below).".to_owned()
+                    } else {
+                        "Authorize in your browser and paste the redirect URL or authorization code.".to_owned()
+                    }),
                     device_code: None,
                     verification_uri: None,
                     prompt_message: Some(
@@ -391,7 +420,7 @@ impl OAuthFlowManager {
                 let cfg = self.options.gemini_cli_config.clone();
                 let oauth = GoogleGeminiCliOAuth::new(cfg.clone(), Arc::clone(&self.options.http));
                 let auth_req = oauth
-                    .build_authorization_request(None)
+                    .build_authorization_request(validated_redirect_uri.as_deref())
                     .map_err(|e| e.message)?;
                 ActiveOAuthFlow {
                     flow_id,
@@ -399,10 +428,12 @@ impl OAuthFlowManager {
                     abort,
                     status: "pending".to_owned(),
                     auth_url: Some(auth_req.url.clone()),
-                    instructions: Some(
-                        "Sign in with Google and paste the redirect URL or authorization code."
-                            .to_owned(),
-                    ),
+                    redirect_uri: Some(auth_req.redirect_uri.clone()),
+                    instructions: Some(if has_loopback {
+                        "Sign in with Google — C1 will complete automatically on redirect (or paste the callback URL below).".to_owned()
+                    } else {
+                        "Sign in with Google and paste the redirect URL or authorization code.".to_owned()
+                    }),
                     device_code: None,
                     verification_uri: None,
                     prompt_message: Some(
@@ -421,7 +452,7 @@ impl OAuthFlowManager {
                 let oauth =
                     GoogleAntigravityOAuth::new(cfg.clone(), Arc::clone(&self.options.http));
                 let auth_req = oauth
-                    .build_authorization_request(None)
+                    .build_authorization_request(validated_redirect_uri.as_deref())
                     .map_err(|e| e.message)?;
                 ActiveOAuthFlow {
                     flow_id,
@@ -429,10 +460,12 @@ impl OAuthFlowManager {
                     abort,
                     status: "pending".to_owned(),
                     auth_url: Some(auth_req.url.clone()),
-                    instructions: Some(
-                        "Sign in with Google and paste the redirect URL or authorization code."
-                            .to_owned(),
-                    ),
+                    redirect_uri: Some(auth_req.redirect_uri.clone()),
+                    instructions: Some(if has_loopback {
+                        "Sign in with Google — C1 will complete automatically on redirect (or paste the callback URL below).".to_owned()
+                    } else {
+                        "Sign in with Google and paste the redirect URL or authorization code.".to_owned()
+                    }),
                     device_code: None,
                     verification_uri: None,
                     prompt_message: Some(
@@ -460,6 +493,7 @@ impl OAuthFlowManager {
                     abort: abort.clone(),
                     status: "pending".to_owned(),
                     auth_url: Some(dc.verification_uri.clone()),
+                    redirect_uri: None,
                     instructions: Some(instructions),
                     device_code: Some(dc.user_code.clone()),
                     verification_uri: Some(dc.verification_uri.clone()),

@@ -18,6 +18,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
 use crate::mcp_catalog::McpRawTool;
+use crate::mcp_oauth::{WwwAuthenticateChallenge, parse_www_authenticate_headers};
 use crate::mcp_secrets::{
     McpSecretBundle, fingerprint_secret_bundle, is_disallowed_mcp_env_key,
     is_forbidden_mcp_header_name, is_safe_mcp_env_key, is_valid_mcp_header_name,
@@ -29,11 +30,37 @@ use crate::mcp_ssrf::{
 };
 use crate::shared::{BoxFuture, StdioMcpEvent, StdioMcpSpawner, StdioMcpStartRequest};
 
-pub const MCP_PROTOCOL_VERSION_LATEST: &str = "2025-03-26";
+pub const MCP_PROTOCOL_VERSION_LATEST: &str = "2025-11-25";
+pub const MCP_PROTOCOL_VERSION_PREV: &str = "2025-03-26";
 pub const MCP_PROTOCOL_VERSION_COMPAT: &str = "2024-11-05";
 pub const MCP_MAX_TOOLS_LIST_PAGES: usize = 50;
 pub const MCP_DEFAULT_IDLE_TIMEOUT_MS: u64 = 5 * 60 * 1000;
 pub const MCP_DEFAULT_REQUEST_TIMEOUT_MS: u64 = 60_000;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpAuthMode {
+    #[default]
+    Static,
+    OAuth,
+}
+
+impl McpAuthMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Static => "static",
+            Self::OAuth => "oauth",
+        }
+    }
+
+    pub fn parse(raw: Option<&str>) -> Option<Self> {
+        match raw.map(str::trim) {
+            None | Some("") | Some("static") => Some(Self::Static),
+            Some("oauth") => Some(Self::OAuth),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -66,6 +93,7 @@ pub struct McpConnectConfig {
     pub server_id: String,
     pub name: String,
     pub transport: McpTransportKind,
+    pub auth_mode: McpAuthMode,
     pub url: Option<String>,
     pub headers: BTreeMap<String, String>,
     pub allow_private_network: bool,
@@ -167,6 +195,7 @@ pub enum McpClientError {
     Unauthorized {
         status: Option<u16>,
         message: String,
+        www_authenticate: Option<WwwAuthenticateChallenge>,
     },
     HttpStatus {
         status: u16,
@@ -185,16 +214,50 @@ pub enum McpClientError {
     Transport(String),
 }
 
+impl McpClientError {
+    pub fn www_authenticate(&self) -> Option<&WwwAuthenticateChallenge> {
+        match self {
+            Self::Unauthorized {
+                www_authenticate, ..
+            } => www_authenticate.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub fn insufficient_scope(&self) -> Option<Option<&str>> {
+        match self {
+            Self::Unauthorized {
+                status: Some(403),
+                www_authenticate: Some(ch),
+                ..
+            } if ch.is_insufficient_scope() => Some(ch.scope.as_deref()),
+            _ => None,
+        }
+    }
+
+    pub fn is_http_401(&self) -> bool {
+        matches!(
+            self,
+            Self::Unauthorized {
+                status: Some(401),
+                ..
+            }
+        )
+    }
+}
+
 impl fmt::Display for McpClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unauthorized {
                 status: Some(code),
                 message,
+                ..
             } => write!(f, "MCP HTTP {code} unauthorized: {message}"),
             Self::Unauthorized {
                 status: None,
                 message,
+                ..
             } => write!(f, "MCP unauthorized: {message}"),
             Self::HttpStatus { status, message } => write!(f, "MCP HTTP {status}: {message}"),
             Self::JsonRpc { code, message, .. } => {
@@ -451,11 +514,30 @@ async fn execute_http_jsonrpc_post(
             .map(ToOwned::to_owned);
 
         if status == 401 || status == 403 {
+            let www_auth_values: Vec<String> = resp
+                .headers()
+                .get_all("www-authenticate")
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .map(ToOwned::to_owned)
+                .collect();
+            let www_authenticate =
+                parse_www_authenticate_headers(www_auth_values.iter().map(String::as_str));
+
             let err_body = read_bounded_body_bytes(resp, 4096)
                 .await
                 .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
                 .unwrap_or_default();
-            let detail = if err_body.is_empty() {
+            let detail = if let Some(ref ch) = www_authenticate
+                && ch.is_insufficient_scope()
+            {
+                match (&ch.scope, &ch.error_description) {
+                    (Some(sc), Some(desc)) => format!("insufficient_scope ({sc}): {desc}"),
+                    (Some(sc), None) => format!("insufficient_scope ({sc})"),
+                    (None, Some(desc)) => format!("insufficient_scope: {desc}"),
+                    (None, None) => "insufficient_scope".to_owned(),
+                }
+            } else if err_body.is_empty() {
                 format!("HTTP {status}")
             } else {
                 err_body
@@ -463,6 +545,7 @@ async fn execute_http_jsonrpc_post(
             return Err(McpClientError::Unauthorized {
                 status: Some(status),
                 message: detail,
+                www_authenticate,
             });
         }
 
@@ -700,7 +783,9 @@ async fn spawn_http_transport_session(
             merged_headers.insert(kt.to_owned(), vt.to_owned());
         }
     }
-    if let Some(bundle) = secret_bundle {
+    if let Some(bundle) = secret_bundle
+        && config.auth_mode == McpAuthMode::Static
+    {
         for (k, v) in &bundle.headers {
             let kt = k.trim();
             let vt = v.trim();
@@ -709,7 +794,12 @@ async fn spawn_http_transport_session(
             }
         }
     }
-    let bearer_token = secret_bundle.and_then(|b| b.bearer_token.clone());
+    let bearer_token = match config.auth_mode {
+        McpAuthMode::OAuth => secret_bundle
+            .and_then(|b| b.oauth.as_ref())
+            .and_then(|o| o.access_token.clone()),
+        McpAuthMode::Static => secret_bundle.and_then(|b| b.bearer_token.clone()),
+    };
     let target_url = validated.url.to_string();
 
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<SessionTransportCmd>();
@@ -1380,13 +1470,26 @@ async fn perform_mcp_handshake(
     {
         Ok(res) => res,
         Err(McpClientError::JsonRpc { .. }) => {
-            session
+            match session
                 .request(
                     "initialize",
-                    Some(init_params(MCP_PROTOCOL_VERSION_COMPAT)),
+                    Some(init_params(MCP_PROTOCOL_VERSION_PREV)),
                     timeout,
                 )
-                .await?
+                .await
+            {
+                Ok(res) => res,
+                Err(McpClientError::JsonRpc { .. }) => {
+                    session
+                        .request(
+                            "initialize",
+                            Some(init_params(MCP_PROTOCOL_VERSION_COMPAT)),
+                            timeout,
+                        )
+                        .await?
+                }
+                Err(other) => return Err(other),
+            }
         }
         Err(other) => return Err(other),
     };
@@ -1554,7 +1657,7 @@ struct PooledEntry {
 enum ManagerCmd {
     AcquireSession {
         config: Box<McpConnectConfig>,
-        secret_bundle: Option<McpSecretBundle>,
+        secret_bundle: Option<Box<McpSecretBundle>>,
         reply: oneshot::Sender<Result<McpTransportSession, McpClientError>>,
     },
     InvalidateIfMatches {
@@ -1711,7 +1814,9 @@ impl McpClientManager {
                                     server_id: config.server_id.clone(),
                                     config_digest: config.config_digest.clone(),
                                     secret_revision: config.secret_revision,
-                                    secret_fingerprint: fingerprint_secret_bundle(secret_bundle.as_ref()),
+                                    secret_fingerprint: fingerprint_secret_bundle(
+                                        secret_bundle.as_deref(),
+                                    ),
                                     egress_allowed_hosts: sorted_egress,
                                 };
 
@@ -1768,7 +1873,7 @@ impl McpClientManager {
                                 tokio::spawn(async move {
                                     let res = connect_initialized_session(
                                         &config,
-                                        secret_bundle.as_ref(),
+                                        secret_bundle.as_deref(),
                                         spawner_clone.as_ref(),
                                         on_denied_clone,
                                         request_timeout,
@@ -1881,7 +1986,7 @@ impl McpClientManager {
         self.cmd_tx
             .send(ManagerCmd::AcquireSession {
                 config: Box::new(config),
-                secret_bundle,
+                secret_bundle: secret_bundle.map(Box::new),
                 reply: tx,
             })
             .map_err(|_| McpClientError::Transport("McpClientManager actor closed".to_owned()))?;

@@ -11,6 +11,7 @@ pub mod malleability;
 pub mod mcp;
 pub mod mcp_catalog;
 pub mod mcp_client;
+pub mod mcp_oauth;
 pub mod mcp_secrets;
 pub mod mcp_ssrf;
 pub mod memory;

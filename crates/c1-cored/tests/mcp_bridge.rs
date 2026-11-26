@@ -19,7 +19,7 @@ use c1_cored::mcp_catalog::{
     McpCatalogStore, McpRawTool, McpToolAnnotations, compute_catalog_digest,
 };
 use c1_cored::mcp_client::{
-    McpClientManager, McpClientManagerOptions, McpConnectConfig, McpTransportKind,
+    McpAuthMode, McpClientManager, McpClientManagerOptions, McpConnectConfig, McpTransportKind,
     is_mcp_auth_error,
 };
 use c1_cored::mcp_secrets::{
@@ -214,6 +214,7 @@ async fn mcp_ssrf_and_secret_validation_enforces_zero_trust_boundaries() {
                 headers: bad_headers,
                 env: BTreeMap::new(),
                 allowed_hosts: Vec::new(),
+                oauth: None,
             })
             .is_err()
         );
@@ -243,6 +244,7 @@ async fn mcp_ssrf_and_secret_validation_enforces_zero_trust_boundaries() {
                 headers: BTreeMap::new(),
                 env: bad_env,
                 allowed_hosts: Vec::new(),
+                oauth: None,
             })
             .is_err()
         );
@@ -267,6 +269,7 @@ async fn mcp_ssrf_and_secret_validation_enforces_zero_trust_boundaries() {
             "API.GitHub.com.".to_owned(),
             "*.enterprise.local".to_owned(),
         ],
+        oauth: None,
     })
     .unwrap();
     assert!(meta.has_bearer_token);
@@ -570,6 +573,7 @@ async fn streamable_http_mcp_server_catalog_fts5_invoke_and_rug_pull_detection()
                 headers: BTreeMap::new(),
                 env: BTreeMap::new(),
                 allowed_hosts: vec!["127.0.0.1".to_owned()],
+                oauth: None,
             },
         )
         .await
@@ -581,6 +585,12 @@ async fn streamable_http_mcp_server_catalog_fts5_invoke_and_rug_pull_detection()
         url: Some(&url),
         headers: &BTreeMap::new(),
         allow_private_network: true,
+        auth_mode: McpAuthMode::Static,
+        oauth_client_id: None,
+        oauth_client_metadata_url: None,
+        oauth_scopes: &[],
+        oauth_connected: false,
+        oauth_issuer: None,
         command: None,
         args: &[],
         cwd: None,
@@ -602,6 +612,16 @@ async fn streamable_http_mcp_server_catalog_fts5_invoke_and_rug_pull_detection()
         url: Some(url.clone()),
         headers: BTreeMap::new(),
         allow_private_network: true,
+        auth_mode: McpAuthMode::Static,
+        oauth_client_id: None,
+        oauth_client_metadata_url: None,
+        oauth_scopes: Vec::new(),
+        oauth_connected: false,
+        oauth_issuer: None,
+        oauth_granted_scope: None,
+        oauth_required_scope: None,
+        oauth_expires_at_ms: None,
+        oauth_resource_metadata_url: None,
         command: None,
         args: Vec::new(),
         cwd: None,
@@ -637,6 +657,7 @@ async fn streamable_http_mcp_server_catalog_fts5_invoke_and_rug_pull_detection()
                 headers: BTreeMap::new(),
                 env: BTreeMap::new(),
                 allowed_hosts: vec!["127.0.0.1".to_owned()],
+                oauth: None,
             }),
         )
         .await
@@ -719,6 +740,7 @@ async fn streamable_http_mcp_server_catalog_fts5_invoke_and_rug_pull_detection()
         catalog: catalog.clone(),
         clients: clients.clone(),
         secrets: Arc::clone(&secrets),
+        oauth_manager: None,
         get_servers: Arc::new(move || {
             let snap = servers_rx.borrow().clone();
             Box::pin(async move { snap })
@@ -726,6 +748,8 @@ async fn streamable_http_mcp_server_catalog_fts5_invoke_and_rug_pull_detection()
         get_modules: Arc::new(|| Box::pin(async { BTreeMap::new() })),
         get_egress_hosts: None,
         mark_server_auth_required: None,
+        mark_server_oauth_step_up: None,
+        on_oauth_token_refreshed: None,
     });
     assert!(ext.sections.is_empty());
     assert_eq!(ext.tools.len(), 2);
@@ -1034,6 +1058,7 @@ async fn sandboxed_stdio_spawner_multiplexing_and_turn_tail_kv_hygiene() {
         server_id: "sqlite-local".to_owned(),
         name: "Local SQLite".to_owned(),
         transport: McpTransportKind::Stdio,
+        auth_mode: McpAuthMode::Static,
         url: None,
         headers: BTreeMap::new(),
         allow_private_network: false,
@@ -1058,6 +1083,7 @@ async fn sandboxed_stdio_spawner_multiplexing_and_turn_tail_kv_hygiene() {
         headers: BTreeMap::new(),
         env: secret_env,
         allowed_hosts: Vec::new(),
+        oauth: None,
     };
     let mut ro_cfg = McpConnectConfig {
         project_id: "proj-stdio".to_owned(),
@@ -1065,6 +1091,7 @@ async fn sandboxed_stdio_spawner_multiplexing_and_turn_tail_kv_hygiene() {
         server_id: "sqlite-local".to_owned(),
         name: "Local SQLite".to_owned(),
         transport: McpTransportKind::Stdio,
+        auth_mode: McpAuthMode::Static,
         url: None,
         headers: BTreeMap::new(),
         allow_private_network: false,
@@ -1136,6 +1163,16 @@ async fn sandboxed_stdio_spawner_multiplexing_and_turn_tail_kv_hygiene() {
         url: None,
         headers: BTreeMap::new(),
         allow_private_network: false,
+        auth_mode: McpAuthMode::Static,
+        oauth_client_id: None,
+        oauth_client_metadata_url: None,
+        oauth_scopes: Vec::new(),
+        oauth_connected: false,
+        oauth_issuer: None,
+        oauth_granted_scope: None,
+        oauth_required_scope: None,
+        oauth_expires_at_ms: None,
+        oauth_resource_metadata_url: None,
         command: Some("cmd".to_owned()),
         args: Vec::new(),
         cwd: None,
@@ -1255,6 +1292,7 @@ async fn sandboxed_stdio_spawner_multiplexing_and_turn_tail_kv_hygiene() {
                     headers: BTreeMap::new(),
                     env: BTreeMap::new(),
                     allowed_hosts: vec!["sentry.io".to_owned()],
+                    oauth: None,
                 },
             )
             .await

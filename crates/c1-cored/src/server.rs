@@ -92,26 +92,27 @@ use crate::malleability::{
     schedule_to_view, sync_modules_to_registry, timeline_to_view, verification_to_view,
 };
 use crate::mcp::{
-    C1McpExtensionDeps, MCP_HTTP_EXECUTOR_SENTINEL, McpInvokeAccessTier, McpServerConfigDigestSpec,
+    C1McpExtensionDeps, MCP_HTTP_EXECUTOR_SENTINEL, McpInvokeAccessTier,
     McpUpsertTransitionInput, StoredMcpServerConfig, TurnTailModuleInput, TurnTailModuleToolInput,
     apply_mcp_upsert_transition, apply_sync_diff_to_server, build_turn_tail_injection,
     c1_mcp_servers_doc, c1_turn_tail_state_doc, catalog_tool_to_view,
-    compute_mcp_server_config_digest, create_c1_mcp_extension, has_unacknowledged_schema_change,
-    is_safe_mcp_server_id, mcp_server_to_connect_config_with_egress,
-    mcp_server_to_move_secret_view, mcp_server_to_view, validate_and_prepare_mcp_invoke_call,
+    create_c1_mcp_extension, has_unacknowledged_schema_change, is_safe_mcp_server_id,
+    mcp_server_to_connect_config_with_egress, mcp_server_to_move_secret_view, mcp_server_to_view,
+    recompute_server_config_digest, validate_and_prepare_mcp_invoke_call,
 };
 use crate::mcp_catalog::{CatalogSearchOptions, McpCatalogStore};
 use crate::mcp_client::{
-    McpClientError, McpClientManager, McpTransportKind, StdioCapabilityDeniedEvent,
+    McpAuthMode, McpClientError, McpClientManager, McpTransportKind, StdioCapabilityDeniedEvent,
     is_mcp_auth_error,
 };
+use crate::mcp_oauth::{McpOAuthManager, McpOAuthRefreshError, McpOAuthStartInput};
 use crate::mcp_secrets::{
     InMemoryMcpSecretStore, KeychainMcpSecretStore, KeychainMcpSecretStoreOptions, McpSecretBundle,
     McpSecretStore, McpServerSecretTransferEntry, is_disallowed_mcp_env_key,
     is_forbidden_mcp_header_name, is_safe_mcp_env_key, is_secret_like_mcp_env_key,
     is_secret_like_mcp_header_name, is_valid_mcp_header_name,
 };
-use crate::mcp_ssrf::validate_mcp_http_url;
+use crate::mcp_ssrf::{validate_cimd_url, validate_mcp_http_url};
 use crate::memory::{MemoryLinkInput, MemoryQueryOptions, MemoryUpsertInput, ProjectMemoryStore};
 use crate::models::{BuildC1ModelsOptions, BuiltModels, C1ModelMode, build_c1_models};
 use crate::module_share::{export_module_bundle, parse_module_bundle_or_link};
@@ -981,6 +982,7 @@ struct OpenSlotParams {
     built_models: BuiltModels,
     default_model: ModelSelection,
     mcp_secrets: Arc<dyn McpSecretStore>,
+    mcp_oauth: McpOAuthManager,
     codemode_sandbox: Arc<CodemodeSandbox>,
     profile: ProfileStore,
     change_tx: Arc<watch::Sender<u64>>,
@@ -1568,6 +1570,112 @@ async fn open_project_slot(
         })
     });
 
+    let session_rx_for_step_up = session_rx.clone();
+    let change_tx_for_step_up = Arc::clone(&params.change_tx);
+    let mark_oauth_step_up = (!read_only).then(|| -> crate::mcp::MarkServerOAuthStepUpFn {
+        Arc::new(
+            move |server_id: String,
+                  required_scope: Option<String>,
+                  resource_metadata_url: Option<String>,
+                  reason: String| {
+                let maybe_sess = session_rx_for_step_up.borrow().clone();
+                let change_tx = Arc::clone(&change_tx_for_step_up);
+                Box::pin(async move {
+                    let Some(sess) = maybe_sess else {
+                        return;
+                    };
+                    if sess.is_read_only() {
+                        return;
+                    }
+                    let bg = background_context();
+                    let now_ms = now_unix_ms();
+                    let _ = sess
+                        .commit(
+                            move |tx| {
+                                let sid = server_id.clone();
+                                let req_scope = required_scope.clone();
+                                let rm_url = resource_metadata_url.clone();
+                                let reason = reason.clone();
+                                async move {
+                                    let mut doc = tx
+                                        .conversation_doc(
+                                            c1_mcp_servers_doc(),
+                                            ROOT_CONVERSATION_ID,
+                                        )
+                                        .await?;
+                                    if let Some(srv) = doc.items.get_mut(&sid) {
+                                        srv.auth_required = true;
+                                        if req_scope.is_some() {
+                                            srv.oauth_required_scope = req_scope;
+                                        }
+                                        if rm_url.is_some() {
+                                            srv.oauth_resource_metadata_url = rm_url;
+                                        }
+                                        srv.last_error = Some(reason);
+                                        srv.updated_at_ms = now_ms;
+                                        doc.flush()?;
+                                    }
+                                    Ok(())
+                                }
+                            },
+                            &bg,
+                        )
+                        .await;
+                    bump_change(&change_tx);
+                })
+            },
+        )
+    });
+
+    let session_rx_for_oauth_meta = session_rx.clone();
+    let change_tx_for_oauth_meta = Arc::clone(&params.change_tx);
+    let on_oauth_token_refreshed =
+        (!read_only).then(|| -> crate::mcp::OnOAuthTokenRefreshedFn {
+            Arc::new(
+                move |server_id: String, expires_at_ms: Option<u64>, scope: Option<String>| {
+                    let maybe_sess = session_rx_for_oauth_meta.borrow().clone();
+                    let change_tx = Arc::clone(&change_tx_for_oauth_meta);
+                    Box::pin(async move {
+                        let Some(sess) = maybe_sess else {
+                            return;
+                        };
+                        if sess.is_read_only() {
+                            return;
+                        }
+                        let bg = background_context();
+                        let now_ms = now_unix_ms();
+                        let _ = sess
+                            .commit(
+                                move |tx| {
+                                    let sid = server_id.clone();
+                                    let scope = scope.clone();
+                                    async move {
+                                        let mut doc = tx
+                                            .conversation_doc(
+                                                c1_mcp_servers_doc(),
+                                                ROOT_CONVERSATION_ID,
+                                            )
+                                            .await?;
+                                        if let Some(srv) = doc.items.get_mut(&sid) {
+                                            srv.oauth_expires_at_ms = expires_at_ms;
+                                            if scope.is_some() {
+                                                srv.oauth_granted_scope = scope;
+                                            }
+                                            srv.updated_at_ms = now_ms;
+                                            doc.flush()?;
+                                        }
+                                        Ok(())
+                                    }
+                                },
+                                &bg,
+                            )
+                            .await;
+                        bump_change(&change_tx);
+                    })
+                },
+            )
+        });
+
     let epoch_for_mcp = Arc::clone(&epoch);
     let mcp_ext = create_c1_mcp_extension(C1McpExtensionDeps {
         project_id: params.project_id.clone(),
@@ -1575,10 +1683,13 @@ async fn open_project_slot(
         catalog: mcp_catalog.clone(),
         clients: mcp_clients.clone(),
         secrets: Arc::clone(&params.mcp_secrets),
+        oauth_manager: Some(params.mcp_oauth.clone()),
         get_servers,
         get_modules,
         get_egress_hosts: Some(get_egress_hosts),
         mark_server_auth_required: mark_auth_required,
+        mark_server_oauth_step_up: mark_oauth_step_up,
+        on_oauth_token_refreshed,
     });
 
     let epoch_for_mod = Arc::clone(&epoch);
@@ -1829,6 +1940,19 @@ async fn reconcile_mcp_auth_on_destination(
                     "Failed persisting transferred MCP credentials to host Keychain: {err_msg}; reconfigure via mcp.set_secret"
                 )),
             ));
+        } else if srv.auth_mode == McpAuthMode::OAuth {
+            let has_oauth = mcp_secrets
+                .get_secret(&slot.project_id, &srv.server_id)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|b| b.oauth.clone())
+                .is_some_and(|o| o.has_access_token());
+            let reason = (!has_oauth).then(|| {
+                "Host-local MCP OAuth credentials are missing on this Core host; reconnect OAuth"
+                    .to_owned()
+            });
+            updates.push((srv.server_id.clone(), !has_oauth, reason));
         } else if srv.has_secret {
             let present = mcp_secrets
                 .has_secret(&slot.project_id, &srv.server_id)
@@ -2195,6 +2319,7 @@ struct CoreDaemonInner {
     profile: ProfileStore,
     built_models: BuiltModels,
     mcp_secrets: Arc<dyn McpSecretStore>,
+    mcp_oauth: McpOAuthManager,
     oauth_manager: OAuthFlowManager,
     codemode_sandbox: Arc<CodemodeSandbox>,
     actor_tx: mpsc::UnboundedSender<DaemonActorCmd>,
@@ -2346,6 +2471,7 @@ impl C1CoreDaemon {
             })
             .unwrap_or_else(|| built_models.default_model.clone());
 
+        let mcp_oauth = McpOAuthManager::new(Arc::clone(&mcp_secrets));
         let oauth_manager = OAuthFlowManager::new(
             Arc::clone(&built_models.credentials),
             config.owner_id.clone(),
@@ -2379,6 +2505,7 @@ impl C1CoreDaemon {
                 profile,
                 built_models,
                 mcp_secrets,
+                mcp_oauth,
                 oauth_manager,
                 codemode_sandbox,
                 actor_tx,
@@ -2447,6 +2574,7 @@ impl C1CoreDaemon {
     pub async fn shutdown(&self) -> Result<(), String> {
         let _ = self.inner.shutdown_tx.send(true);
         self.inner.oauth_manager.cancel_all().await;
+        self.inner.mcp_oauth.cancel_all().await;
 
         let (tx, rx) = oneshot::channel();
         if self
@@ -2871,6 +2999,7 @@ impl C1CoreDaemon {
             built_models: self.inner.built_models.clone(),
             default_model,
             mcp_secrets: Arc::clone(&self.inner.mcp_secrets),
+            mcp_oauth: self.inner.mcp_oauth.clone(),
             codemode_sandbox: Arc::clone(&self.inner.codemode_sandbox),
             profile: self.inner.profile.clone(),
             change_tx: Arc::clone(&self.inner.change_tx),
@@ -3193,6 +3322,7 @@ impl C1CoreDaemon {
                 built_models: self.inner.built_models.clone(),
                 default_model,
                 mcp_secrets: Arc::clone(&self.inner.mcp_secrets),
+            mcp_oauth: self.inner.mcp_oauth.clone(),
                 codemode_sandbox: Arc::clone(&self.inner.codemode_sandbox),
                 profile: self.inner.profile.clone(),
                 change_tx: Arc::clone(&self.inner.change_tx),
@@ -3504,6 +3634,7 @@ impl C1CoreDaemon {
             built_models: self.inner.built_models.clone(),
             default_model,
             mcp_secrets: Arc::clone(&self.inner.mcp_secrets),
+            mcp_oauth: self.inner.mcp_oauth.clone(),
             codemode_sandbox: Arc::clone(&self.inner.codemode_sandbox),
             profile: self.inner.profile.clone(),
             change_tx: Arc::clone(&self.inner.change_tx),
@@ -3615,6 +3746,7 @@ impl C1CoreDaemon {
                         headers: entry.headers.clone(),
                         env: entry.env.clone(),
                         allowed_hosts: entry.allowed_hosts.clone(),
+                        oauth: None,
                     },
                 )
                 .await
@@ -3830,6 +3962,7 @@ impl C1CoreDaemon {
             built_models: self.inner.built_models.clone(),
             default_model,
             mcp_secrets: Arc::clone(&self.inner.mcp_secrets),
+            mcp_oauth: self.inner.mcp_oauth.clone(),
             codemode_sandbox: Arc::clone(&self.inner.codemode_sandbox),
             profile: self.inner.profile.clone(),
             change_tx: Arc::clone(&self.inner.change_tx),
@@ -3949,6 +4082,7 @@ impl C1CoreDaemon {
             built_models: self.inner.built_models.clone(),
             default_model,
             mcp_secrets: Arc::clone(&self.inner.mcp_secrets),
+            mcp_oauth: self.inner.mcp_oauth.clone(),
             codemode_sandbox: Arc::clone(&self.inner.codemode_sandbox),
             profile: self.inner.profile.clone(),
             change_tx: Arc::clone(&self.inner.change_tx),
@@ -4076,6 +4210,7 @@ impl C1CoreDaemon {
             built_models: self.inner.built_models.clone(),
             default_model,
             mcp_secrets: Arc::clone(&self.inner.mcp_secrets),
+            mcp_oauth: self.inner.mcp_oauth.clone(),
             codemode_sandbox: Arc::clone(&self.inner.codemode_sandbox),
             profile: self.inner.profile.clone(),
             change_tx: Arc::clone(&self.inner.change_tx),
@@ -4270,12 +4405,18 @@ impl C1CoreDaemon {
                 self.rpc_prefs_delete(key, confirmed).await
             }
             C1Request::RecoverySummary => self.rpc_recovery_summary().await,
-            C1Request::AuthOAuthStart { provider_id } => {
-                match self.inner.oauth_manager.start(&provider_id).await {
-                    Ok(flow) => C1Response::AuthOAuthOk { flow },
-                    Err(e) => error_resp("oauth_error", e),
-                }
-            }
+            C1Request::AuthOAuthStart {
+                provider_id,
+                redirect_uri,
+            } => match self
+                .inner
+                .oauth_manager
+                .start_with_redirect_uri(&provider_id, redirect_uri.as_deref())
+                .await
+            {
+                Ok(flow) => C1Response::AuthOAuthOk { flow },
+                Err(e) => error_resp("oauth_error", e),
+            },
             C1Request::AuthOAuthStatus { flow_id } => {
                 match self.inner.oauth_manager.get_status(&flow_id).await {
                     Some(flow) => C1Response::AuthOAuthOk { flow },
@@ -4581,6 +4722,10 @@ impl C1CoreDaemon {
                 url,
                 headers,
                 allow_private_network,
+                auth_mode,
+                oauth_client_id,
+                oauth_client_metadata_url,
+                oauth_scopes,
                 command,
                 args,
                 cwd,
@@ -4597,6 +4742,10 @@ impl C1CoreDaemon {
                     url,
                     headers,
                     allow_private_network,
+                    auth_mode,
+                    oauth_client_id,
+                    oauth_client_metadata_url,
+                    oauth_scopes,
                     command,
                     args,
                     cwd,
@@ -4626,6 +4775,7 @@ impl C1CoreDaemon {
                 headers,
                 env,
                 allowed_hosts,
+                oauth_client_secret,
             } => {
                 self.rpc_mcp_set_secret(
                     project_id,
@@ -4634,6 +4784,7 @@ impl C1CoreDaemon {
                     headers,
                     env,
                     allowed_hosts,
+                    oauth_client_secret,
                 )
                 .await
             }
@@ -4643,6 +4794,39 @@ impl C1CoreDaemon {
                 confirmed,
             } => {
                 self.rpc_mcp_delete_secret(project_id, server_id, confirmed)
+                    .await
+            }
+            C1Request::McpOAuthStart {
+                project_id,
+                server_id,
+                redirect_uri,
+                extra_scopes,
+            } => {
+                self.rpc_mcp_oauth_start(project_id, server_id, redirect_uri, extra_scopes)
+                    .await
+            }
+            C1Request::McpOAuthStatus {
+                project_id,
+                flow_id,
+            } => self.rpc_mcp_oauth_status(project_id, flow_id).await,
+            C1Request::McpOAuthSubmit {
+                project_id,
+                flow_id,
+                callback_url,
+            } => {
+                self.rpc_mcp_oauth_submit(project_id, flow_id, callback_url)
+                    .await
+            }
+            C1Request::McpOAuthCancel {
+                project_id,
+                flow_id,
+            } => self.rpc_mcp_oauth_cancel(project_id, flow_id).await,
+            C1Request::McpOAuthDisconnect {
+                project_id,
+                server_id,
+                confirmed,
+            } => {
+                self.rpc_mcp_oauth_disconnect(project_id, server_id, confirmed)
                     .await
             }
             C1Request::McpCatalogSearch {
@@ -6821,7 +7005,16 @@ impl C1CoreDaemon {
                                 kind: "mcp_auth_required".to_owned(),
                                 title: format!("MCP server \"{}\" needs credentials", srv.name),
                                 detail: srv.last_error.clone().unwrap_or_else(|| {
-                                    "Configure host-local secret via mcp.set_secret".to_owned()
+                                    if srv.auth_mode == McpAuthMode::OAuth {
+                                        if let Some(ref sc) = srv.oauth_required_scope {
+                                            format!("Reconnect OAuth to grant required scope: {sc}")
+                                        } else {
+                                            "Connect OAuth 2.1 credentials on this Core host"
+                                                .to_owned()
+                                        }
+                                    } else {
+                                        "Configure host-local secret via mcp.set_secret".to_owned()
+                                    }
                                 }),
                                 severity: "warning".to_owned(),
                             });
@@ -8003,6 +8196,7 @@ impl C1CoreDaemon {
             built_models: self.inner.built_models.clone(),
             default_model,
             mcp_secrets: Arc::clone(&self.inner.mcp_secrets),
+            mcp_oauth: self.inner.mcp_oauth.clone(),
             codemode_sandbox: Arc::clone(&self.inner.codemode_sandbox),
             profile: self.inner.profile.clone(),
             change_tx: Arc::clone(&self.inner.change_tx),
@@ -8740,6 +8934,7 @@ impl C1CoreDaemon {
             built_models: self.inner.built_models.clone(),
             default_model,
             mcp_secrets: Arc::clone(&self.inner.mcp_secrets),
+            mcp_oauth: self.inner.mcp_oauth.clone(),
             codemode_sandbox: Arc::clone(&self.inner.codemode_sandbox),
             profile: self.inner.profile.clone(),
             change_tx: Arc::clone(&self.inner.change_tx),
@@ -9017,6 +9212,76 @@ impl C1CoreDaemon {
         let clean_allowed_hosts: Vec<String> = clean_allowed_hosts_set.into_iter().collect();
 
         let allow_priv = params.allow_private_network.unwrap_or(false);
+        let Some(auth_mode) = McpAuthMode::parse(params.auth_mode.as_deref()) else {
+            return error_resp(
+                "invalid_argument",
+                format!(
+                    "Unsupported MCP authMode {:?}; expected 'static' or 'oauth'",
+                    params.auth_mode
+                ),
+            );
+        };
+        if transport_kind == McpTransportKind::Stdio && auth_mode == McpAuthMode::OAuth {
+            return error_resp(
+                "invalid_argument",
+                "MCP OAuth 2.1 authMode is only supported on streamable_http servers",
+            );
+        }
+
+        let clean_oauth_client_id = if auth_mode == McpAuthMode::OAuth {
+            params
+                .oauth_client_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        if let Some(ref cid) = clean_oauth_client_id
+            && (cid.len() > 256 || cid.chars().any(|c| c.is_control() || c.is_whitespace()))
+        {
+            return error_resp(
+                "invalid_argument",
+                "Invalid oauthClientId: must not contain control characters or whitespace",
+            );
+        }
+
+        let clean_oauth_cimd_url = if auth_mode == McpAuthMode::OAuth {
+            match params
+                .oauth_client_metadata_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw_cimd) => match validate_cimd_url(raw_cimd, allow_priv) {
+                    Ok(valid) => Some(valid),
+                    Err(err) => return error_resp("invalid_argument", err),
+                },
+                None => None,
+            }
+        } else {
+            None
+        };
+
+        let mut clean_oauth_scopes = Vec::new();
+        if auth_mode == McpAuthMode::OAuth {
+            let mut seen = BTreeSet::new();
+            for raw_sc in &params.oauth_scopes {
+                for tok in raw_sc.split_whitespace() {
+                    if !tok.is_empty() && seen.insert(tok.to_owned()) {
+                        if tok.chars().any(|c| c.is_control()) {
+                            return error_resp(
+                                "invalid_argument",
+                                "Invalid control characters in oauthScopes",
+                            );
+                        }
+                        clean_oauth_scopes.push(tok.to_owned());
+                    }
+                }
+            }
+        }
+
         let clean_url = params
             .url
             .as_deref()
@@ -9073,6 +9338,9 @@ impl C1CoreDaemon {
                     let clean_name = clean_name.clone();
                     let clean_url = clean_url.clone();
                     let clean_headers = clean_headers.clone();
+                    let clean_oauth_client_id = clean_oauth_client_id.clone();
+                    let clean_oauth_cimd_url = clean_oauth_cimd_url.clone();
+                    let clean_oauth_scopes = clean_oauth_scopes.clone();
                     let clean_cmd = clean_cmd.clone();
                     let args_vec = args_vec.clone();
                     let clean_cwd = clean_cwd.clone();
@@ -9093,6 +9361,10 @@ impl C1CoreDaemon {
                                 url: clean_url,
                                 headers: clean_headers,
                                 allow_private_network: allow_priv,
+                                auth_mode,
+                                oauth_client_id: clean_oauth_client_id,
+                                oauth_client_metadata_url: clean_oauth_cimd_url,
+                                oauth_scopes: clean_oauth_scopes,
                                 command: clean_cmd,
                                 args: args_vec,
                                 cwd: clean_cwd,
@@ -9128,6 +9400,27 @@ impl C1CoreDaemon {
 
         match saved_res {
             Ok(outcome) => {
+                if outcome.clear_oauth_tokens {
+                    self.inner.mcp_oauth.cancel_server(&params.project_id, &sid).await;
+                    if let Ok(Some(mut existing)) =
+                        self.inner.mcp_secrets.get_secret(&params.project_id, &sid).await
+                    {
+                        if existing.has_static_secrets() {
+                            existing.oauth = None;
+                            let _ = self
+                                .inner
+                                .mcp_secrets
+                                .set_secret(&params.project_id, &sid, existing)
+                                .await;
+                        } else {
+                            let _ = self
+                                .inner
+                                .mcp_secrets
+                                .delete_secret(&params.project_id, &sid)
+                                .await;
+                        }
+                    }
+                }
                 if outcome.clear_catalog {
                     let _ = slot.mcp_catalog.delete_server_tools(&sid).await;
                 }
@@ -9160,6 +9453,7 @@ impl C1CoreDaemon {
             Err(resp) => return resp,
         };
         let sid = server_id.trim().to_ascii_lowercase();
+        self.inner.mcp_oauth.cancel_server(&project_id, &sid).await;
         let _ = slot.mcp_clients.close_server(&sid).await;
         let _ = slot.mcp_catalog.delete_server_tools(&sid).await;
         let _ = self.inner.mcp_secrets.delete_secret(&project_id, &sid).await;
@@ -9235,12 +9529,65 @@ impl C1CoreDaemon {
             return error_resp("not_found", format!("Unknown MCP serverId: {sid}"));
         };
 
-        let secret_bundle = match self.inner.mcp_secrets.get_secret(&project_id, &sid).await {
-            Ok(b) => b,
-            Err(e) => return error_resp("mcp_secret_error", e),
+        let mut refreshed_oauth_meta: Option<(Option<u64>, Option<String>)> = None;
+        let mut secret_bundle = if server_cfg.auth_mode == McpAuthMode::OAuth {
+            match self
+                .inner
+                .mcp_oauth
+                .ensure_valid_bundle(&project_id, &sid, server_cfg.allow_private_network, None)
+                .await
+            {
+                Ok(outcome) => {
+                    if outcome.refreshed {
+                        refreshed_oauth_meta = Some((outcome.expires_at_ms, outcome.scope.clone()));
+                    }
+                    Some(outcome.bundle)
+                }
+                Err(McpOAuthRefreshError::AuthRequired(msg)) => {
+                    let sid_err = sid.clone();
+                    let msg_tx = msg.clone();
+                    let now_ms = now_unix_ms();
+                    let _ = slot
+                        .harness
+                        .session()
+                        .commit(
+                            move |tx| {
+                                let sid_err = sid_err.clone();
+                                let msg_tx = msg_tx.clone();
+                                async move {
+                                    let mut doc = tx
+                                        .conversation_doc(
+                                            c1_mcp_servers_doc(),
+                                            ROOT_CONVERSATION_ID,
+                                        )
+                                        .await?;
+                                    if let Some(s) = doc.items.get_mut(&sid_err) {
+                                        s.auth_required = true;
+                                        s.last_error = Some(msg_tx);
+                                        s.updated_at_ms = now_ms;
+                                        doc.flush()?;
+                                    }
+                                    Ok(())
+                                }
+                            },
+                            &bg,
+                        )
+                        .await;
+                    self.note_mutation();
+                    return error_resp("mcp_auth_required", msg);
+                }
+                Err(McpOAuthRefreshError::Transient(msg)) => {
+                    return error_resp("mcp_oauth_refresh_failed", msg);
+                }
+            }
+        } else {
+            match self.inner.mcp_secrets.get_secret(&project_id, &sid).await {
+                Ok(b) => b,
+                Err(e) => return error_resp("mcp_secret_error", e),
+            }
         };
 
-        if server_cfg.has_secret && secret_bundle.is_none() {
+        if server_cfg.auth_mode == McpAuthMode::Static && server_cfg.has_secret && secret_bundle.is_none() {
             let sid_err = sid.clone();
             let now_ms = now_unix_ms();
             let _ = slot
@@ -9285,14 +9632,98 @@ impl C1CoreDaemon {
             &server_cfg,
             egress_hosts,
         );
-        let list_res = match slot.mcp_clients.list_tools(connect_cfg, secret_bundle).await {
+        let mut list_attempt = slot
+            .mcp_clients
+            .list_tools(connect_cfg.clone(), secret_bundle.clone())
+            .await;
+
+        if let Err(ref first_err) = list_attempt
+            && first_err.is_http_401()
+            && server_cfg.auth_mode == McpAuthMode::OAuth
+        {
+            let failed_token = secret_bundle
+                .as_ref()
+                .and_then(|b| b.oauth.as_ref())
+                .and_then(|o| o.access_token.clone());
+            match self
+                .inner
+                .mcp_oauth
+                .ensure_valid_bundle(
+                    &project_id,
+                    &sid,
+                    server_cfg.allow_private_network,
+                    failed_token,
+                )
+                .await
+            {
+                Ok(outcome) => {
+                    refreshed_oauth_meta = Some((outcome.expires_at_ms, outcome.scope.clone()));
+                    secret_bundle = Some(outcome.bundle);
+                    list_attempt = slot
+                        .mcp_clients
+                        .list_tools(connect_cfg, secret_bundle)
+                        .await;
+                }
+                Err(McpOAuthRefreshError::AuthRequired(msg)) => {
+                    let sid_err = sid.clone();
+                    let msg_tx = msg.clone();
+                    let now_ms = now_unix_ms();
+                    let _ = slot
+                        .harness
+                        .session()
+                        .commit(
+                            move |tx| {
+                                let sid_err = sid_err.clone();
+                                let msg_tx = msg_tx.clone();
+                                async move {
+                                    let mut doc = tx
+                                        .conversation_doc(
+                                            c1_mcp_servers_doc(),
+                                            ROOT_CONVERSATION_ID,
+                                        )
+                                        .await?;
+                                    if let Some(s) = doc.items.get_mut(&sid_err) {
+                                        s.auth_required = true;
+                                        s.last_error = Some(msg_tx);
+                                        s.updated_at_ms = now_ms;
+                                        doc.flush()?;
+                                    }
+                                    Ok(())
+                                }
+                            },
+                            &bg,
+                        )
+                        .await;
+                    self.note_mutation();
+                    return error_resp("mcp_auth_required", msg);
+                }
+                Err(McpOAuthRefreshError::Transient(_)) => {}
+            }
+        }
+
+        let list_res = match list_attempt {
             Ok(r) => r,
             Err(err) => {
                 let is_cap_denied = matches!(err, McpClientError::CapabilityDenied { .. });
-                let is_auth = !is_cap_denied && is_mcp_auth_error(&err);
-                let msg = err.to_string();
+                let step_up_scope = err.insufficient_scope().map(|opt| opt.map(ToOwned::to_owned));
+                let rm_hint = err
+                    .www_authenticate()
+                    .and_then(|c| c.resource_metadata.clone());
+                let is_auth = !is_cap_denied && (step_up_scope.is_some() || is_mcp_auth_error(&err));
+                let msg = if let Some(ref sc_opt) = step_up_scope {
+                    match sc_opt.as_deref() {
+                        Some(sc) => format!(
+                            "Additional OAuth scope required ({sc}); reconnect OAuth to grant step-up scope"
+                        ),
+                        None => "Additional OAuth scope required (insufficient_scope); reconnect OAuth".to_owned(),
+                    }
+                } else {
+                    err.to_string()
+                };
                 let sid_err = sid.clone();
                 let msg_tx = msg.clone();
+                let req_scope_tx = step_up_scope.clone().flatten();
+                let rm_hint_tx = rm_hint.clone();
                 let now_ms = now_unix_ms();
                 let _ = slot
                     .harness
@@ -9301,6 +9732,8 @@ impl C1CoreDaemon {
                         move |tx| {
                             let sid_err = sid_err.clone();
                             let msg_tx = msg_tx.clone();
+                            let req_scope_tx = req_scope_tx.clone();
+                            let rm_hint_tx = rm_hint_tx.clone();
                             async move {
                                 let mut doc = tx
                                     .conversation_doc(c1_mcp_servers_doc(), ROOT_CONVERSATION_ID)
@@ -9308,6 +9741,12 @@ impl C1CoreDaemon {
                                 if let Some(s) = doc.items.get_mut(&sid_err) {
                                     if is_auth {
                                         s.auth_required = true;
+                                    }
+                                    if req_scope_tx.is_some() {
+                                        s.oauth_required_scope = req_scope_tx;
+                                    }
+                                    if rm_hint_tx.is_some() {
+                                        s.oauth_resource_metadata_url = rm_hint_tx;
                                     }
                                     s.last_error = Some(msg_tx);
                                     s.updated_at_ms = now_ms;
@@ -9319,8 +9758,11 @@ impl C1CoreDaemon {
                         &bg,
                     )
                     .await;
+                self.note_mutation();
                 let code = if is_cap_denied {
                     "capability_denied"
+                } else if step_up_scope.is_some() {
+                    "mcp_insufficient_scope"
                 } else if is_auth {
                     "mcp_auth_required"
                 } else {
@@ -9353,6 +9795,7 @@ impl C1CoreDaemon {
                     let sid_tx = sid_tx.clone();
                     let diff_tx = diff_tx.clone();
                     let proto_ver = proto_ver.clone();
+                    let refreshed_oauth_meta_tx = refreshed_oauth_meta.clone();
                     async move {
                         let mut doc = tx
                             .conversation_doc(c1_mcp_servers_doc(), ROOT_CONVERSATION_ID)
@@ -9362,6 +9805,13 @@ impl C1CoreDaemon {
                         };
                         let sync_view =
                             apply_sync_diff_to_server(srv, &diff_tx, proto_ver, ack, now_ms);
+                        srv.oauth_required_scope = None;
+                        if let Some((exp, ref sc)) = refreshed_oauth_meta_tx {
+                            srv.oauth_expires_at_ms = exp;
+                            if sc.is_some() {
+                                srv.oauth_granted_scope = sc.clone();
+                            }
+                        }
                         let should_revoke = diff_tx.changed || has_unacknowledged_schema_change(srv);
                         let srv_view = mcp_server_to_view(srv);
                         doc.flush()?;
@@ -9399,6 +9849,7 @@ impl C1CoreDaemon {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn rpc_mcp_set_secret(
         &self,
         project_id: String,
@@ -9407,6 +9858,7 @@ impl C1CoreDaemon {
         headers: BTreeMap<String, String>,
         env: BTreeMap<String, String>,
         allowed_hosts: Vec<String>,
+        oauth_client_secret: Option<String>,
     ) -> C1Response {
         let slot = match self.ensure_writable_slot(&project_id).await {
             Ok(s) => s,
@@ -9464,6 +9916,27 @@ impl C1CoreDaemon {
             );
         }
 
+        let clean_oauth_secret = oauth_client_secret
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let existing_oauth = self
+            .inner
+            .mcp_secrets
+            .get_secret(&project_id, &sid)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|b| b.oauth.clone());
+        let merged_oauth = if let Some(cs) = clean_oauth_secret {
+            let mut creds = existing_oauth.unwrap_or_default();
+            creds.client_secret = Some(cs);
+            Some(creds)
+        } else {
+            existing_oauth
+        };
+
         let meta = match self
             .inner
             .mcp_secrets
@@ -9475,6 +9948,7 @@ impl C1CoreDaemon {
                     headers,
                     env,
                     allowed_hosts: clean_allowed_hosts,
+                    oauth: merged_oauth,
                 },
             )
             .await
@@ -9507,27 +9981,11 @@ impl C1CoreDaemon {
                         srv.secret_env_keys = meta.secret_env_keys;
                         srv.secret_allowed_hosts = meta.allowed_hosts;
                         srv.secret_revision = srv.secret_revision.saturating_add(1);
-                        srv.auth_required = false;
-                        srv.last_error = None;
-                        srv.config_digest =
-                            compute_mcp_server_config_digest(&McpServerConfigDigestSpec {
-                                server_id: &srv.server_id,
-                                transport: srv.transport,
-                                url: srv.url.as_deref(),
-                                headers: &srv.headers,
-                                allow_private_network: srv.allow_private_network,
-                                command: srv.command.as_deref(),
-                                args: &srv.args,
-                                cwd: srv.cwd.as_deref(),
-                                env: &srv.env,
-                                allowed_hosts: &srv.allowed_hosts,
-                                sandbox: srv.sandbox,
-                                has_bearer_token: srv.has_bearer_token,
-                                secret_header_names: &srv.secret_header_names,
-                                secret_env_keys: &srv.secret_env_keys,
-                                secret_allowed_hosts: &srv.secret_allowed_hosts,
-                                secret_revision: srv.secret_revision,
-                            });
+                        if srv.auth_mode == McpAuthMode::Static || meta.has_oauth_tokens {
+                            srv.auth_required = false;
+                            srv.last_error = None;
+                        }
+                        srv.config_digest = recompute_server_config_digest(srv);
                         srv.updated_at_ms = now_ms;
                         let view = mcp_server_to_view(srv);
                         doc.flush()?;
@@ -9578,6 +10036,7 @@ impl C1CoreDaemon {
             Err(resp) => return resp,
         };
         let sid = server_id.trim().to_ascii_lowercase();
+        self.inner.mcp_oauth.cancel_server(&project_id, &sid).await;
         if let Err(e) = self.inner.mcp_secrets.delete_secret(&project_id, &sid).await {
             return error_resp("mcp_secret_error", e);
         }
@@ -9602,27 +10061,14 @@ impl C1CoreDaemon {
                             srv.secret_header_names.clear();
                             srv.secret_env_keys.clear();
                             srv.secret_allowed_hosts.clear();
+                            srv.oauth_connected = false;
+                            srv.oauth_issuer = None;
+                            srv.oauth_granted_scope = None;
+                            srv.oauth_required_scope = None;
+                            srv.oauth_expires_at_ms = None;
                             srv.secret_revision = srv.secret_revision.saturating_add(1);
-                            srv.auth_required = false;
-                            srv.config_digest =
-                                compute_mcp_server_config_digest(&McpServerConfigDigestSpec {
-                                    server_id: &srv.server_id,
-                                    transport: srv.transport,
-                                    url: srv.url.as_deref(),
-                                    headers: &srv.headers,
-                                    allow_private_network: srv.allow_private_network,
-                                    command: srv.command.as_deref(),
-                                    args: &srv.args,
-                                    cwd: srv.cwd.as_deref(),
-                                    env: &srv.env,
-                                    allowed_hosts: &srv.allowed_hosts,
-                                    sandbox: srv.sandbox,
-                                    has_bearer_token: false,
-                                    secret_header_names: &[],
-                                    secret_env_keys: &[],
-                                    secret_allowed_hosts: &[],
-                                    secret_revision: srv.secret_revision,
-                                });
+                            srv.auth_required = srv.auth_mode == McpAuthMode::OAuth;
+                            srv.config_digest = recompute_server_config_digest(srv);
                             srv.updated_at_ms = now_ms;
                             doc.flush()?;
                         }
@@ -9651,6 +10097,312 @@ impl C1CoreDaemon {
                 "serverId": sid,
                 "deleted": true,
             })),
+        }
+    }
+
+    async fn rpc_mcp_oauth_start(
+        &self,
+        project_id: String,
+        server_id: String,
+        redirect_uri: Option<String>,
+        extra_scopes: Vec<String>,
+    ) -> C1Response {
+        let slot = match self.ensure_writable_slot(&project_id).await {
+            Ok(s) => s,
+            Err(resp) => return resp,
+        };
+        let sid = server_id.trim().to_ascii_lowercase();
+        let bg = background_context();
+
+        let Some(server_cfg) = slot
+            .harness
+            .session()
+            .snapshot_conversation(c1_mcp_servers_doc(), ROOT_CONVERSATION_ID, &bg)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|d| d.items.get(&sid).cloned())
+        else {
+            return error_resp("not_found", format!("Unknown MCP serverId: {sid}"));
+        };
+
+        if server_cfg.transport != McpTransportKind::StreamableHttp {
+            return error_resp(
+                "invalid_argument",
+                format!("MCP server \"{sid}\" is not a streamable_http server"),
+            );
+        }
+        if server_cfg.auth_mode != McpAuthMode::OAuth {
+            return error_resp(
+                "invalid_argument",
+                format!("MCP server \"{sid}\" is not configured with authMode=\"oauth\""),
+            );
+        }
+        let Some(server_url) = server_cfg.url.clone() else {
+            return error_resp(
+                "invalid_argument",
+                format!("MCP server \"{sid}\" is missing a URL"),
+            );
+        };
+
+        match self
+            .inner
+            .mcp_oauth
+            .start_flow(McpOAuthStartInput {
+                project_id,
+                server_id: sid,
+                server_url,
+                allow_private_network: server_cfg.allow_private_network,
+                oauth_client_id: server_cfg.oauth_client_id,
+                oauth_client_metadata_url: server_cfg.oauth_client_metadata_url,
+                oauth_scopes: server_cfg.oauth_scopes,
+                required_scope: server_cfg.oauth_required_scope,
+                extra_scopes,
+                hint_resource_metadata_url: server_cfg.oauth_resource_metadata_url,
+                redirect_uri,
+            })
+            .await
+        {
+            Ok(flow) => C1Response::McpOAuthOk {
+                flow: Box::new(flow),
+                server: None,
+            },
+            Err(err) => {
+                let code = if err.contains("SSRF policy") {
+                    "ssrf_blocked"
+                } else {
+                    "mcp_oauth_error"
+                };
+                error_resp(code, err)
+            }
+        }
+    }
+
+    async fn rpc_mcp_oauth_status(&self, project_id: String, flow_id: String) -> C1Response {
+        match self.inner.mcp_oauth.get_status(&project_id, &flow_id).await {
+            Some(flow) => C1Response::McpOAuthOk {
+                flow: Box::new(flow),
+                server: None,
+            },
+            None => error_resp("not_found", format!("Unknown MCP OAuth flow {flow_id}")),
+        }
+    }
+
+    async fn rpc_mcp_oauth_submit(
+        &self,
+        project_id: String,
+        flow_id: String,
+        callback_url: String,
+    ) -> C1Response {
+        let slot = match self.ensure_writable_slot(&project_id).await {
+            Ok(s) => s,
+            Err(resp) => return resp,
+        };
+
+        let submit_res = match self
+            .inner
+            .mcp_oauth
+            .submit_callback(&project_id, &flow_id, &callback_url)
+            .await
+        {
+            Ok(res) => res,
+            Err(err) => return error_resp("mcp_oauth_error", err),
+        };
+
+        let completed = match submit_res {
+            Ok(meta) => meta,
+            Err(flow_view) => {
+                if let Some(ref err_msg) = flow_view.error {
+                    let code = if err_msg.contains("SSRF policy") {
+                        "ssrf_blocked"
+                    } else {
+                        "mcp_oauth_error"
+                    };
+                    return error_resp(code, err_msg.clone());
+                }
+                return C1Response::McpOAuthOk {
+                    flow: Box::new(flow_view),
+                    server: None,
+                };
+            }
+        };
+
+        let sid = completed.server_id.clone();
+        let _ = slot.mcp_clients.close_server(&sid).await;
+
+        let bg = background_context();
+        let now_ms = now_unix_ms();
+        let sid_tx = sid.clone();
+        let issuer_tx = completed.issuer.clone();
+        let scope_tx = completed.scope.clone();
+        let exp_tx = completed.expires_at_ms;
+
+        let updated = slot
+            .harness
+            .session()
+            .commit(
+                move |tx| {
+                    let sid_tx = sid_tx.clone();
+                    let issuer_tx = issuer_tx.clone();
+                    let scope_tx = scope_tx.clone();
+                    async move {
+                        let mut doc = tx
+                            .conversation_doc(c1_mcp_servers_doc(), ROOT_CONVERSATION_ID)
+                            .await?;
+                        let Some(srv) = doc.items.get_mut(&sid_tx) else {
+                            return Ok(None);
+                        };
+                        srv.has_secret = true;
+                        srv.oauth_connected = true;
+                        srv.oauth_issuer = Some(issuer_tx);
+                        srv.oauth_granted_scope = scope_tx;
+                        srv.oauth_required_scope = None;
+                        srv.oauth_expires_at_ms = exp_tx;
+                        srv.auth_required = false;
+                        srv.last_error = None;
+                        srv.secret_revision = srv.secret_revision.saturating_add(1);
+                        srv.config_digest = recompute_server_config_digest(srv);
+                        srv.updated_at_ms = now_ms;
+                        let view = mcp_server_to_view(srv);
+                        doc.flush()?;
+
+                        let mut policy_doc = tx
+                            .conversation_doc(c1_policy_rules_doc(), ROOT_CONVERSATION_ID)
+                            .await?;
+                        if revoke_policy_rules(
+                            &mut policy_doc,
+                            &PolicyRevokeFilter::McpServer(sid_tx),
+                            now_ms,
+                        ) > 0
+                        {
+                            policy_doc.flush()?;
+                        }
+                        Ok(Some(view))
+                    }
+                },
+                &bg,
+            )
+            .await;
+
+        match updated {
+            Ok(Some(view)) => {
+                self.note_mutation();
+                C1Response::McpOAuthOk {
+                    flow: Box::new(completed.flow),
+                    server: Some(Box::new(view)),
+                }
+            }
+            Ok(None) => error_resp("not_found", format!("MCP server {sid} was deleted")),
+            Err(e) => error_resp("mcp_error", e.to_string()),
+        }
+    }
+
+    async fn rpc_mcp_oauth_cancel(&self, project_id: String, flow_id: String) -> C1Response {
+        match self.inner.mcp_oauth.cancel_flow(&project_id, &flow_id).await {
+            Some(flow) => C1Response::McpOAuthOk {
+                flow: Box::new(flow),
+                server: None,
+            },
+            None => error_resp("not_found", format!("Unknown MCP OAuth flow {flow_id}")),
+        }
+    }
+
+    async fn rpc_mcp_oauth_disconnect(
+        &self,
+        project_id: String,
+        server_id: String,
+        confirmed: bool,
+    ) -> C1Response {
+        if !confirmed {
+            return error_resp(
+                "confirmation_required",
+                "Disconnecting MCP OAuth credentials requires confirmed=true",
+            );
+        }
+        let slot = match self.ensure_writable_slot(&project_id).await {
+            Ok(s) => s,
+            Err(resp) => return resp,
+        };
+        let sid = server_id.trim().to_ascii_lowercase();
+        self.inner.mcp_oauth.cancel_server(&project_id, &sid).await;
+
+        // Clear OAuth credentials strictly from host-local Keychain.
+        if let Ok(Some(mut existing)) = self.inner.mcp_secrets.get_secret(&project_id, &sid).await {
+            if existing.has_static_secrets() {
+                existing.oauth = None;
+                if let Err(e) = self
+                    .inner
+                    .mcp_secrets
+                    .set_secret(&project_id, &sid, existing)
+                    .await
+                {
+                    return error_resp("mcp_secret_error", e);
+                }
+            } else if let Err(e) = self.inner.mcp_secrets.delete_secret(&project_id, &sid).await {
+                return error_resp("mcp_secret_error", e);
+            }
+        }
+        let _ = slot.mcp_clients.close_server(&sid).await;
+
+        let bg = background_context();
+        let now_ms = now_unix_ms();
+        let sid_tx = sid.clone();
+        let updated = slot
+            .harness
+            .session()
+            .commit(
+                move |tx| {
+                    let sid_tx = sid_tx.clone();
+                    async move {
+                        let mut doc = tx
+                            .conversation_doc(c1_mcp_servers_doc(), ROOT_CONVERSATION_ID)
+                            .await?;
+                        let Some(srv) = doc.items.get_mut(&sid_tx) else {
+                            return Ok(None);
+                        };
+                        srv.oauth_connected = false;
+                        srv.oauth_issuer = None;
+                        srv.oauth_granted_scope = None;
+                        srv.oauth_required_scope = None;
+                        srv.oauth_expires_at_ms = None;
+                        srv.has_secret = srv.has_bearer_token
+                            || !srv.secret_header_names.is_empty()
+                            || !srv.secret_env_keys.is_empty();
+                        srv.auth_required = srv.auth_mode == McpAuthMode::OAuth;
+                        srv.last_error = None;
+                        srv.secret_revision = srv.secret_revision.saturating_add(1);
+                        srv.config_digest = recompute_server_config_digest(srv);
+                        srv.updated_at_ms = now_ms;
+                        let view = mcp_server_to_view(srv);
+                        doc.flush()?;
+
+                        let mut policy_doc = tx
+                            .conversation_doc(c1_policy_rules_doc(), ROOT_CONVERSATION_ID)
+                            .await?;
+                        if revoke_policy_rules(
+                            &mut policy_doc,
+                            &PolicyRevokeFilter::McpServer(sid_tx),
+                            now_ms,
+                        ) > 0
+                        {
+                            policy_doc.flush()?;
+                        }
+                        Ok(Some(view))
+                    }
+                },
+                &bg,
+            )
+            .await;
+
+        match updated {
+            Ok(Some(view)) => {
+                self.note_mutation();
+                C1Response::Ok {
+                    data: serde_json::to_value(view).ok(),
+                }
+            }
+            Ok(None) => error_resp("not_found", format!("MCP server {sid} was deleted")),
+            Err(e) => error_resp("mcp_error", e.to_string()),
         }
     }
 
@@ -9844,6 +10596,10 @@ struct McpUpsertRpcParams {
     url: Option<String>,
     headers: BTreeMap<String, String>,
     allow_private_network: Option<bool>,
+    auth_mode: Option<String>,
+    oauth_client_id: Option<String>,
+    oauth_client_metadata_url: Option<String>,
+    oauth_scopes: Vec<String>,
     command: Option<String>,
     args: Vec<String>,
     cwd: Option<String>,

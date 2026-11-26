@@ -131,6 +131,8 @@ pub struct OAuthFlowView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_code: Option<String>,
@@ -1035,6 +1037,10 @@ pub struct CompactionStatusView {
     pub last_decision: Option<CompactionDecisionView>,
 }
 
+fn default_mcp_auth_mode() -> String {
+    "static".to_owned()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpServerView {
@@ -1048,6 +1054,24 @@ pub struct McpServerView {
     pub headers: BTreeMap<String, String>,
     #[serde(default)]
     pub allow_private_network: bool,
+    #[serde(default = "default_mcp_auth_mode")]
+    pub auth_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_client_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_client_metadata_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub oauth_scopes: Vec<String>,
+    #[serde(default)]
+    pub oauth_connected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_issuer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_granted_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_required_scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_expires_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
     #[serde(default)]
@@ -1092,6 +1116,31 @@ pub struct McpServerView {
     pub last_error: Option<String>,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpOAuthFlowView {
+    pub flow_id: String,
+    pub project_id: String,
+    pub server_id: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1265,7 +1314,11 @@ pub enum C1Request {
     #[serde(rename = "recovery.summary")]
     RecoverySummary,
     #[serde(rename = "auth.oauth_start", rename_all = "camelCase")]
-    AuthOAuthStart { provider_id: String },
+    AuthOAuthStart {
+        provider_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        redirect_uri: Option<String>,
+    },
     #[serde(rename = "auth.oauth_status", rename_all = "camelCase")]
     AuthOAuthStatus { flow_id: String },
     #[serde(rename = "auth.oauth_submit", rename_all = "camelCase")]
@@ -1574,6 +1627,14 @@ pub enum C1Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         allow_private_network: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_mode: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        oauth_client_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        oauth_client_metadata_url: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        oauth_scopes: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         command: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         args: Vec<String>,
@@ -1611,9 +1672,42 @@ pub enum C1Request {
         env: BTreeMap<String, String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         allowed_hosts: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        oauth_client_secret: Option<String>,
     },
     #[serde(rename = "mcp.delete_secret", rename_all = "camelCase")]
     McpDeleteSecret {
+        project_id: String,
+        server_id: String,
+        confirmed: bool,
+    },
+    #[serde(rename = "mcp.oauth_start", rename_all = "camelCase")]
+    McpOAuthStart {
+        project_id: String,
+        server_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        redirect_uri: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        extra_scopes: Vec<String>,
+    },
+    #[serde(rename = "mcp.oauth_status", rename_all = "camelCase")]
+    McpOAuthStatus {
+        project_id: String,
+        flow_id: String,
+    },
+    #[serde(rename = "mcp.oauth_submit", rename_all = "camelCase")]
+    McpOAuthSubmit {
+        project_id: String,
+        flow_id: String,
+        callback_url: String,
+    },
+    #[serde(rename = "mcp.oauth_cancel", rename_all = "camelCase")]
+    McpOAuthCancel {
+        project_id: String,
+        flow_id: String,
+    },
+    #[serde(rename = "mcp.oauth_disconnect", rename_all = "camelCase")]
+    McpOAuthDisconnect {
         project_id: String,
         server_id: String,
         confirmed: bool,
@@ -1797,6 +1891,12 @@ pub enum C1Response {
     },
     #[serde(rename = "mcp.catalog_search.ok", rename_all = "camelCase")]
     McpCatalogSearchOk { tools: Vec<McpCatalogToolView> },
+    #[serde(rename = "mcp.oauth.ok", rename_all = "camelCase")]
+    McpOAuthOk {
+        flow: Box<McpOAuthFlowView>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server: Option<Box<McpServerView>>,
+    },
     #[serde(rename = "project.move.secrets_required", rename_all = "camelCase")]
     ProjectMoveSecretsRequired {
         project_id: String,
@@ -2045,6 +2145,10 @@ mod tests {
             url: Some("https://mcp.linear.app/mcp".to_owned()),
             headers: BTreeMap::new(),
             allow_private_network: Some(false),
+            auth_mode: Some("oauth".to_owned()),
+            oauth_client_id: Some("client-123".to_owned()),
+            oauth_client_metadata_url: None,
+            oauth_scopes: vec!["read".to_owned(), "write".to_owned()],
             command: None,
             args: Vec::new(),
             cwd: None,
@@ -2055,14 +2159,40 @@ mod tests {
         let raw = serde_json::to_string(&upsert).unwrap();
         assert!(raw.contains(r#""type":"mcp.upsert""#), "got {raw}");
         assert!(raw.contains(r#""serverId":"linear""#), "got {raw}");
+        assert!(raw.contains(r#""authMode":"oauth""#), "got {raw}");
         let back: C1Request = serde_json::from_str(&raw).unwrap();
         assert!(matches!(
             back,
             C1Request::McpUpsert {
                 ref server_id,
                 enabled: true,
+                ref auth_mode,
                 ..
-            } if server_id == "linear"
+            } if server_id == "linear" && auth_mode.as_deref() == Some("oauth")
+        ));
+
+        let oauth_start = C1Request::McpOAuthStart {
+            project_id: "p1".to_owned(),
+            server_id: "linear".to_owned(),
+            redirect_uri: Some("http://127.0.0.1:54321/oauth/callback".to_owned()),
+            extra_scopes: vec!["issues:write".to_owned()],
+        };
+        let oauth_raw = serde_json::to_string(&oauth_start).unwrap();
+        assert!(oauth_raw.contains(r#""type":"mcp.oauth_start""#));
+        let oauth_back: C1Request = serde_json::from_str(&oauth_raw).unwrap();
+        assert!(matches!(
+            oauth_back,
+            C1Request::McpOAuthStart { ref server_id, redirect_uri: Some(ref ru), .. }
+                if server_id == "linear" && ru == "http://127.0.0.1:54321/oauth/callback"
+        ));
+
+        let llm_start: C1Request =
+            serde_json::from_str(r#"{"type":"auth.oauth_start","providerId":"google-gemini-cli"}"#)
+                .unwrap();
+        assert!(matches!(
+            llm_start,
+            C1Request::AuthOAuthStart { ref provider_id, redirect_uri: None }
+                if provider_id == "google-gemini-cli"
         ));
 
         let prompt_json = r#"{
