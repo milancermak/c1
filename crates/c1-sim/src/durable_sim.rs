@@ -17,7 +17,7 @@ use rpi_foundation::{JsonValue, background_context};
 
 use crate::rng::SimRng;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DurableSimReport {
     pub seed: u64,
     pub operations: usize,

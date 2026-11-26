@@ -68,7 +68,7 @@ struct SimCoreNode {
     _tmp: TempDir,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthoritySimReport {
     pub seed: u64,
     pub steps_executed: usize,

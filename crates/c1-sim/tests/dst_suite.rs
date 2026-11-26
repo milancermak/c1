@@ -468,3 +468,128 @@ fn regression_standby_receive_cannot_downgrade_fenced_epoch_back_to_staging() {
         .expect_err("must refuse standby_receive at already-fenced epoch");
     assert!(err.contains("fenced"), "unexpected error message: {err}");
 }
+
+/// DST self-test ("who watches the watchmen"):
+/// Proves that replaying the same seed twice yields bit-identical simulation reports across both
+/// authority/mobility and durable/KV-prefix simulators (no hidden wall-clock/OS-RNG nondeterminism).
+#[tokio::test(flavor = "current_thread")]
+async fn dst_self_test_same_seed_is_bit_identical() {
+    for seed in [0xC151_0001_u64, 0xC151_0042_u64, 0xC151_0137_u64] {
+        let auth_a = run_authority_simulation(seed, 45)
+            .await
+            .expect("first authority replay");
+        let auth_b = run_authority_simulation(seed, 45)
+            .await
+            .expect("second authority replay");
+        assert_eq!(
+            auth_a, auth_b,
+            "authority simulation must be 100% deterministic for seed {seed}"
+        );
+
+        let dur_a = run_durable_simulation(seed, 50)
+            .await
+            .expect("first durable replay");
+        let dur_b = run_durable_simulation(seed, 50)
+            .await
+            .expect("second durable replay");
+        assert_eq!(
+            dur_a, dur_b,
+            "durable simulation must be 100% deterministic for seed {seed}"
+        );
+    }
+}
+
+/// DST self-test (mutation / fault-detection check):
+/// Verifies our RNG determinism, ClientEndpointRouter cycle/regression guards, and
+/// GatedStorage fault injection actually catch injected violations rather than silently no-oping.
+#[tokio::test(flavor = "current_thread")]
+async fn dst_self_test_fault_injection_and_guards_catch_injected_bugs() {
+    use std::collections::BTreeSet;
+    use c1_proto::client_routing::{ClientEndpointRouter, RedirectDecision};
+    use c1_proto::core::MovedTarget;
+    use rpi_durable::{GatedStorage, MemoryStorage, SessionOptions, create_session};
+    use rpi_foundation::background_context;
+
+    // 1. SimRng reproducibility across identical seeds & divergence across adjacent seeds.
+    let mut r1 = SimRng::new(0xCAFE_BABE);
+    let mut r2 = SimRng::new(0xCAFE_BABE);
+    let mut r3 = SimRng::new(0xCAFE_BABF);
+    let s1: Vec<u64> = (0..16).map(|_| r1.next_u64()).collect();
+    let s2: Vec<u64> = (0..16).map(|_| r2.next_u64()).collect();
+    let s3: Vec<u64> = (0..16).map(|_| r3.next_u64()).collect();
+    assert_eq!(s1, s2, "SimRng must be deterministic for identical seeds");
+    assert_ne!(s1, s3, "SimRng must diverge for distinct seeds");
+
+    // 2. ClientEndpointRouter MUST catch both stale-epoch regression and redirect cycles.
+    let mut router = ClientEndpointRouter::new();
+    let mut visited = BTreeSet::from(["sim://a".to_owned()]);
+    let first = router.decide_redirect(
+        "proj-alpha",
+        "sim://a",
+        &MovedTarget {
+            owner_id: "b".to_owned(),
+            socket: "sim://b".to_owned(),
+            epoch: 5,
+        },
+        &mut visited,
+        |_| true,
+    );
+    assert!(matches!(first, RedirectDecision::Follow { epoch: 5, .. }));
+
+    // Injected bug: stale Core claims project moved to epoch 4 (< 5).
+    let stale = router.decide_redirect(
+        "proj-alpha",
+        "sim://b",
+        &MovedTarget {
+            owner_id: "c".to_owned(),
+            socket: "sim://c".to_owned(),
+            epoch: 4,
+        },
+        &mut visited,
+        |_| true,
+    );
+    assert_eq!(stale, RedirectDecision::Ignore { reason: "stale_epoch" });
+
+    // Injected bug: redirect cycle back to already-visited sim://a at epoch 6.
+    let cycle = router.decide_redirect(
+        "proj-alpha",
+        "sim://b",
+        &MovedTarget {
+            owner_id: "a".to_owned(),
+            socket: "sim://a".to_owned(),
+            epoch: 6,
+        },
+        &mut visited,
+        |_| true,
+    );
+    assert_eq!(cycle, RedirectDecision::Ignore { reason: "redirect_cycle" });
+
+    // 3. GatedStorage fencing fault MUST actually reject commits when fenced (and recover when unfenced).
+    let gated = GatedStorage::new(MemoryStorage::new());
+    let session = create_session(gated.clone(), SessionOptions::default());
+    gated.fence();
+    let commit_res = session
+        .commit(
+            |tx| async move {
+                let _ = tx.create_root_conversation().await?;
+                Ok(())
+            },
+            &background_context(),
+        )
+        .await;
+    assert!(
+        commit_res.is_err(),
+        "fenced GatedStorage must reject commits rather than silently succeeding"
+    );
+    gated.unfence();
+    session
+        .commit(
+            |tx| async move {
+                let _ = tx.create_root_conversation().await?;
+                Ok(())
+            },
+            &background_context(),
+        )
+        .await
+        .expect("unfenced GatedStorage must allow commits again");
+}

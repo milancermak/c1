@@ -16,6 +16,7 @@ pub mod shrink;
 /// Resolves the list of simulation seeds from environment variables:
 /// - `C1_SIM_SEED=<u64>` replays a single exact seed.
 /// - `C1_SIM_SEEDS=<count>` overrides the default seed count.
+/// - `C1_SIM_SEED_OFFSET=<u64>` shifts the starting seed index (for parallel CI/local sharding).
 pub fn configured_seeds(default_count: usize) -> Vec<u64> {
     if let Ok(raw) = std::env::var("C1_SIM_SEED")
         && let Ok(seed) = raw.trim().parse::<u64>()
@@ -27,7 +28,15 @@ pub fn configured_seeds(default_count: usize) -> Vec<u64> {
         .and_then(|s| s.trim().parse::<usize>().ok())
         .filter(|&n| n > 0)
         .unwrap_or(default_count);
+    let offset = std::env::var("C1_SIM_SEED_OFFSET")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
     (0..count)
-        .map(|i| 0xC151_0000_u64.wrapping_add(u64::try_from(i).unwrap_or(0)))
+        .map(|i| {
+            0xC151_0000_u64
+                .wrapping_add(offset)
+                .wrapping_add(u64::try_from(i).unwrap_or(0))
+        })
         .collect()
 }
