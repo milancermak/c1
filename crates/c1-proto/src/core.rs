@@ -226,7 +226,195 @@ pub struct PolicyRuleView {
     pub mcp_server_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_catalog_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_host: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_pack: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub egress_hosts: Vec<String>,
     pub created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EgressPackView {
+    pub pack_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub hosts: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockedEgressView {
+    pub violation_id: String,
+    pub kind: CapabilityKind,
+    pub target: String,
+    pub reason: String,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_grant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_pack: Option<String>,
+    #[serde(default)]
+    pub can_allow: bool,
+    pub epoch: u64,
+    pub created_at_ms: u64,
+}
+
+pub struct CuratedEgressPackDef {
+    pub pack_id: &'static str,
+    pub name: &'static str,
+    pub hosts: &'static [&'static str],
+}
+
+pub const CURATED_EGRESS_PACKS: &[CuratedEgressPackDef] = &[
+    CuratedEgressPackDef {
+        pack_id: "rust",
+        name: "Rust / Cargo",
+        hosts: &[
+            "crates.io",
+            "static.crates.io",
+            "index.crates.io",
+            "static.rust-lang.org",
+            "releases.rs",
+        ],
+    },
+    CuratedEgressPackDef {
+        pack_id: "node",
+        name: "Node / npm",
+        hosts: &["registry.npmjs.org", "registry.yarnpkg.com"],
+    },
+    CuratedEgressPackDef {
+        pack_id: "python",
+        name: "Python / PyPI",
+        hosts: &["pypi.org", "files.pythonhosted.org"],
+    },
+    CuratedEgressPackDef {
+        pack_id: "github",
+        name: "GitHub",
+        hosts: &[
+            "github.com",
+            "api.github.com",
+            "raw.githubusercontent.com",
+            "objects.githubusercontent.com",
+            "codeload.github.com",
+        ],
+    },
+    CuratedEgressPackDef {
+        pack_id: "go",
+        name: "Go Modules",
+        hosts: &[
+            "proxy.golang.org",
+            "sum.golang.org",
+            "storage.googleapis.com",
+        ],
+    },
+];
+
+pub fn curated_egress_pack_views() -> Vec<EgressPackView> {
+    CURATED_EGRESS_PACKS
+        .iter()
+        .map(|p| EgressPackView {
+            pack_id: p.pack_id.to_owned(),
+            name: p.name.to_owned(),
+            hosts: p.hosts.iter().map(|h| (*h).to_owned()).collect(),
+        })
+        .collect()
+}
+
+pub fn find_curated_egress_pack(pack_id: &str) -> Option<&'static CuratedEgressPackDef> {
+    let norm = pack_id.trim().to_ascii_lowercase();
+    CURATED_EGRESS_PACKS.iter().find(|p| p.pack_id == norm)
+}
+
+pub fn normalize_egress_host_pattern(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Egress host pattern must not be empty".to_owned());
+    }
+    if trimmed == "*" {
+        return Err("Bare '*' wildcard is forbidden in egress allowlists; grant specific domains or a pack".to_owned());
+    }
+    let (prefix, host_part) = if let Some(rest) = trimmed.strip_prefix("*.") {
+        ("*.", rest)
+    } else {
+        ("", trimmed)
+    };
+    let unbracketed = host_part
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host_part)
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if unbracketed.is_empty() || unbracketed.len() > 253 {
+        return Err(format!("Invalid egress host pattern: {raw:?}"));
+    }
+    if unbracketed.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || matches!(c, '/' | '\\' | '?' | '#' | '@' | '[' | ']' | '*')
+    }) {
+        return Err(format!("Invalid characters in egress host pattern: {raw:?}"));
+    }
+    let parsed_ip = unbracketed.parse::<std::net::IpAddr>().ok();
+    if unbracketed.contains(':') && parsed_ip.is_none() {
+        return Err(format!(
+            "Egress host pattern must not include a port or scheme: {raw:?}"
+        ));
+    }
+    if !prefix.is_empty() && parsed_ip.is_some() {
+        return Err(format!("Wildcard IP patterns are not allowed: {raw:?}"));
+    }
+    if unbracketed == "metadata.google.internal"
+        || unbracketed.ends_with(".metadata.google.internal")
+        || unbracketed == "metadata"
+        || unbracketed == "instance-data"
+        || unbracketed.ends_with(".internal.cloudapp.net")
+        || unbracketed == "169.254.169.254"
+        || unbracketed == "fd00:ec2::254"
+    {
+        return Err(format!(
+            "Cloud metadata host '{unbracketed}' is unconditionally blocked"
+        ));
+    }
+    if let Some(std::net::IpAddr::V4(v4)) = parsed_ip {
+        let oct = v4.octets();
+        if oct[0] == 169 && oct[1] == 254 {
+            return Err(format!(
+                "Link-local/metadata IP '{v4}' is unconditionally blocked"
+            ));
+        }
+    }
+    Ok(format!("{prefix}{unbracketed}"))
+}
+
+pub fn egress_host_matches_pattern(host: &str, pattern: &str) -> bool {
+    let Ok(norm_host) = normalize_egress_host_pattern(host) else {
+        return false;
+    };
+    if norm_host.starts_with("*.") {
+        return false;
+    }
+    let Ok(norm_pat) = normalize_egress_host_pattern(pattern) else {
+        return false;
+    };
+    if norm_pat == norm_host {
+        return true;
+    }
+    if let Some(suffix) = norm_pat.strip_prefix("*.") {
+        let dot_suffix = format!(".{suffix}");
+        return norm_host.len() > dot_suffix.len() && norm_host.ends_with(&dot_suffix);
+    }
+    false
+}
+
+pub fn suggest_egress_pack_for_host(host: &str) -> Option<&'static CuratedEgressPackDef> {
+    CURATED_EGRESS_PACKS
+        .iter()
+        .find(|p| p.hosts.iter().any(|h| egress_host_matches_pattern(host, h)))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -659,6 +847,8 @@ pub struct McpServerView {
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     pub sandbox: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_hosts: Vec<String>,
     #[serde(default)]
     pub has_secret: bool,
     #[serde(default)]
@@ -667,6 +857,8 @@ pub struct McpServerView {
     pub secret_header_names: Vec<String>,
     #[serde(default)]
     pub secret_env_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secret_allowed_hosts: Vec<String>,
     #[serde(default)]
     pub auth_required: bool,
     pub config_digest: String,
@@ -893,6 +1085,22 @@ pub enum C1Request {
         project_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rule_id: Option<String>,
+    },
+    #[serde(rename = "egress.grant", rename_all = "camelCase")]
+    EgressGrant {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pack_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        violation_id: Option<String>,
+    },
+    #[serde(rename = "egress.dismiss", rename_all = "camelCase")]
+    EgressDismiss {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        violation_id: Option<String>,
     },
     #[serde(rename = "agent.set_extensions", rename_all = "camelCase")]
     AgentSetExtensions {
@@ -1165,6 +1373,8 @@ pub enum C1Request {
         env: BTreeMap<String, String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         sandbox: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allowed_hosts: Vec<String>,
     },
     #[serde(rename = "mcp.delete", rename_all = "camelCase")]
     McpDelete {
@@ -1189,6 +1399,8 @@ pub enum C1Request {
         headers: BTreeMap<String, String>,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         env: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allowed_hosts: Vec<String>,
     },
     #[serde(rename = "mcp.delete_secret", rename_all = "camelCase")]
     McpDeleteSecret {
@@ -1222,6 +1434,10 @@ pub struct ProjectStatusPayload {
     pub approvals: Vec<PendingApprovalView>,
     #[serde(default)]
     pub policy_rules: Vec<PolicyRuleView>,
+    #[serde(default)]
+    pub blocked_egress: Vec<BlockedEgressView>,
+    #[serde(default)]
+    pub egress_packs: Vec<EgressPackView>,
     #[serde(default)]
     pub questions: Vec<PendingQuestionView>,
     pub jobs: Vec<TrackedJobView>,
@@ -1624,6 +1840,7 @@ mod tests {
             cwd: None,
             env: BTreeMap::new(),
             sandbox: None,
+            allowed_hosts: Vec::new(),
         };
         let raw = serde_json::to_string(&upsert).unwrap();
         assert!(raw.contains(r#""type":"mcp.upsert""#), "got {raw}");
@@ -1657,5 +1874,64 @@ mod tests {
             C1Response::ProjectMoveSecretsRequired { ref services, .. }
                 if services.len() == 1 && services[0].server_id == "linear"
         ));
+    }
+
+    #[test]
+    fn egress_packs_host_validation_and_rpcs_roundtrip() {
+        assert_eq!(
+            normalize_egress_host_pattern("  CRATES.IO. ").unwrap(),
+            "crates.io"
+        );
+        assert_eq!(
+            normalize_egress_host_pattern("*.Vendor.Test").unwrap(),
+            "*.vendor.test"
+        );
+        assert!(normalize_egress_host_pattern("*").is_err());
+        assert!(normalize_egress_host_pattern("https://crates.io").is_err());
+        assert!(normalize_egress_host_pattern("crates.io:443").is_err());
+        assert!(normalize_egress_host_pattern("169.254.169.254").is_err());
+        assert!(normalize_egress_host_pattern("metadata.google.internal").is_err());
+        assert!(normalize_egress_host_pattern("*.127.0.0.1").is_err());
+
+        assert!(egress_host_matches_pattern("api.vendor.test", "*.vendor.test"));
+        assert!(!egress_host_matches_pattern("vendor.test", "*.vendor.test"));
+        assert_eq!(
+            suggest_egress_pack_for_host("static.crates.io").map(|p| p.pack_id),
+            Some("rust")
+        );
+        assert_eq!(
+            suggest_egress_pack_for_host("registry.npmjs.org").map(|p| p.pack_id),
+            Some("node")
+        );
+        assert_eq!(
+            suggest_egress_pack_for_host("files.pythonhosted.org").map(|p| p.pack_id),
+            Some("python")
+        );
+
+        let grant = C1Request::EgressGrant {
+            project_id: "p1".to_owned(),
+            host: Some("crates.io".to_owned()),
+            pack_id: None,
+            violation_id: Some("network_host:crates.io".to_owned()),
+        };
+        let encoded = serde_json::to_string(&grant).unwrap();
+        assert!(encoded.contains(r#""type":"egress.grant""#), "got {encoded}");
+        let back: C1Request = serde_json::from_str(&encoded).unwrap();
+        assert!(matches!(
+            back,
+            C1Request::EgressGrant {
+                host: Some(ref h),
+                ..
+            } if h == "crates.io"
+        ));
+
+        let dismiss = C1Request::EgressDismiss {
+            project_id: "p1".to_owned(),
+            violation_id: Some("network_host:crates.io".to_owned()),
+        };
+        let d_raw = serde_json::to_string(&dismiss).unwrap();
+        assert!(d_raw.contains(r#""type":"egress.dismiss""#), "got {d_raw}");
+        let d_back: C1Request = serde_json::from_str(&d_raw).unwrap();
+        assert!(matches!(d_back, C1Request::EgressDismiss { .. }));
     }
 }

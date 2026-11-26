@@ -6,7 +6,7 @@ use std::pin::Pin;
 use std::sync::OnceLock;
 
 use c1_proto::core::{C1Request, C1Response};
-use c1_proto::exec::{SandboxCapabilities, SandboxTier};
+use c1_proto::exec::{CapabilityDenied, SandboxCapabilities, SandboxTier};
 use rpi_ai::{AssistantContentBlock, Message, ToolResultContentBlock, UserContent, UserContentBlock};
 use regex::Regex;
 use tokio::sync::{mpsc, watch};
@@ -112,6 +112,7 @@ pub fn extract_message_text(message: &Message) -> String {
 pub enum StdioMcpEvent {
     StdoutLine(String),
     StderrLine(String),
+    CapabilityDenied(CapabilityDenied),
     Exited {
         exit_code: Option<i32>,
         signal: Option<i32>,

@@ -14,12 +14,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use c1_proto::core::{
-    AuthorityRecord, AuthorityState, C1Request, C1Response, ChatSummaryView, CouncilView,
-    CredentialStatusEntry, HostVerifyResult, LiveToolView, MessageView, ModelCatalogEntry,
-    ModelSelection, MovedTarget, PendingApprovalView, PendingQuestionView, PolicyRuleView,
-    ProjectExecutorView, ProjectModuleHookSpec, ProjectModuleToolSpec, ProjectModuleView,
-    ProjectStatusPayload, ProjectSummary, RecoveryItemView, RunFailureView, ScheduleView,
-    StandbyPeerView, SubmissionView, TimelineEventView, TrackedJobView, VerificationView,
+    AuthorityRecord, AuthorityState, BlockedEgressView, C1Request, C1Response, ChatSummaryView,
+    CouncilView, CredentialStatusEntry, HostVerifyResult, LiveToolView, MessageView,
+    ModelCatalogEntry, ModelSelection, MovedTarget, PendingApprovalView, PendingQuestionView,
+    PolicyRuleView, ProjectExecutorView, ProjectModuleHookSpec, ProjectModuleToolSpec,
+    ProjectModuleView, ProjectStatusPayload, ProjectSummary, RecoveryItemView, RunFailureView,
+    ScheduleView, StandbyPeerView, SubmissionView, TimelineEventView, TrackedJobView,
+    VerificationView, curated_egress_pack_views, find_curated_egress_pack,
+    normalize_egress_host_pattern,
 };
 use c1_proto::identity::ComponentKeypair;
 use c1_proto::transport::{
@@ -72,7 +74,7 @@ use crate::compaction::{
 };
 use crate::credentials::{KeychainCredentialStore, KeychainStoreOptions};
 use crate::exec_client::{
-    ExecClient, FsReadParams, JobCancelParams, parse_sandbox_tier,
+    ExecClient, ExecHelloInfo, FsReadParams, JobCancelParams, parse_sandbox_tier,
 };
 use crate::glossary::{
     C1_MODULE_PRESETS, GlossaryChatMessage, GlossaryScanInput, find_module_preset,
@@ -95,8 +97,8 @@ use crate::mcp::{
     apply_mcp_upsert_transition, apply_sync_diff_to_server, build_turn_tail_injection,
     c1_mcp_servers_doc, c1_turn_tail_state_doc, catalog_tool_to_view,
     compute_mcp_server_config_digest, create_c1_mcp_extension, has_unacknowledged_schema_change,
-    is_safe_mcp_server_id, mcp_server_to_connect_config, mcp_server_to_move_secret_view,
-    mcp_server_to_view, validate_and_prepare_mcp_invoke_call,
+    is_safe_mcp_server_id, mcp_server_to_connect_config_with_egress,
+    mcp_server_to_move_secret_view, mcp_server_to_view, validate_and_prepare_mcp_invoke_call,
 };
 use crate::mcp_catalog::{CatalogSearchOptions, McpCatalogStore};
 use crate::mcp_client::{McpClientManager, McpTransportKind, is_mcp_auth_error};
@@ -119,10 +121,13 @@ use crate::profile::{
 use crate::remote_job::{ExecExtensionDeps, create_exec_extension};
 use crate::security::{
     C1SecurityGate, CrossEpochRebindDecision, DecideApprovalParams, ExecutorIdentitySnapshot,
-    GrantScope, McpGateResolution, PolicyRevokeFilter, PolicyScopeKind, SecurityPolicyContext,
-    ToolCallClassification, approvals_doc, c1_draft_doc, c1_jobs_doc, c1_policy_rules_doc,
+    GrantScope, McpGateResolution, PolicyRevokeFilter, PolicyScopeKind, RecordBlockedEgressInput,
+    SecurityPolicyContext, StoredPolicyRule, ToolCallClassification, approvals_doc,
+    blocked_egress_to_view, c1_blocked_egress_doc, c1_draft_doc, c1_jobs_doc, c1_policy_rules_doc,
     decide_parked_approval, is_sensitive_workspace_path, plan_cross_epoch_rebind,
-    policy_rule_to_view, revoke_policy_rules, sort_extensions_canonically, stored_approval_to_view,
+    policy_rule_to_view, record_blocked_egress_entry, resolve_active_egress_hosts,
+    resolve_matching_blocked_egress, revoke_policy_rules, sort_extensions_canonically,
+    stored_approval_to_view,
 };
 use crate::shared::{
     BoxFuture, StdioMcpSessionHandle, StdioMcpSpawner, StdioMcpStartRequest, WebGatewayDaemon,
@@ -580,6 +585,8 @@ struct SlotExecBridge {
     exec_rx: watch::Receiver<ExecClient>,
     epoch: Arc<AtomicU64>,
     closing: Arc<AtomicBool>,
+    mcp_secrets: Arc<dyn McpSecretStore>,
+    change_tx: Arc<watch::Sender<u64>>,
 }
 
 impl ExecExtensionDeps for SlotExecBridge {
@@ -597,6 +604,14 @@ impl ExecExtensionDeps for SlotExecBridge {
 
     fn is_core_closing(&self) -> bool {
         self.closing.load(Ordering::Acquire)
+    }
+
+    fn mcp_secret_store(&self) -> Option<Arc<dyn McpSecretStore>> {
+        Some(Arc::clone(&self.mcp_secrets))
+    }
+
+    fn notify_state_change(&self) {
+        bump_change(&self.change_tx);
     }
 }
 
@@ -887,6 +902,32 @@ impl SlotHandle {
 
     fn project_name(&self) -> String {
         self.name_rx.borrow().clone()
+    }
+
+    async fn resolve_egress_hosts(&self, ctx: &Context) -> Vec<String> {
+        let Ok(Ok(hello)) =
+            tokio::time::timeout(Duration::from_millis(500), self.exec_client().hello()).await
+        else {
+            return Vec::new();
+        };
+        let Some(policy_doc) = self
+            .harness
+            .session()
+            .snapshot_conversation(c1_policy_rules_doc(), ROOT_CONVERSATION_ID, ctx)
+            .await
+            .ok()
+            .flatten()
+        else {
+            return Vec::new();
+        };
+        resolve_active_egress_hosts(
+            Some(&policy_doc),
+            &self.project_id,
+            self.current_epoch(),
+            &hello.executor_id,
+            &hello.generation,
+            &hello.workspace_root,
+        )
     }
 
     async fn sync_modules(&self) -> Result<(), String> {
@@ -1287,19 +1328,130 @@ async fn open_project_slot(
         exec_rx: exec_rx.clone(),
         epoch: Arc::clone(&epoch),
         closing: Arc::clone(&closing),
+        mcp_secrets: Arc::clone(&params.mcp_secrets),
+        change_tx: Arc::clone(&params.change_tx),
     };
-
-    let mcp_clients = McpClientManager::new(crate::mcp_client::McpClientManagerOptions {
-        idle_timeout: None,
-        request_timeout: None,
-        stdio_spawner: Some(Arc::new(exec_bridge.clone())),
-    });
 
     let (session_tx, session_rx) = watch::channel::<Option<Session>>(None);
     let (registry_tx, registry_rx) = watch::channel::<Option<Registry>>(None);
     let (module_order_tx, module_order_rx) = watch::channel(Arc::new(Vec::<String>::new()));
     let module_order_tx = Arc::new(module_order_tx);
     let module_sync = ModuleSyncActor::spawn();
+
+    let session_rx_for_cap_denied = session_rx.clone();
+    let exec_rx_for_cap_denied = exec_rx.clone();
+    let epoch_for_cap_denied = Arc::clone(&epoch);
+    let change_tx_for_cap_denied = Arc::clone(&params.change_tx);
+    let on_capability_denied: crate::mcp_client::McpCapabilityDeniedFn = Arc::new(
+        move |server_id: String, denied: c1_proto::exec::CapabilityDenied| {
+            let maybe_sess = session_rx_for_cap_denied.borrow().clone();
+            let exec_client = exec_rx_for_cap_denied.borrow().clone();
+            let current_epoch = epoch_for_cap_denied.load(Ordering::Acquire);
+            let change_tx = Arc::clone(&change_tx_for_cap_denied);
+            tokio::spawn(async move {
+                let Some(sess) = maybe_sess else {
+                    return;
+                };
+                if sess.is_read_only() {
+                    return;
+                }
+                let bg = background_context();
+                let now_ms = now_unix_ms();
+                let hello = tokio::time::timeout(Duration::from_millis(400), exec_client.hello())
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                let executor_id = hello
+                    .as_ref()
+                    .map(|h| h.executor_id.clone())
+                    .unwrap_or_default();
+                let executor_generation = hello
+                    .as_ref()
+                    .map(|h| h.generation.clone())
+                    .unwrap_or_default();
+                let workspace_root = hello
+                    .as_ref()
+                    .map(|h| h.workspace_root.clone())
+                    .unwrap_or_default();
+                let source = format!("mcp:{server_id}");
+                let detail = denied.reason.clone();
+                let target = denied.target.clone();
+                let kind = denied.kind;
+                let _ = sess
+                    .commit(
+                        move |tx| {
+                            let executor_id = executor_id.clone();
+                            let executor_generation = executor_generation.clone();
+                            let workspace_root = workspace_root.clone();
+                            let source = source.clone();
+                            let denied = denied.clone();
+                            let detail = detail.clone();
+                            let target = target.clone();
+                            async move {
+                                let mut doc = tx
+                                    .conversation_doc(
+                                        c1_blocked_egress_doc(),
+                                        ROOT_CONVERSATION_ID,
+                                    )
+                                    .await?;
+                                record_blocked_egress_entry(
+                                    &mut doc,
+                                    &RecordBlockedEgressInput {
+                                        denied: &denied,
+                                        source: &source,
+                                        call_id: None,
+                                        epoch: current_epoch,
+                                        executor_id: &executor_id,
+                                        executor_generation: &executor_generation,
+                                        workspace_root: &workspace_root,
+                                        now_ms,
+                                    },
+                                );
+                                doc.flush()?;
+
+                                let mut timeline = tx
+                                    .conversation_doc(c1_timeline_doc(), ROOT_CONVERSATION_ID)
+                                    .await?;
+                                let title = match kind {
+                                    c1_proto::exec::CapabilityKind::SecretHostMismatch => {
+                                        format!("Blocked credential transmission to {target}")
+                                    }
+                                    c1_proto::exec::CapabilityKind::NetworkHost => {
+                                        format!("Blocked outbound HTTPS to {target}")
+                                    }
+                                    _ => format!("Blocked capability access to {target}"),
+                                };
+                                push_timeline_event(
+                                    &mut timeline,
+                                    StoredTimelineEvent {
+                                        event_id: short_random_id("evt"),
+                                        kind: "capability_denied".to_owned(),
+                                        source,
+                                        title,
+                                        detail: Some(detail),
+                                        chat_id: None,
+                                        entry_id: None,
+                                        created_at_ms: now_ms,
+                                    },
+                                );
+                                timeline.flush()?;
+                                Ok(())
+                            }
+                        },
+                        &bg,
+                    )
+                    .await;
+                bump_change(&change_tx);
+            });
+        },
+    );
+
+    let mcp_clients = McpClientManager::new(crate::mcp_client::McpClientManagerOptions {
+        idle_timeout: None,
+        request_timeout: None,
+        stdio_spawner: Some(Arc::new(exec_bridge.clone())),
+        on_capability_denied: Some(on_capability_denied),
+    });
 
     let session_rx_for_mcp_servers = session_rx.clone();
     let get_servers = Arc::new(move || -> BoxFuture<'static, BTreeMap<String, StoredMcpServerConfig>> {
@@ -1380,6 +1532,44 @@ async fn open_project_slot(
         })
     });
 
+    let session_rx_for_egress = session_rx.clone();
+    let exec_rx_for_egress = exec_rx.clone();
+    let epoch_for_egress = Arc::clone(&epoch);
+    let project_id_for_egress = params.project_id.clone();
+    let get_egress_hosts: crate::mcp::GetEgressHostsFn = Arc::new(move || {
+        let maybe_sess = session_rx_for_egress.borrow().clone();
+        let exec_client = exec_rx_for_egress.borrow().clone();
+        let current_epoch = epoch_for_egress.load(Ordering::Acquire);
+        let project_id = project_id_for_egress.clone();
+        Box::pin(async move {
+            let Some(sess) = maybe_sess else {
+                return Vec::new();
+            };
+            let Ok(Ok(hello)) =
+                tokio::time::timeout(Duration::from_millis(500), exec_client.hello()).await
+            else {
+                return Vec::new();
+            };
+            let bg = background_context();
+            let Some(policy_doc) = sess
+                .snapshot_conversation(c1_policy_rules_doc(), ROOT_CONVERSATION_ID, &bg)
+                .await
+                .ok()
+                .flatten()
+            else {
+                return Vec::new();
+            };
+            resolve_active_egress_hosts(
+                Some(&policy_doc),
+                &project_id,
+                current_epoch,
+                &hello.executor_id,
+                &hello.generation,
+                &hello.workspace_root,
+            )
+        })
+    });
+
     let epoch_for_mcp = Arc::clone(&epoch);
     let mcp_ext = create_c1_mcp_extension(C1McpExtensionDeps {
         project_id: params.project_id.clone(),
@@ -1389,6 +1579,7 @@ async fn open_project_slot(
         secrets: Arc::clone(&params.mcp_secrets),
         get_servers,
         get_modules,
+        get_egress_hosts: Some(get_egress_hosts),
         mark_server_auth_required: mark_auth_required,
     });
 
@@ -4032,6 +4223,19 @@ impl C1CoreDaemon {
                 project_id,
                 rule_id,
             } => self.rpc_policy_revoke(project_id, rule_id).await,
+            C1Request::EgressGrant {
+                project_id,
+                host,
+                pack_id,
+                violation_id,
+            } => {
+                self.rpc_egress_grant(project_id, host, pack_id, violation_id)
+                    .await
+            }
+            C1Request::EgressDismiss {
+                project_id,
+                violation_id,
+            } => self.rpc_egress_dismiss(project_id, violation_id).await,
             C1Request::QuestionAnswer {
                 project_id,
                 conversation_id,
@@ -4383,6 +4587,7 @@ impl C1CoreDaemon {
                 args,
                 cwd,
                 env,
+                allowed_hosts,
                 sandbox,
             } => {
                 self.rpc_mcp_upsert(McpUpsertRpcParams {
@@ -4398,6 +4603,7 @@ impl C1CoreDaemon {
                     args,
                     cwd,
                     env,
+                    allowed_hosts,
                     sandbox,
                 })
                 .await
@@ -4421,9 +4627,17 @@ impl C1CoreDaemon {
                 bearer_token,
                 headers,
                 env,
+                allowed_hosts,
             } => {
-                self.rpc_mcp_set_secret(project_id, server_id, bearer_token, headers, env)
-                    .await
+                self.rpc_mcp_set_secret(
+                    project_id,
+                    server_id,
+                    bearer_token,
+                    headers,
+                    env,
+                    allowed_hosts,
+                )
+                .await
             }
             C1Request::McpDeleteSecret {
                 project_id,
@@ -5162,6 +5376,12 @@ impl C1CoreDaemon {
             .flatten()
             .is_some();
 
+        let live_hello =
+            tokio::time::timeout(Duration::from_millis(200), slot.exec_client().hello())
+                .await
+                .ok()
+                .and_then(Result::ok);
+
         let policy_rules: Vec<PolicyRuleView> = if root_exists {
             slot.harness
                 .session()
@@ -5172,7 +5392,19 @@ impl C1CoreDaemon {
                 .map(|doc| {
                     doc.items
                         .values()
-                        .filter(|r| r.revoked_at_ms.is_none() && r.epoch == current_epoch)
+                        .filter(|r| {
+                            if r.revoked_at_ms.is_some() || r.epoch != current_epoch {
+                                return false;
+                            }
+                            if let Some(ref h) = live_hello
+                                && r.executor_id != MCP_HTTP_EXECUTOR_SENTINEL
+                            {
+                                return r.executor_id == h.executor_id
+                                    && r.executor_generation == h.generation
+                                    && r.workspace_root == h.workspace_root;
+                            }
+                            true
+                        })
                         .map(policy_rule_to_view)
                         .collect()
                 })
@@ -5180,6 +5412,44 @@ impl C1CoreDaemon {
         } else {
             Vec::new()
         };
+
+        let blocked_egress: Vec<BlockedEgressView> = if root_exists {
+            let mut list: Vec<BlockedEgressView> = slot
+                .harness
+                .session()
+                .snapshot_conversation(c1_blocked_egress_doc(), ROOT_CONVERSATION_ID, &bg)
+                .await
+                .ok()
+                .flatten()
+                .map(|doc| {
+                    doc.items
+                        .values()
+                        .filter(|entry| {
+                            if entry.epoch != current_epoch
+                                || entry.resolved_at_ms.is_some()
+                                || entry.dismissed_at_ms.is_some()
+                            {
+                                return false;
+                            }
+                            if let Some(ref h) = live_hello
+                                && !entry.executor_generation.is_empty()
+                            {
+                                return entry.executor_id == h.executor_id
+                                    && entry.executor_generation == h.generation
+                                    && entry.workspace_root == h.workspace_root;
+                            }
+                            true
+                        })
+                        .map(blocked_egress_to_view)
+                        .collect()
+                })
+                .unwrap_or_default();
+            list.sort_by_key(|v| std::cmp::Reverse(v.created_at_ms));
+            list
+        } else {
+            Vec::new()
+        };
+        let egress_packs = curated_egress_pack_views();
 
         let questions: Vec<PendingQuestionView> = if conv_exists {
             slot.harness
@@ -5412,7 +5682,7 @@ impl C1CoreDaemon {
             Vec::new()
         };
 
-        let executor = build_executor_view(&slot, root_exists, &bg).await;
+        let executor = build_executor_view(&slot, root_exists, live_hello.as_ref(), &bg).await;
         let backups =
             list_project_backups_sync(&self.inner.config.data_dir, &project_id).unwrap_or_default();
 
@@ -5450,6 +5720,8 @@ impl C1CoreDaemon {
             draft,
             approvals,
             policy_rules,
+            blocked_egress,
+            egress_packs,
             questions,
             jobs,
             messages,
@@ -5928,6 +6200,9 @@ impl C1CoreDaemon {
 
         match res {
             Ok(Ok(revoked_count)) => {
+                if revoked_count > 0 {
+                    let _ = slot.mcp_clients.close_all().await;
+                }
                 self.note_mutation();
                 C1Response::Ok {
                     data: Some(serde_json::json!({ "revokedCount": revoked_count })),
@@ -5935,6 +6210,282 @@ impl C1CoreDaemon {
             }
             Ok(Err(msg)) => error_resp("not_found", msg),
             Err(e) => error_resp("policy_error", e.to_string()),
+        }
+    }
+
+    async fn rpc_egress_grant(
+        &self,
+        project_id: String,
+        host: Option<String>,
+        pack_id: Option<String>,
+        violation_id: Option<String>,
+    ) -> C1Response {
+        let slot = match self.ensure_writable_slot(&project_id).await {
+            Ok(s) => s,
+            Err(resp) => return resp,
+        };
+        let clean_host = host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let clean_pack = pack_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+        let clean_violation_id = violation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let (scope_kind, egress_host, egress_pack, granted_hosts, timeline_title) =
+            match (clean_host, clean_pack) {
+                (Some(raw_host), None) => match normalize_egress_host_pattern(&raw_host) {
+                    Ok(norm) => {
+                        let title = format!("Allowed outbound HTTPS to {norm}");
+                        (
+                            PolicyScopeKind::EgressHost,
+                            Some(norm.clone()),
+                            None,
+                            vec![norm],
+                            title,
+                        )
+                    }
+                    Err(err) => return error_resp("invalid_argument", err),
+                },
+                (None, Some(raw_pack)) => match find_curated_egress_pack(&raw_pack) {
+                    Some(pack) => {
+                        let hosts: Vec<String> =
+                            pack.hosts.iter().map(|h| (*h).to_owned()).collect();
+                        let title = format!(
+                            "Allowed egress pack {} ({} hosts)",
+                            pack.name,
+                            hosts.len()
+                        );
+                        (
+                            PolicyScopeKind::EgressPack,
+                            None,
+                            Some(pack.pack_id.to_owned()),
+                            hosts,
+                            title,
+                        )
+                    }
+                    None => {
+                        return error_resp(
+                            "invalid_argument",
+                            format!("Unknown curated egress pack: {raw_pack}"),
+                        );
+                    }
+                },
+                _ => {
+                    return error_resp(
+                        "invalid_argument",
+                        "egress.grant requires exactly one of 'host' or 'packId'",
+                    );
+                }
+            };
+
+        let hello =
+            match tokio::time::timeout(Duration::from_secs(5), slot.exec_client().hello()).await {
+                Ok(Ok(h)) => h,
+                Ok(Err(err)) => return error_resp("executor_unreachable", err.to_string()),
+                Err(_) => {
+                    return error_resp(
+                        "executor_unreachable",
+                        "Timed out fetching live executor identity for egress grant",
+                    );
+                }
+            };
+
+        let bg = background_context();
+        let now_ms = now_unix_ms();
+        let current_epoch = slot.current_epoch();
+        let pid_tx = project_id.clone();
+        let exec_id_tx = hello.executor_id.clone();
+        let exec_gen_tx = hello.generation.clone();
+        let ws_root_tx = hello.workspace_root.clone();
+
+        let saved: Result<PolicyRuleView, _> = slot
+            .harness
+            .session()
+            .commit(
+                move |tx| {
+                    let pid_tx = pid_tx.clone();
+                    let exec_id_tx = exec_id_tx.clone();
+                    let exec_gen_tx = exec_gen_tx.clone();
+                    let ws_root_tx = ws_root_tx.clone();
+                    let egress_host = egress_host.clone();
+                    let egress_pack = egress_pack.clone();
+                    let granted_hosts = granted_hosts.clone();
+                    let clean_violation_id = clean_violation_id.clone();
+                    let timeline_title = timeline_title.clone();
+                    async move {
+                        let mut policy_doc = tx
+                            .conversation_doc(c1_policy_rules_doc(), ROOT_CONVERSATION_ID)
+                            .await?;
+
+                        let existing = policy_doc
+                            .items
+                            .values()
+                            .find(|r| {
+                                r.revoked_at_ms.is_none()
+                                    && r.project_id == pid_tx
+                                    && r.epoch == current_epoch
+                                    && r.executor_id == exec_id_tx
+                                    && r.executor_generation == exec_gen_tx
+                                    && r.workspace_root == ws_root_tx
+                                    && r.scope_kind == scope_kind
+                                    && r.egress_host == egress_host
+                                    && r.egress_pack == egress_pack
+                            })
+                            .cloned();
+
+                        let active_rule = if let Some(rule) = existing {
+                            rule
+                        } else {
+                            let rule_id = short_random_id("egr");
+                            let rule = StoredPolicyRule {
+                                rule_id: rule_id.clone(),
+                                project_id: pid_tx,
+                                epoch: current_epoch,
+                                executor_id: exec_id_tx,
+                                executor_generation: exec_gen_tx,
+                                workspace_root: ws_root_tx,
+                                scope_kind,
+                                mcp_server_id: None,
+                                mcp_config_digest: None,
+                                mcp_catalog_digest: None,
+                                egress_host,
+                                egress_pack,
+                                created_at_ms: now_ms,
+                                revoked_at_ms: None,
+                            };
+                            policy_doc.items.insert(rule_id, rule.clone());
+                            policy_doc.flush()?;
+                            rule
+                        };
+
+                        let mut blocked_doc = tx
+                            .conversation_doc(c1_blocked_egress_doc(), ROOT_CONVERSATION_ID)
+                            .await?;
+                        if resolve_matching_blocked_egress(
+                            &mut blocked_doc,
+                            &granted_hosts,
+                            clean_violation_id.as_deref(),
+                            now_ms,
+                        ) > 0
+                        {
+                            blocked_doc.flush()?;
+                        }
+
+                        let mut timeline = tx
+                            .conversation_doc(c1_timeline_doc(), ROOT_CONVERSATION_ID)
+                            .await?;
+                        push_timeline_event(
+                            &mut timeline,
+                            StoredTimelineEvent {
+                                event_id: short_random_id("evt"),
+                                kind: "egress_granted".to_owned(),
+                                source: "operator".to_owned(),
+                                title: timeline_title,
+                                detail: Some(granted_hosts.join(", ")),
+                                chat_id: None,
+                                entry_id: None,
+                                created_at_ms: now_ms,
+                            },
+                        );
+                        timeline.flush()?;
+
+                        Ok(policy_rule_to_view(&active_rule))
+                    }
+                },
+                &bg,
+            )
+            .await;
+
+        match saved {
+            Ok(view) => {
+                let _ = slot.mcp_clients.close_all().await;
+                self.note_mutation();
+                C1Response::Ok {
+                    data: serde_json::to_value(view).ok(),
+                }
+            }
+            Err(e) => error_resp("egress_error", e.to_string()),
+        }
+    }
+
+    async fn rpc_egress_dismiss(
+        &self,
+        project_id: String,
+        violation_id: Option<String>,
+    ) -> C1Response {
+        let slot = match self.ensure_writable_slot(&project_id).await {
+            Ok(s) => s,
+            Err(resp) => return resp,
+        };
+        let clean_vid = violation_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let bg = background_context();
+        let now_ms = now_unix_ms();
+        let current_epoch = slot.current_epoch();
+
+        let res: Result<Result<usize, String>, _> = slot
+            .harness
+            .session()
+            .commit(
+                move |tx| {
+                    let clean_vid = clean_vid.clone();
+                    async move {
+                        let mut doc = tx
+                            .conversation_doc(c1_blocked_egress_doc(), ROOT_CONVERSATION_ID)
+                            .await?;
+                        let mut dismissed = 0usize;
+                        if let Some(ref vid) = clean_vid {
+                            let Some(entry) = doc.items.get_mut(vid) else {
+                                return Ok(Err(format!(
+                                    "Unknown blocked egress violationId: {vid}"
+                                )));
+                            };
+                            if entry.dismissed_at_ms.is_none() && entry.resolved_at_ms.is_none() {
+                                entry.dismissed_at_ms = Some(now_ms);
+                                dismissed = 1;
+                            }
+                        } else {
+                            for entry in doc.items.values_mut() {
+                                if entry.epoch == current_epoch
+                                    && entry.dismissed_at_ms.is_none()
+                                    && entry.resolved_at_ms.is_none()
+                                {
+                                    entry.dismissed_at_ms = Some(now_ms);
+                                    dismissed += 1;
+                                }
+                            }
+                        }
+                        if dismissed > 0 {
+                            doc.flush()?;
+                        }
+                        Ok(Ok(dismissed))
+                    }
+                },
+                &bg,
+            )
+            .await;
+
+        match res {
+            Ok(Ok(dismissed_count)) => {
+                self.note_mutation();
+                C1Response::Ok {
+                    data: Some(serde_json::json!({ "dismissedCount": dismissed_count })),
+                }
+            }
+            Ok(Err(msg)) => error_resp("not_found", msg),
+            Err(e) => error_resp("egress_error", e.to_string()),
         }
     }
 
@@ -8445,6 +8996,21 @@ impl C1CoreDaemon {
             clean_env.insert(kt.to_owned(), v.clone());
         }
 
+        let mut clean_allowed_hosts_set = BTreeSet::new();
+        for raw_host in &params.allowed_hosts {
+            let trimmed = raw_host.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match normalize_egress_host_pattern(trimmed) {
+                Ok(norm) => {
+                    clean_allowed_hosts_set.insert(norm);
+                }
+                Err(err) => return error_resp("invalid_argument", err),
+            }
+        }
+        let clean_allowed_hosts: Vec<String> = clean_allowed_hosts_set.into_iter().collect();
+
         let allow_priv = params.allow_private_network.unwrap_or(false);
         let clean_url = params
             .url
@@ -8506,6 +9072,7 @@ impl C1CoreDaemon {
                     let args_vec = args_vec.clone();
                     let clean_cwd = clean_cwd.clone();
                     let clean_env = clean_env.clone();
+                    let clean_allowed_hosts = clean_allowed_hosts.clone();
                     async move {
                         let mut doc = tx
                             .conversation_doc(c1_mcp_servers_doc(), ROOT_CONVERSATION_ID)
@@ -8525,6 +9092,7 @@ impl C1CoreDaemon {
                                 args: args_vec,
                                 cwd: clean_cwd,
                                 env: clean_env,
+                                allowed_hosts: clean_allowed_hosts,
                                 sandbox: sandbox_tier,
                                 now_ms,
                             },
@@ -8701,8 +9269,17 @@ impl C1CoreDaemon {
             );
         }
 
-        let connect_cfg =
-            mcp_server_to_connect_config(&project_id, slot.current_epoch(), &server_cfg);
+        let egress_hosts = if server_cfg.transport == McpTransportKind::Stdio {
+            slot.resolve_egress_hosts(&bg).await
+        } else {
+            Vec::new()
+        };
+        let connect_cfg = mcp_server_to_connect_config_with_egress(
+            &project_id,
+            slot.current_epoch(),
+            &server_cfg,
+            egress_hosts,
+        );
         let list_res = match slot.mcp_clients.list_tools(connect_cfg, secret_bundle).await {
             Ok(r) => r,
             Err(err) => {
@@ -8821,6 +9398,7 @@ impl C1CoreDaemon {
         bearer_token: Option<String>,
         headers: BTreeMap<String, String>,
         env: BTreeMap<String, String>,
+        allowed_hosts: Vec<String>,
     ) -> C1Response {
         let slot = match self.ensure_writable_slot(&project_id).await {
             Ok(s) => s,
@@ -8841,13 +9419,37 @@ impl C1CoreDaemon {
             return error_resp("not_found", format!("Unknown MCP serverId: {sid}"));
         };
 
-        let mut allowed_hosts = Vec::new();
-        if server_cfg.transport == McpTransportKind::StreamableHttp
+        let mut clean_allowed_hosts_set = BTreeSet::new();
+        for raw_host in &allowed_hosts {
+            let trimmed = raw_host.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            match normalize_egress_host_pattern(trimmed) {
+                Ok(norm) => {
+                    clean_allowed_hosts_set.insert(norm);
+                }
+                Err(err) => return error_resp("invalid_argument", err),
+            }
+        }
+        let mut clean_allowed_hosts: Vec<String> = clean_allowed_hosts_set.into_iter().collect();
+        if clean_allowed_hosts.is_empty()
+            && server_cfg.transport == McpTransportKind::StreamableHttp
             && let Some(ref raw_url) = server_cfg.url
             && let Ok(parsed) = Url::parse(raw_url)
             && let Some(host) = parsed.host_str()
         {
-            allowed_hosts.push(host.to_owned());
+            clean_allowed_hosts.push(host.to_owned());
+        }
+        if server_cfg.transport == McpTransportKind::Stdio
+            && clean_allowed_hosts.is_empty()
+            && (!headers.is_empty()
+                || bearer_token.as_deref().is_some_and(|t| !t.trim().is_empty()))
+        {
+            return error_resp(
+                "invalid_argument",
+                "Stdio MCP bearerToken/headers credentials require non-empty allowedHosts for zero-secret proxy injection",
+            );
         }
 
         let meta = match self
@@ -8860,7 +9462,7 @@ impl C1CoreDaemon {
                     bearer_token,
                     headers,
                     env,
-                    allowed_hosts,
+                    allowed_hosts: clean_allowed_hosts,
                 },
             )
             .await
@@ -8891,6 +9493,7 @@ impl C1CoreDaemon {
                         srv.has_bearer_token = meta.has_bearer_token;
                         srv.secret_header_names = meta.secret_header_names;
                         srv.secret_env_keys = meta.secret_env_keys;
+                        srv.secret_allowed_hosts = meta.allowed_hosts;
                         srv.secret_revision = srv.secret_revision.saturating_add(1);
                         srv.auth_required = false;
                         srv.last_error = None;
@@ -8905,10 +9508,12 @@ impl C1CoreDaemon {
                                 args: &srv.args,
                                 cwd: srv.cwd.as_deref(),
                                 env: &srv.env,
+                                allowed_hosts: &srv.allowed_hosts,
                                 sandbox: srv.sandbox,
                                 has_bearer_token: srv.has_bearer_token,
                                 secret_header_names: &srv.secret_header_names,
                                 secret_env_keys: &srv.secret_env_keys,
+                                secret_allowed_hosts: &srv.secret_allowed_hosts,
                                 secret_revision: srv.secret_revision,
                             });
                         srv.updated_at_ms = now_ms;
@@ -8984,6 +9589,7 @@ impl C1CoreDaemon {
                             srv.has_bearer_token = false;
                             srv.secret_header_names.clear();
                             srv.secret_env_keys.clear();
+                            srv.secret_allowed_hosts.clear();
                             srv.secret_revision = srv.secret_revision.saturating_add(1);
                             srv.auth_required = false;
                             srv.config_digest =
@@ -8997,10 +9603,12 @@ impl C1CoreDaemon {
                                     args: &srv.args,
                                     cwd: srv.cwd.as_deref(),
                                     env: &srv.env,
+                                    allowed_hosts: &srv.allowed_hosts,
                                     sandbox: srv.sandbox,
                                     has_bearer_token: false,
                                     secret_header_names: &[],
                                     secret_env_keys: &[],
+                                    secret_allowed_hosts: &[],
                                     secret_revision: srv.secret_revision,
                                 });
                             srv.updated_at_ms = now_ms;
@@ -9228,6 +9836,7 @@ struct McpUpsertRpcParams {
     args: Vec<String>,
     cwd: Option<String>,
     env: BTreeMap<String, String>,
+    allowed_hosts: Vec<String>,
     sandbox: Option<String>,
 }
 
@@ -9417,6 +10026,7 @@ async fn collect_task_views(
 async fn build_executor_view(
     slot: &SlotHandle,
     root_exists: bool,
+    live_hello: Option<&ExecHelloInfo>,
     ctx: &Context,
 ) -> ProjectExecutorView {
     let doc = if root_exists {
@@ -9441,12 +10051,16 @@ async fn build_executor_view(
     let mut executor_id = doc.as_ref().and_then(|d| d.executor_id.clone());
     let mut workspace_root = doc.as_ref().and_then(|d| d.workspace_root.clone());
 
-    if (executor_id.is_none() || workspace_root.is_none())
-        && let Ok(Ok(hello)) =
+    if executor_id.is_none() || workspace_root.is_none() {
+        if let Some(hello) = live_hello {
+            executor_id = Some(hello.executor_id.clone());
+            workspace_root = Some(hello.workspace_root.clone());
+        } else if let Ok(Ok(hello)) =
             tokio::time::timeout(Duration::from_millis(400), client.hello()).await
-    {
-        executor_id = Some(hello.executor_id);
-        workspace_root = Some(hello.workspace_root);
+        {
+            executor_id = Some(hello.executor_id);
+            workspace_root = Some(hello.workspace_root);
+        }
     }
 
     ProjectExecutorView {

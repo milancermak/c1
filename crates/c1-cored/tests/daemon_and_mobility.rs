@@ -1259,6 +1259,7 @@ async fn malleability_backups_compaction_and_mcp_over_rpc() {
             args: Vec::new(),
             cwd: None,
             env: BTreeMap::new(),
+            allowed_hosts: Vec::new(),
             sandbox: None,
         },
     )

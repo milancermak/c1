@@ -2,15 +2,20 @@
 //! and sandboxed `c1-execd` `stdio` transports, managed by an actor-pooled `McpClientManager`.
 
 use core::fmt;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use c1_proto::exec::SandboxTier;
+use c1_proto::core::normalize_egress_host_pattern;
+use c1_proto::exec::{
+    CapabilityDenied, CapabilityKind, ProxySecretBinding, SandboxCapabilities, SandboxTier,
+    SecretValue,
+};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use tokio::sync::{mpsc, oneshot, watch};
+use uuid::Uuid;
 
 use crate::mcp_catalog::McpRawTool;
 use crate::mcp_secrets::{
@@ -69,6 +74,8 @@ pub struct McpConnectConfig {
     pub cwd: Option<String>,
     pub env: BTreeMap<String, String>,
     pub sandbox: SandboxTier,
+    pub allowed_hosts: Vec<String>,
+    pub egress_allowed_hosts: Vec<String>,
     pub config_digest: String,
     pub secret_revision: u64,
 }
@@ -787,10 +794,13 @@ async fn spawn_http_transport_session(
 
 // ─── Sandboxed Stdio Session Actor ───────────────────────────────────────────
 
+pub type McpCapabilityDeniedFn = Arc<dyn Fn(String, CapabilityDenied) + Send + Sync>;
+
 async fn spawn_stdio_transport_session(
     config: &McpConnectConfig,
     secret_bundle: Option<&McpSecretBundle>,
     spawner: &Arc<dyn StdioMcpSpawner>,
+    on_capability_denied: Option<McpCapabilityDeniedFn>,
 ) -> Result<McpTransportSession, McpClientError> {
     let command = config
         .command
@@ -830,21 +840,102 @@ async fn spawn_stdio_transport_session(
         }
         env_vars.insert(kt.to_owned(), v.clone());
     }
-    if let Some(bundle) = secret_bundle {
-        for (k, v) in &bundle.env {
-            let kt = k.trim();
-            if kt.is_empty() {
-                continue;
-            }
-            if !is_safe_mcp_env_key(kt) || is_disallowed_mcp_env_key(kt) || v.contains('\0') {
-                return Err(McpClientError::Transport(format!(
-                    "Invalid or disallowed secret env var {kt} on MCP stdio server {}",
-                    config.server_id
-                )));
-            }
-            env_vars.insert(kt.to_owned(), v.clone());
+
+    let mut allowed_network_set = BTreeSet::new();
+    for host in config
+        .allowed_hosts
+        .iter()
+        .chain(config.egress_allowed_hosts.iter())
+    {
+        if let Ok(norm) = normalize_egress_host_pattern(host) {
+            allowed_network_set.insert(norm);
         }
     }
+
+    let mut bound_secrets = Vec::new();
+    if let Some(bundle) = secret_bundle {
+        let secret_hosts: Vec<String> = bundle
+            .allowed_hosts
+            .iter()
+            .filter_map(|h| normalize_egress_host_pattern(h).ok())
+            .collect();
+        for host in &secret_hosts {
+            allowed_network_set.insert(host.clone());
+        }
+
+        if !secret_hosts.is_empty() {
+            // Zero-secret credential proxy mode: child receives ONLY ephemeral `C1_PROXY_TOKEN_*`
+            // placeholders; real secret values stay strictly in outer `c1-execd` proxy memory.
+            for (k, v) in &bundle.env {
+                let kt = k.trim();
+                if kt.is_empty() {
+                    continue;
+                }
+                if !is_safe_mcp_env_key(kt) || is_disallowed_mcp_env_key(kt) || v.contains('\0') {
+                    return Err(McpClientError::Transport(format!(
+                        "Invalid or disallowed secret env var {kt} on MCP stdio server {}",
+                        config.server_id
+                    )));
+                }
+                let rand_hex = &Uuid::new_v4().simple().to_string()[..16];
+                let placeholder = format!("C1_PROXY_TOKEN_{rand_hex}");
+                env_vars.insert(kt.to_owned(), placeholder.clone());
+                bound_secrets.push(ProxySecretBinding {
+                    placeholder_token: placeholder,
+                    header_name: "*".to_owned(),
+                    secret_material: SecretValue::new(v.clone()),
+                    allowed_hosts: secret_hosts.clone(),
+                });
+            }
+            if let Some(ref bearer) = bundle.bearer_token {
+                bound_secrets.push(ProxySecretBinding {
+                    placeholder_token: String::new(),
+                    header_name: "Authorization".to_owned(),
+                    secret_material: SecretValue::new(format!("Bearer {bearer}")),
+                    allowed_hosts: secret_hosts.clone(),
+                });
+            }
+            for (hdr, val) in &bundle.headers {
+                let kt = hdr.trim();
+                if !kt.is_empty()
+                    && is_valid_mcp_header_name(kt)
+                    && !is_forbidden_mcp_header_name(kt)
+                {
+                    bound_secrets.push(ProxySecretBinding {
+                        placeholder_token: String::new(),
+                        header_name: kt.to_owned(),
+                        secret_material: SecretValue::new(val.clone()),
+                        allowed_hosts: secret_hosts.clone(),
+                    });
+                }
+            }
+        } else {
+            for (k, v) in &bundle.env {
+                let kt = k.trim();
+                if kt.is_empty() {
+                    continue;
+                }
+                if !is_safe_mcp_env_key(kt) || is_disallowed_mcp_env_key(kt) || v.contains('\0') {
+                    return Err(McpClientError::Transport(format!(
+                        "Invalid or disallowed secret env var {kt} on MCP stdio server {}",
+                        config.server_id
+                    )));
+                }
+                env_vars.insert(kt.to_owned(), v.clone());
+            }
+        }
+    }
+
+    let capabilities = SandboxCapabilities {
+        tier: config.sandbox,
+        extra_ro_mounts: Vec::new(),
+        extra_rw_mounts: Vec::new(),
+        env_allowlist: Vec::new(),
+        allowed_network_hosts: allowed_network_set.into_iter().collect(),
+        bound_secrets,
+        synthetic_home: true,
+        enforce_egress_proxy: true,
+    };
 
     let handle = spawner
         .start_stdio_mcp(StdioMcpStartRequest {
@@ -856,7 +947,7 @@ async fn spawn_stdio_transport_session(
             cwd: config.cwd.clone(),
             sandbox: config.sandbox,
             env_vars,
-            capabilities: None,
+            capabilities: Some(capabilities),
         })
         .await
         .map_err(|err| {
@@ -964,6 +1055,31 @@ async fn spawn_stdio_transport_session(
                                     stderr_tail.pop_front();
                                 }
                                 stderr_tail.push_back(clean.chars().take(200).collect());
+                            }
+                        }
+                        Some(StdioMcpEvent::CapabilityDenied(denied)) => {
+                            let msg = match denied.kind {
+                                CapabilityKind::NetworkHost => format!(
+                                    "Blocked outbound HTTPS to '{}': {}",
+                                    denied.target, denied.reason
+                                ),
+                                CapabilityKind::SecretHostMismatch => format!(
+                                    "Blocked credential transmission to unauthorized host '{}': {}",
+                                    denied.target, denied.reason
+                                ),
+                                _ => format!(
+                                    "Capability denied ({}) for '{}': {}",
+                                    denied.kind.as_str(),
+                                    denied.target,
+                                    denied.reason
+                                ),
+                            };
+                            if stderr_tail.len() >= 16 {
+                                stderr_tail.pop_front();
+                            }
+                            stderr_tail.push_back(msg.chars().take(240).collect());
+                            if let Some(ref cb) = on_capability_denied {
+                                cb(server_id.clone(), denied);
                             }
                         }
                         Some(StdioMcpEvent::Exited { exit_code, signal }) => {
@@ -1165,6 +1281,7 @@ async fn connect_initialized_session(
     config: &McpConnectConfig,
     secret_bundle: Option<&McpSecretBundle>,
     stdio_spawner: Option<&Arc<dyn StdioMcpSpawner>>,
+    on_capability_denied: Option<McpCapabilityDeniedFn>,
     request_timeout: Duration,
 ) -> Result<McpTransportSession, McpClientError> {
     let mut session = match config.transport {
@@ -1178,7 +1295,8 @@ async fn connect_initialized_session(
                     config.server_id
                 ))
             })?;
-            spawn_stdio_transport_session(config, secret_bundle, spawner).await?
+            spawn_stdio_transport_session(config, secret_bundle, spawner, on_capability_denied)
+                .await?
         }
     };
 
@@ -1267,6 +1385,7 @@ pub struct McpClientManagerOptions {
     pub idle_timeout: Option<Duration>,
     pub request_timeout: Option<Duration>,
     pub stdio_spawner: Option<Arc<dyn StdioMcpSpawner>>,
+    pub on_capability_denied: Option<McpCapabilityDeniedFn>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -1275,6 +1394,7 @@ struct SessionPoolKey {
     config_digest: String,
     secret_revision: u64,
     secret_fingerprint: String,
+    egress_allowed_hosts: Vec<String>,
 }
 
 type SessionReplyTx = oneshot::Sender<Result<McpTransportSession, McpClientError>>;
@@ -1346,6 +1466,7 @@ impl McpClientManager {
             .request_timeout
             .unwrap_or(Duration::from_millis(MCP_DEFAULT_REQUEST_TIMEOUT_MS));
         let stdio_spawner = options.stdio_spawner;
+        let on_capability_denied = options.on_capability_denied;
 
         let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<ManagerCmd>();
         let (done_tx, mut done_rx) = mpsc::unbounded_channel::<ConnectedFinish>();
@@ -1442,11 +1563,15 @@ impl McpClientManager {
                                 secret_bundle,
                                 reply,
                             } => {
+                                let mut sorted_egress = config.egress_allowed_hosts.clone();
+                                sorted_egress.sort();
+                                sorted_egress.dedup();
                                 let desired_key = SessionPoolKey {
                                     server_id: config.server_id.clone(),
                                     config_digest: config.config_digest.clone(),
                                     secret_revision: config.secret_revision,
                                     secret_fingerprint: fingerprint_secret_bundle(secret_bundle.as_ref()),
+                                    egress_allowed_hosts: sorted_egress,
                                 };
 
                                 if let Some(existing) = sessions.get_mut(&config.server_id) {
@@ -1497,12 +1622,14 @@ impl McpClientManager {
                                 );
 
                                 let spawner_clone = stdio_spawner.clone();
+                                let on_denied_clone = on_capability_denied.clone();
                                 let done_tx_clone = done_tx.clone();
                                 tokio::spawn(async move {
                                     let res = connect_initialized_session(
                                         &config,
                                         secret_bundle.as_ref(),
                                         spawner_clone.as_ref(),
+                                        on_denied_clone,
                                         request_timeout,
                                     )
                                     .await;

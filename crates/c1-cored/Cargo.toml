@@ -44,8 +44,13 @@ uuid.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+c1-execd = { path = "../c1-execd" }
+rcgen.workspace = true
+rustls.workspace = true
+rustls-pki-types.workspace = true
 stateright = "0.31"
 tempfile.workspace = true
+tokio-rustls.workspace = true
 
 [lints]
 workspace = true

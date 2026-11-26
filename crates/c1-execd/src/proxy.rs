@@ -117,8 +117,11 @@ impl ViolationReporter {
 /// - Whenever `bound_secrets` is non-empty, ALWAYS start the proxy (even if `allowed_network_hosts`
 ///   contains `"*"`), so credentials are injected on matching hosts and blocked from exfiltration
 ///   to non-matching hosts or cleartext HTTP.
-/// - When `bound_secrets` is empty and `allowed_network_hosts` is non-empty, start the proxy unless
-///   `allowed_network_hosts` contains `"*"` (which uses direct full network without proxy).
+/// - When `bound_secrets` is empty and `allowed_network_hosts` contains `"*"`, uses direct full
+///   network without proxy.
+/// - Otherwise starts the proxy whenever `enforce_egress_proxy` is true (deny-by-default allowlist
+///   capturing structured `CapabilityDenied` violations even when `allowed_network_hosts` is empty)
+///   OR `allowed_network_hosts` is non-empty.
 pub fn should_start_egress_proxy(
     sandbox: SandboxTier,
     capabilities: Option<&SandboxCapabilities>,
@@ -132,10 +135,10 @@ pub fn should_start_egress_proxy(
     if !caps.bound_secrets.is_empty() {
         return true;
     }
-    if caps.allowed_network_hosts.is_empty() {
+    if caps.allowed_network_hosts.iter().any(|h| h.trim() == "*") {
         return false;
     }
-    !caps.allowed_network_hosts.iter().any(|h| h.trim() == "*")
+    caps.enforce_egress_proxy || !caps.allowed_network_hosts.is_empty()
 }
 
 /// Validates `bound_secrets` syntax and framing safety before starting a job/session.
@@ -148,22 +151,31 @@ pub fn validate_bound_secrets(bindings: &[ProxySecretBinding]) -> Result<(), San
                 "bound_secrets header_name must not be empty",
             ));
         }
-        let hdr_name = HeaderName::from_bytes(hdr_trimmed.as_bytes()).map_err(|_| {
-            SandboxError::plain(
-                "invalid_request",
-                format!("invalid bound_secrets header_name '{hdr_trimmed}'"),
-            )
-        })?;
-        if FORBIDDEN_SECRET_HEADERS
-            .iter()
-            .any(|blocked| hdr_name.as_str().eq_ignore_ascii_case(blocked))
-        {
-            return Err(SandboxError::plain(
-                "invalid_request",
-                format!(
-                    "refusing framing/hop-by-hop header '{hdr_trimmed}' in bound_secrets"
-                ),
-            ));
+        if hdr_trimmed == "*" {
+            if binding.placeholder_token.is_empty() {
+                return Err(SandboxError::plain(
+                    "invalid_request",
+                    "bound_secrets header_name '*' requires a non-empty placeholder_token",
+                ));
+            }
+        } else {
+            let hdr_name = HeaderName::from_bytes(hdr_trimmed.as_bytes()).map_err(|_| {
+                SandboxError::plain(
+                    "invalid_request",
+                    format!("invalid bound_secrets header_name '{hdr_trimmed}'"),
+                )
+            })?;
+            if FORBIDDEN_SECRET_HEADERS
+                .iter()
+                .any(|blocked| hdr_name.as_str().eq_ignore_ascii_case(blocked))
+            {
+                return Err(SandboxError::plain(
+                    "invalid_request",
+                    format!(
+                        "refusing framing/hop-by-hop header '{hdr_trimmed}' in bound_secrets"
+                    ),
+                ));
+            }
         }
 
         if !binding.placeholder_token.is_empty() {
@@ -974,7 +986,54 @@ fn inject_authorized_secrets(
         if !host_matches_secret_allowlist(host, &binding.allowed_hosts) {
             continue;
         }
-        let hdr_name = HeaderName::from_bytes(binding.header_name.trim().as_bytes())
+        let hdr_trimmed = binding.header_name.trim();
+        if hdr_trimmed == "*" {
+            let needle = binding.placeholder_token.as_bytes();
+            if needle.len() < MIN_PLACEHOLDER_TOKEN_LEN {
+                continue;
+            }
+            let matching_names: Vec<HeaderName> = headers
+                .keys()
+                .filter(|name| {
+                    !FORBIDDEN_SECRET_HEADERS
+                        .iter()
+                        .any(|blocked| name.as_str().eq_ignore_ascii_case(blocked))
+                        && headers
+                            .get_all(*name)
+                            .iter()
+                            .any(|v| contains_subslice(v.as_bytes(), needle))
+                })
+                .cloned()
+                .collect();
+            for hdr_name in matching_names {
+                let existing: Vec<HeaderValue> =
+                    headers.get_all(&hdr_name).iter().cloned().collect();
+                let mut updated_vals = Vec::with_capacity(existing.len());
+                for val in existing {
+                    if contains_subslice(val.as_bytes(), needle) {
+                        let replaced = replace_bytes_zeroizing(
+                            val.as_bytes(),
+                            needle,
+                            binding.secret_material.expose().as_bytes(),
+                        );
+                        let mut hv = HeaderValue::from_bytes(&replaced).map_err(|_| {
+                            "injected secret produced invalid HTTP header value".to_owned()
+                        })?;
+                        hv.set_sensitive(true);
+                        updated_vals.push(hv);
+                    } else {
+                        updated_vals.push(val);
+                    }
+                }
+                headers.remove(&hdr_name);
+                for hv in updated_vals {
+                    headers.append(hdr_name.clone(), hv);
+                }
+            }
+            continue;
+        }
+
+        let hdr_name = HeaderName::from_bytes(hdr_trimmed.as_bytes())
             .map_err(|_| format!("invalid secret header name '{}'", binding.header_name))?;
 
         if binding.placeholder_token.is_empty() {
@@ -1731,6 +1790,56 @@ mod tests {
             "vendor.test",
             &["*.vendor.test".to_owned()]
         ));
+
+        // Deny-by-default proxy mode starts even with empty allowed_network_hosts on sandboxed tiers.
+        let enforce_empty = SandboxCapabilities {
+            enforce_egress_proxy: true,
+            ..SandboxCapabilities::default()
+        };
+        assert!(should_start_egress_proxy(
+            SandboxTier::WorkspaceWrite,
+            Some(&enforce_empty)
+        ));
+        assert!(should_start_egress_proxy(
+            SandboxTier::WorkspaceWriteNet,
+            Some(&enforce_empty)
+        ));
+        assert!(!should_start_egress_proxy(
+            SandboxTier::Unsandboxed,
+            Some(&enforce_empty)
+        ));
+
+        // Wildcard header_name '*' requires non-empty placeholder_token and substitutes safely on allowed hosts.
+        let bad_wildcard = ProxySecretBinding {
+            placeholder_token: String::new(),
+            header_name: "*".to_owned(),
+            secret_material: SecretValue::new("sk-secret"),
+            allowed_hosts: vec!["api.vendor.test".to_owned()],
+        };
+        assert!(validate_bound_secrets(&[bad_wildcard]).is_err());
+
+        let good_wildcard = ProxySecretBinding {
+            placeholder_token: "C1_PROXY_TOKEN_WILDCARD1".to_owned(),
+            header_name: "*".to_owned(),
+            secret_material: SecretValue::new("sk-real-vendor"),
+            allowed_hosts: vec!["api.vendor.test".to_owned()],
+        };
+        assert!(validate_bound_secrets(std::slice::from_ref(&good_wildcard)).is_ok());
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            HeaderName::from_static("x-api-key"),
+            HeaderValue::from_static("C1_PROXY_TOKEN_WILDCARD1"),
+        );
+        hdrs.insert(
+            http::header::HOST,
+            HeaderValue::from_static("api.vendor.test"),
+        );
+        inject_authorized_secrets(&mut hdrs, "api.vendor.test", &[good_wildcard]).unwrap();
+        assert_eq!(
+            hdrs.get("x-api-key").and_then(|v| v.to_str().ok()),
+            Some("sk-real-vendor")
+        );
+        assert!(hdrs.get("x-api-key").is_some_and(HeaderValue::is_sensitive));
     }
 
     #[tokio::test]

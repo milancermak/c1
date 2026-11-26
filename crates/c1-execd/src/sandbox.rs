@@ -1858,7 +1858,32 @@ pub fn prepare_argv_command(
     env_vars: &BTreeMap<String, String>,
     capabilities: Option<&SandboxCapabilities>,
 ) -> Result<PreparedJobCommand, SandboxError> {
-    prepare_argv_command_with_backend(
+    prepare_argv_command_with_reporter(
+        ctx,
+        session_id,
+        program,
+        program_args,
+        cwd,
+        sandbox,
+        env_vars,
+        capabilities,
+        ViolationReporter::None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_argv_command_with_reporter(
+    ctx: &SandboxContext,
+    session_id: &str,
+    program: &str,
+    program_args: &[String],
+    cwd: &Path,
+    sandbox: SandboxTier,
+    env_vars: &BTreeMap<String, String>,
+    capabilities: Option<&SandboxCapabilities>,
+    violations: ViolationReporter,
+) -> Result<PreparedJobCommand, SandboxError> {
+    prepare_argv_command_with_backend_and_reporter(
         ctx,
         detect_sandbox_backend(),
         session_id,
@@ -1868,6 +1893,7 @@ pub fn prepare_argv_command(
         sandbox,
         env_vars,
         capabilities,
+        violations,
     )
 }
 
@@ -1882,6 +1908,33 @@ pub fn prepare_argv_command_with_backend(
     sandbox: SandboxTier,
     env_vars: &BTreeMap<String, String>,
     capabilities: Option<&SandboxCapabilities>,
+) -> Result<PreparedJobCommand, SandboxError> {
+    prepare_argv_command_with_backend_and_reporter(
+        ctx,
+        backend,
+        session_id,
+        program,
+        program_args,
+        cwd,
+        sandbox,
+        env_vars,
+        capabilities,
+        ViolationReporter::None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_argv_command_with_backend_and_reporter(
+    ctx: &SandboxContext,
+    backend: SandboxBackend,
+    session_id: &str,
+    program: &str,
+    program_args: &[String],
+    cwd: &Path,
+    sandbox: SandboxTier,
+    env_vars: &BTreeMap<String, String>,
+    capabilities: Option<&SandboxCapabilities>,
+    violations: ViolationReporter,
 ) -> Result<PreparedJobCommand, SandboxError> {
     if sandbox == SandboxTier::Unsandboxed {
         return Err(SandboxError::denied(
@@ -1996,7 +2049,7 @@ pub fn prepare_argv_command_with_backend(
             capabilities: caps,
             job_tmp_dir: Some(&session_tmp_dir),
             overrides: ctx.proxy_overrides.clone(),
-            violations: ViolationReporter::None,
+            violations,
         }) {
             Ok(h) => Some(h),
             Err(err) => {
@@ -2507,6 +2560,7 @@ mod tests {
             allowed_network_hosts: Vec::new(),
             bound_secrets: Vec::new(),
             synthetic_home: true,
+            enforce_egress_proxy: false,
         };
 
         let script = format!(

@@ -116,6 +116,8 @@ pub struct SandboxCapabilities {
     pub bound_secrets: Vec<ProxySecretBinding>,
     #[serde(default = "default_true")]
     pub synthetic_home: bool,
+    #[serde(default)]
+    pub enforce_egress_proxy: bool,
 }
 
 impl Default for SandboxCapabilities {
@@ -128,6 +130,7 @@ impl Default for SandboxCapabilities {
             allowed_network_hosts: Vec::new(),
             bound_secrets: Vec::new(),
             synthetic_home: true,
+            enforce_egress_proxy: false,
         }
     }
 }
@@ -155,16 +158,30 @@ impl SandboxCapabilities {
         let net_digest = digest_fields(&net_refs);
         let secrets_digest = digest_fields(&secret_refs);
 
-        digest_fields(&[
-            "sandbox_capabilities/1",
-            self.tier.as_str(),
-            &ro_digest,
-            &rw_digest,
-            &env_digest,
-            &net_digest,
-            &secrets_digest,
-            bool_field(self.synthetic_home),
-        ])
+        if self.enforce_egress_proxy {
+            digest_fields(&[
+                "sandbox_capabilities/1",
+                self.tier.as_str(),
+                &ro_digest,
+                &rw_digest,
+                &env_digest,
+                &net_digest,
+                &secrets_digest,
+                bool_field(self.synthetic_home),
+                "enforce_egress_proxy=1",
+            ])
+        } else {
+            digest_fields(&[
+                "sandbox_capabilities/1",
+                self.tier.as_str(),
+                &ro_digest,
+                &rw_digest,
+                &env_digest,
+                &net_digest,
+                &secrets_digest,
+                bool_field(self.synthetic_home),
+            ])
+        }
     }
 
     pub fn capabilities_digest(&self) -> String {
@@ -471,6 +488,9 @@ pub enum ExecResponse {
     McpStdioStderr {
         data: String,
     },
+    McpStdioCapabilityDenied {
+        denied: CapabilityDenied,
+    },
     McpStdioExited {
         exit_code: Option<i32>,
         signal: Option<i32>,
@@ -546,14 +566,19 @@ mod tests {
                 allowed_hosts: vec!["api.github.com".to_owned()],
             }],
             synthetic_home: true,
+            enforce_egress_proxy: false,
         };
         let binding_dbg = format!("{caps_a:?}");
         assert!(!binding_dbg.contains("sk-live-top-secret-999"));
 
-        // Changing any field (synthetic_home, extra mount, allowed_hosts, secret_material) changes digest.
+        // Changing any field (synthetic_home, enforce_egress_proxy, extra mount, allowed_hosts, secret_material) changes digest.
         let mut caps_no_synth = caps_a.clone();
         caps_no_synth.synthetic_home = false;
         assert_ne!(caps_a.digest(), caps_no_synth.digest());
+
+        let mut caps_enforce = caps_a.clone();
+        caps_enforce.enforce_egress_proxy = true;
+        assert_ne!(caps_a.digest(), caps_enforce.digest());
 
         let mut caps_diff_secret = caps_a.clone();
         caps_diff_secret.bound_secrets[0].secret_material = SecretValue::new("sk-live-different");

@@ -1260,6 +1260,7 @@ async fn mcp_hygiene_and_executor_aba_switch_back_policy_invalidation() {
             args: Vec::new(),
             cwd: None,
             env: BTreeMap::new(),
+            allowed_hosts: Vec::new(),
             sandbox: None,
         },
     )
@@ -1329,6 +1330,7 @@ async fn mcp_hygiene_and_executor_aba_switch_back_policy_invalidation() {
             bearer_token: Some("tok-rot-1".to_owned()),
             headers: BTreeMap::new(),
             env: BTreeMap::new(),
+            allowed_hosts: Vec::new(),
         },
     )
     .await;
@@ -1354,6 +1356,7 @@ async fn mcp_hygiene_and_executor_aba_switch_back_policy_invalidation() {
             args: Vec::new(),
             cwd: None,
             env: BTreeMap::new(),
+            allowed_hosts: Vec::new(),
             sandbox: None,
         },
     )
@@ -1390,6 +1393,7 @@ async fn mcp_hygiene_and_executor_aba_switch_back_policy_invalidation() {
             args: Vec::new(),
             cwd: None,
             env: BTreeMap::new(),
+            allowed_hosts: Vec::new(),
             sandbox: None,
         },
     )
@@ -1572,6 +1576,7 @@ async fn staged_mcp_secrets_survive_destination_restart_and_surface_keychain_fai
             args: Vec::new(),
             cwd: None,
             env: BTreeMap::new(),
+            allowed_hosts: Vec::new(),
             sandbox: None,
         },
     )
@@ -1584,6 +1589,7 @@ async fn staged_mcp_secrets_survive_destination_restart_and_surface_keychain_fai
             bearer_token: Some("super-secret-token-123".to_owned()),
             headers: BTreeMap::new(),
             env: BTreeMap::new(),
+            allowed_hosts: Vec::new(),
         },
     )
     .await;

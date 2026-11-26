@@ -2229,6 +2229,7 @@ pub fn compile_module_tool(
                             sandbox: Some("workspace_write".to_owned()),
                             timeout_ms: None,
                             allow_secrets: Some(false),
+                            credentials: Vec::new(),
                             idempotency_prefix: Some(format!("mod:{mod_id}")),
                             trim_output: true,
                         },

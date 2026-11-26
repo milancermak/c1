@@ -2,12 +2,15 @@
 //! `ApprovalDecisionSignal`, Tier 1/2/3 risk & scope-digest classification, epoch policy matching,
 //! `EscalationPolicy`, and `C1SecurityGate` (`rpi_durable::MandatoryToolGateway`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use c1_proto::core::{PendingApprovalView, PolicyRuleView};
+use c1_proto::core::{
+    BlockedEgressView, PendingApprovalView, PolicyRuleView, egress_host_matches_pattern,
+    find_curated_egress_pack, normalize_egress_host_pattern, suggest_egress_pack_for_host,
+};
 use c1_proto::exec::{CapabilityDenied, CapabilityKind, SandboxTier};
 use rpi_durable::{
     DocSpec, DocToken, DocumentForkPolicy, DurableError, Extension, GatewayCapabilityViolation,
@@ -32,6 +35,7 @@ use crate::shared::{BoxFuture, C1_JOBS_DOC_KIND};
 
 pub const APPROVALS_DOC_KIND: &str = "c1.approvals";
 pub const C1_POLICY_RULES_DOC_KIND: &str = "c1.policy_rules";
+pub const C1_BLOCKED_EGRESS_DOC_KIND: &str = "c1.blocked_egress";
 pub const C1_DRAFT_DOC_KIND: &str = "c1.draft";
 pub const APPROVAL_DECISION_SIGNAL_NAME: &str = "c1.approval.decision";
 
@@ -80,6 +84,8 @@ pub enum PolicyScopeKind {
     WorkspaceWriteFiles,
     ExecWorkspaceWrite,
     McpServerWrite,
+    EgressHost,
+    EgressPack,
 }
 
 impl PolicyScopeKind {
@@ -88,6 +94,8 @@ impl PolicyScopeKind {
             Self::WorkspaceWriteFiles => "workspace_write_files",
             Self::ExecWorkspaceWrite => "exec_workspace_write",
             Self::McpServerWrite => "mcp_server_write",
+            Self::EgressHost => "egress_host",
+            Self::EgressPack => "egress_pack",
         }
     }
 }
@@ -168,6 +176,10 @@ pub struct StoredPolicyRule {
     pub mcp_config_digest: Option<String>,
     #[serde(default)]
     pub mcp_catalog_digest: Option<String>,
+    #[serde(default)]
+    pub egress_host: Option<String>,
+    #[serde(default)]
+    pub egress_pack: Option<String>,
     pub created_at_ms: u64,
     #[serde(default)]
     pub revoked_at_ms: Option<u64>,
@@ -178,6 +190,38 @@ pub struct StoredPolicyRule {
 pub struct PolicyRulesState {
     #[serde(default)]
     pub items: BTreeMap<String, StoredPolicyRule>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoredBlockedEgress {
+    pub violation_id: String,
+    pub kind: CapabilityKind,
+    pub target: String,
+    pub reason: String,
+    pub source: String,
+    #[serde(default)]
+    pub call_id: Option<String>,
+    #[serde(default)]
+    pub suggested_grant: Option<String>,
+    #[serde(default)]
+    pub suggested_pack: Option<String>,
+    pub epoch: u64,
+    pub executor_id: String,
+    pub executor_generation: String,
+    pub workspace_root: String,
+    pub created_at_ms: u64,
+    #[serde(default)]
+    pub dismissed_at_ms: Option<u64>,
+    #[serde(default)]
+    pub resolved_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlockedEgressState {
+    #[serde(default)]
+    pub items: BTreeMap<String, StoredBlockedEgress>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -244,6 +288,13 @@ pub fn c1_policy_rules_doc() -> &'static DocToken<PolicyRulesState> {
     DOC.get_or_init(|| build_singleton_map_doc(C1_POLICY_RULES_DOC_KIND))
 }
 
+/// Durable project-scoped blocked outbound network & credential-host violations observed by `c1-execd`,
+/// stored strictly on `ROOT_CONVERSATION_ID` (never injected into system prompts).
+pub fn c1_blocked_egress_doc() -> &'static DocToken<BlockedEgressState> {
+    static DOC: OnceLock<DocToken<BlockedEgressState>> = OnceLock::new();
+    DOC.get_or_init(|| build_singleton_map_doc(C1_BLOCKED_EGRESS_DOC_KIND))
+}
+
 pub fn c1_draft_doc() -> &'static DocToken<DraftState> {
     static DOC: OnceLock<DocToken<DraftState>> = OnceLock::new();
     DOC.get_or_init(|| {
@@ -273,9 +324,28 @@ pub fn c1_security_doc_specs() -> Vec<DocSpec> {
     vec![
         approvals_doc().spec.clone(),
         c1_policy_rules_doc().spec.clone(),
+        c1_blocked_egress_doc().spec.clone(),
         c1_draft_doc().spec.clone(),
         c1_jobs_doc().spec.clone(),
     ]
+}
+
+pub fn expand_policy_rule_egress_hosts(rule: &StoredPolicyRule) -> Vec<String> {
+    match rule.scope_kind {
+        PolicyScopeKind::EgressHost => rule
+            .egress_host
+            .as_deref()
+            .and_then(|raw| normalize_egress_host_pattern(raw).ok())
+            .into_iter()
+            .collect(),
+        PolicyScopeKind::EgressPack => rule
+            .egress_pack
+            .as_deref()
+            .and_then(find_curated_egress_pack)
+            .map(|pack| pack.hosts.iter().map(|h| (*h).to_owned()).collect())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
 }
 
 pub fn policy_rule_to_view(rule: &StoredPolicyRule) -> PolicyRuleView {
@@ -288,8 +358,172 @@ pub fn policy_rule_to_view(rule: &StoredPolicyRule) -> PolicyRuleView {
         workspace_root: rule.workspace_root.clone(),
         mcp_server_id: rule.mcp_server_id.clone(),
         mcp_catalog_digest: rule.mcp_catalog_digest.clone(),
+        egress_host: rule.egress_host.clone(),
+        egress_pack: rule.egress_pack.clone(),
+        egress_hosts: expand_policy_rule_egress_hosts(rule),
         created_at_ms: rule.created_at_ms,
     }
+}
+
+pub fn make_blocked_egress_id(kind: CapabilityKind, target: &str) -> String {
+    let norm_target = target.trim().trim_end_matches('.').to_ascii_lowercase();
+    format!("{}:{norm_target}", kind.as_str())
+}
+
+pub fn blocked_egress_to_view(entry: &StoredBlockedEgress) -> BlockedEgressView {
+    BlockedEgressView {
+        violation_id: entry.violation_id.clone(),
+        kind: entry.kind,
+        target: entry.target.clone(),
+        reason: entry.reason.clone(),
+        source: entry.source.clone(),
+        call_id: entry.call_id.clone(),
+        suggested_grant: entry.suggested_grant.clone(),
+        suggested_pack: entry.suggested_pack.clone(),
+        can_allow: entry.kind == CapabilityKind::NetworkHost && entry.suggested_grant.is_some(),
+        epoch: entry.epoch,
+        created_at_ms: entry.created_at_ms,
+    }
+}
+
+pub struct RecordBlockedEgressInput<'a> {
+    pub denied: &'a CapabilityDenied,
+    pub source: &'a str,
+    pub call_id: Option<&'a str>,
+    pub epoch: u64,
+    pub executor_id: &'a str,
+    pub executor_generation: &'a str,
+    pub workspace_root: &'a str,
+    pub now_ms: u64,
+}
+
+pub fn record_blocked_egress_entry(
+    state: &mut BlockedEgressState,
+    input: &RecordBlockedEgressInput<'_>,
+) -> StoredBlockedEgress {
+    let violation_id = make_blocked_egress_id(input.denied.kind, &input.denied.target);
+    let clean_target = input
+        .denied
+        .target
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    let suggested_grant = if input.denied.kind == CapabilityKind::NetworkHost {
+        input
+            .denied
+            .suggested_grant
+            .as_deref()
+            .and_then(|s| normalize_egress_host_pattern(s).ok())
+    } else {
+        None
+    };
+    let suggested_pack = if suggested_grant.is_some() {
+        suggest_egress_pack_for_host(&clean_target).map(|p| p.pack_id.to_owned())
+    } else {
+        None
+    };
+
+    let entry = StoredBlockedEgress {
+        violation_id: violation_id.clone(),
+        kind: input.denied.kind,
+        target: clean_target,
+        reason: input.denied.reason.clone(),
+        source: input.source.to_owned(),
+        call_id: input.call_id.map(str::to_owned),
+        suggested_grant,
+        suggested_pack,
+        epoch: input.epoch,
+        executor_id: input.executor_id.to_owned(),
+        executor_generation: input.executor_generation.to_owned(),
+        workspace_root: input.workspace_root.to_owned(),
+        created_at_ms: input.now_ms,
+        dismissed_at_ms: None,
+        resolved_at_ms: None,
+    };
+    state.items.insert(violation_id, entry.clone());
+    // Cap retained history at 100 entries (evicting oldest dismissed/resolved first).
+    while state.items.len() > 100 {
+        let evict_key = state
+            .items
+            .iter()
+            .min_by_key(|(_, e)| {
+                (
+                    e.dismissed_at_ms.is_none() && e.resolved_at_ms.is_none(),
+                    e.created_at_ms,
+                )
+            })
+            .map(|(k, _)| k.clone());
+        let Some(k) = evict_key else { break };
+        state.items.remove(&k);
+    }
+    entry
+}
+
+/// Resolves active, non-revoked egress host patterns from `C1PolicyRulesDoc` strictly bound to
+/// `(project_id, epoch, executor_id, executor_generation, workspace_root)`.
+/// Any project move (`epoch` bump), Executor restart (`executor_generation` change), Executor switch,
+/// or explicit revocation immediately invalidates all prior egress rules.
+pub fn resolve_active_egress_hosts(
+    policy_state: Option<&PolicyRulesState>,
+    project_id: &str,
+    epoch: u64,
+    executor_id: &str,
+    executor_generation: &str,
+    workspace_root: &str,
+) -> Vec<String> {
+    let Some(doc) = policy_state else {
+        return Vec::new();
+    };
+    let mut hosts = BTreeSet::new();
+    for rule in doc.items.values() {
+        if rule.revoked_at_ms.is_some()
+            || rule.project_id != project_id
+            || rule.epoch != epoch
+            || rule.executor_id != executor_id
+            || rule.executor_generation != executor_generation
+            || rule.workspace_root != workspace_root
+        {
+            continue;
+        }
+        if matches!(
+            rule.scope_kind,
+            PolicyScopeKind::EgressHost | PolicyScopeKind::EgressPack
+        ) {
+            for host in expand_policy_rule_egress_hosts(rule) {
+                hosts.insert(host);
+            }
+        }
+    }
+    hosts.into_iter().collect()
+}
+
+/// Marks active `NetworkHost` blocked-egress entries as resolved when their target is matched
+/// by `granted_hosts` (or matches `violation_id` for a `NetworkHost` entry).
+/// Never auto-resolves `SecretHostMismatch` alerts so exfiltration warnings require explicit dismissal.
+pub fn resolve_matching_blocked_egress(
+    state: &mut BlockedEgressState,
+    granted_hosts: &[String],
+    violation_id: Option<&str>,
+    now_ms: u64,
+) -> usize {
+    let mut resolved = 0usize;
+    for entry in state.items.values_mut() {
+        if entry.dismissed_at_ms.is_some() || entry.resolved_at_ms.is_some() {
+            continue;
+        }
+        if entry.kind != CapabilityKind::NetworkHost {
+            continue;
+        }
+        let id_match = violation_id.is_some_and(|vid| entry.violation_id == vid);
+        let host_match = granted_hosts
+            .iter()
+            .any(|pat| egress_host_matches_pattern(&entry.target, pat));
+        if id_match || host_match {
+            entry.resolved_at_ms = Some(now_ms);
+            resolved += 1;
+        }
+    }
+    resolved
 }
 
 pub fn stored_approval_to_view(entry: &StoredApprovalEntry) -> PendingApprovalView {
@@ -1100,6 +1334,23 @@ pub fn classify_tool_call(
                 sandbox: Some(tier_sbx),
                 allow_sensitive: false,
                 risk_reason: "Sandboxed command with outbound network access".to_owned(),
+                can_grant_epoch: false,
+                policy_scope_kind: None,
+            };
+        }
+
+        let requests_proxy_credentials = rec
+            .and_then(|m| m.get("credentials"))
+            .and_then(JsonValue::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+        if requests_proxy_credentials {
+            return ToolCallClassification {
+                tier: 3,
+                sandbox: Some(tier_sbx),
+                allow_sensitive: false,
+                risk_reason:
+                    "Sandboxed command requesting host-bound zero-secret proxy credentials"
+                        .to_owned(),
                 can_grant_epoch: false,
                 policy_scope_kind: None,
             };
@@ -1932,6 +2183,8 @@ pub async fn decide_parked_approval(
                                 mcp_server_id: existing.mcp_server_id.clone(),
                                 mcp_config_digest: existing.mcp_config_digest.clone(),
                                 mcp_catalog_digest: existing.mcp_catalog_digest.clone(),
+                                egress_host: None,
+                                egress_pack: None,
                                 created_at_ms: now_ms,
                                 revoked_at_ms: None,
                             };

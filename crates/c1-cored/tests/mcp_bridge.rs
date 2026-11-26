@@ -585,10 +585,12 @@ async fn streamable_http_mcp_server_catalog_fts5_invoke_and_rug_pull_detection()
         args: &[],
         cwd: None,
         env: &BTreeMap::new(),
+        allowed_hosts: &[],
         sandbox: SandboxTier::ReadOnly,
         has_bearer_token: meta.has_bearer_token,
         secret_header_names: &meta.secret_header_names,
         secret_env_keys: &meta.secret_env_keys,
+        secret_allowed_hosts: &meta.allowed_hosts,
         secret_revision: 1,
     });
 
@@ -604,11 +606,13 @@ async fn streamable_http_mcp_server_catalog_fts5_invoke_and_rug_pull_detection()
         args: Vec::new(),
         cwd: None,
         env: BTreeMap::new(),
+        allowed_hosts: Vec::new(),
         sandbox: SandboxTier::ReadOnly,
         has_secret: true,
         has_bearer_token: true,
         secret_header_names: Vec::new(),
         secret_env_keys: Vec::new(),
+        secret_allowed_hosts: meta.allowed_hosts.clone(),
         secret_revision: 1,
         config_digest: cfg_digest,
         catalog_digest: None,
@@ -720,6 +724,7 @@ async fn streamable_http_mcp_server_catalog_fts5_invoke_and_rug_pull_detection()
             Box::pin(async move { snap })
         }),
         get_modules: Arc::new(|| Box::pin(async { BTreeMap::new() })),
+        get_egress_hosts: None,
         mark_server_auth_required: None,
     });
     assert!(ext.sections.is_empty());
@@ -1016,6 +1021,7 @@ async fn sandboxed_stdio_spawner_multiplexing_and_turn_tail_kv_hygiene() {
         idle_timeout: None,
         request_timeout: None,
         stdio_spawner: Some(spawner_dyn),
+        on_capability_denied: None,
     });
 
     // Rejects unsandboxed stdio MCP configs fail-closed before touching spawner:
@@ -1032,6 +1038,8 @@ async fn sandboxed_stdio_spawner_multiplexing_and_turn_tail_kv_hygiene() {
         args: vec!["--ro".to_owned()],
         cwd: None,
         env: BTreeMap::new(),
+        allowed_hosts: Vec::new(),
+        egress_allowed_hosts: Vec::new(),
         sandbox: SandboxTier::Unsandboxed,
         config_digest: "cfg-unsandboxed".to_owned(),
         secret_revision: 1,
@@ -1061,6 +1069,8 @@ async fn sandboxed_stdio_spawner_multiplexing_and_turn_tail_kv_hygiene() {
         args: vec!["--ro".to_owned()],
         cwd: None,
         env: BTreeMap::new(),
+        allowed_hosts: Vec::new(),
+        egress_allowed_hosts: Vec::new(),
         sandbox: SandboxTier::ReadOnly,
         config_digest: "cfg-ro-1".to_owned(),
         secret_revision: 1,
@@ -1127,11 +1137,13 @@ async fn sandboxed_stdio_spawner_multiplexing_and_turn_tail_kv_hygiene() {
         args: Vec::new(),
         cwd: None,
         env: BTreeMap::new(),
+        allowed_hosts: Vec::new(),
         sandbox: SandboxTier::ReadOnly,
         has_secret: false,
         has_bearer_token: false,
         secret_header_names: Vec::new(),
         secret_env_keys: Vec::new(),
+        secret_allowed_hosts: Vec::new(),
         secret_revision: 0,
         config_digest: "d".to_owned(),
         catalog_digest: Some(compute_catalog_digest(&[McpRawTool {

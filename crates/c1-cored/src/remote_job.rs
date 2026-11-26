@@ -2,28 +2,39 @@
 //! `fs_write`, `fs_edit`, `fs_list`, `fs_search`) with `C1JobsDoc` durable tracking and automatic
 //! `job_attach(cursor)` re-attachment across `c1-execd attach` drops and Core restarts/moves.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use c1_proto::exec::{CapabilityDenied, JobRecord, JobState, SandboxTier};
+use c1_proto::exec::{
+    CapabilityDenied, CapabilityKind, JobRecord, JobState, ProxySecretBinding,
+    SandboxCapabilities, SandboxTier, SecretValue,
+};
 use rpi_ai::{TextContent, ToolResultContentBlock};
 use rpi_durable::{
-    DurableError, Extension, ParkStatus, ToolDiagnostic, ToolExecuteContext, ToolExecutionResult,
-    ToolReplayPolicy, define_tool, parks_doc,
+    DurableError, Extension, ParkStatus, ROOT_CONVERSATION_ID, ToolDiagnostic, ToolExecuteContext,
+    ToolExecutionResult, ToolReplayPolicy, define_tool, parks_doc,
 };
 use rpi_foundation::JsonValue;
-use rpi_schema::{NumberOptions, StringOptions, bool_desc, int_with, obj, opt, req, str_desc};
+use rpi_schema::{
+    NumberOptions, StringOptions, arr, bool_desc, int_with, obj, opt, req, str_desc, str_schema,
+};
 use serde::Deserialize;
+use uuid::Uuid;
 
 use crate::exec_client::{
     ExecClient, ExecClientError, ExecHelloInfo, FsEditRequestParams, FsListParams, FsReadParams,
     FsSearchParams, FsWriteParams, JobAttachParams, JobCancelParams, JobStartParams,
     parse_sandbox_tier,
 };
+use crate::malleability::{StoredTimelineEvent, c1_timeline_doc, push_timeline_event};
+use crate::mcp_secrets::McpSecretStore;
 use crate::security::{
-    ApprovalGrantSource, StoredJobRecord, approvals_doc, c1_jobs_doc, c1_security_doc_specs,
-    capability_denied_to_gateway_violation,
+    ApprovalGrantSource, RecordBlockedEgressInput, StoredJobRecord, approvals_doc,
+    c1_blocked_egress_doc, c1_jobs_doc, c1_policy_rules_doc, c1_security_doc_specs,
+    capability_denied_to_gateway_violation, record_blocked_egress_entry,
+    resolve_active_egress_hosts,
 };
 use crate::shared::BoxFuture;
 
@@ -33,11 +44,23 @@ const CURSOR_COMMIT_BYTES: u64 = 256 * 1024;
 const MIN_JOB_TIMEOUT_MS: u64 = 1_000;
 const MAX_JOB_TIMEOUT_MS: u64 = 3_600_000;
 
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
 pub trait ExecExtensionDeps: Send + Sync + 'static {
     fn project_id(&self) -> &str;
     fn get_exec_client(&self) -> ExecClient;
     fn get_epoch(&self) -> u64;
     fn is_core_closing(&self) -> bool;
+
+    fn mcp_secret_store(&self) -> Option<Arc<dyn McpSecretStore>> {
+        None
+    }
+
+    fn notify_state_change(&self) {}
 }
 
 /// Choke-point runner interface used by dynamic module `exec_template` tools so every
@@ -316,17 +339,48 @@ fn format_job_capability_violations(
     }
 
     for v in violations {
-        let line = format!(
-            "[c1-execd] capability denied ({}): {} — {}",
-            v.kind.as_str(),
-            v.target,
-            v.reason
-        );
-        if !display_out.contains(&line) {
+        let summary_line = match v.kind {
+            CapabilityKind::NetworkHost => {
+                if v.suggested_grant.is_some() {
+                    format!(
+                        "Blocked outbound HTTPS to '{}' — {}. [c1-execd] capability denied ({}): {} — {}",
+                        v.target,
+                        v.reason,
+                        v.kind.as_str(),
+                        v.target,
+                        v.reason
+                    )
+                } else {
+                    format!(
+                        "Blocked outbound network to '{}' — {} (blocked by SSRF policy). [c1-execd] capability denied ({}): {} — {}",
+                        v.target,
+                        v.reason,
+                        v.kind.as_str(),
+                        v.target,
+                        v.reason
+                    )
+                }
+            }
+            CapabilityKind::SecretHostMismatch => format!(
+                "Blocked credential transmission to unauthorized host '{}' — {}. [c1-execd] capability denied ({}): {} — {}",
+                v.target,
+                v.reason,
+                v.kind.as_str(),
+                v.target,
+                v.reason
+            ),
+            _ => format!(
+                "[c1-execd] capability denied ({}): {} — {}",
+                v.kind.as_str(),
+                v.target,
+                v.reason
+            ),
+        };
+        if !display_out.contains(&summary_line) {
             if !display_out.is_empty() && !display_out.ends_with('\n') {
                 display_out.push('\n');
             }
-            display_out.push_str(&line);
+            display_out.push_str(&summary_line);
         }
     }
 
@@ -420,9 +474,196 @@ pub struct DetachedExecJobParams {
     #[serde(default)]
     pub allow_secrets: Option<bool>,
     #[serde(default)]
+    pub credentials: Vec<String>,
+    #[serde(default)]
     pub idempotency_prefix: Option<String>,
     #[serde(default)]
     pub trim_output: bool,
+}
+
+fn sanitize_proxy_token_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_uppercase());
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('_').to_owned();
+    if trimmed.is_empty() {
+        "CRED".to_owned()
+    } else {
+        trimmed
+    }
+}
+
+fn allocate_exec_placeholder_token(
+    used: &mut BTreeSet<String>,
+    preferred_suffix: &str,
+    server_slug: &str,
+) -> String {
+    let primary = format!("C1_PROXY_TOKEN_{preferred_suffix}");
+    if used.insert(primary.clone()) {
+        return primary;
+    }
+    let scoped = format!("C1_PROXY_TOKEN_{server_slug}_{preferred_suffix}");
+    if used.insert(scoped.clone()) {
+        return scoped;
+    }
+    let mut n = 2u32;
+    loop {
+        let candidate = format!("C1_PROXY_TOKEN_{server_slug}_{preferred_suffix}_{n}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        n = n.saturating_add(1);
+    }
+}
+
+async fn resolve_exec_job_capabilities(
+    deps: &dyn ExecExtensionDeps,
+    ctx: &ToolExecuteContext,
+    sandbox: SandboxTier,
+    epoch: u64,
+    hello: &ExecHelloInfo,
+    credentials: &[String],
+) -> Result<Option<SandboxCapabilities>, String> {
+    if sandbox == SandboxTier::Unsandboxed {
+        if !credentials.is_empty() {
+            return Err(
+                "Refusing zero-secret proxy credentials on unsandboxed exec_job; use a sandboxed tier"
+                    .to_owned(),
+            );
+        }
+        return Ok(None);
+    }
+
+    let root_exists = ctx
+        .session
+        .storage()
+        .conversation(ROOT_CONVERSATION_ID, &ctx.context)
+        .await
+        .ok()
+        .flatten()
+        .is_some();
+
+    let policy_state = if root_exists {
+        ctx.session
+            .snapshot_conversation(c1_policy_rules_doc(), ROOT_CONVERSATION_ID, &ctx.context)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+
+    let mut allowed_hosts_set: BTreeSet<String> = resolve_active_egress_hosts(
+        policy_state.as_ref(),
+        deps.project_id(),
+        epoch,
+        &hello.executor_id,
+        &hello.generation,
+        &hello.workspace_root,
+    )
+    .into_iter()
+    .collect();
+
+    let mut bound_secrets = Vec::new();
+    if !credentials.is_empty() {
+        let Some(secret_store) = deps.mcp_secret_store() else {
+            return Err(
+                "Host-local credential store is unavailable for exec_job proxy bindings".to_owned(),
+            );
+        };
+        let mut used_tokens = BTreeSet::new();
+        let mut seen_servers = BTreeSet::new();
+        for raw_srv in credentials {
+            let sid = raw_srv.trim().to_ascii_lowercase();
+            if sid.is_empty() || !seen_servers.insert(sid.clone()) {
+                continue;
+            }
+            let bundle = secret_store
+                .get_secret(deps.project_id(), &sid)
+                .await
+                .map_err(|e| format!("Failed reading host-local secret for '{sid}': {e}"))?
+                .ok_or_else(|| {
+                    format!(
+                        "No host-local credential bundle found for '{sid}'. Configure it via mcp.set_secret first."
+                    )
+                })?;
+            if bundle.allowed_hosts.is_empty() {
+                return Err(format!(
+                    "Refusing to bind credential '{sid}' into exec_job because allowedHosts is empty; bind explicit allowedHosts first"
+                ));
+            }
+            let mut clean_secret_hosts = Vec::new();
+            for host in &bundle.allowed_hosts {
+                if let Ok(norm) = c1_proto::core::normalize_egress_host_pattern(host) {
+                    allowed_hosts_set.insert(norm.clone());
+                    clean_secret_hosts.push(norm);
+                }
+            }
+            if clean_secret_hosts.is_empty() {
+                return Err(format!(
+                    "Refusing to bind credential '{sid}' into exec_job because no valid allowedHosts remain after validation"
+                ));
+            }
+            let srv_slug = sanitize_proxy_token_segment(&sid);
+
+            if let Some(ref bearer) = bundle.bearer_token {
+                let placeholder = allocate_exec_placeholder_token(
+                    &mut used_tokens,
+                    &format!("{srv_slug}_TOKEN"),
+                    &srv_slug,
+                );
+                bound_secrets.push(ProxySecretBinding {
+                    placeholder_token: placeholder,
+                    header_name: "Authorization".to_owned(),
+                    secret_material: SecretValue::new(bearer.clone()),
+                    allowed_hosts: clean_secret_hosts.clone(),
+                });
+            }
+            for (hdr, val) in &bundle.headers {
+                let hdr_slug = sanitize_proxy_token_segment(hdr);
+                let placeholder = allocate_exec_placeholder_token(
+                    &mut used_tokens,
+                    &format!("{srv_slug}_{hdr_slug}"),
+                    &srv_slug,
+                );
+                bound_secrets.push(ProxySecretBinding {
+                    placeholder_token: placeholder,
+                    header_name: hdr.clone(),
+                    secret_material: SecretValue::new(val.clone()),
+                    allowed_hosts: clean_secret_hosts.clone(),
+                });
+            }
+            for (env_k, val) in &bundle.env {
+                let key_slug = sanitize_proxy_token_segment(env_k);
+                let placeholder =
+                    allocate_exec_placeholder_token(&mut used_tokens, &key_slug, &srv_slug);
+                bound_secrets.push(ProxySecretBinding {
+                    placeholder_token: placeholder,
+                    header_name: "*".to_owned(),
+                    secret_material: SecretValue::new(val.clone()),
+                    allowed_hosts: clean_secret_hosts.clone(),
+                });
+            }
+        }
+    }
+
+    let allowed_network_hosts: Vec<String> = allowed_hosts_set.into_iter().collect();
+
+    Ok(Some(SandboxCapabilities {
+        tier: sandbox,
+        extra_ro_mounts: Vec::new(),
+        extra_rw_mounts: Vec::new(),
+        env_allowlist: Vec::new(),
+        allowed_network_hosts,
+        bound_secrets,
+        synthetic_home: true,
+        enforce_egress_proxy: true,
+    }))
 }
 
 fn append_utf8_bounded(acc: &mut String, chunk: &str, cap_bytes: usize) {
@@ -605,6 +846,20 @@ pub async fn run_detached_exec_job(
                 allow_sensitive = true;
             }
 
+            let capabilities = match resolve_exec_job_capabilities(
+                deps,
+                ctx,
+                sandbox,
+                epoch,
+                &hello,
+                &params.credentials,
+            )
+            .await
+            {
+                Ok(caps) => caps,
+                Err(msg) => return Ok(ToolExecutionResult::error_text(msg)),
+            };
+
             #[allow(clippy::disallowed_methods)]
             let started = match exec_client
                 .job_start(JobStartParams {
@@ -616,7 +871,7 @@ pub async fn run_detached_exec_job(
                     sandbox,
                     timeout_ms,
                     allow_sensitive,
-                    capabilities: None,
+                    capabilities,
                     expected_hello: Some(hello.clone()),
                 })
                 .await
@@ -980,6 +1235,127 @@ pub async fn run_detached_exec_job(
         is_err,
     );
 
+    if !completed_job.capability_violations.is_empty() {
+        let violations = completed_job.capability_violations.clone();
+        let source = params
+            .idempotency_prefix
+            .as_deref()
+            .filter(|p| !p.trim().is_empty())
+            .unwrap_or("exec_job")
+            .to_owned();
+        let call_id = ctx.call_id.clone();
+        let chat_id_str = ctx.conversation_id.to_string();
+        let violation_epoch = deps.get_epoch();
+        let exec_id = tracked_job.executor_id.clone();
+        let exec_gen = tracked_job.executor_generation.clone();
+        let ws_root = hello.workspace_root.clone();
+        let now_ms = now_unix_ms();
+
+        let violations_for_egress = violations.clone();
+        let source_for_egress = source.clone();
+        let call_id_for_egress = call_id.clone();
+        let _ = ctx
+            .session
+            .commit(
+                move |tx| {
+                    let violations = violations_for_egress.clone();
+                    let source = source_for_egress.clone();
+                    let call_id = call_id_for_egress.clone();
+                    let exec_id = exec_id.clone();
+                    let exec_gen = exec_gen.clone();
+                    let ws_root = ws_root.clone();
+                    async move {
+                        if tx.conversation(ROOT_CONVERSATION_ID).await?.is_none() {
+                            tx.create_root_conversation().await?;
+                        }
+                        let mut blocked_doc = tx
+                            .conversation_doc(c1_blocked_egress_doc(), ROOT_CONVERSATION_ID)
+                            .await?;
+                        for denied in &violations {
+                            if matches!(
+                                denied.kind,
+                                CapabilityKind::NetworkHost | CapabilityKind::SecretHostMismatch
+                            ) {
+                                record_blocked_egress_entry(
+                                    &mut blocked_doc,
+                                    &RecordBlockedEgressInput {
+                                        denied,
+                                        source: &source,
+                                        call_id: Some(&call_id),
+                                        epoch: violation_epoch,
+                                        executor_id: &exec_id,
+                                        executor_generation: &exec_gen,
+                                        workspace_root: &ws_root,
+                                        now_ms,
+                                    },
+                                );
+                            }
+                        }
+                        blocked_doc.flush()?;
+                        Ok(())
+                    }
+                },
+                &ctx.context,
+            )
+            .await;
+
+        let _ = ctx
+            .session
+            .commit(
+                move |tx| {
+                    let violations = violations.clone();
+                    let source = source.clone();
+                    let chat_id_str = chat_id_str.clone();
+                    async move {
+                        if tx.conversation(ROOT_CONVERSATION_ID).await?.is_none() {
+                            return Ok(());
+                        }
+                        let mut tl = tx
+                            .conversation_doc(c1_timeline_doc(), ROOT_CONVERSATION_ID)
+                            .await?;
+                        for denied in &violations {
+                            let title = match denied.kind {
+                                CapabilityKind::NetworkHost => {
+                                    format!("Blocked outbound HTTPS to {}", denied.target)
+                                }
+                                CapabilityKind::SecretHostMismatch => {
+                                    format!(
+                                        "Blocked secret transmission to {}",
+                                        denied.target
+                                    )
+                                }
+                                _ => format!(
+                                    "Blocked {} ({})",
+                                    denied.kind.as_str(),
+                                    denied.target
+                                ),
+                            };
+                            let short = &Uuid::now_v7().simple().to_string()[..8];
+                            push_timeline_event(
+                                &mut tl,
+                                StoredTimelineEvent {
+                                    event_id: format!("tl-{short}"),
+                                    kind: "capability_denied".to_owned(),
+                                    source: source.clone(),
+                                    title,
+                                    detail: Some(denied.reason.clone()),
+                                    chat_id: Some(chat_id_str.clone()),
+                                    entry_id: None,
+                                    created_at_ms: now_ms,
+                                },
+                            );
+                        }
+                        tl.flush()?;
+                        Ok(())
+                    }
+                },
+                &ctx.context,
+            )
+            .await;
+
+        deps.notify_state_change();
+    }
+
     let mut res = if is_err {
         ToolExecutionResult::error_text(display_out)
     } else {
@@ -1087,6 +1463,10 @@ pub fn create_exec_extension(deps: Arc<dyn ExecExtensionDeps>) -> Extension {
             opt(bool_desc(
                 "Allow reading/writing sensitive workspace secret files (.env*, *.pem, *.key, etc.). Always requires explicit Tier-3 approval (default false).",
             )),
+        ),
+        (
+            "credentials",
+            opt(arr(str_schema())),
         ),
     ]);
 

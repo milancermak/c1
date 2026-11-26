@@ -26,7 +26,8 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::jobs::{RegistryCmd, SharedVerifier, read_log_range};
-use crate::sandbox::{SandboxContext, prepare_argv_command};
+use crate::proxy::ViolationReporter;
+use crate::sandbox::{SandboxContext, prepare_argv_command_with_reporter};
 use crate::security::{
     FsEditParams, TicketVerifier, bool_field, digest_fields, edit_contained_file,
     format_hashline_slice, list_contained_dir, opt_bool_field, opt_str_field, opt_u32_field,
@@ -209,7 +210,8 @@ async fn handle_mcp_stdio_session<R, W>(
         };
 
     let session_id = format!("mcp-{}", Uuid::now_v7().simple());
-    let mut prepared = match prepare_argv_command(
+    let (violation_tx, mut violation_rx) = mpsc::channel::<c1_proto::exec::CapabilityDenied>(32);
+    let mut prepared = match prepare_argv_command_with_reporter(
         sandbox_ctx,
         &session_id,
         &command,
@@ -218,6 +220,7 @@ async fn handle_mcp_stdio_session<R, W>(
         sandbox,
         &env_vars,
         capabilities.as_ref(),
+        ViolationReporter::Channel(violation_tx),
     ) {
         Ok(prep) => prep,
         Err(err) => {
@@ -437,6 +440,13 @@ async fn handle_mcp_stdio_session<R, W>(
                     }
                 }
             }
+            Some(denied) = violation_rx.recv() => {
+                let _ = send_response(
+                    write_half,
+                    &ExecResponse::McpStdioCapabilityDenied { denied },
+                )
+                .await;
+            }
             stderr_res = read_bounded_line(&mut stderr_reader, &mut stderr_buf, MAX_MCP_STDERR_LINE_BYTES, &mut stderr_discarding), if stderr_open => {
                 match stderr_res {
                     Ok(BoundedLine::Line(data)) => {
@@ -465,6 +475,13 @@ async fn handle_mcp_stdio_session<R, W>(
         terminate_mcp_child_and_cleanup(child, pid, prepared.job_tmp_dir).await;
     if let Some(proxy) = prepared.proxy_handle {
         proxy.shutdown().await;
+    }
+    while let Ok(denied) = violation_rx.try_recv() {
+        let _ = send_response(
+            write_half,
+            &ExecResponse::McpStdioCapabilityDenied { denied },
+        )
+        .await;
     }
     if send_exit_frame {
         let _ = send_response(

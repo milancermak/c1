@@ -1560,6 +1560,9 @@ impl ExecClient {
                             Ok(Some(ExecResponse::McpStdioStderr { data })) => {
                                 let _ = events_tx.send(StdioMcpEvent::StderrLine(data));
                             }
+                            Ok(Some(ExecResponse::McpStdioCapabilityDenied { denied })) => {
+                                let _ = events_tx.send(StdioMcpEvent::CapabilityDenied(denied));
+                            }
                             Ok(Some(ExecResponse::McpStdioExited { exit_code, signal })) => {
                                 sent_exit = true;
                                 let _ = events_tx.send(StdioMcpEvent::Exited { exit_code, signal });

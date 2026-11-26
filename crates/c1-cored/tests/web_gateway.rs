@@ -109,6 +109,8 @@ impl MockWebGatewayDaemon {
                                     draft: draft.clone(),
                                     approvals: Vec::new(),
                                     policy_rules: Vec::new(),
+                                    blocked_egress: Vec::new(),
+                                    egress_packs: Vec::new(),
                                     questions: Vec::new(),
                                     jobs: Vec::new(),
                                     messages: Vec::new(),

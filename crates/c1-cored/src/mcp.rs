@@ -72,6 +72,8 @@ pub struct StoredMcpServerConfig {
     #[serde(default)]
     pub sandbox: SandboxTier,
     #[serde(default)]
+    pub allowed_hosts: Vec<String>,
+    #[serde(default)]
     pub has_secret: bool,
     #[serde(default)]
     pub has_bearer_token: bool,
@@ -79,6 +81,8 @@ pub struct StoredMcpServerConfig {
     pub secret_header_names: Vec<String>,
     #[serde(default)]
     pub secret_env_keys: Vec<String>,
+    #[serde(default)]
+    pub secret_allowed_hosts: Vec<String>,
     #[serde(default)]
     pub secret_revision: u64,
     pub config_digest: String,
@@ -235,9 +239,11 @@ pub struct McpServerConfigDigestSpec<'a> {
     pub cwd: Option<&'a str>,
     pub env: &'a BTreeMap<String, String>,
     pub sandbox: SandboxTier,
+    pub allowed_hosts: &'a [String],
     pub has_bearer_token: bool,
     pub secret_header_names: &'a [String],
     pub secret_env_keys: &'a [String],
+    pub secret_allowed_hosts: &'a [String],
     pub secret_revision: u64,
 }
 
@@ -256,6 +262,10 @@ pub fn compute_mcp_server_config_digest(spec: &McpServerConfigDigestSpec<'_>) ->
     secret_headers.sort();
     let mut secret_envs = spec.secret_env_keys.to_vec();
     secret_envs.sort();
+    let mut allowed_hosts = spec.allowed_hosts.to_vec();
+    allowed_hosts.sort();
+    let mut secret_allowed_hosts = spec.secret_allowed_hosts.to_vec();
+    secret_allowed_hosts.sort();
 
     let payload = rpi_durable::canonicalize_json_value(&serde_json::json!({
         "v": "c1.mcp.config/1",
@@ -269,9 +279,11 @@ pub fn compute_mcp_server_config_digest(spec: &McpServerConfigDigestSpec<'_>) ->
         "cwd": spec.cwd,
         "env": canonical_env,
         "sandbox": spec.sandbox.as_str(),
+        "allowedHosts": allowed_hosts,
         "hasBearerToken": spec.has_bearer_token,
         "secretHeaderNames": secret_headers,
         "secretEnvKeys": secret_envs,
+        "secretAllowedHosts": secret_allowed_hosts,
         "secretRevision": spec.secret_revision,
     }));
     let encoded = serde_json::to_string(&payload).unwrap_or_default();
@@ -282,6 +294,15 @@ pub fn mcp_server_to_connect_config(
     project_id: &str,
     epoch: u64,
     server: &StoredMcpServerConfig,
+) -> McpConnectConfig {
+    mcp_server_to_connect_config_with_egress(project_id, epoch, server, Vec::new())
+}
+
+pub fn mcp_server_to_connect_config_with_egress(
+    project_id: &str,
+    epoch: u64,
+    server: &StoredMcpServerConfig,
+    egress_allowed_hosts: Vec<String>,
 ) -> McpConnectConfig {
     McpConnectConfig {
         project_id: project_id.to_owned(),
@@ -297,6 +318,8 @@ pub fn mcp_server_to_connect_config(
         cwd: server.cwd.clone(),
         env: server.env.clone(),
         sandbox: server.sandbox,
+        allowed_hosts: server.allowed_hosts.clone(),
+        egress_allowed_hosts,
         config_digest: server.config_digest.clone(),
         secret_revision: server.secret_revision,
     }
@@ -324,6 +347,7 @@ pub struct McpUpsertTransitionInput {
     pub cwd: Option<String>,
     pub env: BTreeMap<String, String>,
     pub sandbox: SandboxTier,
+    pub allowed_hosts: Vec<String>,
     pub now_ms: u64,
 }
 
@@ -353,6 +377,9 @@ pub fn apply_mcp_upsert_transition(
         .map(|p| p.secret_header_names.clone())
         .unwrap_or_default();
     let sec_envs = prev.map(|p| p.secret_env_keys.clone()).unwrap_or_default();
+    let sec_allowed_hosts = prev
+        .map(|p| p.secret_allowed_hosts.clone())
+        .unwrap_or_default();
     let sec_rev = prev.map_or(0, |p| p.secret_revision);
 
     let endpoint_or_binary_changed = prev.is_some_and(|p| {
@@ -368,6 +395,7 @@ pub fn apply_mcp_upsert_transition(
                 || p.cwd != input.cwd
                 || p.env != input.env
                 || p.sandbox != input.sandbox
+                || p.allowed_hosts != input.allowed_hosts
         });
 
     let config_digest = compute_mcp_server_config_digest(&McpServerConfigDigestSpec {
@@ -381,9 +409,11 @@ pub fn apply_mcp_upsert_transition(
         cwd: input.cwd.as_deref(),
         env: &input.env,
         sandbox: input.sandbox,
+        allowed_hosts: &input.allowed_hosts,
         has_bearer_token: has_bearer,
         secret_header_names: &sec_headers,
         secret_env_keys: &sec_envs,
+        secret_allowed_hosts: &sec_allowed_hosts,
         secret_revision: sec_rev,
     });
 
@@ -447,10 +477,12 @@ pub fn apply_mcp_upsert_transition(
         cwd: input.cwd,
         env: input.env,
         sandbox: input.sandbox,
+        allowed_hosts: input.allowed_hosts,
         has_secret,
         has_bearer_token: has_bearer,
         secret_header_names: sec_headers,
         secret_env_keys: sec_envs,
+        secret_allowed_hosts: sec_allowed_hosts,
         secret_revision: sec_rev,
         config_digest,
         catalog_digest,
@@ -537,10 +569,12 @@ pub fn mcp_server_to_view(server: &StoredMcpServerConfig) -> McpServerView {
         cwd: server.cwd.clone(),
         env: server.env.clone(),
         sandbox: server.sandbox.as_str().to_owned(),
+        allowed_hosts: server.allowed_hosts.clone(),
         has_secret: server.has_secret,
         has_bearer_token: server.has_bearer_token,
         secret_header_names: server.secret_header_names.clone(),
         secret_env_keys: server.secret_env_keys.clone(),
+        secret_allowed_hosts: server.secret_allowed_hosts.clone(),
         auth_required: server.auth_required,
         config_digest: server.config_digest.clone(),
         catalog_digest: server.catalog_digest.clone(),
@@ -1034,6 +1068,7 @@ pub type GetTurnTailModulesFn =
     Arc<dyn Fn() -> BoxFuture<'static, BTreeMap<String, TurnTailModuleInput>> + Send + Sync>;
 pub type MarkServerAuthRequiredFn =
     Arc<dyn Fn(String, String) -> BoxFuture<'static, ()> + Send + Sync>;
+pub type GetEgressHostsFn = Arc<dyn Fn() -> BoxFuture<'static, Vec<String>> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct C1McpExtensionDeps {
@@ -1045,6 +1080,7 @@ pub struct C1McpExtensionDeps {
     pub get_servers: GetMcpServersFn,
     pub get_modules: GetTurnTailModulesFn,
     pub mark_server_auth_required: Option<MarkServerAuthRequiredFn>,
+    pub get_egress_hosts: Option<GetEgressHostsFn>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1868,8 +1904,16 @@ pub fn create_c1_mcp_extension(deps: C1McpExtensionDeps) -> Extension {
                 }
 
                 let epoch = deps.get_epoch.as_ref().map(|f| f()).unwrap_or(1);
-                let connect_cfg =
-                    mcp_server_to_connect_config(&deps.project_id, epoch, &prepared.server);
+                let egress_hosts = match deps.get_egress_hosts {
+                    Some(ref fetch) => fetch().await,
+                    None => Vec::new(),
+                };
+                let connect_cfg = mcp_server_to_connect_config_with_egress(
+                    &deps.project_id,
+                    epoch,
+                    &prepared.server,
+                    egress_hosts,
+                );
 
                 match deps
                     .clients
