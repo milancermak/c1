@@ -10,6 +10,7 @@
   },
   "host": {
     "web": {},
+    "linux": {},
     "macos": {
       "minimumOS": "15.0",
       "window": {
@@ -18,6 +19,11 @@
         "minWidth": 780,
         "minHeight": 520
       }
+    }
+  },
+  "deploy": {
+    "store": {
+      "linux": "0"
     }
   },
   "rust": {
