@@ -156,7 +156,11 @@ pub fn decide_attach_error_action(
         && new_gen != tracked_generation
     {
         return if matches!(status_on_reconnect, Some(JobState::Exited { .. })) {
-            AttachErrorAction::SettleExited
+            if attempt.saturating_add(1) < max_attempts {
+                AttachErrorAction::RetryAttach
+            } else {
+                AttachErrorAction::SettleExited
+            }
         } else {
             AttachErrorAction::SettleLostOnRestart
         };

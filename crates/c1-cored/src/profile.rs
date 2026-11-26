@@ -1297,6 +1297,7 @@ impl ProfileStore {
         &self,
         remote: ProfileSyncSnapshot,
     ) -> Result<PendingProfileSyncReconciliation, String> {
+        #[allow(clippy::disallowed_methods)]
         let merged = self.import_sync_snapshot(remote).await?;
         Ok(PendingProfileSyncReconciliation { merged })
     }
@@ -1312,6 +1313,7 @@ impl ProfileStore {
         &self,
         remote: ProfileSyncSnapshot,
     ) -> Result<ProfileSyncSnapshot, String> {
+        #[allow(clippy::disallowed_methods)]
         self.import_sync_snapshot(remote).await
     }
 
@@ -1319,6 +1321,7 @@ impl ProfileStore {
         &self,
         remote: ProfileSyncSnapshot,
     ) -> Result<ProfileSyncSnapshot, String> {
+        #[allow(clippy::disallowed_methods)]
         self.import_sync_snapshot_sync(remote)
     }
 

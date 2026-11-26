@@ -56,7 +56,7 @@ use crate::authority::{
     OpenSlotAuthorityPlan, ProjectLock, UpdateAuthorityOptions, checkpoint_and_read_snapshot_sync,
     init_or_read_authority_sync, open_hardened_project_storage, plan_open_slot_authority,
     project_db_path, project_lock_path, read_authority_sync, read_live_snapshot_copy_sync,
-    stage_snapshot_sync, transition_move_activate, transition_move_commit_fence,
+    sha256_bytes, stage_snapshot_sync, transition_move_activate, transition_move_commit_fence,
     transition_move_prepare, transition_move_rollback, transition_move_stage,
     transition_profile_sync_fence, transition_standby_receive, transition_takeover,
     update_authority_sync,
@@ -514,7 +514,11 @@ async fn open_peer_core_stream(endpoint: &str) -> Result<PeerCoreStream, String>
         let parsed =
             Url::parse(endpoint).map_err(|e| format!("invalid attach:// peer URL: {e}"))?;
         let socket_path = percent_decode_socket_path(parsed.path());
-        if !socket_path.starts_with('/') {
+        if !socket_path.starts_with('/')
+            || socket_path.contains('\0')
+            || socket_path.contains('\r')
+            || socket_path.contains('\n')
+        {
             return Err(format!(
                 "attach:// peer URL requires an absolute socket path: {endpoint}"
             ));
@@ -523,6 +527,9 @@ async fn open_peer_core_stream(endpoint: &str) -> Result<PeerCoreStream, String>
             .query_pairs()
             .find_map(|(k, v)| (k == "bin").then(|| v.into_owned()))
             .unwrap_or_else(|| "c1-cored".to_owned());
+        if !is_safe_remote_bin_path(&bin) {
+            return Err(format!("Invalid attach binary path in peer endpoint: {bin}"));
+        }
         let args = vec!["attach".to_owned(), "--socket".to_owned(), socket_path];
         return spawn_peer_stdio_bridge(&bin, &args);
     }
@@ -3335,6 +3342,14 @@ impl C1CoreDaemon {
             return Err(format!("Invalid projectId: {}", input.project_id));
         }
 
+        let actual_sha = sha256_bytes(&input.bytes);
+        if actual_sha != input.sha256 {
+            return Err(format!(
+                "Snapshot SHA-256 mismatch: expected {}, got {actual_sha}",
+                input.sha256
+            ));
+        }
+
         let (current, guard) = self.acquire_transition(&input.project_id).await?;
         let db_path = project_db_path(&self.inner.config.data_dir, &input.project_id);
         let owner_for_stage = if input.target_owner_id.trim().is_empty() {
@@ -3477,23 +3492,24 @@ impl C1CoreDaemon {
         expected_epoch: u64,
     ) -> Result<AuthorityRecord, String> {
         let (current, guard) = self.acquire_transition(project_id).await?;
-        if let Some(existing) = current {
-            match existing {
-                SlotEntry::Open { handle, mut lock } => {
-                    handle.shutdown_slot(true).await;
-                    if let Some(ref mut lk) = lock {
-                        lk.release();
-                    }
-                }
-                SlotEntry::Freezing { record, lock } => {
-                    guard.finish(Some(SlotEntry::Freezing { record, lock }));
-                    return Err(format!("Project {project_id} is freezing on this Core"));
-                }
-            }
+        if matches!(current, Some(SlotEntry::Freezing { .. })) {
+            guard.finish(current);
+            return Err(format!("Project {project_id} is freezing on this Core"));
         }
 
         let db_path = project_db_path(&self.inner.config.data_dir, project_id);
-        let cur_auth = read_authority_sync(&db_path)?;
+        let cur_auth = match &current {
+            Some(SlotEntry::Open { handle, .. }) => handle
+                .authority()
+                .or_else(|| read_authority_sync(&db_path).ok().flatten()),
+            _ => match read_authority_sync(&db_path) {
+                Ok(auth) => auth,
+                Err(err) => {
+                    guard.finish(current);
+                    return Err(err);
+                }
+            },
+        };
         let next_auth = match transition_move_activate(
             cur_auth.as_ref(),
             expected_epoch,
@@ -3501,7 +3517,7 @@ impl C1CoreDaemon {
         ) {
             Ok(a) => a,
             Err(err) => {
-                guard.finish(None);
+                guard.finish(current);
                 return Err(err);
             }
         };
@@ -3517,6 +3533,28 @@ impl C1CoreDaemon {
                 Vec::new()
             }
         };
+
+        // Fast idempotent path: if already Active & open writable at `expected_epoch` with no
+        // pending staged secrets to retry, return cleanly without disrupting live tasks.
+        if let Some(ref existing_auth) = cur_auth
+            && existing_auth.state == AuthorityState::Active
+            && existing_auth.epoch == expected_epoch
+            && existing_auth.owner_id == self.inner.config.owner_id
+            && staged_ids.is_empty()
+            && failed_secret_writes.is_empty()
+            && matches!(current, Some(SlotEntry::Open { ref handle, .. }) if !handle.read_only)
+        {
+            let active_copy = existing_auth.clone();
+            guard.finish(current);
+            return Ok(active_copy);
+        }
+
+        if let Some(SlotEntry::Open { handle, mut lock }) = current {
+            handle.shutdown_slot(true).await;
+            if let Some(ref mut lk) = lock {
+                lk.release();
+            }
+        }
 
         for sid in staged_ids {
             match self.inner.mcp_secrets.get_secret(&stage_scope, &sid).await {
@@ -3763,6 +3801,12 @@ impl C1CoreDaemon {
     ) -> Result<AuthorityRecord, String> {
         if !is_safe_id(project_id) {
             return Err(format!("Invalid projectId: {project_id}"));
+        }
+        let actual_sha = sha256_bytes(bytes);
+        if actual_sha != sha256 {
+            return Err(format!(
+                "Snapshot SHA-256 mismatch: expected {sha256}, got {actual_sha}"
+            ));
         }
         let (current, guard) = self.acquire_transition(project_id).await?;
         let db_path = project_db_path(&self.inner.config.data_dir, project_id);
@@ -5792,17 +5836,10 @@ impl C1CoreDaemon {
                         workspace_root: h.workspace_root,
                     }),
                     Err(e) => {
-                        if grant_scope == GrantScope::Epoch
-                            || pending_exec_id
-                                .as_deref()
-                                .is_some_and(|id| !id.is_empty() && id != "local-executor")
-                        {
-                            return error_resp(
-                                "executor_unavailable",
-                                format!("Cannot verify executor identity for approval: {e}"),
-                            );
-                        }
-                        None
+                        return error_resp(
+                            "executor_unavailable",
+                            format!("Cannot verify executor identity for approval: {e}"),
+                        );
                     }
                 }
             }
@@ -7340,12 +7377,27 @@ impl C1CoreDaemon {
                 format!("Invalid projectId: {project_id}"),
             );
         }
+        let (current, guard) = match self.acquire_transition(&project_id).await {
+            Ok(pair) => pair,
+            Err(e) => return error_resp("internal_error", e),
+        };
+        if matches!(current, Some(SlotEntry::Freezing { .. })) {
+            guard.finish(current);
+            return error_resp("project_freezing", "Project is currently freezing");
+        }
+
         let db_path = project_db_path(&self.inner.config.data_dir, &project_id);
-        let prior_auth = read_authority_sync(&db_path).ok().flatten();
+        let prior_auth = match &current {
+            Some(SlotEntry::Open { handle, .. }) => handle
+                .authority()
+                .or_else(|| read_authority_sync(&db_path).ok().flatten()),
+            _ => read_authority_sync(&db_path).ok().flatten(),
+        };
         let next_auth = match transition_takeover(prior_auth.as_ref(), &self.inner.config.owner_id)
         {
             Ok(a) => a,
             Err(err) => {
+                guard.finish(current);
                 let code = if prior_auth.is_none() {
                     "not_found"
                 } else {
@@ -7357,23 +7409,10 @@ impl C1CoreDaemon {
         let previous_epoch = prior_auth.as_ref().map_or(0, |a| a.epoch);
         let new_epoch = next_auth.epoch;
 
-        let (current, guard) = match self.acquire_transition(&project_id).await {
-            Ok(pair) => pair,
-            Err(e) => return error_resp("internal_error", e),
-        };
-
-        if let Some(existing) = current {
-            match existing {
-                SlotEntry::Open { handle, mut lock } => {
-                    handle.shutdown_slot(true).await;
-                    if let Some(ref mut lk) = lock {
-                        lk.release();
-                    }
-                }
-                SlotEntry::Freezing { record, lock } => {
-                    guard.finish(Some(SlotEntry::Freezing { record, lock }));
-                    return error_resp("project_freezing", "Project is currently freezing");
-                }
+        if let Some(SlotEntry::Open { handle, mut lock }) = current {
+            handle.shutdown_slot(true).await;
+            if let Some(ref mut lk) = lock {
+                lk.release();
             }
         }
 
@@ -7902,7 +7941,6 @@ impl C1CoreDaemon {
             }
         };
 
-        let _ = slot.exec_tx.send(new_client);
         let now_ms = now_unix_ms();
         let bg = background_context();
         let mode_tx = mode.clone();
@@ -7911,7 +7949,7 @@ impl C1CoreDaemon {
         let exec_id_tx = hello.executor_id.clone();
         let ws_root_tx = hello.workspace_root.clone();
 
-        let _ = slot
+        if let Err(err) = slot
             .harness
             .session()
             .commit(
@@ -7949,8 +7987,13 @@ impl C1CoreDaemon {
                 },
                 &bg,
             )
-            .await;
+            .await
+        {
+            return error_resp("executor_error", err.to_string());
+        }
 
+        let _ = slot.exec_tx.send(new_client);
+        let _ = slot.mcp_clients.close_all().await;
         rebind_all_stale_epoch_approvals(&slot).await;
 
         let view = ProjectExecutorView {

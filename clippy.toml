@@ -11,4 +11,8 @@ disallowed-types = [
 disallowed-methods = [
     { path = "c1_cored::exec_client::ExecClient::job_start", reason = "Route all command execution through remote_job::run_detached_exec_job so C1JobsDoc durability, streaming, work.abort, and restart fencing are never bypassed." },
     { path = "c1_cored::exec_client::ExecClient::job_attach", reason = "Route all command execution through remote_job::run_detached_exec_job so C1JobsDoc durability, cursor checkpoints, and generation fencing are never bypassed." },
+    { path = "c1_cored::profile::ProfileStore::import_sync_snapshot", reason = "Use import_sync_snapshot_for_reconcile(...).reconcile_with(...) so higher-epoch remote projects always auto-fence stale local slots." },
+    { path = "c1_cored::profile::ProfileStore::import_sync_snapshot_sync", reason = "Use import_sync_snapshot_for_reconcile(...).reconcile_with(...) so higher-epoch remote projects always auto-fence stale local slots." },
+    { path = "c1_cored::profile::ProfileStore::merge_sync", reason = "Use import_sync_snapshot_for_reconcile(...).reconcile_with(...) so higher-epoch remote projects always auto-fence stale local slots." },
+    { path = "c1_cored::profile::ProfileStore::merge_sync_sync", reason = "Use import_sync_snapshot_for_reconcile(...).reconcile_with(...) so higher-epoch remote projects always auto-fence stale local slots." },
 ]

@@ -406,7 +406,12 @@ pub fn update_authority_sync(
     let opts = options.unwrap_or_default();
     let next_epoch = opts.epoch.unwrap_or(current.epoch);
     let next_owner = opts.owner_id.unwrap_or(current.owner_id);
-    let next_moved = opts.moved_to.or(current.moved_to);
+    // Only `Fenced` rows retain a prior `moved_to` redirect when omitted; transitioning back to
+    // `Active`, `Freezing`, or `Staging` (e.g. `project.takeover`) must clear stale redirects.
+    let next_moved = match state {
+        AuthorityState::Fenced => opts.moved_to.or(current.moved_to),
+        AuthorityState::Active | AuthorityState::Freezing | AuthorityState::Staging => opts.moved_to,
+    };
     let moved_owner = next_moved.as_ref().map(|m| m.owner_id.clone());
     let moved_socket = next_moved.as_ref().map(|m| m.socket.clone());
     let moved_epoch = next_moved

@@ -29,7 +29,9 @@ use c1_cored::mcp_secrets::{
     InMemoryMcpSecretStore, McpSecretBundle, McpSecretMetadata, McpSecretStore,
 };
 use c1_cored::models::C1ModelMode;
-use c1_cored::remote_job::{DetachedExecJobParams, DetachedJobRunner};
+use c1_cored::remote_job::{
+    AttachErrorAction, DetachedExecJobParams, DetachedJobRunner, decide_attach_error_action,
+};
 use c1_cored::security::{C1SecurityGate, ExecutorIdentitySnapshot, SecurityPolicyContext};
 use c1_cored::server::{C1CoreDaemon, CoreDaemonConfig, DaemonMode};
 use c1_cored::shared::BoxFuture;
@@ -37,6 +39,7 @@ use c1_proto::core::{
     AuthorityState, C1Request, C1Response, ProjectModuleToolSpec, ProjectStatusPayload,
     ProjectSummary,
 };
+use c1_proto::exec::JobState;
 use c1_proto::identity::ComponentKeypair;
 use c1_proto::transport::{DEFAULT_MAX_FRAME_BYTES, RpcConnection, RpcConnector, UnixRpcConnector};
 use rpi_ai::{
@@ -1707,6 +1710,32 @@ async fn staged_mcp_secrets_survive_destination_restart_and_surface_keychain_fai
         "failed secret promotion MUST mark server auth_required with last_error, got {list_c:?}"
     );
 
+    // Once Keychain recovers, idempotently retrying `move_activate("proj-sec", 2)` MUST promote
+    // the remaining staged secret and clear `auth_required`!
+    fail_c.store(false, Ordering::SeqCst);
+    let act_retry = core_c
+        .move_activate("proj-sec", 2)
+        .await
+        .expect("idempotent move_activate retry after Keychain recovery must succeed");
+    assert_eq!(act_retry.state, AuthorityState::Active);
+    assert_eq!(act_retry.epoch, 2);
+
+    let list_c_after = send_rpc(
+        &sock_c,
+        &C1Request::McpList {
+            project_id: "proj-sec".to_owned(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(
+            list_c_after,
+            C1Response::McpListOk { ref servers }
+                if servers.len() == 1 && !servers[0].auth_required && servers[0].last_error.is_none()
+        ),
+        "idempotent move_activate retry MUST clear auth_required after promoting secret, got {list_c_after:?}"
+    );
+
     core_a.shutdown().await.expect("shutdown A");
     core_b2.shutdown().await.expect("shutdown B2");
     core_c.shutdown().await.expect("shutdown C");
@@ -2029,4 +2058,380 @@ async fn compaction_configure_overrides_and_codemode_model_only_callers() {
     );
     harness.close(&bg).await.expect("close harness");
     execd.stop().await;
+}
+
+// ─── 10. Takeover Clears `moved_to` + `move_activate` Protects Live Active Slot ──
+
+#[tokio::test]
+async fn takeover_clears_fenced_moved_to_and_move_activate_protects_live_active_slot() {
+    let tmp = ShortTmp::new("tkact");
+    let ws = tmp.path().join("ws");
+    let kp = ComponentKeypair::generate().expect("kp");
+    let mut execd = RunningExecd::start(tmp.path(), &ws, "exec-tk", &kp.public_key().to_hex()).await;
+    let exec_str = execd.socket.display().to_string();
+
+    let (sock_a, data_a, cfg_a) = daemon_config(
+        tmp.path(), "core-a", "core-a", "proj-tk", &ws, &exec_str, kp.clone(), DaemonMode::Active, None,
+    );
+    let (sock_b, _data_b, cfg_b) = daemon_config(
+        tmp.path(), "core-b", "core-b", "proj-b", &ws, &exec_str, kp, DaemonMode::Standby, None,
+    );
+    let core_a = C1CoreDaemon::start(cfg_a).await.expect("start core A");
+    let core_b = C1CoreDaemon::start(cfg_b).await.expect("start core B");
+
+    let mv = send_rpc(
+        &sock_a,
+        &C1Request::ProjectMove {
+            project_id: "proj-tk".to_owned(),
+            target_socket: sock_b.display().to_string(),
+            target_owner_id: "core-b".to_owned(),
+            migrate_mcp_secrets: Some("skip".to_owned()),
+        },
+    )
+    .await;
+    assert!(matches!(mv, C1Response::Ok { .. }), "move failed: {mv:?}");
+
+    let _ = send_rpc(
+        &sock_b,
+        &C1Request::DraftSet {
+            project_id: "proj-tk".to_owned(),
+            conversation_id: None,
+            text: "live-on-b".to_owned(),
+        },
+    )
+    .await;
+
+    // Stale `move_activate(expected_epoch = 1)` arriving at live Active Core B (epoch 2) MUST
+    // return Err WITHOUT shutting down or disrupting Core B's live writable slot!
+    let stale_err = core_b
+        .move_activate("proj-tk", 1)
+        .await
+        .expect_err("stale move_activate epoch 1 must be rejected");
+    assert!(stale_err.contains("epoch mismatch"), "got {stale_err}");
+
+    let after_stale = send_rpc(
+        &sock_b,
+        &C1Request::DraftSet {
+            project_id: "proj-tk".to_owned(),
+            conversation_id: None,
+            text: "still-writable-on-b".to_owned(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(after_stale, C1Response::Ok { .. }),
+        "live Active slot must stay writable after rejecting stale transfer.activate, got {after_stale:?}"
+    );
+
+    // Idempotent duplicate `move_activate(expected_epoch = 2)` on already-Active Core B succeeds cleanly!
+    let dup_ok = core_b
+        .move_activate("proj-tk", 2)
+        .await
+        .expect("idempotent move_activate at epoch 2 must succeed");
+    assert_eq!(dup_ok.state, AuthorityState::Active);
+    assert_eq!(dup_ok.epoch, 2);
+    assert_eq!(status_of(&sock_b, "proj-tk").await.draft, "still-writable-on-b");
+
+    // Break-glass `project.takeover` on Fenced Core A MUST advance epoch to 3 AND clear `moved_to`
+    // to `None` in SQLite (never leaving stale `moved_to = core-b@2` on an Active project)!
+    let tk_resp = send_rpc(
+        &sock_a,
+        &C1Request::ProjectTakeover {
+            project_id: "proj-tk".to_owned(),
+            confirmed: true,
+        },
+    )
+    .await;
+    assert!(matches!(tk_resp, C1Response::Ok { .. }), "takeover failed: {tk_resp:?}");
+
+    let auth_a_after = read_authority_sync(&project_db_path(&data_a, "proj-tk"))
+        .expect("read auth A")
+        .expect("auth A exists");
+    assert_eq!(auth_a_after.state, AuthorityState::Active);
+    assert_eq!(auth_a_after.epoch, 3);
+    assert_eq!(
+        auth_a_after.moved_to, None,
+        "Active project after takeover MUST clear stale fenced moved_to redirect in SQLite"
+    );
+
+    core_a.shutdown().await.expect("shutdown A");
+    core_b.shutdown().await.expect("shutdown B");
+    execd.stop().await;
+}
+
+// ─── 11. Concurrent `work.submit` Race Stress Test (Same `requestId`) ──────────
+
+#[tokio::test]
+async fn work_submit_concurrent_same_request_id_deduplicates_without_error() {
+    let tmp = ShortTmp::new("consub");
+    let ws = tmp.path().join("ws");
+    let kp = ComponentKeypair::generate().expect("kp");
+    let mut execd = RunningExecd::start(tmp.path(), &ws, "exec-cs", &kp.public_key().to_hex()).await;
+    let exec_str = execd.socket.display().to_string();
+
+    let (sock, _, cfg) = daemon_config(
+        tmp.path(), "core", "core-cs", "proj-cs", &ws, &exec_str, kp, DaemonMode::Active, None,
+    );
+    let core = C1CoreDaemon::start(cfg).await.expect("start core");
+
+    let _ = send_rpc(
+        &sock,
+        &C1Request::DraftSet {
+            project_id: "proj-cs".to_owned(),
+            conversation_id: None,
+            text: "concurrent-draft".to_owned(),
+        },
+    )
+    .await;
+
+    let mut futs = Vec::new();
+    for _ in 0..8 {
+        let sock_clone = sock.clone();
+        futs.push(async move {
+            send_rpc(
+                &sock_clone,
+                &C1Request::WorkSubmit {
+                    project_id: "proj-cs".to_owned(),
+                    conversation_id: None,
+                    request_id: "req-concurrent-race-1".to_owned(),
+                    content: "PLAIN_REPLY: hello once".to_owned(),
+                    expected_draft: Some("concurrent-draft".to_owned()),
+                    local_time_iso: None,
+                    timezone: None,
+                },
+            )
+            .await
+        });
+    }
+    let replies = futures_util::future::join_all(futs).await;
+
+    let mut submission_ids = Vec::new();
+    let mut dedup_count = 0usize;
+    let mut fresh_count = 0usize;
+    for resp in replies {
+        match resp {
+            C1Response::Ok { data: Some(d) } => {
+                submission_ids.push(d["submissionId"].as_str().expect("submissionId").to_owned());
+                if d.get("deduplicated").and_then(JsonValue::as_bool) == Some(true) {
+                    dedup_count += 1;
+                } else {
+                    fresh_count += 1;
+                }
+            }
+            other => {
+                assert!(
+                    matches!(other, C1Response::Ok { .. }),
+                    "concurrent work.submit returned unexpected error: {other:?}"
+                );
+            }
+        }
+    }
+    assert_eq!(fresh_count, 1, "exactly one request must admit freshly");
+    assert_eq!(dedup_count, 7, "all 7 concurrent duplicates must deduplicate cleanly");
+    assert!(
+        submission_ids.iter().all(|id| id == &submission_ids[0]),
+        "all replies must share identical submissionId: {submission_ids:?}"
+    );
+
+    let st = wait_until("concurrent submit idle", Duration::from_secs(10), || async {
+        let s = status_of(&sock, "proj-cs").await;
+        s.is_idle.then_some(s)
+    })
+    .await;
+    assert_eq!(st.draft, "");
+    let user_msgs = st.messages.iter().filter(|m| m.role == "user").count();
+    assert_eq!(user_msgs, 1, "exactly 1 user message must be admitted");
+
+    core.shutdown().await.expect("shutdown core");
+    execd.stop().await;
+}
+
+// ─── 12. Exited Job Before Executor Restart Drains Persisted Output ──────────
+
+#[tokio::test]
+async fn exited_job_before_executor_restart_drains_persisted_output_without_loss() {
+    // 12a. Pure attach-error transition must retry attach to drain persisted output bytes on
+    //      an already-exited job from a prior executor generation (not settle immediately and drop bytes!).
+    let exited_state = JobState::Exited {
+        exit_code: Some(0),
+        signal: None,
+        finished_at_ms: 100,
+    };
+    assert_eq!(
+        decide_attach_error_action(false, false, "gen-1", Some("gen-2"), Some(&exited_state), 0, 5),
+        AttachErrorAction::RetryAttach
+    );
+    assert_eq!(
+        decide_attach_error_action(false, false, "gen-1", Some("gen-2"), Some(&exited_state), 4, 5),
+        AttachErrorAction::SettleExited
+    );
+    assert_eq!(
+        decide_attach_error_action(
+            false,
+            false,
+            "gen-1",
+            Some("gen-2"),
+            Some(&JobState::LostOnExecutorRestart {
+                prior_generation: "gen-1".to_owned(),
+            }),
+            0,
+            5,
+        ),
+        AttachErrorAction::SettleLostOnRestart
+    );
+
+    // 12b. Live integration: job completes & writes output while Core is offline/moving,
+    //      c1-execd THEN restarts with a new generation, and Core drains the persisted output cleanly!
+    let tmp = ShortTmp::new("exited-re");
+    let ws = tmp.path().join("ws");
+    let kp = ComponentKeypair::generate().expect("kp");
+    let mut execd = RunningExecd::start(tmp.path(), &ws, "exec-er", &kp.public_key().to_hex()).await;
+    let exec_str = execd.socket.display().to_string();
+
+    let (sock_a, _, cfg_a) = daemon_config(
+        tmp.path(), "core-a", "core-a", "proj-er", &ws, &exec_str, kp.clone(), DaemonMode::Active, None,
+    );
+    let core_a = C1CoreDaemon::start(cfg_a).await.expect("start core A");
+
+    let _ = send_rpc(
+        &sock_a,
+        &C1Request::WorkSubmit {
+            project_id: "proj-er".to_owned(),
+            conversation_id: None,
+            request_id: "req-er-1".to_owned(),
+            content: "DIRECT_EXEC: sleep 1; echo PERSISTED_OUTPUT_AFTER_RESTART".to_owned(),
+            expected_draft: None,
+            local_time_iso: None,
+            timezone: None,
+        },
+    )
+    .await;
+    let pend = wait_until("approval for exited-restart test", Duration::from_secs(10), || async {
+        let st = status_of(&sock_a, "proj-er").await;
+        let app = st
+            .approvals
+            .into_iter()
+            .find(|a| a.tool_name == "exec_job" && a.status == "pending")?;
+        st.sleeping_tasks.contains(&app.task_id).then_some(app)
+    })
+    .await;
+    let _ = send_rpc(
+        &sock_a,
+        &C1Request::ApprovalDecide {
+            project_id: "proj-er".to_owned(),
+            conversation_id: None,
+            call_id: pend.call_id,
+            decision: "approve".to_owned(),
+            scope_digest: pend.scope_digest,
+            grant_scope: Some("once".to_owned()),
+        },
+    )
+    .await;
+
+    // Wait until C1JobsDoc persists the running job at cursor 0, then shut down Core A cleanly
+    // (detaching without cancelling), wait for the 1s command to finish on c1-execd, then
+    // restart c1-execd with a brand-new generation BEFORE bringing Core A back up!
+    wait_until("running job recorded in C1JobsDoc", Duration::from_secs(10), || async {
+        let st = status_of(&sock_a, "proj-er").await;
+        st.jobs.iter().any(|j| j.state == "running").then_some(())
+    })
+    .await;
+    core_a.shutdown().await.expect("shutdown core A while job running");
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    execd.sigkill_and_restart().await;
+
+    let (sock_a2, _, cfg_a2) = daemon_config(
+        tmp.path(), "core-a", "core-a", "proj-er", &ws, &exec_str, kp, DaemonMode::Active, None,
+    );
+    let core_a2 = C1CoreDaemon::start(cfg_a2).await.expect("restart core A");
+
+    let st_done = wait_until(
+        "Core A drains persisted output from restarted c1-execd",
+        Duration::from_secs(15),
+        || async {
+            let st = status_of(&sock_a2, "proj-er").await;
+            let exited = st
+                .jobs
+                .iter()
+                .any(|j| j.state == "exited" && j.exit_code == Some(0));
+            (st.is_idle && exited).then_some(st)
+        },
+    )
+    .await;
+    let all_text: String = st_done
+        .messages
+        .iter()
+        .map(|m| m.text.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        all_text.contains("PERSISTED_OUTPUT_AFTER_RESTART"),
+        "Core MUST drain full persisted output bytes after executor restart; messages={all_text:?}"
+    );
+
+    core_a2.shutdown().await.expect("shutdown A2");
+    execd.stop().await;
+}
+
+// ─── 13. `approval.decide` Fails Closed When Executor Is Unreachable ─────────
+
+#[tokio::test]
+async fn approval_decide_fails_closed_when_executor_unreachable() {
+    let tmp = ShortTmp::new("failcl");
+    let ws = tmp.path().join("ws");
+    let kp = ComponentKeypair::generate().expect("kp");
+    let mut execd =
+        RunningExecd::start(tmp.path(), &ws, "local-executor", &kp.public_key().to_hex()).await;
+    let exec_str = execd.socket.display().to_string();
+
+    let (sock, _, cfg) = daemon_config(
+        tmp.path(), "core", "core-fc", "proj-fc", &ws, &exec_str, kp, DaemonMode::Active, None,
+    );
+    let core = C1CoreDaemon::start(cfg).await.expect("start core");
+
+    let _ = send_rpc(
+        &sock,
+        &C1Request::WorkSubmit {
+            project_id: "proj-fc".to_owned(),
+            conversation_id: None,
+            request_id: "req-fc-1".to_owned(),
+            content: r#"CALL_TOOL: fs_write {"path":"blocked.txt","content":"nope"}"#.to_owned(),
+            expected_draft: None,
+            local_time_iso: None,
+            timezone: None,
+        },
+    )
+    .await;
+    let pend = wait_until("pending fs_write approval", Duration::from_secs(10), || async {
+        let st = status_of(&sock, "proj-fc").await;
+        let app = st
+            .approvals
+            .into_iter()
+            .find(|a| a.tool_name == "fs_write" && a.status == "pending")?;
+        st.sleeping_tasks.contains(&app.task_id).then_some(app)
+    })
+    .await;
+
+    // Kill `c1-execd` (even when executor_id == "local-executor"!) and attempt to approve once.
+    execd.stop().await;
+    let _ = std::fs::remove_file(&execd.socket);
+
+    let dec = send_rpc(
+        &sock,
+        &C1Request::ApprovalDecide {
+            project_id: "proj-fc".to_owned(),
+            conversation_id: None,
+            call_id: pend.call_id,
+            decision: "approve".to_owned(),
+            scope_digest: pend.scope_digest,
+            grant_scope: Some("once".to_owned()),
+        },
+    )
+    .await;
+    assert!(
+        matches!(dec, C1Response::Error { ref code, .. } if code == "executor_unavailable"),
+        "approval.decide MUST fail closed with executor_unavailable even for local-executor, got {dec:?}"
+    );
+
+    core.shutdown().await.expect("shutdown core");
 }

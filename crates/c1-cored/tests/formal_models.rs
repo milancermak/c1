@@ -810,12 +810,19 @@ enum FinalToolResult {
     Aborted,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum CoreAttachState {
+    Detached,
+    Attached,
+    SocketBrokenAfterRestart,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct DetachedJobState {
     tracked: Option<CompactTrackedJob>,
     mem_cursor: u8,
     accumulated: String,
-    attached: bool,
+    attach: CoreAttachState,
     tool_result: Option<FinalToolResult>,
     exec_gen: u8,
     exec_job: Option<ExecSideJob>,
@@ -824,6 +831,8 @@ struct DetachedJobState {
     move_cancelled_job_bug: bool,
     observed_overlap_dedup: bool,
     observed_core_move_reattach: bool,
+    observed_exited_before_restart_reattached: bool,
+    observed_attach_error_lost_on_restart: bool,
     moved_once: bool,
 }
 
@@ -851,7 +860,7 @@ impl Model for DetachedJobModel {
             tracked: None,
             mem_cursor: 0,
             accumulated: String::new(),
-            attached: false,
+            attach: CoreAttachState::Detached,
             tool_result: None,
             exec_gen: 1,
             exec_job: None,
@@ -860,12 +869,14 @@ impl Model for DetachedJobModel {
             move_cancelled_job_bug: false,
             observed_overlap_dedup: false,
             observed_core_move_reattach: false,
+            observed_exited_before_restart_reattached: false,
+            observed_attach_error_lost_on_restart: false,
             moved_once: false,
         }]
     }
 
     fn actions(&self, state: &Self::State, actions: &mut Vec<Self::Action>) {
-        if state.tool_result.is_none() && !state.attached {
+        if state.tool_result.is_none() && state.attach == CoreAttachState::Detached {
             actions.push(DetachedJobAction::CoreInvokeOrReplay);
         }
 
@@ -878,7 +889,7 @@ impl Model for DetachedJobModel {
             }
         }
 
-        if state.attached && state.tool_result.is_none() {
+        if state.attach == CoreAttachState::Attached && state.tool_result.is_none() {
             let avail = match state.exec_job {
                 Some(ExecSideJob::Running { emitted_len }) => emitted_len,
                 Some(ExecSideJob::Exited { .. }) => FULL_STREAM_LEN,
@@ -930,6 +941,17 @@ impl Model for DetachedJobModel {
                 aborted: true,
                 core_closing: true,
             });
+        } else if state.attach == CoreAttachState::SocketBrokenAfterRestart
+            && state.tool_result.is_none()
+        {
+            actions.push(DetachedJobAction::CoreSocketDrop {
+                aborted: false,
+                core_closing: false,
+            });
+            actions.push(DetachedJobAction::CoreSocketDrop {
+                aborted: true,
+                core_closing: true,
+            });
         }
 
         if state.exec_gen < 2 && state.exec_job.is_some() {
@@ -961,13 +983,13 @@ impl Model for DetachedJobModel {
                             persisted_cursor: 0,
                             state: TrackedJobState::Running,
                         });
-                        next.attached = true;
+                        next.attach = CoreAttachState::Attached;
                     }
                     JobEntryAction::AttachExisting { cursor, .. } => {
                         let c = u8::try_from(cursor).unwrap_or(0);
                         next.mem_cursor = c;
                         next.accumulated = FULL_STREAM[..usize::from(c)].to_owned();
-                        next.attached = true;
+                        next.attach = CoreAttachState::Attached;
                         if next.moved_once {
                             next.observed_core_move_reattach = true;
                         }
@@ -1046,22 +1068,23 @@ impl Model for DetachedJobModel {
                         });
                     }
                 }
-                next.attached = false;
+                next.attach = CoreAttachState::Detached;
             }
             DetachedJobAction::ExecSigkillAndRestart => {
                 next.exec_gen = 2;
                 if matches!(next.exec_job, Some(ExecSideJob::Running { .. })) {
                     next.exec_job = Some(ExecSideJob::LostOnRestart);
                 }
-                next.attached = false;
+                if next.attach == CoreAttachState::Attached {
+                    next.attach = CoreAttachState::SocketBrokenAfterRestart;
+                }
             }
             DetachedJobAction::CoreSocketDrop {
                 aborted,
                 core_closing,
             } => {
-                let tracked_gen = next
-                    .tracked
-                    .map_or_else(|| "gen-1".to_owned(), |t| format!("gen-{}", t.generation));
+                let tracked_gen_u8 = next.tracked.map_or(1, |t| t.generation);
+                let tracked_gen = format!("gen-{tracked_gen_u8}");
                 let live_gen = format!("gen-{}", next.exec_gen);
                 let exec_status = next.exec_job.map(ExecSideJob::to_prod_state);
                 match decide_attach_error_action(
@@ -1074,22 +1097,23 @@ impl Model for DetachedJobModel {
                     3,
                 ) {
                     AttachErrorAction::DetachWithoutCancel => {
-                        next.attached = false;
+                        next.attach = CoreAttachState::Detached;
                     }
                     AttachErrorAction::CancelAndAbort => {
                         if core_closing {
                             next.move_cancelled_job_bug = true;
                         }
                         next.remote_cancelled = true;
-                        next.attached = false;
+                        next.attach = CoreAttachState::Detached;
                         next.tool_result = Some(FinalToolResult::Aborted);
                     }
                     AttachErrorAction::SettleLostOnRestart => {
                         if let Some(ref mut t) = next.tracked {
                             t.state = TrackedJobState::LostOnRestart;
                         }
-                        next.attached = false;
+                        next.attach = CoreAttachState::Detached;
                         next.tool_result = Some(FinalToolResult::LostErr);
+                        next.observed_attach_error_lost_on_restart = true;
                     }
                     AttachErrorAction::SettleExited => {
                         if let Some(ExecSideJob::Exited { exit_code }) = next.exec_job {
@@ -1102,17 +1126,25 @@ impl Model for DetachedJobModel {
                                 FinalToolResult::ExitedErr
                             });
                         }
-                        next.attached = false;
+                        next.attach = CoreAttachState::Detached;
                     }
-                    AttachErrorAction::RetryAttach | AttachErrorAction::FailAttach => {
-                        next.attached = false;
+                    AttachErrorAction::RetryAttach => {
+                        if next.exec_gen != tracked_gen_u8
+                            && matches!(next.exec_job, Some(ExecSideJob::Exited { .. }))
+                        {
+                            next.observed_exited_before_restart_reattached = true;
+                        }
+                        next.attach = CoreAttachState::Attached;
+                    }
+                    AttachErrorAction::FailAttach => {
+                        next.attach = CoreAttachState::Detached;
                     }
                 }
             }
             DetachedJobAction::CoreCrashOrMove => {
                 // Only `tracked` in SQLite survives; RAM attachment & uncommitted cursor are lost.
                 let persisted = next.tracked.map_or(0, |t| t.persisted_cursor);
-                next.attached = false;
+                next.attach = CoreAttachState::Detached;
                 next.mem_cursor = persisted;
                 next.accumulated = FULL_STREAM[..usize::from(persisted)].to_owned();
                 next.moved_once = true;
@@ -1132,6 +1164,15 @@ impl Model for DetachedJobModel {
                 |_, s: &Self::State| {
                     let expected = &FULL_STREAM[..usize::from(s.mem_cursor)];
                     s.accumulated == expected
+                },
+            ),
+            Property::always(
+                "exited job NEVER settles with lost output bytes",
+                |_, s: &Self::State| {
+                    !matches!(
+                        s.tool_result,
+                        Some(FinalToolResult::ExitedOk | FinalToolResult::ExitedErr)
+                    ) || s.accumulated == FULL_STREAM
                 },
             ),
             Property::always(
@@ -1157,8 +1198,19 @@ impl Model for DetachedJobModel {
                 },
             ),
             Property::sometimes(
-                "restarted executor settles in-flight job as LostOnRestart error",
-                |_, s: &Self::State| s.tool_result == Some(FinalToolResult::LostErr),
+                "restarted executor settles in-flight job as LostOnRestart via attach-error path",
+                |_, s: &Self::State| {
+                    s.observed_attach_error_lost_on_restart
+                        && s.tool_result == Some(FinalToolResult::LostErr)
+                },
+            ),
+            Property::sometimes(
+                "job that exited before executor restart drains full output cleanly on re-attach",
+                |_, s: &Self::State| {
+                    s.observed_exited_before_restart_reattached
+                        && s.tool_result == Some(FinalToolResult::ExitedOk)
+                        && s.accumulated == FULL_STREAM
+                },
             ),
             Property::sometimes(
                 "partially overlapping output chunk is deduplicated cleanly",
@@ -1240,11 +1292,13 @@ struct SecurityModelState {
     exec_switch_seq: u8,
     switched_away_and_back: bool,
     mcp_url_idx: u8,
+    mcp_runtime_edited: bool,
     mcp_secret_rev: u64,
     mcp_auth_required: bool,
     mcp_catalog: CatalogVer,
     mcp_acked: bool,
     parked: Option<CompactParked>,
+    stale_digest: Option<String>,
     rules: Vec<CompactPolicyRule>,
     stale_auth_violation: bool,
     observed_policy_authorized: bool,
@@ -1252,6 +1306,7 @@ struct SecurityModelState {
     observed_skip_move_settled_denied: bool,
     observed_include_move_rebound_approved: bool,
     observed_rug_pull_blocked: bool,
+    observed_stale_digest_rejected: bool,
 }
 
 impl SecurityModelState {
@@ -1269,6 +1324,11 @@ impl SecurityModelState {
         let env = BTreeMap::new();
         let sec_headers: Vec<String> = Vec::new();
         let sec_envs: Vec<String> = Vec::new();
+        let sandbox = if self.mcp_runtime_edited {
+            SandboxTier::WorkspaceWrite
+        } else {
+            SandboxTier::ReadOnly
+        };
         let config_digest = compute_mcp_server_config_digest(&McpServerConfigDigestSpec {
             server_id: MCP_SRV_ID,
             transport: McpTransportKind::StreamableHttp,
@@ -1279,7 +1339,7 @@ impl SecurityModelState {
             args: &[],
             cwd: None,
             env: &env,
-            sandbox: SandboxTier::ReadOnly,
+            sandbox,
             has_bearer_token: true,
             secret_header_names: &sec_headers,
             secret_env_keys: &sec_envs,
@@ -1315,7 +1375,7 @@ impl SecurityModelState {
             args: Vec::new(),
             cwd: None,
             env,
-            sandbox: SandboxTier::ReadOnly,
+            sandbox,
             has_secret: true,
             has_bearer_token: true,
             secret_header_names: sec_headers,
@@ -1446,13 +1506,16 @@ enum SecurityAction {
     ParkWorkspaceWrite,
     ParkMcpWrite,
     DecideApprove { grant_epoch: bool },
+    DecideApproveStaleDigest { grant_epoch: bool },
     CheckPolicyAutoAuthorize { is_mcp: bool },
     SwitchExecutor { target_exec: u8 },
     RestartExecutor,
     MoveProject { include_secrets: bool },
     McpUpsertChangeUrl,
+    McpUpsertRuntimeEdit,
     McpSyncRugPull,
     McpRotateSecret,
+    PolicyRevokeCurrentEpoch,
 }
 
 struct ApprovalPolicyRebindModel;
@@ -1469,11 +1532,13 @@ impl Model for ApprovalPolicyRebindModel {
             exec_switch_seq: 0,
             switched_away_and_back: false,
             mcp_url_idx: 0,
+            mcp_runtime_edited: false,
             mcp_secret_rev: 0,
             mcp_auth_required: false,
             mcp_catalog: CatalogVer::SyncedV1,
             mcp_acked: true,
             parked: None,
+            stale_digest: None,
             rules: Vec::new(),
             stale_auth_violation: false,
             observed_policy_authorized: false,
@@ -1481,6 +1546,7 @@ impl Model for ApprovalPolicyRebindModel {
             observed_skip_move_settled_denied: false,
             observed_include_move_rebound_approved: false,
             observed_rug_pull_blocked: false,
+            observed_stale_digest_rejected: false,
         }]
     }
 
@@ -1500,11 +1566,18 @@ impl Model for ApprovalPolicyRebindModel {
         {
             actions.push(SecurityAction::DecideApprove { grant_epoch: false });
             actions.push(SecurityAction::DecideApprove { grant_epoch: true });
+            if state.stale_digest.is_some() {
+                actions.push(SecurityAction::DecideApproveStaleDigest { grant_epoch: false });
+                actions.push(SecurityAction::DecideApproveStaleDigest { grant_epoch: true });
+            }
         }
 
         if !state.rules.is_empty() {
             actions.push(SecurityAction::CheckPolicyAutoAuthorize { is_mcp: false });
             actions.push(SecurityAction::CheckPolicyAutoAuthorize { is_mcp: true });
+            if state.rules.iter().any(|r| !r.revoked && r.epoch == state.epoch) {
+                actions.push(SecurityAction::PolicyRevokeCurrentEpoch);
+            }
         }
 
         // Allow A -> B -> A switch-back (bounded to 2 switches so state space stays tiny).
@@ -1526,6 +1599,9 @@ impl Model for ApprovalPolicyRebindModel {
         }
         if state.mcp_url_idx == 0 {
             actions.push(SecurityAction::McpUpsertChangeUrl);
+        }
+        if !state.mcp_runtime_edited && state.mcp_url_idx == 0 {
+            actions.push(SecurityAction::McpUpsertRuntimeEdit);
         }
         if state.mcp_catalog == CatalogVer::SyncedV1 {
             actions.push(SecurityAction::McpSyncRugPull);
@@ -1678,6 +1754,45 @@ impl Model for ApprovalPolicyRebindModel {
                     }
                 }
             }
+            SecurityAction::DecideApproveStaleDigest { grant_epoch } => {
+                let parked = next.parked.clone()?;
+                let stale = next.stale_digest.clone()?;
+                let prod_entry = next.parked_to_prod(&parked);
+                let live_srv = next.live_mcp_server();
+                let live_exec = if parked.kind == ParkedKind::McpWrite {
+                    ExecutorIdentitySnapshot {
+                        executor_id: "mcp-http".to_owned(),
+                        executor_generation: "mcp-http".to_owned(),
+                        workspace_root: String::new(),
+                    }
+                } else {
+                    next.live_executor()
+                };
+                let res = evaluate_approval_decision(
+                    Some(&prod_entry),
+                    &ApprovalDecisionInput {
+                        project_id: PROJ_ID,
+                        call_id: "call-1",
+                        approve: true,
+                        scope_digest: &stale,
+                        current_epoch: next.epoch,
+                        grant_scope: if grant_epoch {
+                            GrantScope::Epoch
+                        } else {
+                            GrantScope::Once
+                        },
+                        live_executor: Some(&live_exec),
+                        live_mcp_server: (parked.kind == ParkedKind::McpWrite).then_some(&live_srv),
+                    },
+                );
+                if res.is_ok() {
+                    if stale != parked.scope_digest {
+                        next.stale_auth_violation = true;
+                    }
+                } else {
+                    next.observed_stale_digest_rejected = true;
+                }
+            }
             SecurityAction::CheckPolicyAutoAuthorize { is_mcp } => {
                 let doc = next.rules_to_prod();
                 let live_srv = next.live_mcp_server();
@@ -1750,8 +1865,45 @@ impl Model for ApprovalPolicyRebindModel {
                 if next.exec_switch_seq == 2 && next.exec_idx == 0 {
                     next.switched_away_and_back = true;
                 }
-                // Production `rpc_project_set_executor` revokes all active Tier-2 rules!
+                // Production `rpc_project_set_executor` revokes all active Tier-2 rules
+                // AND runs `rebind_all_stale_epoch_approvals`!
                 next.apply_prod_revocations(&PolicyRevokeFilter::AllActive);
+                if let Some(ref parked) = next.parked.clone()
+                    && parked.status == ApprovalStatusTag::Pending
+                {
+                    let prod_entry = next.parked_to_prod(parked);
+                    let live_exec = next.live_executor();
+                    let live_srv = next.live_mcp_server();
+                    match plan_cross_epoch_rebind(
+                        PROJ_ID,
+                        &prod_entry,
+                        next.epoch,
+                        Some(&live_exec),
+                        (parked.kind == ParkedKind::McpWrite).then_some(&live_srv),
+                    ) {
+                        CrossEpochRebindDecision::Unchanged => {}
+                        CrossEpochRebindDecision::Rebound(updated) => {
+                            if next.stale_digest.is_none() {
+                                next.stale_digest = Some(parked.scope_digest.clone());
+                            }
+                            next.parked = Some(CompactParked {
+                                kind: parked.kind,
+                                status: ApprovalStatusTag::Pending,
+                                epoch: updated.epoch,
+                                exec_idx: next.exec_idx,
+                                exec_gen: next.exec_gen,
+                                scope_digest: updated.scope_digest,
+                                mcp_config_digest: updated.mcp_config_digest,
+                                mcp_catalog_digest: updated.mcp_catalog_digest,
+                            });
+                        }
+                        CrossEpochRebindDecision::InvalidateAndDeny { .. } => {
+                            if let Some(ref mut p) = next.parked {
+                                p.status = ApprovalStatusTag::Denied;
+                            }
+                        }
+                    }
+                }
             }
             SecurityAction::RestartExecutor => {
                 next.exec_gen = 2;
@@ -1775,6 +1927,9 @@ impl Model for ApprovalPolicyRebindModel {
                     ) {
                         CrossEpochRebindDecision::Unchanged => {}
                         CrossEpochRebindDecision::Rebound(updated) => {
+                            if next.stale_digest.is_none() {
+                                next.stale_digest = Some(parked.scope_digest.clone());
+                            }
                             next.parked = Some(CompactParked {
                                 kind: parked.kind,
                                 status: ApprovalStatusTag::Pending,
@@ -1813,13 +1968,43 @@ impl Model for ApprovalPolicyRebindModel {
                         args: Vec::new(),
                         cwd: None,
                         env: BTreeMap::new(),
-                        sandbox: SandboxTier::ReadOnly,
+                        sandbox: prev.sandbox,
                         now_ms: 50,
                     },
                 );
                 next.mcp_url_idx = 1;
                 if outcome.clear_catalog {
                     next.mcp_catalog = CatalogVer::Cleared;
+                    next.mcp_acked = false;
+                }
+                if outcome.revoke_policy_rules {
+                    next.apply_prod_revocations(&PolicyRevokeFilter::McpServer(
+                        MCP_SRV_ID.to_owned(),
+                    ));
+                }
+            }
+            SecurityAction::McpUpsertRuntimeEdit => {
+                let prev = next.live_mcp_server();
+                let outcome = apply_mcp_upsert_transition(
+                    Some(&prev),
+                    McpUpsertTransitionInput {
+                        server_id: MCP_SRV_ID.to_owned(),
+                        name: "MCP".to_owned(),
+                        enabled: true,
+                        transport: McpTransportKind::StreamableHttp,
+                        url: prev.url.clone(),
+                        headers: BTreeMap::new(),
+                        allow_private_network: false,
+                        command: None,
+                        args: Vec::new(),
+                        cwd: None,
+                        env: BTreeMap::new(),
+                        sandbox: SandboxTier::WorkspaceWrite,
+                        now_ms: 55,
+                    },
+                );
+                next.mcp_runtime_edited = true;
+                if outcome.server.acknowledged_catalog_digest.is_none() {
                     next.mcp_acked = false;
                 }
                 if outcome.revoke_policy_rules {
@@ -1851,6 +2036,10 @@ impl Model for ApprovalPolicyRebindModel {
                 next.mcp_secret_rev = 1;
                 next.apply_prod_revocations(&PolicyRevokeFilter::McpServer(MCP_SRV_ID.to_owned()));
             }
+            SecurityAction::PolicyRevokeCurrentEpoch => {
+                let ep = next.epoch;
+                next.apply_prod_revocations(&PolicyRevokeFilter::CurrentEpoch(ep));
+            }
         }
         Some(next)
     }
@@ -1858,7 +2047,7 @@ impl Model for ApprovalPolicyRebindModel {
     fn properties(&self) -> Vec<Property<Self>> {
         vec![
             Property::always(
-                "no stale epoch, generation, A->B->A switch-back, URL edit, secret rotation, authRequired, or rug-pull EVER authorizes",
+                "no stale epoch, generation, A->B->A switch-back, URL/runtime edit, secret rotation, authRequired, or rug-pull EVER authorizes",
                 |_, s: &Self::State| !s.stale_auth_violation,
             ),
             Property::always(
@@ -1893,6 +2082,10 @@ impl Model for ApprovalPolicyRebindModel {
             Property::sometimes(
                 "MCP rug-pull blocks approving parked MCP write",
                 |_, s: &Self::State| s.observed_rug_pull_blocked,
+            ),
+            Property::sometimes(
+                "stale pre-move/pre-switch scopeDigest is rejected after Option B rebind",
+                |_, s: &Self::State| s.observed_stale_digest_rejected,
             ),
         ]
     }

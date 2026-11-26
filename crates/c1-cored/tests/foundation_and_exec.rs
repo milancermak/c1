@@ -303,6 +303,7 @@ async fn profile_store_monotonic_epochs_lww_sync_lock_authority_and_backups() {
     );
 
     let snap_b = profile_b.export_sync_snapshot().await.unwrap();
+    #[allow(clippy::disallowed_methods)]
     let merged_a = profile_a.import_sync_snapshot(snap_b).await.unwrap();
     assert_eq!(merged_a.projects[0].epoch, 3);
     assert_eq!(merged_a.projects[0].owner_id, "core-b");
