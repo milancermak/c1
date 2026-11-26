@@ -155,20 +155,20 @@ fn parse_single_www_authenticate_header(
             }
             let val = if i < len && bytes[i] == b'"' {
                 i += 1;
-                let mut unescaped = String::new();
+                let mut unescaped = Vec::new();
                 while i < len {
                     if bytes[i] == b'\\' && i + 1 < len {
-                        unescaped.push(bytes[i + 1] as char);
+                        unescaped.push(bytes[i + 1]);
                         i += 2;
                     } else if bytes[i] == b'"' {
                         i += 1;
                         break;
                     } else {
-                        unescaped.push(bytes[i] as char);
+                        unescaped.push(bytes[i]);
                         i += 1;
                     }
                 }
-                unescaped
+                String::from_utf8_lossy(&unescaped).into_owned()
             } else {
                 let start = i;
                 while i < len && bytes[i] != b',' && !bytes[i].is_ascii_whitespace() {
@@ -203,18 +203,40 @@ fn parse_single_www_authenticate_header(
             if in_bearer {
                 *found_bearer = true;
             }
-            // If this scheme had a token68 argument (no `=`), skip until comma.
+            // Distinguish `scheme auth-param` (`name = value`, allowing RFC 9110 BWS around `=`)
+            // from `scheme token68` (which may end with trailing `=` padding followed by `,`/ws/EOF).
             let mut look = peek;
-            let mut is_param_next = false;
-            while look < len && !bytes[look].is_ascii_whitespace() && bytes[look] != b',' {
-                if bytes[look] == b'=' {
-                    is_param_next = true;
-                    break;
-                }
+            while look < len
+                && !bytes[look].is_ascii_whitespace()
+                && bytes[look] != b','
+                && bytes[look] != b'='
+            {
                 look += 1;
             }
+            let mut after_ws = look;
+            while after_ws < len && bytes[after_ws].is_ascii_whitespace() {
+                after_ws += 1;
+            }
+            let is_param_next = if look < len && bytes[look] == b'=' {
+                // If `=` is immediately followed only by more `=` until `,`/ws/EOF, it's token68 padding.
+                let mut pad = look;
+                while pad < len && bytes[pad] == b'=' {
+                    pad += 1;
+                }
+                let is_token68_padding =
+                    pad >= len || bytes[pad] == b',' || bytes[pad].is_ascii_whitespace();
+                !is_token68_padding
+            } else {
+                after_ws < len && bytes[after_ws] == b'='
+            };
+
             if !is_param_next && peek < len && bytes[peek] != b',' {
-                i = look;
+                let mut end_tok = look;
+                while end_tok < len && !bytes[end_tok].is_ascii_whitespace() && bytes[end_tok] != b','
+                {
+                    end_tok += 1;
+                }
+                i = end_tok;
             } else {
                 i = peek;
             }
@@ -235,6 +257,9 @@ pub fn canonicalize_mcp_resource_url(raw_url: &str) -> Result<String, String> {
             parsed.scheme()
         ));
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("MCP resource URL must not embed credentials".to_owned());
+    }
     if parsed.fragment().is_some() {
         parsed.set_fragment(None);
     }
@@ -249,6 +274,11 @@ pub fn canonicalize_mcp_resource_url(raw_url: &str) -> Result<String, String> {
 /// Validates that the `resource` identifier returned by RFC 9728 Protected Resource Metadata
 /// matches the target MCP server's canonical URL (exact origin match + equal or parent path prefix).
 pub fn validate_prm_resource_matches(server_url: &str, prm_resource: &str) -> Result<String, String> {
+    let raw_prm = Url::parse(prm_resource.trim())
+        .map_err(|e| format!("Invalid PRM resource URL: {e}"))?;
+    if raw_prm.fragment().is_some() {
+        return Err("Protected Resource Metadata resource must not include a URL fragment".to_owned());
+    }
     let server_canon = canonicalize_mcp_resource_url(server_url)?;
     let prm_canon = canonicalize_mcp_resource_url(prm_resource)?;
 
@@ -261,6 +291,11 @@ pub fn validate_prm_resource_matches(server_url: &str, prm_resource: &str) -> Re
     {
         return Err(format!(
             "Protected Resource Metadata resource \"{prm_canon}\" does not match MCP server origin \"{server_canon}\""
+        ));
+    }
+    if p.query().is_some() && p.query() != s.query() {
+        return Err(format!(
+            "Protected Resource Metadata resource \"{prm_canon}\" query does not match MCP server \"{server_canon}\""
         ));
     }
 
@@ -452,6 +487,41 @@ struct DynamicClientRegistrationResp {
     token_endpoint_auth_method: Option<String>,
 }
 
+fn deserialize_optional_expires_in<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<serde_json::Value>::deserialize(deserializer)?;
+    match val {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Number(n)) => {
+            if let Some(u) = n.as_u64() {
+                Ok(Some(u))
+            } else if let Some(f) = n.as_f64()
+                && f.is_finite()
+                && f >= 0.0
+                && f <= u64::MAX as f64
+            {
+                Ok(Some(f as u64))
+            } else {
+                Err(serde::de::Error::custom("invalid numeric expires_in"))
+            }
+        }
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                trimmed
+                    .parse::<u64>()
+                    .map(Some)
+                    .map_err(|_| serde::de::Error::custom("invalid string expires_in"))
+            }
+        }
+        Some(_) => Err(serde::de::Error::custom("unexpected type for expires_in")),
+    }
+}
+
 #[derive(Deserialize)]
 struct OAuthTokenResponse {
     access_token: String,
@@ -459,7 +529,7 @@ struct OAuthTokenResponse {
     token_type: Option<String>,
     #[serde(default)]
     refresh_token: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_optional_expires_in")]
     expires_in: Option<u64>,
     #[serde(default)]
     scope: Option<String>,
@@ -515,7 +585,7 @@ async fn discover_mcp_oauth_metadata(
         .to_string()
         .into_bytes();
 
-        if let Ok(probe_resp) = send_ssrf_pinned_oauth_request(
+        match send_ssrf_pinned_oauth_request(
             reqwest::Method::POST,
             server_url,
             allow_private_network,
@@ -529,13 +599,21 @@ async fn discover_mcp_oauth_metadata(
             Some(probe_body),
         )
         .await
-            && (probe_resp.status == 401 || probe_resp.status == 403)
-            && let Some(challenge) = probe_resp.www_authenticate
         {
-            if let Some(rm) = challenge.resource_metadata {
-                prm_candidates.push(rm);
+            Ok(probe_resp) => {
+                if (probe_resp.status == 401 || probe_resp.status == 403)
+                    && let Some(challenge) = probe_resp.www_authenticate
+                {
+                    if let Some(rm) = challenge.resource_metadata {
+                        prm_candidates.push(rm);
+                    }
+                    challenge_scope = challenge.scope;
+                }
             }
-            challenge_scope = challenge.scope;
+            Err(err) if err.contains("SSRF policy") => {
+                return Err(err);
+            }
+            Err(_) => {}
         }
     }
 
@@ -548,7 +626,7 @@ async fn discover_mcp_oauth_metadata(
 
     let mut prm_doc: Option<ProtectedResourceMetadataDoc> = None;
     let mut prm_errors: Vec<String> = Vec::new();
-    for (idx, candidate) in prm_candidates.iter().enumerate() {
+    for candidate in &prm_candidates {
         match send_ssrf_pinned_oauth_request(
             reqwest::Method::GET,
             candidate,
@@ -573,13 +651,8 @@ async fn discover_mcp_oauth_metadata(
                 prm_errors.push(format!("{candidate}: HTTP {}", resp.status));
             }
             Err(err) => {
-                // Hard-fail immediately if the server-supplied `resource_metadata` header
-                // violated SSRF policy (never silently fall back past an SSRF attack!).
-                if idx == 0
-                    && err.contains("SSRF policy")
-                    && (hint_resource_metadata_url.is_some()
-                        || prm_candidates.len() > build_prm_well_known_urls(server_url)?.len())
-                {
+                // Hard-fail immediately if any PRM candidate violated SSRF/redirect policy.
+                if err.contains("SSRF policy") {
                     return Err(err);
                 }
                 prm_errors.push(format!("{candidate}: {err}"));
@@ -610,8 +683,13 @@ async fn discover_mcp_oauth_metadata(
         })?
         .to_owned();
 
-    // Validate issuer syntax & SSRF policy before probing AS well-known endpoints.
-    let _ = validate_mcp_oauth_url_syntax(&issuer, allow_private_network)?;
+    // Validate issuer syntax & SSRF policy before probing AS well-known endpoints (RFC 8414 §2: no query/fragment).
+    let parsed_issuer = validate_mcp_oauth_url_syntax(&issuer, allow_private_network)?;
+    if parsed_issuer.query().is_some() {
+        return Err(format!(
+            "Authorization server issuer must not contain a query string (RFC 8414 §2): {issuer}"
+        ));
+    }
 
     let as_urls = build_as_metadata_urls(&issuer)?;
     let mut as_doc: Option<AuthorizationServerMetadataDoc> = None;
@@ -664,7 +742,26 @@ async fn discover_mcp_oauth_metadata(
     }
 
     // Validate authorization_endpoint, token_endpoint, and optional registration_endpoint under SSRF rules.
-    let _ = validate_mcp_oauth_url_syntax(&as_meta.authorization_endpoint, allow_private_network)?;
+    let parsed_auth_ep =
+        validate_mcp_oauth_url_syntax(&as_meta.authorization_endpoint, allow_private_network)?;
+    for (k, _) in parsed_auth_ep.query_pairs() {
+        if matches!(
+            k.as_ref(),
+            "response_type"
+                | "client_id"
+                | "redirect_uri"
+                | "code_challenge"
+                | "code_challenge_method"
+                | "state"
+                | "resource"
+                | "scope"
+                | "code"
+        ) {
+            return Err(format!(
+                "Authorization Server authorization_endpoint must not embed reserved OAuth query parameter \"{k}\""
+            ));
+        }
+    }
     let _ = validate_mcp_oauth_url_syntax(&as_meta.token_endpoint, allow_private_network)?;
     if let Some(ref reg_ep) = as_meta.registration_endpoint
         && !reg_ep.trim().is_empty()
@@ -795,7 +892,7 @@ struct ParsedCallbackParams {
     error_description: Option<String>,
 }
 
-fn parse_mcp_callback_input(raw: &str) -> ParsedCallbackParams {
+fn parse_mcp_callback_input(raw: &str) -> Result<ParsedCallbackParams, String> {
     let trimmed = raw.trim();
     let mut out = ParsedCallbackParams {
         code: None,
@@ -805,46 +902,64 @@ fn parse_mcp_callback_input(raw: &str) -> ParsedCallbackParams {
         error_description: None,
     };
     if trimmed.is_empty() {
-        return out;
+        return Ok(out);
     }
+
+    let mut apply_pair = |k: &str, v: String| -> Result<(), String> {
+        if v.is_empty() {
+            return Ok(());
+        }
+        match k {
+            "code" => {
+                if out.code.is_some() {
+                    return Err("OAuth callback contained duplicate code parameter".to_owned());
+                }
+                out.code = Some(v);
+            }
+            "state" => {
+                if out.state.is_some() {
+                    return Err("OAuth callback contained duplicate state parameter".to_owned());
+                }
+                out.state = Some(v);
+            }
+            "iss" => {
+                if out.iss.is_some() {
+                    return Err("OAuth callback contained duplicate iss parameter".to_owned());
+                }
+                out.iss = Some(v);
+            }
+            "error" => {
+                if out.error.is_some() {
+                    return Err("OAuth callback contained duplicate error parameter".to_owned());
+                }
+                out.error = Some(v);
+            }
+            "error_description" => {
+                if out.error_description.is_some() {
+                    return Err(
+                        "OAuth callback contained duplicate error_description parameter".to_owned(),
+                    );
+                }
+                out.error_description = Some(v);
+            }
+            _ => {}
+        }
+        Ok(())
+    };
 
     if let Ok(parsed) = Url::parse(trimmed) {
         for (k, v) in parsed.query_pairs() {
-            if v.is_empty() {
-                continue;
-            }
-            match k.as_ref() {
-                "code" if out.code.is_none() => out.code = Some(v.into_owned()),
-                "state" if out.state.is_none() => out.state = Some(v.into_owned()),
-                "iss" if out.iss.is_none() => out.iss = Some(v.into_owned()),
-                "error" if out.error.is_none() => out.error = Some(v.into_owned()),
-                "error_description" if out.error_description.is_none() => {
-                    out.error_description = Some(v.into_owned());
-                }
-                _ => {}
-            }
+            apply_pair(k.as_ref(), v.into_owned())?;
         }
-        return out;
+        return Ok(out);
     }
 
     if trimmed.contains('=') {
         let query = trimmed.trim_start_matches('?');
         for (k, v) in url::form_urlencoded::parse(query.as_bytes()) {
-            if v.is_empty() {
-                continue;
-            }
-            match k.as_ref() {
-                "code" if out.code.is_none() => out.code = Some(v.into_owned()),
-                "state" if out.state.is_none() => out.state = Some(v.into_owned()),
-                "iss" if out.iss.is_none() => out.iss = Some(v.into_owned()),
-                "error" if out.error.is_none() => out.error = Some(v.into_owned()),
-                "error_description" if out.error_description.is_none() => {
-                    out.error_description = Some(v.into_owned());
-                }
-                _ => {}
-            }
+            apply_pair(k.as_ref(), v.into_owned())?;
         }
-        return out;
+        return Ok(out);
     }
 
     if let Some((c, s)) = trimmed.split_once('#') {
@@ -854,11 +969,11 @@ fn parse_mcp_callback_input(raw: &str) -> ParsedCallbackParams {
         if !s.is_empty() {
             out.state = Some(s.to_owned());
         }
-        return out;
+        return Ok(out);
     }
 
     out.code = Some(trimmed.to_owned());
-    out
+    Ok(out)
 }
 
 async fn execute_token_request(
@@ -877,19 +992,23 @@ async fn execute_token_request(
         ("Accept".to_owned(), "application/json".to_owned()),
     ];
 
-    if let Some(secret) = client_secret.filter(|s| !s.is_empty()) {
+    if auth_method == "none" {
+        form_pairs.push(("client_id".to_owned(), client_id.to_owned()));
+    } else if let Some(secret) = client_secret.filter(|s| !s.is_empty()) {
         if auth_method == "client_secret_post" {
             form_pairs.push(("client_id".to_owned(), client_id.to_owned()));
             form_pairs.push(("client_secret".to_owned(), secret.to_owned()));
         } else {
             let encoded_id: String =
                 url::form_urlencoded::byte_serialize(client_id.as_bytes()).collect();
-            let encoded_secret: String =
+            let mut encoded_secret: String =
                 url::form_urlencoded::byte_serialize(secret.as_bytes()).collect();
             let mut basic_raw = format!("{encoded_id}:{encoded_secret}");
-            let b64 = BASE64_STANDARD.encode(basic_raw.as_bytes());
+            let mut b64 = BASE64_STANDARD.encode(basic_raw.as_bytes());
+            encoded_secret.zeroize();
             basic_raw.zeroize();
             headers.push(("Authorization".to_owned(), format!("Basic {b64}")));
+            b64.zeroize();
         }
     } else {
         form_pairs.push(("client_id".to_owned(), client_id.to_owned()));
@@ -1072,7 +1191,33 @@ impl ActiveMcpOAuthFlow {
     }
 }
 
-type BeginMcpSubmitReply = Result<PendingMcpOAuthExchange, Result<McpOAuthFlowView, String>>;
+struct ExchangedTokens {
+    issuer: String,
+    scope: Option<String>,
+    expires_at_ms: Option<u64>,
+    resource: String,
+    allowed_hosts: Vec<String>,
+    oauth: McpOAuthCredentials,
+}
+
+enum RefreshFetchOutcome {
+    AlreadyFresh(McpOAuthRefreshOutcome),
+    Refreshed {
+        bundle: McpSecretBundle,
+        expires_at_ms: Option<u64>,
+        scope: Option<String>,
+    },
+    PermanentGrantError {
+        bundle: McpSecretBundle,
+        msg: String,
+    },
+    AuthRequiredNoRevoke(String),
+    Transient(String),
+}
+
+type BeginMcpSubmitReply =
+    Result<(PendingMcpOAuthExchange, u64), Result<McpOAuthFlowView, String>>;
+type CommitMcpSubmitReply = Result<Result<McpOAuthCompletedMeta, McpOAuthFlowView>, String>;
 type RefreshReply = oneshot::Sender<Result<McpOAuthRefreshOutcome, McpOAuthRefreshError>>;
 
 struct InflightRefresh {
@@ -1094,10 +1239,12 @@ enum McpOAuthActorCmd {
         flow_id: String,
         reply: oneshot::Sender<BeginMcpSubmitReply>,
     },
-    FinishSubmit {
+    CommitSubmit {
         flow_id: String,
-        outcome: Result<(), String>,
-        reply: oneshot::Sender<Option<McpOAuthFlowView>>,
+        key: (String, String),
+        expected_gen: u64,
+        outcome: Result<Box<ExchangedTokens>, String>,
+        reply: oneshot::Sender<CommitMcpSubmitReply>,
     },
     CancelFlow {
         project_id: String,
@@ -1109,6 +1256,17 @@ enum McpOAuthActorCmd {
         server_id: String,
         reply: oneshot::Sender<()>,
     },
+    ClearServerOAuth {
+        project_id: String,
+        server_id: String,
+        preserve_manual_client_secret: bool,
+        reply: oneshot::Sender<Result<bool, String>>,
+    },
+    DeleteServerSecret {
+        project_id: String,
+        server_id: String,
+        reply: oneshot::Sender<Result<(), String>>,
+    },
     CancelAll {
         reply: oneshot::Sender<()>,
     },
@@ -1119,14 +1277,16 @@ enum McpOAuthActorCmd {
         failed_access_token: Option<String>,
         reply: RefreshReply,
     },
-    RefreshDone {
+    CommitRefresh {
         key: (String, String),
-        outcome: Box<Result<McpOAuthRefreshOutcome, McpOAuthRefreshError>>,
+        expected_gen: u64,
+        failed_access_token: Option<String>,
+        outcome: Box<RefreshFetchOutcome>,
     },
 }
 
 /// Lock-free single-owner actor managing MCP OAuth 2.1 authorization flows and
-/// serialized per-server token refreshes.
+/// serialized per-server token refreshes with generation-fenced Keychain commits.
 #[derive(Clone)]
 pub struct McpOAuthManager {
     secrets: Arc<dyn McpSecretStore>,
@@ -1139,6 +1299,12 @@ impl std::fmt::Debug for McpOAuthManager {
     }
 }
 
+fn bump_server_gen(gens: &mut BTreeMap<(String, String), u64>, key: &(String, String)) -> u64 {
+    let entry = gens.entry(key.clone()).or_insert(0);
+    *entry = entry.saturating_add(1);
+    *entry
+}
+
 impl McpOAuthManager {
     pub fn new(secrets: Arc<dyn McpSecretStore>) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel::<McpOAuthActorCmd>();
@@ -1149,6 +1315,7 @@ impl McpOAuthManager {
             let mut flows: BTreeMap<String, ActiveMcpOAuthFlow> = BTreeMap::new();
             let mut inflight_refreshes: BTreeMap<(String, String), InflightRefresh> =
                 BTreeMap::new();
+            let mut server_gens: BTreeMap<(String, String), u64> = BTreeMap::new();
 
             while let Some(cmd) = rx.recv().await {
                 // Prune expired pending flows opportunistically.
@@ -1214,35 +1381,88 @@ impl McpOAuthManager {
                             ))));
                             continue;
                         };
-                        let _ = reply.send(Ok(pending));
+                        let key = (pending.project_id.clone(), pending.server_id.clone());
+                        let start_gen = server_gens.get(&key).copied().unwrap_or(0);
+                        let _ = reply.send(Ok((pending, start_gen)));
                     }
-                    McpOAuthActorCmd::FinishSubmit {
+                    McpOAuthActorCmd::CommitSubmit {
                         flow_id,
+                        key,
+                        expected_gen,
                         outcome,
                         reply,
                     } => {
-                        let view = if let Some(flow) = flows.get_mut(&flow_id) {
-                            if flow.status == "pending" {
-                                match outcome {
-                                    Ok(()) => {
-                                        flow.status = "completed".to_owned();
-                                        flow.prompt_message = None;
-                                        flow.error = None;
-                                        flow.pending = None;
-                                    }
-                                    Err(msg) => {
-                                        flow.status = "failed".to_owned();
-                                        flow.prompt_message = None;
-                                        flow.error = Some(msg);
-                                        flow.pending = None;
-                                    }
-                                }
-                            }
-                            Some(flow.to_view())
-                        } else {
-                            None
+                        let Some(flow) = flows.get_mut(&flow_id) else {
+                            let _ = reply.send(Err(format!("MCP OAuth flow {flow_id} disappeared")));
+                            continue;
                         };
-                        let _ = reply.send(view);
+                        let current_gen = server_gens.get(&key).copied().unwrap_or(0);
+                        if flow.status != "pending" || current_gen != expected_gen {
+                            // Flow was cancelled or server credentials were reset/deleted while HTTP
+                            // token exchange was in flight: refuse to write stale tokens to Keychain!
+                            if flow.status == "pending" {
+                                flow.cancel_in_place();
+                            }
+                            let _ = reply.send(Ok(Err(flow.to_view())));
+                            continue;
+                        }
+                        match outcome {
+                            Ok(exchanged) => {
+                                let existing = secrets_for_actor
+                                    .get_secret(&key.0, &key.1)
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                let bundle = McpSecretBundle {
+                                    bearer_token: existing
+                                        .as_ref()
+                                        .and_then(|b| b.bearer_token.clone()),
+                                    headers: existing
+                                        .as_ref()
+                                        .map(|b| b.headers.clone())
+                                        .unwrap_or_default(),
+                                    env: existing
+                                        .as_ref()
+                                        .map(|b| b.env.clone())
+                                        .unwrap_or_default(),
+                                    allowed_hosts: exchanged.allowed_hosts,
+                                    oauth: Some(exchanged.oauth),
+                                };
+                                if let Err(err) = secrets_for_actor
+                                    .set_secret(&key.0, &key.1, bundle)
+                                    .await
+                                {
+                                    flow.status = "failed".to_owned();
+                                    flow.prompt_message = None;
+                                    flow.error = Some(err);
+                                    flow.pending = None;
+                                    let _ = reply.send(Ok(Err(flow.to_view())));
+                                    continue;
+                                }
+                                bump_server_gen(&mut server_gens, &key);
+                                flow.status = "completed".to_owned();
+                                flow.prompt_message = None;
+                                flow.error = None;
+                                flow.pending = None;
+                                let meta = McpOAuthCompletedMeta {
+                                    project_id: key.0,
+                                    server_id: key.1,
+                                    issuer: exchanged.issuer,
+                                    scope: exchanged.scope,
+                                    expires_at_ms: exchanged.expires_at_ms,
+                                    resource: exchanged.resource,
+                                    flow: flow.to_view(),
+                                };
+                                let _ = reply.send(Ok(Ok(meta)));
+                            }
+                            Err(msg) => {
+                                flow.status = "failed".to_owned();
+                                flow.prompt_message = None;
+                                flow.error = Some(msg);
+                                flow.pending = None;
+                                let _ = reply.send(Ok(Err(flow.to_view())));
+                            }
+                        }
                     }
                     McpOAuthActorCmd::CancelFlow {
                         project_id,
@@ -1271,7 +1491,76 @@ impl McpOAuthManager {
                                 flow.cancel_in_place();
                             }
                         }
+                        let key = (project_id, server_id);
+                        bump_server_gen(&mut server_gens, &key);
                         let _ = reply.send(());
+                    }
+                    McpOAuthActorCmd::ClearServerOAuth {
+                        project_id,
+                        server_id,
+                        preserve_manual_client_secret,
+                        reply,
+                    } => {
+                        for flow in flows.values_mut() {
+                            if flow.project_id == project_id
+                                && flow.server_id == server_id
+                                && flow.status == "pending"
+                            {
+                                flow.cancel_in_place();
+                            }
+                        }
+                        let key = (project_id.clone(), server_id.clone());
+                        bump_server_gen(&mut server_gens, &key);
+                        let res = match secrets_for_actor.get_secret(&project_id, &server_id).await {
+                            Ok(Some(mut existing)) => {
+                                let preserved_client_secret = preserve_manual_client_secret
+                                    .then(|| {
+                                        existing
+                                            .oauth
+                                            .as_ref()
+                                            .and_then(|o| o.client_secret.clone())
+                                    })
+                                    .flatten();
+                                let kept_client_secret = preserved_client_secret.is_some();
+                                if existing.has_static_secrets() || kept_client_secret {
+                                    existing.oauth = preserved_client_secret.map(|cs| {
+                                        let mut creds = McpOAuthCredentials::default();
+                                        creds.client_secret = Some(cs);
+                                        creds
+                                    });
+                                    secrets_for_actor
+                                        .set_secret(&project_id, &server_id, existing)
+                                        .await
+                                        .map(|_| kept_client_secret)
+                                } else {
+                                    secrets_for_actor
+                                        .delete_secret(&project_id, &server_id)
+                                        .await
+                                        .map(|()| false)
+                                }
+                            }
+                            Ok(None) => Ok(false),
+                            Err(err) => Err(err),
+                        };
+                        let _ = reply.send(res);
+                    }
+                    McpOAuthActorCmd::DeleteServerSecret {
+                        project_id,
+                        server_id,
+                        reply,
+                    } => {
+                        for flow in flows.values_mut() {
+                            if flow.project_id == project_id
+                                && flow.server_id == server_id
+                                && flow.status == "pending"
+                            {
+                                flow.cancel_in_place();
+                            }
+                        }
+                        let key = (project_id.clone(), server_id.clone());
+                        bump_server_gen(&mut server_gens, &key);
+                        let res = secrets_for_actor.delete_secret(&project_id, &server_id).await;
+                        let _ = reply.send(res);
                     }
                     McpOAuthActorCmd::CancelAll { reply } => {
                         for flow in flows.values_mut() {
@@ -1293,6 +1582,7 @@ impl McpOAuthManager {
                             existing.waiters.push(reply);
                             continue;
                         }
+                        let start_gen = server_gens.get(&key).copied().unwrap_or(0);
                         inflight_refreshes.insert(
                             key.clone(),
                             InflightRefresh {
@@ -1302,7 +1592,7 @@ impl McpOAuthManager {
                         let secrets_clone = Arc::clone(&secrets_for_actor);
                         let done_tx = tx_for_actor.clone();
                         tokio::spawn(async move {
-                            let outcome = perform_single_token_refresh(
+                            let outcome = fetch_single_token_refresh(
                                 secrets_clone,
                                 &project_id,
                                 &server_id,
@@ -1310,18 +1600,120 @@ impl McpOAuthManager {
                                 failed_access_token.as_deref(),
                             )
                             .await;
-                            let _ = done_tx.send(McpOAuthActorCmd::RefreshDone {
+                            let _ = done_tx.send(McpOAuthActorCmd::CommitRefresh {
                                 key,
+                                expected_gen: start_gen,
+                                failed_access_token,
                                 outcome: Box::new(outcome),
                             });
                         });
                     }
-                    McpOAuthActorCmd::RefreshDone { key, outcome } => {
-                        if let Some(inflight) = inflight_refreshes.remove(&key) {
-                            let res = *outcome;
-                            for w in inflight.waiters {
-                                let _ = w.send(res.clone());
-                            }
+                    McpOAuthActorCmd::CommitRefresh {
+                        key,
+                        expected_gen,
+                        failed_access_token,
+                        outcome,
+                    } => {
+                        let Some(inflight) = inflight_refreshes.remove(&key) else {
+                            continue;
+                        };
+                        let current_gen = server_gens.get(&key).copied().unwrap_or(0);
+                        let res: Result<McpOAuthRefreshOutcome, McpOAuthRefreshError> =
+                            if current_gen != expected_gen {
+                                // Server credentials were disconnected, deleted, reset, or freshly
+                                // re-authorized while this refresh was in flight. Never write or
+                                // delete Keychain from this stale refresh!
+                                match secrets_for_actor.get_secret(&key.0, &key.1).await {
+                                    Ok(Some(bundle))
+                                        if bundle.oauth.as_ref().is_some_and(|o| {
+                                            o.has_access_token()
+                                                && failed_access_token
+                                                    .as_deref()
+                                                    .is_none_or(|f| {
+                                                        o.access_token.as_deref() != Some(f)
+                                                    })
+                                                && !is_token_expiring_soon(
+                                                    o.expires_at_ms,
+                                                    now_unix_ms(),
+                                                )
+                                        }) =>
+                                    {
+                                        let expires_at_ms =
+                                            bundle.oauth.as_ref().and_then(|o| o.expires_at_ms);
+                                        let scope =
+                                            bundle.oauth.as_ref().and_then(|o| o.scope.clone());
+                                        Ok(McpOAuthRefreshOutcome {
+                                            bundle,
+                                            refreshed: true,
+                                            expires_at_ms,
+                                            scope,
+                                        })
+                                    }
+                                    Ok(_) => Err(McpOAuthRefreshError::AuthRequired(format!(
+                                        "MCP server \"{}\" OAuth credentials were disconnected or reset; reconnect OAuth",
+                                        key.1
+                                    ))),
+                                    Err(err) => Err(McpOAuthRefreshError::Transient(err)),
+                                }
+                            } else {
+                                match *outcome {
+                                    RefreshFetchOutcome::AlreadyFresh(out) => Ok(out),
+                                    RefreshFetchOutcome::Refreshed {
+                                        bundle,
+                                        expires_at_ms,
+                                        scope,
+                                    } => match secrets_for_actor
+                                        .set_secret(&key.0, &key.1, bundle.clone())
+                                        .await
+                                    {
+                                        Ok(_) => Ok(McpOAuthRefreshOutcome {
+                                            bundle,
+                                            refreshed: true,
+                                            expires_at_ms,
+                                            scope,
+                                        }),
+                                        Err(err) => Err(McpOAuthRefreshError::Transient(err)),
+                                    },
+                                    RefreshFetchOutcome::PermanentGrantError {
+                                        mut bundle,
+                                        msg,
+                                    } => {
+                                        bump_server_gen(&mut server_gens, &key);
+                                        let has_static_or_client_secret =
+                                            bundle.has_static_secrets()
+                                                || bundle
+                                                    .oauth
+                                                    .as_ref()
+                                                    .and_then(|o| o.client_secret.as_ref())
+                                                    .is_some();
+                                        if has_static_or_client_secret {
+                                            if let Some(ref mut oauth_mut) = bundle.oauth {
+                                                oauth_mut.access_token = None;
+                                                oauth_mut.refresh_token = None;
+                                                oauth_mut.expires_at_ms = None;
+                                            }
+                                            let _ = secrets_for_actor
+                                                .set_secret(&key.0, &key.1, bundle)
+                                                .await;
+                                        } else {
+                                            let _ = secrets_for_actor
+                                                .delete_secret(&key.0, &key.1)
+                                                .await;
+                                        }
+                                        Err(McpOAuthRefreshError::AuthRequired(format!(
+                                            "MCP OAuth refresh failed ({msg}); reconnect OAuth"
+                                        )))
+                                    }
+                                    RefreshFetchOutcome::AuthRequiredNoRevoke(msg) => {
+                                        Err(McpOAuthRefreshError::AuthRequired(msg))
+                                    }
+                                    RefreshFetchOutcome::Transient(msg) => {
+                                        Err(McpOAuthRefreshError::Transient(msg))
+                                    }
+                                }
+                            };
+                        for w in inflight.waiters {
+                            let _ = w.send(res.clone());
                         }
                     }
                 }
@@ -1439,8 +1831,20 @@ impl McpOAuthManager {
             .await?;
 
             if !(200..300).contains(&dcr_resp.status) {
+                let parsed_err = serde_json::from_slice::<OAuthErrorBody>(&dcr_resp.body).ok();
+                let detail = match (
+                    parsed_err.as_ref().and_then(|e| e.error.as_deref()),
+                    parsed_err
+                        .as_ref()
+                        .and_then(|e| e.error_description.as_deref())
+                        .filter(|s| !s.trim().is_empty()),
+                ) {
+                    (Some(c), Some(d)) => format!(" ({c}: {d})"),
+                    (Some(c), None) => format!(" ({c})"),
+                    _ => String::new(),
+                };
                 return Err(format!(
-                    "Dynamic Client Registration failed at {reg_ep} (HTTP {})",
+                    "Dynamic Client Registration failed at {reg_ep} (HTTP {}){detail}",
                     dcr_resp.status
                 ));
             }
@@ -1568,192 +1972,69 @@ impl McpOAuthManager {
             })
             .map_err(|_| "McpOAuthManager actor closed".to_owned())?;
 
-        let pending = match begin_rx
+        let (pending, start_gen) = match begin_rx
             .await
             .map_err(|_| "McpOAuthManager actor dropped reply".to_owned())?
         {
-            Ok(p) => p,
+            Ok(pair) => pair,
             Err(Ok(existing_view)) => return Ok(Err(existing_view)),
             Err(Err(msg)) => return Err(msg),
         };
 
-        let exchange_result = self.validate_and_exchange(&pending, callback_input).await;
-        match exchange_result {
-            Ok((issuer, scope, expires_at_ms, resource)) => {
-                let (done_tx, done_rx) = oneshot::channel();
-                self.tx
-                    .send(McpOAuthActorCmd::FinishSubmit {
-                        flow_id: flow_id.to_owned(),
-                        outcome: Ok(()),
-                        reply: done_tx,
-                    })
-                    .map_err(|_| "McpOAuthManager actor closed".to_owned())?;
-                let flow_view = done_rx
-                    .await
-                    .map_err(|_| "McpOAuthManager actor dropped reply".to_owned())?
-                    .ok_or_else(|| format!("MCP OAuth flow {flow_id} disappeared"))?;
-                Ok(Ok(McpOAuthCompletedMeta {
-                    project_id: pending.project_id.clone(),
-                    server_id: pending.server_id.clone(),
-                    issuer,
-                    scope,
-                    expires_at_ms,
-                    resource,
-                    flow: flow_view,
-                }))
-            }
-            Err(err_msg) => {
-                let (done_tx, done_rx) = oneshot::channel();
-                let _ = self.tx.send(McpOAuthActorCmd::FinishSubmit {
-                    flow_id: flow_id.to_owned(),
-                    outcome: Err(err_msg.clone()),
-                    reply: done_tx,
-                });
-                let view = done_rx.await.ok().flatten();
-                match view {
-                    Some(v) => Ok(Err(v)),
-                    None => Err(err_msg),
-                }
-            }
-        }
+        let key = (pending.project_id.clone(), pending.server_id.clone());
+        let exchange_result = validate_and_exchange_tokens(&pending, callback_input)
+            .await
+            .map(Box::new);
+
+        let (done_tx, done_rx) = oneshot::channel();
+        self.tx
+            .send(McpOAuthActorCmd::CommitSubmit {
+                flow_id: flow_id.to_owned(),
+                key,
+                expected_gen: start_gen,
+                outcome: exchange_result,
+                reply: done_tx,
+            })
+            .map_err(|_| "McpOAuthManager actor closed".to_owned())?;
+        done_rx
+            .await
+            .map_err(|_| "McpOAuthManager actor dropped reply".to_owned())?
     }
 
-    async fn validate_and_exchange(
+    pub async fn clear_oauth_credentials(
         &self,
-        pending: &PendingMcpOAuthExchange,
-        callback_input: &str,
-    ) -> Result<(String, Option<String>, Option<u64>, String), String> {
-        let parsed = parse_mcp_callback_input(callback_input);
+        project_id: &str,
+        server_id: &str,
+        preserve_manual_client_secret: bool,
+    ) -> Result<bool, String> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(McpOAuthActorCmd::ClearServerOAuth {
+                project_id: project_id.to_owned(),
+                server_id: server_id.to_owned(),
+                preserve_manual_client_secret,
+                reply: tx,
+            })
+            .map_err(|_| "McpOAuthManager actor closed".to_owned())?;
+        rx.await
+            .map_err(|_| "McpOAuthManager actor dropped reply".to_owned())?
+    }
 
-        // 1. Mandatory CSRF state validation (constant-time).
-        let Some(ref got_state) = parsed.state else {
-            return Err("OAuth callback missing required CSRF state parameter".to_owned());
-        };
-        if !constant_time_eq(got_state.as_bytes(), pending.state.as_bytes()) {
-            return Err("OAuth callback state mismatch (possible CSRF attack)".to_owned());
-        }
-
-        // 2. RFC 9207 issuer (`iss`) validation.
-        if pending.require_iss_param {
-            let Some(ref got_iss) = parsed.iss else {
-                return Err(
-                    "OAuth callback missing required RFC 9207 iss parameter advertised by authorization server"
-                        .to_owned(),
-                );
-            };
-            if got_iss.trim() != pending.issuer.trim() {
-                return Err(format!(
-                    "OAuth callback RFC 9207 iss mismatch: expected \"{}\", got \"{}\"",
-                    pending.issuer, got_iss
-                ));
-            }
-        } else if let Some(ref got_iss) = parsed.iss
-            && got_iss.trim() != pending.issuer.trim()
-        {
-            return Err(format!(
-                "OAuth callback RFC 9207 iss mismatch: expected \"{}\", got \"{}\"",
-                pending.issuer, got_iss
-            ));
-        }
-
-        // 3. Handle OAuth error callback cleanly.
-        if let Some(ref err_code) = parsed.error {
-            let detail = parsed
-                .error_description
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|d| format!(": {d}"))
-                .unwrap_or_default();
-            return Err(format!("Authorization denied ({err_code}){detail}"));
-        }
-
-        let Some(code) = parsed.code.filter(|c| !c.trim().is_empty()) else {
-            return Err("OAuth callback missing authorization code".to_owned());
-        };
-
-        // 4. Token exchange with mandatory PKCE code_verifier & RFC 8707 resource.
-        let form = vec![
-            ("grant_type".to_owned(), "authorization_code".to_owned()),
-            ("code".to_owned(), code),
-            ("redirect_uri".to_owned(), pending.redirect_uri.clone()),
-            ("code_verifier".to_owned(), pending.code_verifier.clone()),
-            ("resource".to_owned(), pending.resource.clone()),
-        ];
-
-        let token_resp = execute_token_request(
-            &pending.token_endpoint,
-            pending.allow_private_network,
-            form,
-            &pending.client_id,
-            pending.client_secret.as_deref(),
-            &pending.token_endpoint_auth_method,
-        )
-        .await
-        .map_err(|(_, msg)| msg)?;
-
-        let now = now_unix_ms();
-        let expires_at_ms = token_resp
-            .expires_in
-            .map(|secs| now.saturating_add(secs.saturating_mul(1000)));
-        let granted_scope = token_resp
-            .scope
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty())
-            .or_else(|| pending.requested_scope.clone());
-
-        let mut allowed_hosts = Vec::new();
-        if let Ok(parsed_srv) = Url::parse(&pending.server_url)
-            && let Some(host) = parsed_srv.host_str()
-            && let Ok(norm) = normalize_egress_host_pattern(host)
-        {
-            allowed_hosts.push(norm);
-        }
-
-        let existing = self
-            .secrets
-            .get_secret(&pending.project_id, &pending.server_id)
-            .await
-            .ok()
-            .flatten();
-
-        let bundle = McpSecretBundle {
-            bearer_token: existing.as_ref().and_then(|b| b.bearer_token.clone()),
-            headers: existing
-                .as_ref()
-                .map(|b| b.headers.clone())
-                .unwrap_or_default(),
-            env: existing.as_ref().map(|b| b.env.clone()).unwrap_or_default(),
-            allowed_hosts,
-            oauth: Some(McpOAuthCredentials {
-                access_token: Some(token_resp.access_token),
-                refresh_token: token_resp.refresh_token.filter(|s| !s.trim().is_empty()),
-                expires_at_ms,
-                token_type: Some(
-                    token_resp
-                        .token_type
-                        .unwrap_or_else(|| "Bearer".to_owned()),
-                ),
-                scope: granted_scope.clone(),
-                issuer: Some(pending.issuer.clone()),
-                token_endpoint: Some(pending.token_endpoint.clone()),
-                resource: Some(pending.resource.clone()),
-                client_id: Some(pending.client_id.clone()),
-                client_secret: pending.client_secret.clone(),
-                token_endpoint_auth_method: Some(pending.token_endpoint_auth_method.clone()),
-            }),
-        };
-
-        self.secrets
-            .set_secret(&pending.project_id, &pending.server_id, bundle)
-            .await?;
-
-        Ok((
-            pending.issuer.clone(),
-            granted_scope,
-            expires_at_ms,
-            pending.resource.clone(),
-        ))
+    pub async fn delete_all_credentials(
+        &self,
+        project_id: &str,
+        server_id: &str,
+    ) -> Result<(), String> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(McpOAuthActorCmd::DeleteServerSecret {
+                project_id: project_id.to_owned(),
+                server_id: server_id.to_owned(),
+                reply: tx,
+            })
+            .map_err(|_| "McpOAuthManager actor closed".to_owned())?;
+        rx.await
+            .map_err(|_| "McpOAuthManager actor dropped reply".to_owned())?
     }
 
     /// Ensures a valid OAuth access token is present in host-local Keychain for `(project_id, server_id)`.
@@ -1858,32 +2139,151 @@ impl McpOAuthManager {
     }
 }
 
+async fn validate_and_exchange_tokens(
+    pending: &PendingMcpOAuthExchange,
+    callback_input: &str,
+) -> Result<ExchangedTokens, String> {
+    let parsed = parse_mcp_callback_input(callback_input)?;
+
+    // 1. Mandatory CSRF state validation (constant-time).
+    let Some(ref got_state) = parsed.state else {
+        return Err("OAuth callback missing required CSRF state parameter".to_owned());
+    };
+    if !constant_time_eq(got_state.as_bytes(), pending.state.as_bytes()) {
+        return Err("OAuth callback state mismatch (possible CSRF attack)".to_owned());
+    }
+
+    // 2. RFC 9207 issuer (`iss`) validation.
+    if pending.require_iss_param {
+        let Some(ref got_iss) = parsed.iss else {
+            return Err(
+                "OAuth callback missing required RFC 9207 iss parameter advertised by authorization server"
+                    .to_owned(),
+            );
+        };
+        if got_iss.trim() != pending.issuer.trim() {
+            return Err(format!(
+                "OAuth callback RFC 9207 iss mismatch: expected \"{}\", got \"{}\"",
+                pending.issuer, got_iss
+            ));
+        }
+    } else if let Some(ref got_iss) = parsed.iss
+        && got_iss.trim() != pending.issuer.trim()
+    {
+        return Err(format!(
+            "OAuth callback RFC 9207 iss mismatch: expected \"{}\", got \"{}\"",
+            pending.issuer, got_iss
+        ));
+    }
+
+    // 3. Handle OAuth error callback cleanly.
+    if let Some(ref err_code) = parsed.error {
+        let detail = parsed
+            .error_description
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|d| format!(": {d}"))
+            .unwrap_or_default();
+        return Err(format!("Authorization denied ({err_code}){detail}"));
+    }
+
+    let Some(code) = parsed.code.filter(|c| !c.trim().is_empty()) else {
+        return Err("OAuth callback missing authorization code".to_owned());
+    };
+
+    // 4. Token exchange with mandatory PKCE code_verifier & RFC 8707 resource.
+    let form = vec![
+        ("grant_type".to_owned(), "authorization_code".to_owned()),
+        ("code".to_owned(), code),
+        ("redirect_uri".to_owned(), pending.redirect_uri.clone()),
+        ("code_verifier".to_owned(), pending.code_verifier.clone()),
+        ("resource".to_owned(), pending.resource.clone()),
+    ];
+
+    let token_resp = execute_token_request(
+        &pending.token_endpoint,
+        pending.allow_private_network,
+        form,
+        &pending.client_id,
+        pending.client_secret.as_deref(),
+        &pending.token_endpoint_auth_method,
+    )
+    .await
+    .map_err(|(_, msg)| msg)?;
+
+    let now = now_unix_ms();
+    let expires_at_ms = token_resp
+        .expires_in
+        .map(|secs| now.saturating_add(secs.saturating_mul(1000)));
+    let granted_scope = token_resp
+        .scope
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| pending.requested_scope.clone());
+
+    let mut allowed_hosts = Vec::new();
+    if let Ok(parsed_srv) = Url::parse(&pending.server_url)
+        && let Some(host) = parsed_srv.host_str()
+        && let Ok(norm) = normalize_egress_host_pattern(host)
+    {
+        allowed_hosts.push(norm);
+    }
+
+    let oauth = McpOAuthCredentials {
+        access_token: Some(token_resp.access_token),
+        refresh_token: token_resp.refresh_token.filter(|s| !s.trim().is_empty()),
+        expires_at_ms,
+        token_type: Some(
+            token_resp
+                .token_type
+                .unwrap_or_else(|| "Bearer".to_owned()),
+        ),
+        scope: granted_scope.clone(),
+        issuer: Some(pending.issuer.clone()),
+        token_endpoint: Some(pending.token_endpoint.clone()),
+        resource: Some(pending.resource.clone()),
+        client_id: Some(pending.client_id.clone()),
+        client_secret: pending.client_secret.clone(),
+        token_endpoint_auth_method: Some(pending.token_endpoint_auth_method.clone()),
+    };
+
+    Ok(ExchangedTokens {
+        issuer: pending.issuer.clone(),
+        scope: granted_scope,
+        expires_at_ms,
+        resource: pending.resource.clone(),
+        allowed_hosts,
+        oauth,
+    })
+}
+
 fn is_token_expiring_soon(expires_at_ms: Option<u64>, now_ms: u64) -> bool {
     expires_at_ms.is_some_and(|exp| now_ms.saturating_add(MCP_OAUTH_EXPIRY_SKEW_MS) >= exp)
 }
 
-async fn perform_single_token_refresh(
+async fn fetch_single_token_refresh(
     secrets: Arc<dyn McpSecretStore>,
     project_id: &str,
     server_id: &str,
     allow_private_network: bool,
     failed_access_token: Option<&str>,
-) -> Result<McpOAuthRefreshOutcome, McpOAuthRefreshError> {
-    let current = secrets
-        .get_secret(project_id, server_id)
-        .await
-        .map_err(McpOAuthRefreshError::Transient)?;
+) -> RefreshFetchOutcome {
+    let current = match secrets.get_secret(project_id, server_id).await {
+        Ok(c) => c,
+        Err(err) => return RefreshFetchOutcome::Transient(err),
+    };
 
     let Some(mut bundle) = current else {
-        return Err(McpOAuthRefreshError::AuthRequired(format!(
+        return RefreshFetchOutcome::AuthRequiredNoRevoke(format!(
             "MCP server \"{server_id}\" OAuth credentials missing; reconnect OAuth"
-        )));
+        ));
     };
 
     let Some(ref oauth) = bundle.oauth else {
-        return Err(McpOAuthRefreshError::AuthRequired(format!(
+        return RefreshFetchOutcome::AuthRequiredNoRevoke(format!(
             "MCP server \"{server_id}\" OAuth credentials missing; reconnect OAuth"
-        )));
+        ));
     };
 
     // Double-check after serialization: another concurrent refresh may have already rotated tokens!
@@ -1891,12 +2291,14 @@ async fn perform_single_token_refresh(
         Some(failed) => {
             oauth.has_access_token() && oauth.access_token.as_deref() != Some(failed)
         }
-        None => oauth.has_access_token() && !is_token_expiring_soon(oauth.expires_at_ms, now_unix_ms()),
+        None => {
+            oauth.has_access_token() && !is_token_expiring_soon(oauth.expires_at_ms, now_unix_ms())
+        }
     };
     if already_fresh {
         let expires_at_ms = oauth.expires_at_ms;
         let scope = oauth.scope.clone();
-        return Ok(McpOAuthRefreshOutcome {
+        return RefreshFetchOutcome::AlreadyFresh(McpOAuthRefreshOutcome {
             bundle,
             refreshed: true,
             expires_at_ms,
@@ -1910,9 +2312,9 @@ async fn perform_single_token_refresh(
         .filter(|s| !s.trim().is_empty())
         .map(ToOwned::to_owned)
     else {
-        return Err(McpOAuthRefreshError::AuthRequired(format!(
+        return RefreshFetchOutcome::AuthRequiredNoRevoke(format!(
             "MCP server \"{server_id}\" OAuth access token expired and no refresh token is stored; reconnect OAuth"
-        )));
+        ));
     };
 
     let Some(token_endpoint) = oauth
@@ -1921,9 +2323,9 @@ async fn perform_single_token_refresh(
         .filter(|s| !s.trim().is_empty())
         .map(ToOwned::to_owned)
     else {
-        return Err(McpOAuthRefreshError::AuthRequired(format!(
+        return RefreshFetchOutcome::AuthRequiredNoRevoke(format!(
             "MCP server \"{server_id}\" OAuth token endpoint is missing; reconnect OAuth"
-        )));
+        ));
     };
 
     let Some(client_id) = oauth
@@ -1932,9 +2334,9 @@ async fn perform_single_token_refresh(
         .filter(|s| !s.trim().is_empty())
         .map(ToOwned::to_owned)
     else {
-        return Err(McpOAuthRefreshError::AuthRequired(format!(
+        return RefreshFetchOutcome::AuthRequiredNoRevoke(format!(
             "MCP server \"{server_id}\" OAuth client_id is missing; reconnect OAuth"
-        )));
+        ));
     };
 
     let resource = oauth.resource.clone();
@@ -1993,17 +2395,11 @@ async fn perform_single_token_refresh(
                 }
             }
 
-            secrets
-                .set_secret(project_id, server_id, bundle.clone())
-                .await
-                .map_err(McpOAuthRefreshError::Transient)?;
-
-            Ok(McpOAuthRefreshOutcome {
+            RefreshFetchOutcome::Refreshed {
                 bundle,
-                refreshed: true,
                 expires_at_ms: new_expires,
                 scope: new_scope,
-            })
+            }
         }
         Err((err_code, msg)) => {
             let is_permanent_grant_err = matches!(
@@ -2011,28 +2407,9 @@ async fn perform_single_token_refresh(
                 Some("invalid_grant" | "invalid_client" | "unauthorized_client" | "access_denied")
             );
             if is_permanent_grant_err {
-                // Revoke dead tokens from Keychain so we never keep replaying a rejected refresh token.
-                let has_static_or_client_secret = bundle.has_static_secrets()
-                    || bundle
-                        .oauth
-                        .as_ref()
-                        .and_then(|o| o.client_secret.as_ref())
-                        .is_some();
-                if has_static_or_client_secret {
-                    if let Some(ref mut oauth_mut) = bundle.oauth {
-                        oauth_mut.access_token = None;
-                        oauth_mut.refresh_token = None;
-                        oauth_mut.expires_at_ms = None;
-                    }
-                    let _ = secrets.set_secret(project_id, server_id, bundle).await;
-                } else {
-                    let _ = secrets.delete_secret(project_id, server_id).await;
-                }
-                Err(McpOAuthRefreshError::AuthRequired(format!(
-                    "MCP OAuth refresh failed ({msg}); reconnect OAuth"
-                )))
+                RefreshFetchOutcome::PermanentGrantError { bundle, msg }
             } else {
-                Err(McpOAuthRefreshError::Transient(msg))
+                RefreshFetchOutcome::Transient(msg)
             }
         }
     }
@@ -2058,6 +2435,55 @@ mod tests {
             Some("Need \"write\" scope")
         );
         assert!(parsed.is_insufficient_scope());
+
+        // RFC 9110 BWS around `=`, padded token68 prior challenge, UTF-8 quoted text,
+        // commas inside quotes, and trailing non-Bearer challenge isolation.
+        let bws_hdr = r#"Basic dXNlcjpwYXNz==, Bearer resource_metadata = "https://mcp.example.com/prm", error = "insufficient_scope", scope = "read write", error_description = "Potřeba: read, write", Basic realm="other", scope="ignored""#;
+        let bws = parse_www_authenticate_headers([bws_hdr]).unwrap();
+        assert_eq!(
+            bws.resource_metadata.as_deref(),
+            Some("https://mcp.example.com/prm")
+        );
+        assert_eq!(bws.scope.as_deref(), Some("read write"));
+        assert_eq!(bws.error.as_deref(), Some("insufficient_scope"));
+        assert_eq!(
+            bws.error_description.as_deref(),
+            Some("Potřeba: read, write")
+        );
+    }
+
+    #[test]
+    fn parses_flexible_token_expires_in_and_rejects_duplicate_callback_params() {
+        let str_exp: OAuthTokenResponse = serde_json::from_str(
+            r#"{"access_token":"tok-1","expires_in":"3600","token_type":"Bearer"}"#,
+        )
+        .unwrap();
+        assert_eq!(str_exp.expires_in, Some(3600));
+
+        let float_exp: OAuthTokenResponse = serde_json::from_str(
+            r#"{"access_token":"tok-2","expires_in":1800.0}"#,
+        )
+        .unwrap();
+        assert_eq!(float_exp.expires_in, Some(1800));
+
+        let null_exp: OAuthTokenResponse = serde_json::from_str(
+            r#"{"access_token":"tok-3","expires_in":null}"#,
+        )
+        .unwrap();
+        assert_eq!(null_exp.expires_in, None);
+
+        assert!(
+            parse_mcp_callback_input("http://127.0.0.1:8765/cb?code=a&state=s1&state=s2").is_err()
+        );
+        assert!(
+            parse_mcp_callback_input(
+                "http://127.0.0.1:8765/cb?code=a&state=s1&iss=https://a&iss=https://b"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_mcp_callback_input("http://127.0.0.1:8765/cb?code=a&code=b&state=s1").is_err()
+        );
     }
 
     #[test]
@@ -2070,6 +2496,7 @@ mod tests {
             canonicalize_mcp_resource_url("https://mcp.example.com/v1/mcp#frag").unwrap(),
             "https://mcp.example.com/v1/mcp"
         );
+        assert!(canonicalize_mcp_resource_url("https://user@mcp.example.com/mcp").is_err());
 
         assert!(
             validate_prm_resource_matches(
@@ -2096,6 +2523,20 @@ mod tests {
             validate_prm_resource_matches(
                 "https://mcp.example.com/v1/mcp",
                 "https://evil.example.com/v1/mcp"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_prm_resource_matches(
+                "https://mcp.example.com/v1/mcp?tenant=a",
+                "https://mcp.example.com/v1/mcp?tenant=b"
+            )
+            .is_err()
+        );
+        assert!(
+            validate_prm_resource_matches(
+                "https://mcp.example.com/v1/mcp",
+                "https://mcp.example.com/v1/mcp#frag"
             )
             .is_err()
         );
@@ -2130,17 +2571,33 @@ mod tests {
             "http://169.254.169.254/latest/meta-data",
             "https://169.254.169.254/metadata",
             "http://0x7f000001/token",
+            "http://0x7f000001./token",
+            "http://0x7f000001\\token",
             "http://2130706433/token",
+            "http://2130706433./token",
             "http://0177.0.0.1/token",
+            "http://0177.0.0.1./token",
+            "http://127.1/token",
+            "http://%31%32%37.0.0.1/token",
+            "https://0x08080808./token",
             "http://192.168.1.50/token",
             "http://example.com/token",
             "https://[::ffff:169.254.169.254]/token",
             "https://[fd00:ec2::254]/token",
+            "https://foo.internal.cloudapp.net/token",
+            "file:///etc/passwd",
+            "https://user:pass@auth.example.com/token",
         ] {
+            let err = validate_mcp_oauth_url_syntax(bad, true)
+                .expect_err(&format!("expected OAuth SSRF validator to reject {bad:?}"));
             assert!(
-                validate_mcp_oauth_url_syntax(bad, true).is_err(),
-                "expected OAuth SSRF validator to reject {bad:?} even with allow_private_network=true"
+                err.contains("SSRF policy"),
+                "expected SSRF policy error prefix for {bad:?}, got {err:?}"
             );
         }
+        // Also verify plaintext http:// when allow_private_network=false includes SSRF policy prefix.
+        let err_http = validate_mcp_oauth_url_syntax("http://evil.example.com/prm", false)
+            .expect_err("expected http:// to fail");
+        assert!(err_http.contains("SSRF policy"), "got {err_http:?}");
     }
 }

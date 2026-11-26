@@ -64,6 +64,13 @@ struct PollTarget {
     memory_query: Option<String>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OAuthLoopbackKind {
+    Llm,
+    Mcp,
+}
+
 #[derive(Default)]
 pub struct C1Client {
     native: Native,
@@ -85,13 +92,17 @@ pub struct C1Client {
     #[cfg(not(target_arch = "wasm32"))]
     active_mcp_oauth_loopback: Option<OAuthLoopbackCancelHandle>,
     #[cfg(not(target_arch = "wasm32"))]
-    oauth_loopback_done_tx: Option<mpsc::Sender<(String, Option<String>)>>,
+    oauth_loopback_done_tx: Option<mpsc::Sender<(OAuthLoopbackKind, String, Option<String>)>>,
     #[cfg(not(target_arch = "wasm32"))]
-    oauth_loopback_done_rx: Option<mpsc::Receiver<(String, Option<String>)>>,
+    oauth_loopback_done_rx: Option<mpsc::Receiver<(OAuthLoopbackKind, String, Option<String>)>>,
     #[cfg(not(target_arch = "wasm32"))]
-    last_completed_oauth_flow_id: String,
+    last_completed_llm_oauth_flow_id: String,
     #[cfg(not(target_arch = "wasm32"))]
-    last_completed_oauth_error: String,
+    last_completed_llm_oauth_error: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    last_completed_mcp_oauth_flow_id: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    last_completed_mcp_oauth_error: String,
     request_seq: u64,
     #[allow(dead_code)]
     pub(crate) web: web::WebState,
@@ -172,8 +183,10 @@ pub(crate) fn empty_snapshot() -> WorkspaceSnapshot {
         recovery_items: Vec::new(),
         preferences: Vec::new(),
         feedback_attachments: Vec::new(),
-        completed_oauth_flow_id: String::new(),
-        completed_oauth_error: String::new(),
+        completed_llm_oauth_flow_id: String::new(),
+        completed_llm_oauth_error: String::new(),
+        completed_mcp_oauth_flow_id: String::new(),
+        completed_mcp_oauth_error: String::new(),
     }
 }
 
@@ -460,7 +473,15 @@ fn format_secret_summary(s: &McpServerView) -> String {
         parts.push(format!("Proxy hosts ({})", s.secret_allowed_hosts.join(", ")));
     }
     if parts.is_empty() {
-        "Configured".to_owned()
+        if s.auth_mode == "oauth" {
+            if s.oauth_connected {
+                "OAuth credentials".to_owned()
+            } else {
+                "OAuth client secret".to_owned()
+            }
+        } else {
+            "Configured".to_owned()
+        }
     } else {
         parts.join(" · ")
     }
@@ -2139,6 +2160,14 @@ impl C1Client {
         self.mcp_catalog_tools.clear();
         self.mcp_catalog_last_query = None;
         self.move_secret_services.clear();
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(prev) = self.active_mcp_oauth_loopback.take() {
+                prev.cancel();
+            }
+            self.last_completed_mcp_oauth_flow_id.clear();
+            self.last_completed_mcp_oauth_error.clear();
+        }
     }
 
     pub(crate) fn apply_mcp_catalog_search_response(
@@ -2578,7 +2607,9 @@ impl C1Client {
         });
     }
 
-    fn ensure_oauth_loopback_done_tx(&mut self) -> mpsc::Sender<(String, Option<String>)> {
+    fn ensure_oauth_loopback_done_tx(
+        &mut self,
+    ) -> mpsc::Sender<(OAuthLoopbackKind, String, Option<String>)> {
         if let Some(ref tx) = self.oauth_loopback_done_tx {
             return tx.clone();
         }
@@ -2590,9 +2621,17 @@ impl C1Client {
 
     fn drain_oauth_loopback_completions(&mut self) {
         if let Some(ref rx) = self.oauth_loopback_done_rx {
-            while let Ok((flow_id, err)) = rx.try_recv() {
-                self.last_completed_oauth_flow_id = flow_id;
-                self.last_completed_oauth_error = err.unwrap_or_default();
+            while let Ok((kind, flow_id, err)) = rx.try_recv() {
+                match kind {
+                    OAuthLoopbackKind::Llm => {
+                        self.last_completed_llm_oauth_flow_id = flow_id;
+                        self.last_completed_llm_oauth_error = err.unwrap_or_default();
+                    }
+                    OAuthLoopbackKind::Mcp => {
+                        self.last_completed_mcp_oauth_flow_id = flow_id;
+                        self.last_completed_mcp_oauth_error = err.unwrap_or_default();
+                    }
+                }
             }
         }
     }
@@ -2612,8 +2651,10 @@ impl C1Client {
                 size_label: format_bytes(a.size_bytes),
             })
             .collect();
-        snap.completed_oauth_flow_id = self.last_completed_oauth_flow_id.clone();
-        snap.completed_oauth_error = self.last_completed_oauth_error.clone();
+        snap.completed_llm_oauth_flow_id = self.last_completed_llm_oauth_flow_id.clone();
+        snap.completed_llm_oauth_error = self.last_completed_llm_oauth_error.clone();
+        snap.completed_mcp_oauth_flow_id = self.last_completed_mcp_oauth_flow_id.clone();
+        snap.completed_mcp_oauth_error = self.last_completed_mcp_oauth_error.clone();
         snap
     }
 
@@ -2843,10 +2884,21 @@ impl C1Client {
                 return Ok(val);
             }
             "upsertMcpServer" => {
+                if let Some(prev) = self.active_mcp_oauth_loopback.take() {
+                    prev.cancel();
+                }
                 let req = match Self::build_mcp_upsert_request(args)? {
                     Ok(r) => r,
                     Err(msg) => return Ok(err_ack(msg)),
                 };
+                let resp = rpc::send_request(endpoint, &req);
+                return Ok(self.apply_standard_rpc_response(source, resp));
+            }
+            "deleteMcpServer" | "deleteMcpSecret" => {
+                if let Some(prev) = self.active_mcp_oauth_loopback.take() {
+                    prev.cancel();
+                }
+                let req = self.build_standard_rpc_request(source, args, None, None)?;
                 let resp = rpc::send_request(endpoint, &req);
                 return Ok(self.apply_standard_rpc_response(source, resp));
             }
@@ -3130,7 +3182,11 @@ impl C1Client {
                                                             ),
                                                             Err(err) => Some(err),
                                                         };
-                                                        let _ = done_tx.send((flow_id_owned, err));
+                                                        let _ = done_tx.send((
+                                                            OAuthLoopbackKind::Llm,
+                                                            flow_id_owned,
+                                                            err,
+                                                        ));
                                                         native_notify.changed(TOPIC_WORKSPACE);
                                                     }
                                                     Err(err)
@@ -3138,8 +3194,11 @@ impl C1Client {
                                                             .to_ascii_lowercase()
                                                             .contains("cancel") => {}
                                                     Err(err) => {
-                                                        let _ = done_tx
-                                                            .send((flow_id_owned, Some(err)));
+                                                        let _ = done_tx.send((
+                                                            OAuthLoopbackKind::Llm,
+                                                            flow_id_owned,
+                                                            Some(err),
+                                                        ));
                                                         native_notify.changed(TOPIC_WORKSPACE);
                                                     }
                                                 });
@@ -3280,7 +3339,11 @@ impl C1Client {
                                                             ),
                                                             Err(err) => Some(err),
                                                         };
-                                                        let _ = done_tx.send((flow_id_owned, err));
+                                                        let _ = done_tx.send((
+                                                            OAuthLoopbackKind::Mcp,
+                                                            flow_id_owned,
+                                                            err,
+                                                        ));
                                                         native_notify.changed(TOPIC_WORKSPACE);
                                                     }
                                                     Err(err)
@@ -3288,8 +3351,11 @@ impl C1Client {
                                                             .to_ascii_lowercase()
                                                             .contains("cancel") => {}
                                                     Err(err) => {
-                                                        let _ = done_tx
-                                                            .send((flow_id_owned, Some(err)));
+                                                        let _ = done_tx.send((
+                                                            OAuthLoopbackKind::Mcp,
+                                                            flow_id_owned,
+                                                            Some(err),
+                                                        ));
                                                         native_notify.changed(TOPIC_WORKSPACE);
                                                     }
                                                 });
@@ -5657,13 +5723,13 @@ mod tests {
         let mut snap = empty_snapshot();
         for _ in 0..40 {
             snap = client.attach_client_local_state(empty_snapshot());
-            if snap.completed_oauth_flow_id == "mcp-oauth-loopback-1" {
+            if snap.completed_mcp_oauth_flow_id == "mcp-oauth-loopback-1" {
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert_eq!(snap.completed_oauth_flow_id, "mcp-oauth-loopback-1");
-        assert!(snap.completed_oauth_error.is_empty());
+        assert_eq!(snap.completed_mcp_oauth_flow_id, "mcp-oauth-loopback-1");
+        assert!(snap.completed_mcp_oauth_error.is_empty());
 
         // Part B: LLM provider OAuth automatic loopback callback (reusing the same listener!)
         let llm_flow = OAuthFlowReply::from_value(
@@ -5708,13 +5774,73 @@ mod tests {
 
         for _ in 0..40 {
             snap = client.attach_client_local_state(empty_snapshot());
-            if snap.completed_oauth_flow_id == "oauth-llm-loopback-1" {
+            if snap.completed_llm_oauth_flow_id == "oauth-llm-loopback-1" {
                 break;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert_eq!(snap.completed_oauth_flow_id, "oauth-llm-loopback-1");
-        assert!(snap.completed_oauth_error.is_empty());
+        assert_eq!(snap.completed_llm_oauth_flow_id, "oauth-llm-loopback-1");
+        assert!(snap.completed_llm_oauth_error.is_empty());
+        // Completing LLM OAuth MUST NOT clobber the independent MCP OAuth completion slot!
+        assert_eq!(snap.completed_mcp_oauth_flow_id, "mcp-oauth-loopback-1");
+
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&sock_str);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_openai_codex_falls_back_cleanly_to_manual_paste_when_port_1455_busy() {
+        use std::net::TcpListener;
+
+        // Occupy 127.0.0.1:1455 (or if already occupied on the host, test still verifies fallback!).
+        let _guard_1455 = TcpListener::bind(("127.0.0.1", 1455)).ok();
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let sock_str = format!("/tmp/c1-client-codex-busy-{now}.sock");
+        let _ = std::fs::remove_file(&sock_str);
+        let listener = UnixListener::bind(&sock_str).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let mut stream = listener.incoming().next().unwrap().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let req: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+            assert_eq!(req["type"], "auth.oauth_start");
+            assert_eq!(req["providerId"], "openai-codex");
+            assert!(
+                req.get("redirectUri").is_none(),
+                "occupied port 1455 must omit redirectUri for manual-paste fallback, got {req}"
+            );
+            let reply = serde_json::json!({
+                "type": "auth.oauth.ok",
+                "flow": {
+                    "flowId": "oauth-codex-manual-1",
+                    "providerId": "openai-codex",
+                    "status": "pending",
+                    "authUrl": "https://auth.openai.com/oauth/authorize?state=codex-st",
+                    "promptMessage": "Paste the callback URL or authorization code:"
+                }
+            })
+            .to_string();
+            stream.write_all(reply.as_bytes()).unwrap();
+            stream.write_all(b"\n").unwrap();
+        });
+
+        let mut client = C1Client::default();
+        let reply = OAuthFlowReply::from_value(
+            &client
+                .dispatch_mutation_to(&sock_str, "startOAuth", &[Value::from("openai-codex")])
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(reply.ok);
+        assert_eq!(reply.flow_id, "oauth-codex-manual-1");
+        assert!(client.active_llm_oauth_loopback.is_none());
 
         server.join().unwrap();
         let _ = std::fs::remove_file(&sock_str);

@@ -308,8 +308,10 @@ shape WorkspaceSnapshot
   recoveryItems: RecoveryItem[]
   preferences: PreferenceRow[]
   feedbackAttachments: FeedbackAttachmentRow[]
-  completedOauthFlowId: string
-  completedOauthError: string
+  completedLlmOauthFlowId: string
+  completedLlmOauthError: string
+  completedMcpOauthFlowId: string
+  completedMcpOauthError: string
 
 shape Ack
   ok: bool
@@ -661,6 +663,16 @@ component C1App
     moveSecretsTargetSocket = ""
     moveSecretsHostName = ""
     moveSecretsSummary = ""
+
+  action clearOAuthUiState
+    oauthFlowId = ""
+    oauthProviderId = ""
+    oauthStatus = ""
+    oauthAuthUrl = ""
+    oauthInstructions = ""
+    oauthDeviceCode = ""
+    oauthPromptMessage = ""
+    oauthCodeInput = ""
 
   action clearMcpOAuthUiState
     mcpOAuthFlowId = ""
@@ -1181,6 +1193,8 @@ component C1App
     else
       if mcpSecretServerId == mcpServerIdInput.trim()
         closeMcpSecretEditor()
+      if mcpOAuthServerId == mcpServerIdInput.trim()
+        clearMcpOAuthUiState()
       mcpStatusWarning = false
       mcpStatus = mcpEditing ? `Updated ${mcpServerIdInput.trim()}` : `Saved ${mcpServerIdInput.trim()}`
       cancelEditMcp()
@@ -1236,6 +1250,8 @@ component C1App
       mcpStatus = ""
       if mcpSecretServerId == pendingRemoveMcpId
         closeMcpSecretEditor()
+      if mcpOAuthServerId == pendingRemoveMcpId
+        clearMcpOAuthUiState()
       if mcpEditing and mcpServerIdInput == pendingRemoveMcpId
         cancelEditMcp()
       if mcpCatalogServer == pendingRemoveMcpId
@@ -1339,7 +1355,7 @@ component C1App
       mcpStatusWarning = false
       mcpStatus = nextSrv == "" ? "OAuth connected" : `Connected OAuth for ${nextSrv}`
       clearMcpOAuthUiState()
-    else if nextStatus == "cancelled"
+    else if nextStatus == "cancelled" or nextStatus == "failed" or (nextStatus == "" and err != "")
       clearMcpOAuthUiState()
     else if nextStatus != ""
       mcpOAuthFlowId = match mcpOAuthState { case some(r) => r.flowId, case none => "" }
@@ -1673,15 +1689,8 @@ component C1App
     if err != ""
       actionError = err
     let nextStatus = match oauthState { case some(r) => r.status, case none => "" }
-    if nextStatus == "completed" or nextStatus == "cancelled"
-      oauthFlowId = ""
-      oauthProviderId = ""
-      oauthStatus = ""
-      oauthAuthUrl = ""
-      oauthInstructions = ""
-      oauthDeviceCode = ""
-      oauthPromptMessage = ""
-      oauthCodeInput = ""
+    if nextStatus == "completed" or nextStatus == "cancelled" or nextStatus == "failed" or (nextStatus == "" and err != "")
+      clearOAuthUiState()
     else if nextStatus != ""
       oauthFlowId = match oauthState { case some(r) => r.flowId, case none => "" }
       oauthProviderId = match oauthState { case some(r) => r.providerId, case none => "" }
@@ -2229,7 +2238,7 @@ component C1App
                     input type="password" value=apiKeyInput input=editApiKey submit=saveKey placeholder="API key" aria-label="API key" testId="api-key-input" flex=1 min-width=0
                     button press=saveKey disabled=(apiKeyInput.trim() == "" or pending(keySaved)) appearance="none" padding="6px 12px" border-radius=8 background-color="accent.fill" opacity=(apiKeyInput.trim() == "" ? 0.35 : 1) testId="save-key-btn"
                       text "Save Key" font="-exact-subheadline" color="text.on-accent"
-                  if oauthFlowId != "" and oauthFlowId != workspace.completedOauthFlowId
+                  if oauthFlowId != "" and oauthFlowId != workspace.completedLlmOauthFlowId
                     column gap=8 padding="8px 4px" testId="oauth-active-flow"
                       row gap=8 align-items="center"
                         text `Sign-In (${oauthProviderId}): ${oauthStatus}` font="-exact-subheadline" color="accent.text" flex=1 min-width=0
@@ -2251,9 +2260,11 @@ component C1App
                           input value=oauthCodeInput input=editOAuthCode submit=submitOAuthCodeAction placeholder=oauthPromptMessage aria-label="OAuth authorization code" testId="oauth-code-input" flex=1 min-width=0
                           button press=submitOAuthCodeAction disabled=(oauthCodeInput.trim() == "" or pending(oauthState)) appearance="none" padding="6px 12px" border-radius=8 background-color="accent.fill" opacity=(oauthCodeInput.trim() == "" ? 0.35 : 1) testId="oauth-submit-code-btn"
                             text "Submit" font="-exact-subheadline" color="text.on-accent"
-                  if oauthFlowId != "" and oauthFlowId == workspace.completedOauthFlowId and workspace.completedOauthError != ""
-                    row testId="oauth-loopback-error"
-                      text workspace.completedOauthError font="-exact-footnote" color="text.danger" flex=1 min-width=0
+                  if oauthFlowId != "" and oauthFlowId == workspace.completedLlmOauthFlowId and workspace.completedLlmOauthError != ""
+                    row gap=8 align-items="center" testId="oauth-loopback-error"
+                      text workspace.completedLlmOauthError font="-exact-footnote" color="text.danger" flex=1 min-width=0
+                      button press=clearOAuthUiState buttonStyle="bordered" testId="oauth-loopback-dismiss-btn"
+                        text "Dismiss"
                   for p in workspace.providers key=p.providerId
                     row gap=8 align-items="center" testId=`cred-${p.providerId}`
                       text p.providerId flex=1 min-width=0
@@ -2639,19 +2650,21 @@ component C1App
                       row testId="mcp-status-banner"
                         text mcpStatus font="-exact-footnote" color=(mcpStatusWarning ? "text.warning" : "text.success") flex=1 min-width=0
 
-                  if mcpOAuthFlowId != "" and mcpOAuthFlowId == workspace.completedOauthFlowId and workspace.completedOauthError != ""
+                  if mcpOAuthFlowId != "" and mcpOAuthFlowId == workspace.completedMcpOauthFlowId and workspace.completedMcpOauthError != ""
                     section
-                      row testId="mcp-oauth-loopback-error"
-                        text workspace.completedOauthError font="-exact-footnote" color="text.danger" flex=1 min-width=0
+                      row gap=8 align-items="center" testId="mcp-oauth-loopback-error"
+                        text workspace.completedMcpOauthError font="-exact-footnote" color="text.danger" flex=1 min-width=0
+                        button press=clearMcpOAuthUiState buttonStyle="bordered" testId="mcp-oauth-loopback-dismiss-btn"
+                          text "Dismiss"
 
-                  if mcpOAuthFlowId != "" and mcpOAuthFlowId != workspace.completedOauthFlowId and not workspace.readOnly
+                  if mcpOAuthFlowId != "" and mcpOAuthFlowId != workspace.completedMcpOauthFlowId and not workspace.readOnly
                     section
                       header
                         text `OAuth · ${mcpOAuthServerId}`
                       row testId="mcp-oauth-active-flow"
                         column flex=1 min-width=0 gap=8 padding="4px 0"
                           row gap=8 align-items="center"
-                            text mcpOAuthStatus font="-exact-subheadline" color="accent.text" flex=1 min-width=0 testId="mcp-oauth-flow-status"
+                            text (mcpOAuthStatus == "pending" ? "Pending" : mcpOAuthStatus) font="-exact-subheadline" color="accent.text" flex=1 min-width=0 testId="mcp-oauth-flow-status"
                             button press=pollMcpOAuthAction disabled=pending(mcpOAuthState) buttonStyle="bordered" testId="mcp-oauth-check-btn"
                               text "Check"
                             button press=cancelMcpOAuthAction disabled=pending(mcpOAuthState) buttonStyle="bordered" destructive=true testId="mcp-oauth-cancel-btn"
@@ -2744,7 +2757,7 @@ component C1App
                         text `Credentials · ${mcpSecretServerName}`
                       if mcpSecretCurrentSummary != ""
                         row gap=8 align-items="center" testId="mcp-secret-current"
-                          text (mcpSecretAuthRequired ? `Missing on this host: ${mcpSecretCurrentSummary}` : `Keychain: ${mcpSecretCurrentSummary}`) font="-exact-footnote" color=(mcpSecretAuthRequired ? "text.danger" : "text.success") flex=1 min-width=0
+                          text ((mcpSecretAuthRequired and mcpSecretAuthMode != "oauth") ? `Missing on this host: ${mcpSecretCurrentSummary}` : `Keychain: ${mcpSecretCurrentSummary}`) font="-exact-footnote" color=((mcpSecretAuthRequired and mcpSecretAuthMode != "oauth") ? "text.danger" : "text.success") flex=1 min-width=0
                           button press=askDeleteMcpSecret(mcpSecretServerId) disabled=pending(mcpSecretRemoved) buttonStyle="bordered" destructive=true testId="mcp-secret-delete-btn"
                             text "Clear Secret"
                       if mcpSecretAuthMode == "oauth"

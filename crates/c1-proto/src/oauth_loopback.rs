@@ -29,6 +29,8 @@ const STATIC_NOT_FOUND_HTML: &str = "<!doctype html><html lang=\"en\"><head><met
 
 const STATIC_METHOD_NOT_ALLOWED_HTML: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Method Not Allowed</title></head><body>Method not allowed</body></html>";
 
+const STATIC_TOO_LARGE_HTML: &str = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Request Header Fields Too Large</title></head><body>Request too large</body></html>";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OAuthLoopbackCallback {
     pub callback_url: String,
@@ -193,6 +195,8 @@ impl OAuthLoopbackListener {
                                 port,
                                 &expected_path,
                                 &expected_state,
+                                &cancelled,
+                                deadline,
                             ) {
                                 let _ = tx.send(Ok(callback));
                                 return;
@@ -299,34 +303,101 @@ fn validate_callback_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+enum ReadHeadOutcome {
+    Complete(Vec<u8>),
+    TooLarge,
+    Incomplete,
+}
+
+fn is_valid_loopback_host_header(raw_host: &str, port: u16) -> bool {
+    let trimmed = raw_host.trim().to_ascii_lowercase();
+    trimmed == "127.0.0.1"
+        || trimmed == "localhost"
+        || trimmed == "[::1]"
+        || trimmed == format!("127.0.0.1:{port}")
+        || trimmed == format!("localhost:{port}")
+        || trimmed == format!("[::1]:{port}")
+}
+
 fn handle_connection(
     mut stream: TcpStream,
     host_label: &str,
     port: u16,
     expected_path: &str,
     expected_state: &str,
+    cancelled: &AtomicBool,
+    overall_deadline: Instant,
 ) -> Option<OAuthLoopbackCallback> {
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(CONNECTION_IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(CONNECTION_IO_TIMEOUT));
 
-    let request_bytes = read_http_head(&mut stream)?;
+    let request_bytes = match read_http_head(&mut stream, cancelled, overall_deadline) {
+        ReadHeadOutcome::Complete(bytes) => bytes,
+        ReadHeadOutcome::TooLarge => {
+            write_static_html(
+                &mut stream,
+                "431 Request Header Fields Too Large",
+                STATIC_TOO_LARGE_HTML,
+            );
+            return None;
+        }
+        ReadHeadOutcome::Incomplete => return None,
+    };
+
     let head = String::from_utf8_lossy(&request_bytes);
-    let first_line = head.lines().next()?.trim_end_matches('\r');
+    let mut lines = head.split("\r\n");
+    let first_line = lines.next()?;
     let mut parts = first_line.split_whitespace();
     let method = parts.next()?;
     let target = parts.next()?;
     let version = parts.next()?;
-    if !version.starts_with("HTTP/1.") {
+    if parts.next().is_some() || !version.starts_with("HTTP/1.") {
         write_static_html(&mut stream, "400 Bad Request", STATIC_INVALID_STATE_HTML);
         return None;
     }
+
+    // Validate Host header to defeat DNS rebinding against the local loopback listener.
+    let mut host_header: Option<&str> = None;
+    for line in lines {
+        if line.is_empty() {
+            break;
+        }
+        let Some((name, val)) = line.split_once(':') else {
+            write_static_html(&mut stream, "400 Bad Request", STATIC_INVALID_STATE_HTML);
+            return None;
+        };
+        if name.trim().eq_ignore_ascii_case("host") {
+            if host_header.is_some() {
+                write_static_html(&mut stream, "400 Bad Request", STATIC_INVALID_STATE_HTML);
+                return None;
+            }
+            host_header = Some(val.trim());
+        }
+    }
+    if version == "HTTP/1.1" && host_header.is_none() {
+        write_static_html(&mut stream, "400 Bad Request", STATIC_INVALID_STATE_HTML);
+        return None;
+    }
+    if let Some(h) = host_header
+        && !is_valid_loopback_host_header(h, port)
+    {
+        write_static_html(&mut stream, "400 Bad Request", STATIC_INVALID_STATE_HTML);
+        return None;
+    }
+
     if method != "GET" {
         write_static_html(
             &mut stream,
             "405 Method Not Allowed",
             STATIC_METHOD_NOT_ALLOWED_HTML,
         );
+        return None;
+    }
+    if !target.starts_with('/')
+        || target.contains('#')
+        || target.bytes().any(|b| b < 0x21 || b == 0x7f)
+    {
+        write_static_html(&mut stream, "400 Bad Request", STATIC_INVALID_STATE_HTML);
         return None;
     }
 
@@ -350,11 +421,41 @@ fn handle_connection(
             continue;
         }
         match k.as_str() {
-            "code" if code.is_none() => code = Some(v),
-            "state" if state.is_none() => state = Some(v),
-            "iss" if iss.is_none() => iss = Some(v),
-            "error" if error.is_none() => error = Some(v),
-            "error_description" if error_description.is_none() => error_description = Some(v),
+            "code" => {
+                if code.is_some() {
+                    write_static_html(&mut stream, "400 Bad Request", STATIC_INVALID_STATE_HTML);
+                    return None;
+                }
+                code = Some(v);
+            }
+            "state" => {
+                if state.is_some() {
+                    write_static_html(&mut stream, "400 Bad Request", STATIC_INVALID_STATE_HTML);
+                    return None;
+                }
+                state = Some(v);
+            }
+            "iss" => {
+                if iss.is_some() {
+                    write_static_html(&mut stream, "400 Bad Request", STATIC_INVALID_STATE_HTML);
+                    return None;
+                }
+                iss = Some(v);
+            }
+            "error" => {
+                if error.is_some() {
+                    write_static_html(&mut stream, "400 Bad Request", STATIC_INVALID_STATE_HTML);
+                    return None;
+                }
+                error = Some(v);
+            }
+            "error_description" => {
+                if error_description.is_some() {
+                    write_static_html(&mut stream, "400 Bad Request", STATIC_INVALID_STATE_HTML);
+                    return None;
+                }
+                error_description = Some(v);
+            }
             _ => {}
         }
     }
@@ -394,29 +495,55 @@ fn handle_connection(
     })
 }
 
-fn read_http_head(stream: &mut TcpStream) -> Option<Vec<u8>> {
+fn read_http_head(
+    stream: &mut TcpStream,
+    cancelled: &AtomicBool,
+    overall_deadline: Instant,
+) -> ReadHeadOutcome {
+    let conn_deadline = (Instant::now() + CONNECTION_IO_TIMEOUT).min(overall_deadline);
     let mut buf = Vec::with_capacity(1024);
     let mut chunk = [0u8; 1024];
     loop {
+        if cancelled.load(Ordering::Acquire) {
+            return ReadHeadOutcome::Incomplete;
+        }
+        let now = Instant::now();
+        if now >= conn_deadline {
+            return ReadHeadOutcome::Incomplete;
+        }
+        let step_timeout = (conn_deadline - now).min(Duration::from_millis(100));
+        let _ = stream.set_read_timeout(Some(step_timeout));
+
         match stream.read(&mut chunk) {
-            Ok(0) => break,
+            Ok(0) => return ReadHeadOutcome::Incomplete,
             Ok(n) => {
-                let remaining = MAX_CALLBACK_REQUEST_BYTES.saturating_sub(buf.len());
-                if remaining == 0 {
-                    break;
+                if buf.len().saturating_add(n) > MAX_CALLBACK_REQUEST_BYTES {
+                    // Check if `\r\n\r\n` appeared within the permitted header limit before rejecting.
+                    let remaining = MAX_CALLBACK_REQUEST_BYTES.saturating_sub(buf.len());
+                    buf.extend_from_slice(&chunk[..n.min(remaining)]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        buf.truncate(pos + 4);
+                        return ReadHeadOutcome::Complete(buf);
+                    }
+                    return ReadHeadOutcome::TooLarge;
                 }
-                let to_copy = n.min(remaining);
-                buf.extend_from_slice(&chunk[..to_copy]);
-                if buf.windows(4).any(|w| w == b"\r\n\r\n") || buf.len() >= MAX_CALLBACK_REQUEST_BYTES
-                {
-                    break;
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    buf.truncate(pos + 4);
+                    return ReadHeadOutcome::Complete(buf);
                 }
             }
-            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    ErrorKind::Interrupted | ErrorKind::WouldBlock | ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return ReadHeadOutcome::Incomplete,
         }
     }
-    if buf.is_empty() { None } else { Some(buf) }
 }
 
 fn write_static_html(stream: &mut TcpStream, status: &str, body: &str) {
@@ -428,7 +555,7 @@ fn write_static_html(stream: &mut TcpStream, status: &str, body: &str) {
          Pragma: no-cache\r\n\
          Referrer-Policy: no-referrer\r\n\
          X-Content-Type-Options: nosniff\r\n\
-         Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\n\
+         Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; form-action 'none'\r\n\
          Connection: close\r\n\
          \r\n\
          {body}",
@@ -571,5 +698,86 @@ mod tests {
         assert!(validate_loopback_redirect_uri("http://127.0.0.1:0/cb").is_err());
         assert!(validate_loopback_redirect_uri("http://127.0.0.1:8080/cb?x=1").is_err());
         assert!(validate_loopback_redirect_uri("http://user@127.0.0.1:8080/cb").is_err());
+    }
+
+    #[test]
+    fn loopback_listener_blocks_dns_rebinding_host_param_pollution_oversized_and_slowloris() {
+        let listener = OAuthLoopbackListener::bind("/oauth/callback", None).unwrap();
+        let port = listener.port();
+        let handle = listener
+            .start("state-strict-999".to_owned(), Duration::from_secs(5))
+            .unwrap();
+
+        // 1. DNS rebinding Host header is rejected with 400.
+        {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let req = format!(
+                "GET /oauth/callback?code=c1&state=state-strict-999 HTTP/1.1\r\nHost: evil.attacker.example:{port}\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).unwrap();
+            assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "got {resp}");
+        }
+
+        // 2. Duplicate state/iss query params (HTTP parameter pollution) rejected with 400.
+        let dup_state = raw_http_get(
+            port,
+            "/oauth/callback?code=c1&state=state-strict-999&state=evil",
+        );
+        assert!(
+            dup_state.starts_with("HTTP/1.1 400 Bad Request"),
+            "got {dup_state}"
+        );
+        let dup_iss = raw_http_get(
+            port,
+            "/oauth/callback?code=c1&state=state-strict-999&iss=https%3A%2F%2Fa.test&iss=https%3A%2F%2Fb.test",
+        );
+        assert!(
+            dup_iss.starts_with("HTTP/1.1 400 Bad Request"),
+            "got {dup_iss}"
+        );
+
+        // 3. Oversized >16 KiB header rejected with 431.
+        {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let pad = "a".repeat(MAX_CALLBACK_REQUEST_BYTES + 256);
+            let req = format!(
+                "GET /oauth/callback?code=c1&state=state-strict-999 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Pad: {pad}\r\n\r\n"
+            );
+            let _ = stream.write_all(req.as_bytes());
+            let mut resp = String::new();
+            let _ = stream.read_to_string(&mut resp);
+            assert!(
+                resp.starts_with("HTTP/1.1 431 Request Header Fields Too Large"),
+                "got {resp}"
+            );
+        }
+
+        // 4. Legitimate callback still succeeds after rejecting all adversarial probes.
+        let ok = raw_http_get(port, "/oauth/callback?code=clean-ok&state=state-strict-999");
+        assert!(ok.starts_with("HTTP/1.1 200 OK"), "got {ok}");
+        assert!(ok.contains("frame-ancestors 'none'"));
+        let cb = handle.wait_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(cb.code.as_deref(), Some("clean-ok"));
+
+        // 5. Slowloris partial connection exits immediately on cancel().
+        let listener2 = OAuthLoopbackListener::bind("/oauth/callback", None).unwrap();
+        let port2 = listener2.port();
+        let handle2 = listener2
+            .start("slow-state".to_owned(), Duration::from_secs(30))
+            .unwrap();
+        let cancel2 = handle2.cancel_handle();
+        let mut slow_client = TcpStream::connect(("127.0.0.1", port2)).unwrap();
+        slow_client.write_all(b"GET /oauth/callback").unwrap();
+        thread::sleep(Duration::from_millis(40));
+        let started_cancel = Instant::now();
+        cancel2.cancel();
+        let res = handle2.wait_timeout(Duration::from_secs(1));
+        assert!(res.is_err());
+        assert!(
+            started_cancel.elapsed() < Duration::from_millis(600),
+            "slowloris connection must abort promptly on cancel"
+        );
     }
 }

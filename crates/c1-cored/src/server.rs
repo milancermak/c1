@@ -112,7 +112,7 @@ use crate::mcp_secrets::{
     is_forbidden_mcp_header_name, is_safe_mcp_env_key, is_secret_like_mcp_env_key,
     is_secret_like_mcp_header_name, is_valid_mcp_header_name,
 };
-use crate::mcp_ssrf::{validate_cimd_url, validate_mcp_http_url};
+use crate::mcp_ssrf::{validate_cimd_url, validate_mcp_http_url, validate_mcp_oauth_http_url};
 use crate::memory::{MemoryLinkInput, MemoryQueryOptions, MemoryUpsertInput, ProjectMemoryStore};
 use crate::models::{BuildC1ModelsOptions, BuiltModels, C1ModelMode, build_c1_models};
 use crate::module_share::{export_module_bundle, parse_module_bundle_or_link};
@@ -1517,9 +1517,32 @@ async fn open_project_slot(
                                     .await?;
                                 if let Some(srv) = doc.items.get_mut(&sid) {
                                     srv.auth_required = true;
+                                    let oauth_lost = srv.auth_mode == McpAuthMode::OAuth;
+                                    if oauth_lost {
+                                        srv.oauth_connected = false;
+                                        srv.oauth_granted_scope = None;
+                                        srv.oauth_expires_at_ms = None;
+                                        srv.config_digest = recompute_server_config_digest(srv);
+                                    }
                                     srv.last_error = Some(reason);
                                     srv.updated_at_ms = now_ms;
                                     doc.flush()?;
+                                    if oauth_lost {
+                                        let mut policy_doc = tx
+                                            .conversation_doc(
+                                                c1_policy_rules_doc(),
+                                                ROOT_CONVERSATION_ID,
+                                            )
+                                            .await?;
+                                        if revoke_policy_rules(
+                                            &mut policy_doc,
+                                            &PolicyRevokeFilter::McpServer(sid),
+                                            now_ms,
+                                        ) > 0
+                                        {
+                                            policy_doc.flush()?;
+                                        }
+                                    }
                                 }
                                 Ok(())
                             }
@@ -1981,13 +2004,27 @@ async fn reconcile_mcp_auth_on_destination(
                         .await?;
                     let mut dirty = false;
                     for (sid, auth_req, err_opt) in updates {
-                        if let Some(srv) = doc.items.get_mut(&sid)
-                            && (srv.auth_required != auth_req || srv.last_error != err_opt)
-                        {
-                            srv.auth_required = auth_req;
-                            srv.last_error = err_opt;
-                            srv.updated_at_ms = now_ms;
-                            dirty = true;
+                        if let Some(srv) = doc.items.get_mut(&sid) {
+                            let oauth_lost = srv.auth_mode == McpAuthMode::OAuth && auth_req;
+                            let oauth_changed = oauth_lost
+                                && (srv.oauth_connected
+                                    || srv.oauth_granted_scope.is_some()
+                                    || srv.oauth_expires_at_ms.is_some());
+                            if srv.auth_required != auth_req
+                                || srv.last_error != err_opt
+                                || oauth_changed
+                            {
+                                srv.auth_required = auth_req;
+                                srv.last_error = err_opt;
+                                if oauth_lost {
+                                    srv.oauth_connected = false;
+                                    srv.oauth_granted_scope = None;
+                                    srv.oauth_expires_at_ms = None;
+                                    srv.config_digest = recompute_server_config_digest(srv);
+                                }
+                                srv.updated_at_ms = now_ms;
+                                dirty = true;
+                            }
                         }
                     }
                     if dirty {
@@ -9309,7 +9346,12 @@ impl C1CoreDaemon {
                         "streamable_http MCP server requires a URL",
                     );
                 };
-                if let Err(err) = validate_mcp_http_url(url_str, allow_priv).await {
+                let validate_res = if auth_mode == McpAuthMode::OAuth {
+                    validate_mcp_oauth_http_url(url_str, allow_priv).await
+                } else {
+                    validate_mcp_http_url(url_str, allow_priv).await
+                };
+                if let Err(err) = validate_res {
                     return error_resp("ssrf_blocked", err);
                 }
             }
@@ -9401,25 +9443,11 @@ impl C1CoreDaemon {
         match saved_res {
             Ok(outcome) => {
                 if outcome.clear_oauth_tokens {
-                    self.inner.mcp_oauth.cancel_server(&params.project_id, &sid).await;
-                    if let Ok(Some(mut existing)) =
-                        self.inner.mcp_secrets.get_secret(&params.project_id, &sid).await
-                    {
-                        if existing.has_static_secrets() {
-                            existing.oauth = None;
-                            let _ = self
-                                .inner
-                                .mcp_secrets
-                                .set_secret(&params.project_id, &sid, existing)
-                                .await;
-                        } else {
-                            let _ = self
-                                .inner
-                                .mcp_secrets
-                                .delete_secret(&params.project_id, &sid)
-                                .await;
-                        }
-                    }
+                    let _ = self
+                        .inner
+                        .mcp_oauth
+                        .clear_oauth_credentials(&params.project_id, &sid, false)
+                        .await;
                 }
                 if outcome.clear_catalog {
                     let _ = slot.mcp_catalog.delete_server_tools(&sid).await;
@@ -9453,10 +9481,13 @@ impl C1CoreDaemon {
             Err(resp) => return resp,
         };
         let sid = server_id.trim().to_ascii_lowercase();
-        self.inner.mcp_oauth.cancel_server(&project_id, &sid).await;
+        let _ = self
+            .inner
+            .mcp_oauth
+            .delete_all_credentials(&project_id, &sid)
+            .await;
         let _ = slot.mcp_clients.close_server(&sid).await;
         let _ = slot.mcp_catalog.delete_server_tools(&sid).await;
-        let _ = self.inner.mcp_secrets.delete_secret(&project_id, &sid).await;
 
         let bg = background_context();
         let now_ms = now_unix_ms();
@@ -9563,9 +9594,27 @@ impl C1CoreDaemon {
                                         .await?;
                                     if let Some(s) = doc.items.get_mut(&sid_err) {
                                         s.auth_required = true;
+                                        s.oauth_connected = false;
+                                        s.oauth_granted_scope = None;
+                                        s.oauth_expires_at_ms = None;
                                         s.last_error = Some(msg_tx);
+                                        s.config_digest = recompute_server_config_digest(s);
                                         s.updated_at_ms = now_ms;
                                         doc.flush()?;
+                                        let mut policy_doc = tx
+                                            .conversation_doc(
+                                                c1_policy_rules_doc(),
+                                                ROOT_CONVERSATION_ID,
+                                            )
+                                            .await?;
+                                        if revoke_policy_rules(
+                                            &mut policy_doc,
+                                            &PolicyRevokeFilter::McpServer(sid_err),
+                                            now_ms,
+                                        ) > 0
+                                        {
+                                            policy_doc.flush()?;
+                                        }
                                     }
                                     Ok(())
                                 }
@@ -9667,6 +9716,9 @@ impl C1CoreDaemon {
                 Err(McpOAuthRefreshError::AuthRequired(msg)) => {
                     let sid_err = sid.clone();
                     let msg_tx = msg.clone();
+                    let rm_hint_tx = first_err
+                        .www_authenticate()
+                        .and_then(|c| c.resource_metadata.clone());
                     let now_ms = now_unix_ms();
                     let _ = slot
                         .harness
@@ -9675,6 +9727,7 @@ impl C1CoreDaemon {
                             move |tx| {
                                 let sid_err = sid_err.clone();
                                 let msg_tx = msg_tx.clone();
+                                let rm_hint_tx = rm_hint_tx.clone();
                                 async move {
                                     let mut doc = tx
                                         .conversation_doc(
@@ -9684,9 +9737,30 @@ impl C1CoreDaemon {
                                         .await?;
                                     if let Some(s) = doc.items.get_mut(&sid_err) {
                                         s.auth_required = true;
+                                        s.oauth_connected = false;
+                                        s.oauth_granted_scope = None;
+                                        s.oauth_expires_at_ms = None;
+                                        if rm_hint_tx.is_some() {
+                                            s.oauth_resource_metadata_url = rm_hint_tx;
+                                        }
                                         s.last_error = Some(msg_tx);
+                                        s.config_digest = recompute_server_config_digest(s);
                                         s.updated_at_ms = now_ms;
                                         doc.flush()?;
+                                        let mut policy_doc = tx
+                                            .conversation_doc(
+                                                c1_policy_rules_doc(),
+                                                ROOT_CONVERSATION_ID,
+                                            )
+                                            .await?;
+                                        if revoke_policy_rules(
+                                            &mut policy_doc,
+                                            &PolicyRevokeFilter::McpServer(sid_err),
+                                            now_ms,
+                                        ) > 0
+                                        {
+                                            policy_doc.flush()?;
+                                        }
                                     }
                                     Ok(())
                                 }
@@ -10036,8 +10110,12 @@ impl C1CoreDaemon {
             Err(resp) => return resp,
         };
         let sid = server_id.trim().to_ascii_lowercase();
-        self.inner.mcp_oauth.cancel_server(&project_id, &sid).await;
-        if let Err(e) = self.inner.mcp_secrets.delete_secret(&project_id, &sid).await {
+        if let Err(e) = self
+            .inner
+            .mcp_oauth
+            .delete_all_credentials(&project_id, &sid)
+            .await
+        {
             return error_resp("mcp_secret_error", e);
         }
         let _ = slot.mcp_clients.close_server(&sid).await;
@@ -10324,27 +10402,30 @@ impl C1CoreDaemon {
             Err(resp) => return resp,
         };
         let sid = server_id.trim().to_ascii_lowercase();
-        self.inner.mcp_oauth.cancel_server(&project_id, &sid).await;
+        let bg = background_context();
+        let has_manual_client_id = slot
+            .harness
+            .session()
+            .snapshot_conversation(c1_mcp_servers_doc(), ROOT_CONVERSATION_ID, &bg)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|d| d.items.get(&sid).cloned())
+            .and_then(|s| s.oauth_client_id)
+            .is_some();
 
-        // Clear OAuth credentials strictly from host-local Keychain.
-        if let Ok(Some(mut existing)) = self.inner.mcp_secrets.get_secret(&project_id, &sid).await {
-            if existing.has_static_secrets() {
-                existing.oauth = None;
-                if let Err(e) = self
-                    .inner
-                    .mcp_secrets
-                    .set_secret(&project_id, &sid, existing)
-                    .await
-                {
-                    return error_resp("mcp_secret_error", e);
-                }
-            } else if let Err(e) = self.inner.mcp_secrets.delete_secret(&project_id, &sid).await {
-                return error_resp("mcp_secret_error", e);
-            }
-        }
+        // Atomically cancel pending flows, bump generation, and clear OAuth tokens from Keychain.
+        let kept_client_secret = match self
+            .inner
+            .mcp_oauth
+            .clear_oauth_credentials(&project_id, &sid, has_manual_client_id)
+            .await
+        {
+            Ok(kept) => kept,
+            Err(e) => return error_resp("mcp_secret_error", e),
+        };
         let _ = slot.mcp_clients.close_server(&sid).await;
 
-        let bg = background_context();
         let now_ms = now_unix_ms();
         let sid_tx = sid.clone();
         let updated = slot
@@ -10365,7 +10446,8 @@ impl C1CoreDaemon {
                         srv.oauth_granted_scope = None;
                         srv.oauth_required_scope = None;
                         srv.oauth_expires_at_ms = None;
-                        srv.has_secret = srv.has_bearer_token
+                        srv.has_secret = kept_client_secret
+                            || srv.has_bearer_token
                             || !srv.secret_header_names.is_empty()
                             || !srv.secret_env_keys.is_empty();
                         srv.auth_required = srv.auth_mode == McpAuthMode::OAuth;

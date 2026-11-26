@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 use std::time::Duration;
 
-use c1_proto::core::parse_legacy_ipv4;
+use c1_proto::core::{is_forbidden_metadata_hostname, parse_legacy_ipv4};
 use url::{Host, Url};
 
 pub const MCP_MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
@@ -170,6 +170,9 @@ pub fn classify_ip_address(raw: &str) -> IpClassification {
 }
 
 pub fn is_metadata_hostname(raw_host: &str) -> bool {
+    if is_forbidden_metadata_hostname(raw_host) {
+        return true;
+    }
     let clean = raw_host
         .trim()
         .strip_prefix('[')
@@ -179,16 +182,8 @@ pub fn is_metadata_hostname(raw_host: &str) -> bool {
         .to_ascii_lowercase();
     matches!(
         clean.as_str(),
-        "metadata.google.internal"
-            | "metadata.goog"
-            | "metadata"
-            | "instance-data"
-            | "instance-data.ec2.internal"
-            | "169.254.169.254"
-            | "169.254.170.2"
-            | "100.100.100.200"
-            | "fd00:ec2::254"
-    ) || clean.ends_with(".metadata.google.internal")
+        "169.254.169.254" | "169.254.170.2" | "100.100.100.200" | "fd00:ec2::254"
+    )
 }
 
 fn validate_resolved_ip_for_scheme(
@@ -225,13 +220,18 @@ fn validate_resolved_ip_for_scheme(
     }
 }
 
-fn extract_raw_authority_host(raw_url: &str) -> Option<&str> {
+fn extract_raw_authority(raw_url: &str) -> Option<&str> {
     let trimmed = raw_url.trim();
     let after_scheme = trimmed.split_once("://")?.1;
     let authority = after_scheme
         .split(['/', '?', '#'])
         .next()
         .unwrap_or(after_scheme);
+    Some(authority)
+}
+
+fn extract_raw_authority_host(raw_url: &str) -> Option<&str> {
+    let authority = extract_raw_authority(raw_url)?;
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
     if host_port.starts_with('[') {
         host_port.find(']').map(|end| &host_port[..=end])
@@ -244,13 +244,21 @@ fn extract_raw_authority_host(raw_url: &str) -> Option<&str> {
 /// legacy IPv4 spellings, and literal IP targets prior to DNS resolution.
 pub fn validate_mcp_url_syntax(raw_url: &str, allow_private_network: bool) -> Result<Url, String> {
     let trimmed = raw_url.trim();
-    if let Some(raw_host) = extract_raw_authority_host(trimmed)
-        && raw_host.parse::<Ipv4Addr>().is_err()
-        && parse_legacy_ipv4(raw_host).is_some()
+    if let Some(raw_authority) = extract_raw_authority(trimmed)
+        && raw_authority.contains('\\')
     {
         return Err(format!(
-            "SSRF policy rejected MCP target {raw_host}: Non-canonical/legacy IPv4 literal is forbidden"
+            "SSRF policy rejected MCP target {raw_authority}: Backslash in URL authority is forbidden"
         ));
+    }
+    let raw_host = extract_raw_authority_host(trimmed);
+    if let Some(rh) = raw_host {
+        let stripped = rh.strip_suffix('.').unwrap_or(rh);
+        if rh.parse::<Ipv4Addr>().is_err() && parse_legacy_ipv4(stripped).is_some() {
+            return Err(format!(
+                "SSRF policy rejected MCP target {rh}: Non-canonical/legacy IPv4 literal is forbidden"
+            ));
+        }
     }
     let parsed = Url::parse(trimmed).map_err(|_| format!("Invalid MCP server URL: {raw_url}"))?;
 
@@ -288,6 +296,13 @@ pub fn validate_mcp_url_syntax(raw_url: &str, allow_private_network: bool) -> Re
 
     match host {
         Host::Ipv4(v4) => {
+            if let Some(rh) = raw_host
+                && rh != v4.to_string()
+            {
+                return Err(format!(
+                    "SSRF policy rejected MCP target {rh}: Non-canonical/legacy IPv4 literal is forbidden"
+                ));
+            }
             validate_resolved_ip_for_scheme(
                 IpAddr::V4(v4),
                 scheme,
@@ -423,7 +438,13 @@ pub fn validate_mcp_oauth_url_syntax(
     raw_url: &str,
     allow_private_network: bool,
 ) -> Result<Url, String> {
-    let parsed = validate_mcp_url_syntax(raw_url, allow_private_network)?;
+    let parsed = validate_mcp_url_syntax(raw_url, allow_private_network).map_err(|err| {
+        if err.contains("SSRF policy") {
+            err
+        } else {
+            format!("SSRF policy rejected OAuth target {raw_url}: {err}")
+        }
+    })?;
     if parsed.scheme() == "http" {
         let is_loopback_syntax = match parsed.host() {
             Some(Host::Ipv4(v4)) => v4.is_loopback(),

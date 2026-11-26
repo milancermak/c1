@@ -476,6 +476,13 @@ pub fn apply_mcp_upsert_transition(
         });
 
     let reset_oauth = endpoint_or_binary_changed || oauth_identity_changed;
+    let clear_oauth_tokens =
+        reset_oauth && prev.is_some_and(|p| p.oauth_connected || p.auth_mode == McpAuthMode::OAuth);
+    let next_sec_rev = if clear_oauth_tokens {
+        sec_rev.saturating_add(1)
+    } else {
+        sec_rev
+    };
     let (
         oauth_connected,
         oauth_issuer,
@@ -495,8 +502,7 @@ pub fn apply_mcp_upsert_transition(
             prev.and_then(|p| p.oauth_resource_metadata_url.clone()),
         )
     };
-    let next_has_secret = if reset_oauth && prev.is_some_and(|p| p.auth_mode == McpAuthMode::OAuth)
-    {
+    let next_has_secret = if clear_oauth_tokens {
         has_bearer || !sec_headers.is_empty() || !sec_envs.is_empty()
     } else {
         has_secret
@@ -531,7 +537,7 @@ pub fn apply_mcp_upsert_transition(
         secret_header_names: &sec_headers,
         secret_env_keys: &sec_envs,
         secret_allowed_hosts: &sec_allowed_hosts,
-        secret_revision: sec_rev,
+        secret_revision: next_sec_rev,
     });
 
     let (
@@ -610,7 +616,7 @@ pub fn apply_mcp_upsert_transition(
         secret_header_names: sec_headers,
         secret_env_keys: sec_envs,
         secret_allowed_hosts: sec_allowed_hosts,
-        secret_revision: sec_rev,
+        secret_revision: next_sec_rev,
         config_digest,
         catalog_digest,
         acknowledged_catalog_digest,
@@ -626,7 +632,6 @@ pub fn apply_mcp_upsert_transition(
     };
 
     let disabled_now = !server.enabled;
-    let clear_oauth_tokens = reset_oauth && prev.is_some_and(|p| p.oauth_connected);
     McpUpsertTransitionOutcome {
         server,
         close_session: disabled_now || runtime_config_changed,
@@ -2191,8 +2196,22 @@ pub fn create_c1_mcp_extension(deps: C1McpExtensionDeps) -> Extension {
                                 .await;
                         }
                         Err(McpOAuthRefreshError::AuthRequired(msg)) => {
+                            let rm_url = first_err
+                                .www_authenticate()
+                                .and_then(|c| c.resource_metadata.clone());
                             if let Some(ref mark_fn) = deps.mark_server_auth_required {
                                 mark_fn(prepared.server.server_id.clone(), msg.clone()).await;
+                            }
+                            if rm_url.is_some()
+                                && let Some(ref step_up_fn) = deps.mark_server_oauth_step_up
+                            {
+                                step_up_fn(
+                                    prepared.server.server_id.clone(),
+                                    None,
+                                    rm_url,
+                                    msg.clone(),
+                                )
+                                .await;
                             }
                             return Ok(error_result_with_diagnostic("mcp_auth_required", msg));
                         }

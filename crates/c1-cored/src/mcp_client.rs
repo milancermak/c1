@@ -26,7 +26,7 @@ use crate::mcp_secrets::{
 };
 use crate::mcp_ssrf::{
     MCP_DEFAULT_CONNECT_TIMEOUT_MS, MCP_MAX_RESPONSE_BYTES, ValidatedMcpUrl,
-    build_pinned_mcp_http_client, validate_mcp_http_url,
+    build_pinned_mcp_http_client, validate_mcp_http_url, validate_mcp_oauth_http_url,
 };
 use crate::shared::{BoxFuture, StdioMcpEvent, StdioMcpSpawner, StdioMcpStartRequest};
 
@@ -761,9 +761,12 @@ async fn spawn_http_transport_session(
             McpClientError::Transport(format!("MCP server {} is missing a URL", config.server_id))
         })?;
 
-    let validated: ValidatedMcpUrl = validate_mcp_http_url(raw_url, config.allow_private_network)
-        .await
-        .map_err(McpClientError::Transport)?;
+    let validated: ValidatedMcpUrl = if config.auth_mode == McpAuthMode::OAuth {
+        validate_mcp_oauth_http_url(raw_url, config.allow_private_network).await
+    } else {
+        validate_mcp_http_url(raw_url, config.allow_private_network).await
+    }
+    .map_err(McpClientError::Transport)?;
 
     if let Some(bundle) = secret_bundle {
         verify_secret_host_allowed(bundle, &validated.host).map_err(McpClientError::Transport)?;

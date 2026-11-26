@@ -762,7 +762,16 @@ async function main() {
 		await page.locator('[data-testid="mcp-srv-oauth-demo"]').waitFor({ timeout: 10_000 });
 		await page.locator('[data-testid="mcp-auth-req-oauth-demo"]').waitFor({ timeout: 10_000 });
 
-		// Start OAuth 2.1 flow -> RFC 9728 PRM discovery -> RFC 8414 AS discovery -> DCR -> pending flow card!
+		// Start OAuth 2.1 flow -> test bad CSRF state rejection clears dead flow card cleanly!
+		await page.locator('[data-testid="oauth-connect-mcp-oauth-demo"]').click();
+		await page.locator('[data-testid="mcp-oauth-active-flow"]').waitFor({ timeout: 15_000 });
+		await page
+			.locator('[data-testid="mcp-oauth-callback-input"]')
+			.fill("http://127.0.0.1:8765/oauth/callback?code=bad&state=wrong-csrf");
+		await page.locator('[data-testid="mcp-oauth-submit-btn"]').click();
+		await page.locator('[data-testid="mcp-oauth-active-flow"]').waitFor({ state: "detached", timeout: 10_000 });
+
+		// Start fresh OAuth 2.1 flow -> RFC 9728 PRM discovery -> RFC 8414 AS discovery -> DCR -> pending flow card!
 		await page.locator('[data-testid="oauth-connect-mcp-oauth-demo"]').click();
 		await page.locator('[data-testid="mcp-oauth-active-flow"]').waitFor({ timeout: 15_000 });
 		const oauthAuthUrl = (await page.locator('[data-testid="mcp-oauth-auth-url"]').textContent())?.trim() ?? "";

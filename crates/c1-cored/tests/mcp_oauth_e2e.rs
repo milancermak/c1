@@ -184,6 +184,10 @@ struct MockOAuthServerBehavior {
     override_resource_metadata_url: Option<String>,
     /// Override `token_endpoint` in AS metadata JSON.
     override_token_endpoint: Option<String>,
+    /// Override `authorization_endpoint` in AS metadata JSON.
+    override_auth_endpoint: Option<String>,
+    /// Delay `/oauth/token` responses (ms) to deterministically test concurrent cancel/disconnect races.
+    token_delay_ms: u64,
     /// Redirect PRM endpoint with HTTP 302 to test SSRF redirect blocking.
     redirect_prm_to: Option<String>,
     /// Whether AS advertises `code_challenge_methods_supported: ["S256"]`.
@@ -205,6 +209,8 @@ impl Default for MockOAuthServerBehavior {
         Self {
             override_resource_metadata_url: None,
             override_token_endpoint: None,
+            override_auth_endpoint: None,
+            token_delay_ms: 0,
             redirect_prm_to: None,
             advertise_s256: true,
             advertise_cimd: true,
@@ -755,6 +761,10 @@ async fn handle_mock_http(
 
     // 2. RFC 8414 Authorization Server Metadata endpoint (path-aware `/auth`)
     if method == http::Method::GET && path == "/.well-known/oauth-authorization-server/auth" {
+        let auth_ep = behavior
+            .override_auth_endpoint
+            .clone()
+            .unwrap_or_else(|| format!("{base_url}/oauth/authorize"));
         let token_ep = behavior
             .override_token_endpoint
             .clone()
@@ -768,7 +778,7 @@ async fn handle_mock_http(
             StatusCode::OK,
             json!({
                 "issuer": issuer,
-                "authorization_endpoint": format!("{base_url}/oauth/authorize"),
+                "authorization_endpoint": auth_ep,
                 "token_endpoint": token_ep,
                 "registration_endpoint": format!("{base_url}/oauth/register"),
                 "response_types_supported": ["code"],
@@ -818,6 +828,9 @@ async fn handle_mock_http(
 
     // 4. OAuth 2.1 Token Endpoint (authorization_code + refresh_token)
     if method == http::Method::POST && path == "/oauth/token" {
+        if behavior.token_delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(behavior.token_delay_ms)).await;
+        }
         let basic_auth = parse_basic_auth(&req);
         let body = req
             .into_body()
@@ -1813,6 +1826,14 @@ async fn mcp_oauth_concurrent_serialized_refresh_rotation_and_invalid_grant_auth
     let st = status_of(&sock, "proj-ref").await;
     let srv = st.mcp_servers.iter().find(|s| s.server_id == "rot-srv").unwrap();
     assert!(srv.auth_required);
+    assert!(
+        !srv.oauth_connected,
+        "invalid_grant must transition oauth_connected to false"
+    );
+    assert!(
+        srv.oauth_expires_at_ms.is_none(),
+        "invalid_grant must clear stale oauth_expires_at_ms"
+    );
 
     mock.stop();
     core.shutdown().await.unwrap();
@@ -1872,12 +1893,15 @@ async fn mcp_oauth_blocks_ssrf_imds_rfc1918_non_tls_legacy_ipv4_and_redirects() 
         "IMDS resource_metadata must be ssrf_blocked, got {r1:?}"
     );
 
-    // 6b. Malicious `token_endpoint` pointing to RFC1918 http://, public http://, legacy IPv4, IMDSv2 IPv6
+    // 6b. Malicious `token_endpoint` pointing to RFC1918 http://, public http://, legacy IPv4 (incl. trailing dot & backslash), IMDSv2 IPv6, cloudapp metadata
     for bad_token_ep in [
         "http://192.168.1.50/token",
         "http://example.com/token",
         "http://0x7f000001/token",
+        "http://0x7f000001./token",
+        "http://0x7f000001\\token",
         "https://[fd00:ec2::254]/token",
+        "https://vm.internal.cloudapp.net/token",
     ] {
         mock.set_behavior(MockOAuthServerBehavior {
             override_token_endpoint: Some(bad_token_ep.to_owned()),
@@ -1898,6 +1922,59 @@ async fn mcp_oauth_blocks_ssrf_imds_rfc1918_non_tls_legacy_ipv4_and_redirects() 
             "malicious token_endpoint {bad_token_ep} must be ssrf_blocked, got {r:?}"
         );
     }
+
+    // 6b2. Malicious `authorization_endpoint` embedding reserved PKCE/state query params is rejected.
+    mock.set_behavior(MockOAuthServerBehavior {
+        override_auth_endpoint: Some(format!(
+            "{}/oauth/authorize?code_challenge_method=plain&state=attacker",
+            mock.base_url
+        )),
+        ..MockOAuthServerBehavior::default()
+    });
+    let r_auth_inj = send_rpc(
+        &sock,
+        &C1Request::McpOAuthStart {
+            project_id: "proj-ssrf".to_owned(),
+            server_id: "evil-mcp".to_owned(),
+            redirect_uri: None,
+            extra_scopes: Vec::new(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(r_auth_inj, C1Response::Error { ref message, .. } if message.contains("reserved OAuth query parameter")),
+        "authorization_endpoint query injection must be rejected, got {r_auth_inj:?}"
+    );
+
+    // 6b3. Non-loopback plaintext http:// OAuth MCP server must be rejected at mcp.upsert even with allow_private_network=true!
+    let r_lan_http = send_rpc(
+        &sock,
+        &C1Request::McpUpsert {
+            project_id: "proj-ssrf".to_owned(),
+            server_id: "lan-oauth".to_owned(),
+            name: "LAN HTTP OAuth".to_owned(),
+            enabled: true,
+            transport: "streamable_http".to_owned(),
+            url: Some("http://192.168.1.50:8080/mcp".to_owned()),
+            headers: BTreeMap::new(),
+            allow_private_network: Some(true),
+            auth_mode: Some("oauth".to_owned()),
+            oauth_client_id: None,
+            oauth_client_metadata_url: None,
+            oauth_scopes: Vec::new(),
+            command: None,
+            args: Vec::new(),
+            cwd: None,
+            env: BTreeMap::new(),
+            allowed_hosts: Vec::new(),
+            sandbox: None,
+        },
+    )
+    .await;
+    assert!(
+        matches!(r_lan_http, C1Response::Error { ref code, .. } if code == "ssrf_blocked"),
+        "non-loopback plaintext http:// OAuth MCP server must be ssrf_blocked, got {r_lan_http:?}"
+    );
 
     // 6c. 302 redirect on PRM discovery endpoint must be rejected (redirect: none).
     mock.set_behavior(MockOAuthServerBehavior {
@@ -2028,4 +2105,367 @@ async fn shared_loopback_listener_completes_llm_oauth_and_keeps_manual_paste_fal
         .expect("submit manual callback");
     assert_eq!(manual_done.status, "completed");
     assert!(creds.read("google-antigravity", None).await.unwrap().is_some());
+}
+
+// ─── 9: Concurrency Fencing (Refresh vs Disconnect/Delete/Cancel) & Client Secret Isolation ───
+
+#[tokio::test]
+async fn mcp_oauth_fences_inflight_refresh_and_cancel_and_isolates_client_secret_on_url_change() {
+    let tmp = ShortTmp::new("fence");
+    let secrets = Arc::new(InMemoryMcpSecretStore::new());
+    let (core, sock, _) = start_test_core(
+        &tmp,
+        "proj-fence",
+        Arc::clone(&secrets) as Arc<dyn McpSecretStore>,
+    )
+    .await;
+    let mock = MockOAuthMcpServer::start(MockOAuthServerBehavior {
+        token_delay_ms: 250,
+        ..MockOAuthServerBehavior::default()
+    })
+    .await;
+
+    // Create OAuth server `race-srv`.
+    let _ = send_rpc(
+        &sock,
+        &C1Request::McpUpsert {
+            project_id: "proj-fence".to_owned(),
+            server_id: "race-srv".to_owned(),
+            name: "Race MCP".to_owned(),
+            enabled: true,
+            transport: "streamable_http".to_owned(),
+            url: Some(mock.mcp_url.clone()),
+            headers: BTreeMap::new(),
+            allow_private_network: Some(true),
+            auth_mode: Some("oauth".to_owned()),
+            oauth_client_id: None,
+            oauth_client_metadata_url: None,
+            oauth_scopes: vec!["tools:read".to_owned()],
+            command: None,
+            args: Vec::new(),
+            cwd: None,
+            env: BTreeMap::new(),
+            allowed_hosts: Vec::new(),
+            sandbox: None,
+        },
+    )
+    .await;
+
+    // 9a. In-flight token refresh vs `mcp.oauth_disconnect`:
+    // Disconnect MUST NOT let the completing refresh resurrect credentials in Keychain!
+    mock.seed_refreshable("at-old-1", "rt-old-1", "dcr-race", "tools:read")
+        .await;
+    secrets
+        .set_secret(
+            "proj-fence",
+            "race-srv",
+            McpSecretBundle {
+                bearer_token: None,
+                headers: BTreeMap::new(),
+                env: BTreeMap::new(),
+                allowed_hosts: vec!["127.0.0.1".to_owned()],
+                oauth: Some(McpOAuthCredentials {
+                    access_token: Some("at-old-1".to_owned()),
+                    refresh_token: Some("rt-old-1".to_owned()),
+                    expires_at_ms: Some(now_unix_ms().saturating_sub(10_000)),
+                    token_type: Some("Bearer".to_owned()),
+                    scope: Some("tools:read".to_owned()),
+                    issuer: Some(mock.issuer.clone()),
+                    token_endpoint: Some(format!("{}/oauth/token", mock.base_url)),
+                    resource: Some(mock.mcp_url.clone()),
+                    client_id: Some("dcr-race".to_owned()),
+                    client_secret: None,
+                    token_endpoint_auth_method: Some("none".to_owned()),
+                }),
+            },
+        )
+        .await
+        .unwrap();
+
+    let sock_sync = sock.clone();
+    let sync_task = tokio::spawn(async move {
+        send_rpc(
+            &sock_sync,
+            &C1Request::McpSync {
+                project_id: "proj-fence".to_owned(),
+                server_id: "race-srv".to_owned(),
+                acknowledge_schema_change: None,
+            },
+        )
+        .await
+    });
+    // Wait until refresh POST is in-flight at the slow mock AS, then disconnect!
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let disc_resp = send_rpc(
+        &sock,
+        &C1Request::McpOAuthDisconnect {
+            project_id: "proj-fence".to_owned(),
+            server_id: "race-srv".to_owned(),
+            confirmed: true,
+        },
+    )
+    .await;
+    assert!(matches!(disc_resp, C1Response::Ok { .. }), "got {disc_resp:?}");
+    let sync_outcome = sync_task.await.unwrap();
+    assert!(
+        matches!(sync_outcome, C1Response::Error { ref code, .. } if code == "mcp_auth_required"),
+        "fenced refresh during disconnect must return mcp_auth_required, got {sync_outcome:?}"
+    );
+    assert!(
+        secrets
+            .get_secret("proj-fence", "race-srv")
+            .await
+            .unwrap()
+            .is_none(),
+        "in-flight refresh MUST NOT resurrect disconnected Keychain credentials!"
+    );
+
+    // 9b. Cancelled-mid-submit MUST NOT persist tokens to Keychain or mark server connected!
+    let flow = match send_rpc(
+        &sock,
+        &C1Request::McpOAuthStart {
+            project_id: "proj-fence".to_owned(),
+            server_id: "race-srv".to_owned(),
+            redirect_uri: None,
+            extra_scopes: Vec::new(),
+        },
+    )
+    .await
+    {
+        C1Response::McpOAuthOk { flow, .. } => *flow,
+        other => panic!("unexpected start: {other:?}"),
+    };
+    let cb = mock
+        .simulate_user_approve(flow.auth_url.as_deref().unwrap())
+        .await;
+
+    let sock_submit = sock.clone();
+    let fid = flow.flow_id.clone();
+    let submit_task = tokio::spawn(async move {
+        send_rpc(
+            &sock_submit,
+            &C1Request::McpOAuthSubmit {
+                project_id: "proj-fence".to_owned(),
+                flow_id: fid,
+                callback_url: cb,
+            },
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let cancel_resp = send_rpc(
+        &sock,
+        &C1Request::McpOAuthCancel {
+            project_id: "proj-fence".to_owned(),
+            flow_id: flow.flow_id.clone(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(cancel_resp, C1Response::McpOAuthOk { ref flow, .. } if flow.status == "cancelled"),
+        "expected cancelled flow, got {cancel_resp:?}"
+    );
+    let submit_outcome = submit_task.await.unwrap();
+    assert!(
+        matches!(submit_outcome, C1Response::McpOAuthOk { ref flow, server: None } if flow.status == "cancelled"),
+        "cancelled mid-submit must NOT complete or update server, got {submit_outcome:?}"
+    );
+    assert!(
+        secrets
+            .get_secret("proj-fence", "race-srv")
+            .await
+            .unwrap()
+            .is_none(),
+        "cancelled mid-submit MUST NOT write tokens to Keychain!"
+    );
+    let st_after_cancel = status_of(&sock, "proj-fence").await;
+    let srv_after_cancel = st_after_cancel
+        .mcp_servers
+        .iter()
+        .find(|s| s.server_id == "race-srv")
+        .unwrap();
+    assert!(!srv_after_cancel.oauth_connected);
+    assert!(srv_after_cancel.auth_required);
+
+    // 9c. Manual client_secret MUST be wiped when endpoint URL changes even if oauth_connected==false!
+    let _ = send_rpc(
+        &sock,
+        &C1Request::McpUpsert {
+            project_id: "proj-fence".to_owned(),
+            server_id: "sec-iso".to_owned(),
+            name: "Secret Isolation".to_owned(),
+            enabled: true,
+            transport: "streamable_http".to_owned(),
+            url: Some(mock.mcp_url.clone()),
+            headers: BTreeMap::new(),
+            allow_private_network: Some(true),
+            auth_mode: Some("oauth".to_owned()),
+            oauth_client_id: Some("good-app-id".to_owned()),
+            oauth_client_metadata_url: None,
+            oauth_scopes: Vec::new(),
+            command: None,
+            args: Vec::new(),
+            cwd: None,
+            env: BTreeMap::new(),
+            allowed_hosts: Vec::new(),
+            sandbox: None,
+        },
+    )
+    .await;
+    let _ = send_rpc(
+        &sock,
+        &C1Request::McpSetSecret {
+            project_id: "proj-fence".to_owned(),
+            server_id: "sec-iso".to_owned(),
+            bearer_token: None,
+            headers: BTreeMap::new(),
+            env: BTreeMap::new(),
+            allowed_hosts: Vec::new(),
+            oauth_client_secret: Some("GOOD-ONLY-CLIENT-SECRET".to_owned()),
+        },
+    )
+    .await;
+    assert!(
+        secrets
+            .get_secret("proj-fence", "sec-iso")
+            .await
+            .unwrap()
+            .and_then(|b| b.oauth.clone())
+            .and_then(|o| o.client_secret.clone())
+            .as_deref()
+            == Some("GOOD-ONLY-CLIENT-SECRET")
+    );
+    // Changing URL on an unconnected OAuth server MUST wipe GOOD-ONLY-CLIENT-SECRET!
+    let _ = send_rpc(
+        &sock,
+        &C1Request::McpUpsert {
+            project_id: "proj-fence".to_owned(),
+            server_id: "sec-iso".to_owned(),
+            name: "Secret Isolation".to_owned(),
+            enabled: true,
+            transport: "streamable_http".to_owned(),
+            url: Some(format!("{}/other-mcp", mock.base_url)),
+            headers: BTreeMap::new(),
+            allow_private_network: Some(true),
+            auth_mode: Some("oauth".to_owned()),
+            oauth_client_id: Some("good-app-id".to_owned()),
+            oauth_client_metadata_url: None,
+            oauth_scopes: Vec::new(),
+            command: None,
+            args: Vec::new(),
+            cwd: None,
+            env: BTreeMap::new(),
+            allowed_hosts: Vec::new(),
+            sandbox: None,
+        },
+    )
+    .await;
+    assert!(
+        secrets
+            .get_secret("proj-fence", "sec-iso")
+            .await
+            .unwrap()
+            .is_none(),
+        "changing MCP server URL MUST wipe prior OAuth client_secret even when oauth_connected was false!"
+    );
+
+    // 9d. Disconnect on a manual client_id + client_secret server clears tokens while preserving manual client_secret.
+    let mock_conf = MockOAuthMcpServer::start(MockOAuthServerBehavior {
+        expected_client_secret: Some(("manual-keep-id".to_owned(), "keep-this-secret".to_owned())),
+        ..MockOAuthServerBehavior::default()
+    })
+    .await;
+    let _ = send_rpc(
+        &sock,
+        &C1Request::McpUpsert {
+            project_id: "proj-fence".to_owned(),
+            server_id: "manual-keep".to_owned(),
+            name: "Manual Keep".to_owned(),
+            enabled: true,
+            transport: "streamable_http".to_owned(),
+            url: Some(mock_conf.mcp_url.clone()),
+            headers: BTreeMap::new(),
+            allow_private_network: Some(true),
+            auth_mode: Some("oauth".to_owned()),
+            oauth_client_id: Some("manual-keep-id".to_owned()),
+            oauth_client_metadata_url: None,
+            oauth_scopes: Vec::new(),
+            command: None,
+            args: Vec::new(),
+            cwd: None,
+            env: BTreeMap::new(),
+            allowed_hosts: Vec::new(),
+            sandbox: None,
+        },
+    )
+    .await;
+    let _ = send_rpc(
+        &sock,
+        &C1Request::McpSetSecret {
+            project_id: "proj-fence".to_owned(),
+            server_id: "manual-keep".to_owned(),
+            bearer_token: None,
+            headers: BTreeMap::new(),
+            env: BTreeMap::new(),
+            allowed_hosts: Vec::new(),
+            oauth_client_secret: Some("keep-this-secret".to_owned()),
+        },
+    )
+    .await;
+    let mk_start = match send_rpc(
+        &sock,
+        &C1Request::McpOAuthStart {
+            project_id: "proj-fence".to_owned(),
+            server_id: "manual-keep".to_owned(),
+            redirect_uri: None,
+            extra_scopes: Vec::new(),
+        },
+    )
+    .await
+    {
+        C1Response::McpOAuthOk { flow, .. } => *flow,
+        other => panic!("unexpected {other:?}"),
+    };
+    let mk_cb = mock_conf
+        .simulate_user_approve(mk_start.auth_url.as_deref().unwrap())
+        .await;
+    let mk_done = send_rpc(
+        &sock,
+        &C1Request::McpOAuthSubmit {
+            project_id: "proj-fence".to_owned(),
+            flow_id: mk_start.flow_id,
+            callback_url: mk_cb,
+        },
+    )
+    .await;
+    assert!(matches!(
+        mk_done,
+        C1Response::McpOAuthOk { ref flow, server: Some(ref s) } if flow.status == "completed" && s.oauth_connected
+    ));
+    let mk_disc = send_rpc(
+        &sock,
+        &C1Request::McpOAuthDisconnect {
+            project_id: "proj-fence".to_owned(),
+            server_id: "manual-keep".to_owned(),
+            confirmed: true,
+        },
+    )
+    .await;
+    assert!(matches!(mk_disc, C1Response::Ok { .. }));
+    let after_disc_bundle = secrets
+        .get_secret("proj-fence", "manual-keep")
+        .await
+        .unwrap()
+        .expect("manual client_secret should be preserved on disconnect");
+    let after_disc_oauth = after_disc_bundle.oauth.as_ref().unwrap();
+    assert!(after_disc_oauth.access_token.is_none());
+    assert!(after_disc_oauth.refresh_token.is_none());
+    assert_eq!(
+        after_disc_oauth.client_secret.as_deref(),
+        Some("keep-this-secret")
+    );
+
+    mock_conf.stop();
+    mock.stop();
+    core.shutdown().await.unwrap();
 }

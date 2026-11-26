@@ -489,7 +489,7 @@ fn validate_oauth_open_url(url: &str, allow_loopback_http: bool) -> Result<&str,
 
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
-    if authority.is_empty() || authority.contains('@') {
+    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
         return Err("Refusing to open non-HTTPS or malformed authorization URL".to_owned());
     }
 
@@ -615,6 +615,8 @@ mod tests {
         assert!(validate_oauth_open_url("http://127.0.0.1.evil.com:8080/phish", true).is_err());
         assert!(validate_oauth_open_url("http://127.0.0.1:0/authorize", true).is_err());
         assert!(validate_oauth_open_url("http://169.254.169.254/latest", true).is_err());
+        assert!(validate_oauth_open_url("http://127.0.0.1\\evil.com/phish", true).is_err());
+        assert!(validate_oauth_open_url("https://auth.example.com\\evil.com/phish", false).is_err());
     }
 
     #[test]
