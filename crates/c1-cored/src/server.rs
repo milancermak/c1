@@ -3444,6 +3444,9 @@ impl C1CoreDaemon {
             return Err(err);
         }
 
+        // Seed project metadata (`name`, `workspace_path`) without claiming active ownership at
+        // `new_epoch` prior to `move_activate`: advertising an unactivated `Staging` epoch via
+        // `profile.sync` could prematurely auto-fence a source Core before Phase 4a `move_commit`.
         let _ = self
             .inner
             .profile
@@ -3453,7 +3456,7 @@ impl C1CoreDaemon {
                 workspace_path: input.workspace_path,
                 owner_id: owner_for_stage,
                 owner_socket: self.inner.socket_str.clone(),
-                epoch: new_epoch,
+                epoch: 0,
                 created_at_ms: None,
                 updated_at_ms: Some(staged_auth.updated_at_ms),
             })

@@ -44,6 +44,7 @@ uuid.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+stateright = "0.31"
 tempfile.workspace = true
 
 [lints]
