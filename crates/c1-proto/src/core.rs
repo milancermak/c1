@@ -413,6 +413,103 @@ pub fn classify_egress_ip(ip: std::net::IpAddr) -> EgressIpClass {
     }
 }
 
+pub fn parse_legacy_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
+    if host.is_empty() || host.starts_with('.') || host.ends_with('.') {
+        return None;
+    }
+    let mut parts = [0u64; 4];
+    let mut count = 0usize;
+    for raw_part in host.split('.') {
+        if raw_part.is_empty() || count >= 4 {
+            return None;
+        }
+        let val = if let Some(hex) = raw_part
+            .strip_prefix("0x")
+            .or_else(|| raw_part.strip_prefix("0X"))
+        {
+            if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            u64::from_str_radix(hex, 16).ok()?
+        } else if raw_part.len() > 1 && raw_part.starts_with('0') {
+            if !raw_part.bytes().all(|b| matches!(b, b'0'..=b'7')) {
+                return None;
+            }
+            u64::from_str_radix(raw_part, 8).ok()?
+        } else {
+            if !raw_part.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            raw_part.parse::<u64>().ok()?
+        };
+        parts[count] = val;
+        count += 1;
+    }
+    match count {
+        1 => u32::try_from(parts[0]).ok().map(std::net::Ipv4Addr::from),
+        2 => {
+            if parts[0] > 255 || parts[1] > 0x00ff_ffff {
+                return None;
+            }
+            Some(std::net::Ipv4Addr::from(
+                ((parts[0] as u32) << 24) | (parts[1] as u32),
+            ))
+        }
+        3 => {
+            if parts[0] > 255 || parts[1] > 255 || parts[2] > 0xffff {
+                return None;
+            }
+            Some(std::net::Ipv4Addr::from(
+                ((parts[0] as u32) << 24) | ((parts[1] as u32) << 16) | (parts[2] as u32),
+            ))
+        }
+        4 => {
+            if parts.iter().any(|&p| p > 255) {
+                return None;
+            }
+            Some(std::net::Ipv4Addr::new(
+                parts[0] as u8,
+                parts[1] as u8,
+                parts[2] as u8,
+                parts[3] as u8,
+            ))
+        }
+        _ => None,
+    }
+}
+
+pub fn is_valid_dns_hostname(host: &str) -> bool {
+    if host.is_empty()
+        || host.len() > 253
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+    {
+        return false;
+    }
+    let mut last_label = "";
+    for label in host.split('.') {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return false;
+        }
+        last_label = label;
+    }
+    // WHATWG URL / RFC 3696: reject hostnames whose final label is numeric or `0x`-hex
+    // (blocks malformed IPv4 lookalikes like `999.999.999.999` or `0251.0376.0251.999`).
+    let ends_in_number = last_label.bytes().all(|b| b.is_ascii_digit())
+        || last_label
+            .strip_prefix("0x")
+            .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    !ends_in_number
+}
+
 pub fn is_forbidden_metadata_hostname(host: &str) -> bool {
     let clean = host
         .trim()
@@ -431,6 +528,7 @@ pub fn is_forbidden_metadata_hostname(host: &str) -> bool {
             | "internal.cloudapp.net"
     ) || clean.ends_with(".metadata.google.internal")
         || clean.ends_with(".metadata.goog")
+        || clean.ends_with(".instance-data.ec2.internal")
         || clean.ends_with(".internal.cloudapp.net")
 }
 
@@ -477,21 +575,18 @@ pub fn normalize_egress_host_pattern(raw: &str) -> Result<String, String> {
         }
         return Ok(ip.to_string());
     }
+    if parse_legacy_ipv4(&unbracketed).is_some() {
+        return Err(format!(
+            "Non-canonical IPv4 literal '{raw}' is not allowed; use standard dotted-quad IPv4"
+        ));
+    }
     if unbracketed.contains(':') {
         return Err(format!(
             "Egress host pattern must not include a port or scheme: {raw:?}"
         ));
     }
-    if unbracketed.starts_with('.') || unbracketed.contains("..") {
-        return Err(format!(
-            "Egress host pattern contains empty DNS labels: {raw:?}"
-        ));
-    }
-    if !unbracketed
-        .split('.')
-        .all(|label| !label.is_empty() && label.len() <= 63)
-    {
-        return Err(format!("Invalid DNS label in egress host pattern: {raw:?}"));
+    if !is_valid_dns_hostname(&unbracketed) {
+        return Err(format!("Invalid DNS hostname in egress pattern: {raw:?}"));
     }
     if !prefix.is_empty() && !unbracketed.contains('.') {
         return Err(format!(
@@ -2025,7 +2120,59 @@ mod tests {
         assert!(normalize_egress_host_pattern("metadata.goog").is_err());
         assert!(normalize_egress_host_pattern("internal.cloudapp.net").is_err());
         assert!(normalize_egress_host_pattern("*.internal.cloudapp.net").is_err());
+        assert!(normalize_egress_host_pattern("sub.instance-data.ec2.internal").is_err());
         assert!(normalize_egress_host_pattern("*.127.0.0.1").is_err());
+        // Legacy / non-canonical IPv4 spellings (octal, hex, shorthand, decimal integer) & non-LDH
+        assert_eq!(
+            parse_legacy_ipv4("0251.0376.0251.0376"),
+            Some(std::net::Ipv4Addr::new(169, 254, 169, 254))
+        );
+        assert_eq!(
+            parse_legacy_ipv4("169.254.43518"),
+            Some(std::net::Ipv4Addr::new(169, 254, 169, 254))
+        );
+        assert_eq!(
+            parse_legacy_ipv4("2852039166"),
+            Some(std::net::Ipv4Addr::new(169, 254, 169, 254))
+        );
+        assert_eq!(
+            parse_legacy_ipv4("0xa9fea9fe"),
+            Some(std::net::Ipv4Addr::new(169, 254, 169, 254))
+        );
+        assert_eq!(
+            parse_legacy_ipv4("127.1"),
+            Some(std::net::Ipv4Addr::new(127, 0, 0, 1))
+        );
+        for bad in [
+            "0251.0376.0251.0376",
+            "169.254.43518",
+            "2852039166",
+            "0xa9fea9fe",
+            "0xa9.0xfe.0xa9.0xfe",
+            "127.1",
+            "0177.0.0.1",
+            "999.999.999.999",
+            "123.456",
+            "-bad.example.com",
+            "bad-.example.com",
+            "evil<script>.com",
+            "foo;bar.com",
+            "foo_bar.example.com",
+            "ex\u{0430}mple.com",
+        ] {
+            assert!(
+                normalize_egress_host_pattern(bad).is_err(),
+                "must reject non-canonical/non-LDH egress pattern {bad:?}"
+            );
+        }
+        assert_eq!(
+            normalize_egress_host_pattern("localhost").unwrap(),
+            "localhost"
+        );
+        assert_eq!(
+            normalize_egress_host_pattern("123.example.com").unwrap(),
+            "123.example.com"
+        );
         assert_eq!(
             normalize_egress_host_pattern("[0:0:0:0:0:0:0:1]").unwrap(),
             "::1"

@@ -7,7 +7,10 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use c1_proto::core::{EgressIpClass, classify_egress_ip, is_forbidden_metadata_hostname};
+use c1_proto::core::{
+    EgressIpClass, classify_egress_ip, is_forbidden_metadata_hostname, is_valid_dns_hostname,
+    normalize_egress_host_pattern, parse_legacy_ipv4,
+};
 use c1_proto::exec::{
     CapabilityDenied, CapabilityKind, ProxySecretBinding, SandboxCapabilities, SandboxTier,
 };
@@ -37,6 +40,7 @@ const MAX_CACHED_LEAF_CERTS: usize = 512;
 const MIN_PLACEHOLDER_TOKEN_LEN: usize = 8;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const UPSTREAM_IO_TIMEOUT: Duration = Duration::from_secs(120);
 
 const SYSTEM_CA_BUNDLE_CANDIDATES: &[&str] = &[
     "/etc/ssl/cert.pem",
@@ -241,6 +245,21 @@ pub fn validate_bound_secrets(bindings: &[ProxySecretBinding]) -> Result<(), San
                 "bound_secrets secret_material contains disallowed control bytes",
             ));
         }
+
+        if binding.allowed_hosts.is_empty() {
+            return Err(SandboxError::plain(
+                "invalid_request",
+                "bound_secrets allowed_hosts must not be empty",
+            ));
+        }
+        for raw_host in &binding.allowed_hosts {
+            normalize_egress_host_pattern(raw_host).map_err(|msg| {
+                SandboxError::plain(
+                    "invalid_request",
+                    format!("invalid bound_secrets allowed_hosts entry '{raw_host}': {msg}"),
+                )
+            })?;
+        }
     }
     Ok(())
 }
@@ -315,6 +334,7 @@ struct CertSignReq {
 }
 
 struct SharedProxyState {
+    listen_addr: SocketAddr,
     allowed_network_hosts: Vec<String>,
     bound_secrets: Vec<ProxySecretBinding>,
     overrides: Option<Arc<ProxyNetworkOverrides>>,
@@ -402,6 +422,7 @@ pub fn start_egress_proxy(
         .collect();
 
     let state = Arc::new(SharedProxyState {
+        listen_addr,
         allowed_network_hosts: normalized_allowed_hosts,
         bound_secrets: params.capabilities.bound_secrets.clone(),
         overrides: params.overrides,
@@ -502,17 +523,63 @@ async fn handle_connect_request(
     state: Arc<SharedProxyState>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Response<Full<Bytes>> {
+    let uri_rendered = req.uri().to_string();
     let Some((host, port)) = extract_connect_target(req.uri()) else {
+        let raw_target = req
+            .uri()
+            .host()
+            .unwrap_or(uri_rendered.as_str())
+            .to_owned();
+        if let Some(denied) = detect_placeholder_violation(
+            &state.bound_secrets,
+            &raw_target,
+            uri_rendered.as_bytes(),
+            req.headers(),
+            b"",
+            true,
+        ) {
+            let reason = denied.reason.clone();
+            state.violations.record(denied).await;
+            return text_response(StatusCode::FORBIDDEN, format!("{reason}\n"));
+        }
         return text_response(StatusCode::BAD_REQUEST, "invalid CONNECT authority\n");
     };
 
-    // Check outer CONNECT headers (e.g. `curl --proxy-header`) for secret placeholder exfiltration first.
-    if let Some(denied) =
-        detect_placeholder_violation(&state.bound_secrets, &host, b"", req.headers(), b"", false)
-    {
+    // Never permit secret placeholders in cleartext outer CONNECT authority or headers.
+    if let Some(denied) = detect_placeholder_violation(
+        &state.bound_secrets,
+        &host,
+        uri_rendered.as_bytes(),
+        req.headers(),
+        b"",
+        true,
+    ) {
         let reason = denied.reason.clone();
         state.violations.record(denied).await;
         return text_response(StatusCode::FORBIDDEN, format!("{reason}\n"));
+    }
+
+    let mut host_hdr_count = 0usize;
+    for raw_host_hdr in req.headers().get_all(http::header::HOST) {
+        host_hdr_count += 1;
+        if host_hdr_count > 1 {
+            return text_response(
+                StatusCode::BAD_REQUEST,
+                "multiple Host headers are not permitted\n",
+            );
+        }
+        let Ok(host_str) = raw_host_hdr.to_str() else {
+            return text_response(StatusCode::BAD_REQUEST, "invalid Host header encoding\n");
+        };
+        let Some((norm_hdr_host, hdr_port)) = parse_authority_host_port(host_str, 443) else {
+            return text_response(StatusCode::BAD_REQUEST, "malformed Host header\n");
+        };
+        if norm_hdr_host != host || hdr_port != port {
+            return text_response(
+                StatusCode::BAD_REQUEST,
+                "Host header does not match CONNECT authority\n",
+            );
+        }
     }
 
     // Always block cloud metadata hostnames and special/non-routable IP literals BEFORE allowlist
@@ -551,6 +618,7 @@ async fn handle_connect_request(
         port,
         &state.allowed_network_hosts,
         state.overrides.as_deref(),
+        Some(state.listen_addr),
     )
     .await
     {
@@ -697,14 +765,23 @@ async fn handle_mitm_inner_request(
     state: &SharedProxyState,
 ) -> Response<Full<Bytes>> {
     // Prevent Host-header / absolute-URI domain fronting across a CONNECT tunnel.
+    if let Some(scheme) = req.uri().scheme_str()
+        && !scheme.eq_ignore_ascii_case("https")
+    {
+        return text_response(
+            StatusCode::BAD_REQUEST,
+            "inner HTTPS request URI must use https scheme\n",
+        );
+    }
     if let Some(uri_host) = req.uri().host() {
         let Some(norm_uri_host) = normalize_host(uri_host) else {
             return text_response(StatusCode::BAD_REQUEST, "invalid inner request URI host\n");
         };
-        if norm_uri_host != connect_host {
+        let uri_port = req.uri().port_u16().unwrap_or(443);
+        if norm_uri_host != connect_host || uri_port != connect_port {
             return text_response(
                 StatusCode::BAD_REQUEST,
-                "inner request URI host does not match CONNECT tunnel host\n",
+                "inner request URI authority does not match CONNECT tunnel target\n",
             );
         }
     }
@@ -720,13 +797,13 @@ async fn handle_mitm_inner_request(
         let Ok(host_str) = raw_host_hdr.to_str() else {
             return text_response(StatusCode::BAD_REQUEST, "invalid Host header encoding\n");
         };
-        let Some((norm_hdr_host, _)) = parse_authority_host_port(host_str, connect_port) else {
+        let Some((norm_hdr_host, hdr_port)) = parse_authority_host_port(host_str, 443) else {
             return text_response(StatusCode::BAD_REQUEST, "malformed Host header\n");
         };
-        if norm_hdr_host != connect_host {
+        if norm_hdr_host != connect_host || hdr_port != connect_port {
             return text_response(
                 StatusCode::BAD_REQUEST,
-                "inner Host header does not match CONNECT tunnel host\n",
+                "inner Host header does not match CONNECT tunnel target\n",
             );
         }
     }
@@ -761,9 +838,7 @@ async fn handle_mitm_inner_request(
     }
 
     let mut out_headers = sanitize_outbound_headers(&parts.headers);
-    if !out_headers.contains_key(http::header::HOST)
-        && let Ok(hv) = HeaderValue::from_str(&format_host_header(connect_host, connect_port, 443))
-    {
+    if let Ok(hv) = HeaderValue::from_str(&format_host_header(connect_host, connect_port, 443)) {
         out_headers.insert(http::header::HOST, hv);
     }
 
@@ -813,7 +888,25 @@ async fn handle_plain_http_request(
         );
     }
 
+    let uri_rendered_early = req.uri().to_string();
     let Some((host, port)) = extract_plain_http_target(req.uri(), req.headers()) else {
+        let raw_target = req
+            .uri()
+            .host()
+            .unwrap_or(uri_rendered_early.as_str())
+            .to_owned();
+        if let Some(denied) = detect_placeholder_violation(
+            &state.bound_secrets,
+            &raw_target,
+            uri_rendered_early.as_bytes(),
+            req.headers(),
+            b"",
+            true,
+        ) {
+            let reason = denied.reason.clone();
+            state.violations.record(denied).await;
+            return text_response(StatusCode::FORBIDDEN, format!("{reason}\n"));
+        }
         return text_response(
             StatusCode::BAD_REQUEST,
             "missing target host on HTTP proxy request\n",
@@ -832,13 +925,25 @@ async fn handle_plain_http_request(
         let Ok(host_str) = raw_host_hdr.to_str() else {
             return text_response(StatusCode::BAD_REQUEST, "invalid Host header encoding\n");
         };
-        let Some((norm_hdr_host, _)) = parse_authority_host_port(host_str, port) else {
+        let Some((norm_hdr_host, hdr_port)) = parse_authority_host_port(host_str, 80) else {
+            if let Some(denied) = detect_placeholder_violation(
+                &state.bound_secrets,
+                &host,
+                uri_rendered_early.as_bytes(),
+                req.headers(),
+                b"",
+                true,
+            ) {
+                let reason = denied.reason.clone();
+                state.violations.record(denied).await;
+                return text_response(StatusCode::FORBIDDEN, format!("{reason}\n"));
+            }
             return text_response(StatusCode::BAD_REQUEST, "malformed Host header\n");
         };
-        if norm_hdr_host != host {
+        if norm_hdr_host != host || hdr_port != port {
             return text_response(
                 StatusCode::BAD_REQUEST,
-                "Host header does not match HTTP proxy target host\n",
+                "Host header does not match HTTP proxy target authority\n",
             );
         }
     }
@@ -926,6 +1031,7 @@ async fn handle_plain_http_request(
         port,
         &state.allowed_network_hosts,
         state.overrides.as_deref(),
+        Some(state.listen_addr),
     )
     .await
     {
@@ -963,25 +1069,66 @@ async fn handle_plain_http_request(
         .await
 }
 
+fn collect_connection_nominated_headers(src: &HeaderMap) -> Vec<String> {
+    let mut nominated = Vec::new();
+    for val in src.get_all(http::header::CONNECTION) {
+        if let Ok(s) = val.to_str() {
+            for token in s.split(',') {
+                let t = token.trim();
+                if !t.is_empty() {
+                    nominated.push(t.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    nominated
+}
+
+fn is_hop_by_hop_header(name: &str, nominated: &[String]) -> bool {
+    name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("proxy-connection")
+        || name.eq_ignore_ascii_case("proxy-authenticate")
+        || name.eq_ignore_ascii_case("connection")
+        || name.eq_ignore_ascii_case("keep-alive")
+        || name.eq_ignore_ascii_case("te")
+        || name.eq_ignore_ascii_case("trailer")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+        || name.eq_ignore_ascii_case("upgrade")
+        || nominated.iter().any(|h| name.eq_ignore_ascii_case(h))
+}
+
 fn sanitize_outbound_headers(src: &HeaderMap) -> HeaderMap {
+    let nominated = collect_connection_nominated_headers(src);
     let mut dst = HeaderMap::with_capacity(src.len());
     for (name, value) in src {
         let n = name.as_str();
-        if n.eq_ignore_ascii_case("proxy-authorization")
-            || n.eq_ignore_ascii_case("proxy-connection")
-            || n.eq_ignore_ascii_case("proxy-authenticate")
-            || n.eq_ignore_ascii_case("connection")
-            || n.eq_ignore_ascii_case("keep-alive")
-            || n.eq_ignore_ascii_case("te")
-            || n.eq_ignore_ascii_case("trailer")
-            || n.eq_ignore_ascii_case("transfer-encoding")
+        if is_hop_by_hop_header(n, &nominated)
             || n.eq_ignore_ascii_case("content-length")
+            || n.eq_ignore_ascii_case("expect")
         {
             continue;
         }
         dst.append(name.clone(), value.clone());
     }
     dst
+}
+
+fn sanitize_response_headers(headers: &mut HeaderMap, is_head: bool, status: StatusCode) {
+    let nominated = collect_connection_nominated_headers(headers);
+    let strip_content_length =
+        !is_head && !matches!(status.as_u16(), 100..=199 | 204 | 304);
+    let to_remove: Vec<HeaderName> = headers
+        .keys()
+        .filter(|name| {
+            let n = name.as_str();
+            is_hop_by_hop_header(n, &nominated)
+                || (strip_content_length && n.eq_ignore_ascii_case("content-length"))
+        })
+        .cloned()
+        .collect();
+    for name in to_remove {
+        headers.remove(&name);
+    }
 }
 
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
@@ -1243,11 +1390,21 @@ async fn send_http1_request<I>(
 where
     I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
-    let Ok((mut sender, conn)) = hyper::client::conn::http1::Builder::new()
-        .preserve_header_case(true)
-        .handshake(io)
-        .await
+    let is_head = method == Method::HEAD;
+    let Ok(hs_res) = tokio::time::timeout(
+        UPSTREAM_IO_TIMEOUT,
+        hyper::client::conn::http1::Builder::new()
+            .preserve_header_case(true)
+            .handshake(io),
+    )
+    .await
     else {
+        return text_response(
+            StatusCode::GATEWAY_TIMEOUT,
+            "upstream HTTP/1.1 handshake timed out\n",
+        );
+    };
+    let Ok((mut sender, conn)) = hs_res else {
         return text_response(
             StatusCode::BAD_GATEWAY,
             "upstream HTTP/1.1 handshake failed\n",
@@ -1269,32 +1426,47 @@ where
         );
     };
 
-    let upstream_resp = match sender.send_request(built_req).await {
-        Ok(r) => r,
-        Err(err) => {
+    let upstream_resp = match tokio::time::timeout(UPSTREAM_IO_TIMEOUT, sender.send_request(built_req)).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(err)) => {
             return text_response(
                 StatusCode::BAD_GATEWAY,
                 format!("upstream HTTP request failed: {err}\n"),
             );
         }
+        Err(_) => {
+            return text_response(
+                StatusCode::GATEWAY_TIMEOUT,
+                "upstream HTTP response headers timed out\n",
+            );
+        }
     };
 
     let (resp_parts, resp_body) = upstream_resp.into_parts();
-    let collected = match Limited::new(resp_body, MAX_PROXY_RESPONSE_BODY_BYTES)
-        .collect()
-        .await
+    let collected = match tokio::time::timeout(
+        UPSTREAM_IO_TIMEOUT,
+        Limited::new(resp_body, MAX_PROXY_RESPONSE_BODY_BYTES).collect(),
+    )
+    .await
     {
-        Ok(c) => c,
-        Err(_) => {
+        Ok(Ok(c)) => c,
+        Ok(Err(_)) => {
             return text_response(
                 StatusCode::BAD_GATEWAY,
                 "upstream response exceeded 32 MiB proxy limit\n",
             );
         }
+        Err(_) => {
+            return text_response(
+                StatusCode::GATEWAY_TIMEOUT,
+                "upstream HTTP response body timed out\n",
+            );
+        }
     };
 
+    let status = resp_parts.status;
     let mut out_resp = Response::from_parts(resp_parts, Full::new(collected.to_bytes()));
-    out_resp.headers_mut().remove("transfer-encoding");
+    sanitize_response_headers(out_resp.headers_mut(), is_head, status);
     out_resp
 }
 
@@ -1341,10 +1513,10 @@ pub fn normalize_host(raw: &str) -> Option<String> {
     if let Ok(ip) = lowered.parse::<IpAddr>() {
         return Some(ip.to_string());
     }
-    if lowered.contains(':') || lowered.starts_with('.') || lowered.contains("..") {
-        return None;
+    if let Some(v4) = parse_legacy_ipv4(&lowered) {
+        return Some(IpAddr::V4(v4).to_string());
     }
-    if !lowered.split('.').all(|l| !l.is_empty() && l.len() <= 63) {
+    if !is_valid_dns_hostname(&lowered) {
         return None;
     }
     Some(lowered)
@@ -1355,14 +1527,7 @@ fn normalize_pattern(raw: &str) -> Option<String> {
     if trimmed == "*" {
         return Some("*".to_owned());
     }
-    if let Some(rest) = trimmed.strip_prefix("*.") {
-        let base = normalize_host(rest)?;
-        if base.parse::<IpAddr>().is_ok() || !base.contains('.') {
-            return None;
-        }
-        return Some(format!("*.{base}"));
-    }
-    normalize_host(trimmed)
+    normalize_egress_host_pattern(trimmed).ok()
 }
 
 fn parse_authority_host_port(authority: &str, default_port: u16) -> Option<(String, u16)> {
@@ -1491,11 +1656,28 @@ fn check_unconditionally_blocked_target(host: &str) -> Option<String> {
     None
 }
 
+fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+    }
+}
+
+fn is_proxy_self_addr(addr: SocketAddr, proxy_listen_addr: Option<SocketAddr>) -> bool {
+    proxy_listen_addr.is_some_and(|listen| {
+        addr.port() == listen.port() && canonical_ip(addr.ip()) == canonical_ip(listen.ip())
+    })
+}
+
 async fn resolve_verified_upstream_addrs(
     host: &str,
     port: u16,
     normalized_allowed_hosts: &[String],
     overrides: Option<&ProxyNetworkOverrides>,
+    proxy_listen_addr: Option<SocketAddr>,
 ) -> Result<Vec<SocketAddr>, UpstreamResolveError> {
     if let Some(reason) = check_unconditionally_blocked_target(host) {
         return Err(UpstreamResolveError::SsrfBlocked(reason));
@@ -1504,6 +1686,11 @@ async fn resolve_verified_upstream_addrs(
     if let Some(ov) = overrides
         && let Some(&mapped_addr) = ov.host_overrides.get(host)
     {
+        if is_proxy_self_addr(mapped_addr, proxy_listen_addr) {
+            return Err(UpstreamResolveError::SsrfBlocked(
+                "blocked loopback self-connection to egress proxy listener".to_owned(),
+            ));
+        }
         return Ok(vec![mapped_addr]);
     }
 
@@ -1514,6 +1701,12 @@ async fn resolve_verified_upstream_addrs(
                 .is_ok_and(|ip| classify_egress_ip(ip) == EgressIpClass::PrivateOrLoopback));
 
     if let Ok(ip) = host.parse::<IpAddr>() {
+        let addr = SocketAddr::new(ip, port);
+        if is_proxy_self_addr(addr, proxy_listen_addr) {
+            return Err(UpstreamResolveError::SsrfBlocked(
+                "blocked loopback self-connection to egress proxy listener".to_owned(),
+            ));
+        }
         return match classify_egress_ip(ip) {
             EgressIpClass::AlwaysBlockedMetadataOrSpecial => Err(UpstreamResolveError::SsrfBlocked(
                 format!("blocked metadata/non-routable IP '{ip}'"),
@@ -1523,9 +1716,7 @@ async fn resolve_verified_upstream_addrs(
                     "blocked private/loopback IP '{ip}' without explicit IP grant"
                 )))
             }
-            EgressIpClass::PrivateOrLoopback | EgressIpClass::PublicGlobal => {
-                Ok(vec![SocketAddr::new(ip, port)])
-            }
+            EgressIpClass::PrivateOrLoopback | EgressIpClass::PublicGlobal => Ok(vec![addr]),
         };
     }
 
@@ -1543,6 +1734,11 @@ async fn resolve_verified_upstream_addrs(
 
     let mut verified = Vec::with_capacity(resolved.len());
     for addr in resolved {
+        if is_proxy_self_addr(addr, proxy_listen_addr) {
+            return Err(UpstreamResolveError::SsrfBlocked(
+                "blocked loopback self-connection to egress proxy listener".to_owned(),
+            ));
+        }
         match classify_egress_ip(addr.ip()) {
             EgressIpClass::AlwaysBlockedMetadataOrSpecial => {
                 return Err(UpstreamResolveError::SsrfBlocked(format!(
@@ -1926,33 +2122,72 @@ mod tests {
             "fd00:ec2::254".to_owned(),
         ];
         assert!(matches!(
-            resolve_verified_upstream_addrs("metadata.google.internal", 80, &meta_grants, None)
+            resolve_verified_upstream_addrs("metadata.google.internal", 80, &meta_grants, None, None)
                 .await,
             Err(UpstreamResolveError::SsrfBlocked(_))
         ));
         assert!(matches!(
-            resolve_verified_upstream_addrs("169.254.169.254", 80, &meta_grants, None).await,
+            resolve_verified_upstream_addrs("169.254.169.254", 80, &meta_grants, None, None).await,
             Err(UpstreamResolveError::SsrfBlocked(_))
         ));
 
         // Private / loopback IP blocked under wildcard `*`, allowed ONLY when explicitly granted.
         assert!(matches!(
-            resolve_verified_upstream_addrs("127.0.0.1", 8080, &["*".to_owned()], None).await,
+            resolve_verified_upstream_addrs("127.0.0.1", 8080, &["*".to_owned()], None, None).await,
             Err(UpstreamResolveError::SsrfBlocked(_))
         ));
         assert!(
-            resolve_verified_upstream_addrs("127.0.0.1", 8080, &["127.0.0.1".to_owned()], None)
-                .await
-                .is_ok()
+            resolve_verified_upstream_addrs(
+                "127.0.0.1",
+                8080,
+                &["127.0.0.1".to_owned()],
+                None,
+                None
+            )
+            .await
+            .is_ok()
         );
+        // Self-loopback to the proxy's own listening port is ALWAYS blocked even when 127.0.0.1 is granted.
+        let self_listen: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        assert!(matches!(
+            resolve_verified_upstream_addrs(
+                "127.0.0.1",
+                8080,
+                &["127.0.0.1".to_owned()],
+                None,
+                Some(self_listen)
+            )
+            .await,
+            Err(UpstreamResolveError::SsrfBlocked(_))
+        ));
     }
 
     #[tokio::test]
     async fn connect_metadata_emits_no_suggested_grant_and_sanitize_strips_framing_headers() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        // 1. Outbound header sanitizer strips `transfer-encoding` and `content-length` so chunked
-        //    requests forwarded as `Full<Bytes>` never corrupt HTTP/1.1 framing.
+        // 0. validate_bound_secrets rejects empty, wildcard, and metadata allowed_hosts.
+        for bad_hosts in [
+            Vec::<String>::new(),
+            vec!["*".to_owned()],
+            vec!["*.com".to_owned()],
+            vec!["169.254.169.254".to_owned()],
+            vec!["0251.0376.0251.0376".to_owned()],
+        ] {
+            let bad = ProxySecretBinding {
+                placeholder_token: "C1_PROXY_TOKEN_BADHOSTS".to_owned(),
+                header_name: "Authorization".to_owned(),
+                secret_material: SecretValue::new("sk-secret"),
+                allowed_hosts: bad_hosts.clone(),
+            };
+            assert!(
+                validate_bound_secrets(&[bad]).is_err(),
+                "must reject invalid bound_secrets allowed_hosts={bad_hosts:?}"
+            );
+        }
+
+        // 1. Outbound header sanitizer strips `transfer-encoding`, `content-length`, `expect`,
+        //    `upgrade`, and Connection-nominated hop-by-hop headers.
         let mut raw_hdrs = HeaderMap::new();
         raw_hdrs.insert(
             HeaderName::from_static("transfer-encoding"),
@@ -1963,21 +2198,42 @@ mod tests {
             HeaderValue::from_static("999"),
         );
         raw_hdrs.insert(
+            HeaderName::from_static("expect"),
+            HeaderValue::from_static("100-continue"),
+        );
+        raw_hdrs.insert(
+            HeaderName::from_static("upgrade"),
+            HeaderValue::from_static("h2c"),
+        );
+        raw_hdrs.insert(
+            HeaderName::from_static("connection"),
+            HeaderValue::from_static("keep-alive, x-hop-secret"),
+        );
+        raw_hdrs.insert(
+            HeaderName::from_static("x-hop-secret"),
+            HeaderValue::from_static("drop-me"),
+        );
+        raw_hdrs.insert(
             HeaderName::from_static("x-keep"),
             HeaderValue::from_static("ok"),
         );
         let cleaned = sanitize_outbound_headers(&raw_hdrs);
         assert!(!cleaned.contains_key("transfer-encoding"));
         assert!(!cleaned.contains_key("content-length"));
+        assert!(!cleaned.contains_key("expect"));
+        assert!(!cleaned.contains_key("upgrade"));
+        assert!(!cleaned.contains_key("x-hop-secret"));
         assert_eq!(
             cleaned.get("x-keep").and_then(|v| v.to_str().ok()),
             Some("ok")
         );
 
-        // 2. CONNECT to metadata/special targets with EMPTY allowlist MUST record `suggested_grant: None`.
-        let (vtx, mut vrx) = mpsc::channel(8);
+        // 2. CONNECT to metadata/special targets (including legacy octal/hex/decimal IPv4 IMDS)
+        //    MUST record `suggested_grant: None`.
+        let (vtx, mut vrx) = mpsc::channel(16);
         let caps = SandboxCapabilities {
             tier: SandboxTier::WorkspaceWrite,
+            allowed_network_hosts: vec!["127.0.0.1".to_owned()],
             enforce_egress_proxy: true,
             ..SandboxCapabilities::default()
         };
@@ -1991,8 +2247,13 @@ mod tests {
 
         for target in [
             "169.254.169.254:80",
+            "0251.0376.0251.0376:80",
+            "169.254.43518:80",
+            "2852039166:80",
+            "0xa9fea9fe:80",
             "[fd00:0ec2::254]:80",
             "metadata.google.internal:80",
+            "sub.instance-data.ec2.internal:80",
             "100.100.100.200:80",
         ] {
             let mut stream = TcpStream::connect(handle.listen_addr()).await.unwrap();
@@ -2010,22 +2271,251 @@ mod tests {
             );
         }
 
-        // 3. Plain HTTP request with duplicate Host headers is rejected with 400 Bad Request.
-        let mut stream = TcpStream::connect(handle.listen_addr()).await.unwrap();
-        stream
-            .write_all(
-                b"GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\nHost: evil.test\r\n\r\n",
+        // 3. Even with 127.0.0.1 granted, connecting back to the proxy's own listen port is blocked (no self-loop DoS).
+        let self_port = handle.port();
+        for raw_req in [
+            format!("CONNECT 127.0.0.1:{self_port} HTTP/1.1\r\nHost: 127.0.0.1:{self_port}\r\n\r\n"),
+            format!("GET http://127.0.0.1:{self_port}/ HTTP/1.1\r\nHost: 127.0.0.1:{self_port}\r\n\r\n"),
+        ] {
+            let mut stream = TcpStream::connect(handle.listen_addr()).await.unwrap();
+            stream.write_all(raw_req.as_bytes()).await.unwrap();
+            let mut buf = vec![0u8; 1024];
+            let n = stream.read(&mut buf).await.unwrap();
+            let resp = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                resp.starts_with("HTTP/1.1 403"),
+                "proxy self-loopback must return 403, got: {resp}"
+            );
+            let denied = vrx.recv().await.expect("expected self-loopback violation");
+            assert_eq!(denied.suggested_grant, None);
+        }
+
+        // 4. Duplicate/mismatched Host headers on CONNECT and plain HTTP are rejected with 400.
+        for bad_req in [
+            "GET http://example.test/ HTTP/1.1\r\nHost: example.test\r\nHost: evil.test\r\n\r\n",
+            "GET http://example.test:8080/ HTTP/1.1\r\nHost: example.test:9999\r\n\r\n",
+            "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:9999\r\n\r\n",
+            "CONNECT example.test:443 HTTP/1.1\r\nHost: example.test:443\r\nHost: evil.test:443\r\n\r\n",
+        ] {
+            let mut stream = TcpStream::connect(handle.listen_addr()).await.unwrap();
+            stream.write_all(bad_req.as_bytes()).await.unwrap();
+            let mut buf = vec![0u8; 1024];
+            let n = stream.read(&mut buf).await.unwrap();
+            let resp = String::from_utf8_lossy(&buf[..n]);
+            assert!(
+                resp.starts_with("HTTP/1.1 400"),
+                "malformed/smuggled request must return 400, req={bad_req:?} got: {resp}"
+            );
+        }
+
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn mitm_chunked_expect_continue_secret_injection_keepalive_and_host_port_smuggling() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Mint an upstream test CA + leaf cert for `api.vendor.test`.
+        let (up_ca_cert, up_ca_key) = generate_ephemeral_ca().unwrap();
+        let up_server_cfg =
+            mint_leaf_server_config("api.vendor.test", &up_ca_cert, &up_ca_key).unwrap();
+        let up_acceptor = TlsAcceptor::from(up_server_cfg);
+        let up_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+
+        let (seen_tx, mut seen_rx) = mpsc::channel::<(String, String, usize, bool)>(8);
+        let up_task = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((tcp, _)) = up_listener.accept().await else {
+                    break;
+                };
+                let acceptor = up_acceptor.clone();
+                let seen_tx = seen_tx.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let seen_tx = seen_tx.clone();
+                        async move {
+                            let host = req
+                                .headers()
+                                .get(http::header::HOST)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_owned();
+                            let auth = req
+                                .headers()
+                                .get(http::header::AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_owned();
+                            let had_expect = req.headers().contains_key("expect");
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            let _ = seen_tx.send((host, auth, body.len(), had_expect)).await;
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("connection", "close")
+                                    .header("x-upstream", "ok")
+                                    .body(Full::new(Bytes::from("upstream-ok")))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(tls), svc)
+                        .await;
+                });
+            }
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "c1-proxy-mitm-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let (vtx, mut vrx) = mpsc::channel(8);
+        let caps = SandboxCapabilities {
+            tier: SandboxTier::WorkspaceWrite,
+            allowed_network_hosts: vec!["api.vendor.test".to_owned()],
+            bound_secrets: vec![ProxySecretBinding {
+                placeholder_token: "C1_PROXY_TOKEN_MITM1234".to_owned(),
+                header_name: "Authorization".to_owned(),
+                secret_material: SecretValue::new("sk-real-mitm-secret"),
+                allowed_hosts: vec!["api.vendor.test".to_owned()],
+            }],
+            enforce_egress_proxy: true,
+            ..SandboxCapabilities::default()
+        };
+        let overrides = Arc::new(
+            ProxyNetworkOverrides::default()
+                .with_host("api.vendor.test", up_addr)
+                .with_upstream_root_der(up_ca_cert.der().to_vec()),
+        );
+        let handle = start_egress_proxy(EgressProxyStartParams {
+            capabilities: &caps,
+            job_tmp_dir: Some(&tmp_dir),
+            overrides: Some(overrides),
+            violations: ViolationReporter::Channel(vtx),
+        })
+        .unwrap();
+
+        // 1. Outer CONNECT URI placeholder exfil attempt MUST be blocked with SecretHostMismatch.
+        {
+            let mut s = TcpStream::connect(handle.listen_addr()).await.unwrap();
+            s.write_all(
+                b"CONNECT C1_PROXY_TOKEN_MITM1234.evil.test:443 HTTP/1.1\r\nHost: unrelated.test:443\r\n\r\n",
             )
             .await
             .unwrap();
-        let mut buf = vec![0u8; 1024];
-        let n = stream.read(&mut buf).await.unwrap();
-        let resp = String::from_utf8_lossy(&buf[..n]);
+            let mut buf = vec![0u8; 1024];
+            let n = s.read(&mut buf).await.unwrap();
+            let resp = String::from_utf8_lossy(&buf[..n]);
+            assert!(resp.starts_with("HTTP/1.1 403"), "got: {resp}");
+            let denied = vrx.recv().await.expect("expected SecretHostMismatch");
+            assert_eq!(denied.kind, CapabilityKind::SecretHostMismatch);
+            assert_eq!(denied.suggested_grant, None);
+        }
+
+        // 2. Open CONNECT tunnel to api.vendor.test:443 and trust ephemeral proxy-ca.pem.
+        let mut raw_tcp = TcpStream::connect(handle.listen_addr()).await.unwrap();
+        raw_tcp
+            .write_all(b"CONNECT api.vendor.test:443 HTTP/1.1\r\nHost: api.vendor.test:443\r\n\r\n")
+            .await
+            .unwrap();
+        let mut hdr_buf = vec![0u8; 256];
+        let n = raw_tcp.read(&mut hdr_buf).await.unwrap();
         assert!(
-            resp.starts_with("HTTP/1.1 400"),
-            "duplicate Host header must return 400, got: {resp}"
+            String::from_utf8_lossy(&hdr_buf[..n]).starts_with("HTTP/1.1 200"),
+            "CONNECT must succeed"
+        );
+
+        let ca_pem = std::fs::read(handle.proxy_ca_path().unwrap()).unwrap();
+        let cert = <CertificateDer<'static> as rustls_pki_types::pem::PemObject>::from_pem_slice(
+            &ca_pem,
+        )
+        .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(cert).unwrap();
+        let client_tls = Arc::new(
+            rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+        );
+        let connector = TlsConnector::from(client_tls);
+        let mut tls_stream = connector
+            .connect(
+                ServerName::try_from("api.vendor.test").unwrap(),
+                raw_tcp,
+            )
+            .await
+            .unwrap();
+
+        // 3. Send a >1 KiB chunked POST with `Expect: 100-continue` and secret placeholder!
+        let payload = "x".repeat(2048);
+        let chunked_req = format!(
+            "POST /v1/upload HTTP/1.1\r\nHost: api.vendor.test\r\nAuthorization: Bearer C1_PROXY_TOKEN_MITM1234\r\nExpect: 100-continue\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+            payload.len(),
+            payload
+        );
+        tls_stream.write_all(chunked_req.as_bytes()).await.unwrap();
+        let mut resp1 = Vec::new();
+        let mut chunk_buf = [0u8; 1024];
+        for _ in 0..4 {
+            let n1 = tls_stream.read(&mut chunk_buf).await.unwrap();
+            assert!(n1 > 0, "unexpected EOF waiting for MITM POST response");
+            resp1.extend_from_slice(&chunk_buf[..n1]);
+            if String::from_utf8_lossy(&resp1).contains("upstream-ok") {
+                break;
+            }
+        }
+        let resp1_str = String::from_utf8_lossy(&resp1);
+        assert!(
+            resp1_str.contains("HTTP/1.1 200") && resp1_str.contains("upstream-ok"),
+            "chunked MITM POST must succeed (after optional 100 Continue), got: {resp1_str}"
+        );
+        let (seen_host, seen_auth, seen_len, seen_expect) = seen_rx.recv().await.unwrap();
+        assert_eq!(seen_host, "api.vendor.test");
+        assert_eq!(seen_auth, "Bearer sk-real-mitm-secret");
+        assert_eq!(seen_len, 2048);
+        assert!(!seen_expect, "Expect: 100-continue must be stripped before upstream");
+
+        // 4. Reuse the SAME keep-alive TLS tunnel for a second request (verifies upstream `Connection: close` was stripped!).
+        tls_stream
+            .write_all(b"GET /v1/ping HTTP/1.1\r\nHost: api.vendor.test\r\nAuthorization: Bearer C1_PROXY_TOKEN_MITM1234\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp2 = vec![0u8; 1024];
+        let n2 = tls_stream.read(&mut resp2).await.unwrap();
+        let resp2_str = String::from_utf8_lossy(&resp2[..n2]);
+        assert!(
+            resp2_str.starts_with("HTTP/1.1 200") && resp2_str.contains("upstream-ok"),
+            "second keep-alive request over same MITM tunnel must succeed, got: {resp2_str}"
+        );
+        let (_, seen_auth2, _, _) = seen_rx.recv().await.unwrap();
+        assert_eq!(seen_auth2, "Bearer sk-real-mitm-secret");
+
+        // 5. Inner Host port-spoofing (`Host: api.vendor.test:9999`) MUST return 400 Bad Request.
+        tls_stream
+            .write_all(b"GET /v1/spoof HTTP/1.1\r\nHost: api.vendor.test:9999\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp3 = vec![0u8; 1024];
+        let n3 = tls_stream.read(&mut resp3).await.unwrap();
+        let resp3_str = String::from_utf8_lossy(&resp3[..n3]);
+        assert!(
+            resp3_str.starts_with("HTTP/1.1 400"),
+            "mismatched Host port inside MITM tunnel must return 400, got: {resp3_str}"
         );
 
         handle.shutdown().await;
+        up_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

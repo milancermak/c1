@@ -406,6 +406,7 @@ component C1App
   state mcpSecretEnvInput = ""
   state mcpSecretAllowedHostsInput = ""
   state egressHostInput = ""
+  state egressGrantFromInput = false
   state pendingDeleteMcpSecretId = ""
   state mcpCatalogQuery = ""
   state mcpCatalogServer = ""
@@ -680,10 +681,12 @@ component C1App
 
   action allowBlockedEgress(host: string, violationId: string)
     actionError = ""
+    egressGrantFromInput = false
     send egressGranted = grantEgressHost(workspace.projectId, host, violationId)
 
   action allowEgressPack(packId: string, violationId: string)
     actionError = ""
+    egressGrantFromInput = false
     send egressGranted = grantEgressPack(workspace.projectId, packId, violationId)
 
   action editEgressHost(v: string)
@@ -692,14 +695,16 @@ component C1App
   action grantCustomEgressHost
     if canGrantCustomEgress
       actionError = ""
+      egressGrantFromInput = true
       send egressGranted = grantEgressHost(workspace.projectId, egressHostInput.trim(), "")
 
   action afterEgressGrant
     let err = match egressGranted { case some(r) => r.error, case none => "" }
     if err != ""
       actionError = err
-    else
+    else if egressGrantFromInput
       egressHostInput = ""
+    egressGrantFromInput = false
 
   action dismissBlockedEgressAction(violationId: string)
     actionError = ""

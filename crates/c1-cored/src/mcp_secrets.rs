@@ -388,6 +388,15 @@ pub fn normalize_secret_bundle(
         headers.insert(key.to_owned(), val.to_owned());
     }
 
+    let mut allowed_hosts_set = BTreeSet::new();
+    for raw_host in &bundle.allowed_hosts {
+        if raw_host.trim().is_empty() {
+            continue;
+        }
+        allowed_hosts_set.insert(normalize_host_pattern(raw_host)?);
+    }
+    let allowed_hosts: Vec<String> = allowed_hosts_set.into_iter().collect();
+
     let mut env = BTreeMap::new();
     for (raw_key, raw_val) in &bundle.env {
         let key = raw_key.trim();
@@ -403,17 +412,13 @@ pub fn normalize_secret_bundle(
         if raw_val.contains('\0') {
             return Err(format!("Invalid NUL byte in MCP secret env var {key}"));
         }
+        if !allowed_hosts.is_empty() && raw_val.chars().any(|c| matches!(c, '\r' | '\n')) {
+            return Err(format!(
+                "Invalid CR/LF control characters in zero-secret proxy env var {key}"
+            ));
+        }
         env.insert(key.to_owned(), raw_val.clone());
     }
-
-    let mut allowed_hosts_set = BTreeSet::new();
-    for raw_host in &bundle.allowed_hosts {
-        if raw_host.trim().is_empty() {
-            continue;
-        }
-        allowed_hosts_set.insert(normalize_host_pattern(raw_host)?);
-    }
-    let allowed_hosts: Vec<String> = allowed_hosts_set.into_iter().collect();
 
     if bearer_token.is_none() && headers.is_empty() && env.is_empty() {
         return Err(
@@ -1040,5 +1045,14 @@ mod tests {
         assert!(verify_secret_host_allowed(&norm, "[0:0:0:0:0:0:0:1]").is_ok());
         assert!(verify_secret_host_allowed(&norm, "vendor.test").is_err());
         assert!(verify_secret_host_allowed(&norm, "evil.test").is_err());
+
+        // Zero-secret proxy env vars must reject CR/LF control bytes when allowed_hosts is set.
+        let crlf_env_bundle = McpSecretBundle {
+            bearer_token: None,
+            headers: BTreeMap::new(),
+            env: BTreeMap::from([("API_TOKEN".to_owned(), "tok\r\nX-Injected: 1".to_owned())]),
+            allowed_hosts: vec!["api.vendor.test".to_owned()],
+        };
+        assert!(normalize_secret_bundle(&crlf_env_bundle).is_err());
     }
 }

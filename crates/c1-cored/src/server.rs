@@ -1377,26 +1377,35 @@ async fn open_project_slot(
                             let detail = detail.clone();
                             let target = target.clone();
                             async move {
-                                let mut doc = tx
-                                    .conversation_doc(
-                                        c1_blocked_egress_doc(),
-                                        ROOT_CONVERSATION_ID,
-                                    )
-                                    .await?;
-                                record_blocked_egress_entry(
-                                    &mut doc,
-                                    &RecordBlockedEgressInput {
-                                        denied: &denied,
-                                        source: &source,
-                                        call_id: None,
-                                        epoch: current_epoch,
-                                        executor_id: &executor_id,
-                                        executor_generation: &executor_generation,
-                                        workspace_root: &workspace_root,
-                                        now_ms,
-                                    },
-                                );
-                                doc.flush()?;
+                                if tx.conversation(ROOT_CONVERSATION_ID).await?.is_none() {
+                                    tx.create_root_conversation().await?;
+                                }
+                                if matches!(
+                                    denied.kind,
+                                    c1_proto::exec::CapabilityKind::NetworkHost
+                                        | c1_proto::exec::CapabilityKind::SecretHostMismatch
+                                ) {
+                                    let mut doc = tx
+                                        .conversation_doc(
+                                            c1_blocked_egress_doc(),
+                                            ROOT_CONVERSATION_ID,
+                                        )
+                                        .await?;
+                                    record_blocked_egress_entry(
+                                        &mut doc,
+                                        &RecordBlockedEgressInput {
+                                            denied: &denied,
+                                            source: &source,
+                                            call_id: None,
+                                            epoch: current_epoch,
+                                            executor_id: &executor_id,
+                                            executor_generation: &executor_generation,
+                                            workspace_root: &workspace_root,
+                                            now_ms,
+                                        },
+                                    );
+                                    doc.flush()?;
+                                }
 
                                 let mut timeline = tx
                                     .conversation_doc(c1_timeline_doc(), ROOT_CONVERSATION_ID)
@@ -6305,6 +6314,9 @@ impl C1CoreDaemon {
                     let granted_hosts = granted_hosts.clone();
                     let timeline_title = timeline_title.clone();
                     async move {
+                        if tx.conversation(ROOT_CONVERSATION_ID).await?.is_none() {
+                            tx.create_root_conversation().await?;
+                        }
                         let mut policy_doc = tx
                             .conversation_doc(c1_policy_rules_doc(), ROOT_CONVERSATION_ID)
                             .await?;
@@ -6425,6 +6437,9 @@ impl C1CoreDaemon {
                 move |tx| {
                     let clean_vid = clean_vid.clone();
                     async move {
+                        if tx.conversation(ROOT_CONVERSATION_ID).await?.is_none() {
+                            tx.create_root_conversation().await?;
+                        }
                         let mut doc = tx
                             .conversation_doc(c1_blocked_egress_doc(), ROOT_CONVERSATION_ID)
                             .await?;
@@ -9435,9 +9450,12 @@ impl C1CoreDaemon {
         {
             clean_allowed_hosts.push(norm);
         }
+        let has_non_empty_headers = headers
+            .iter()
+            .any(|(k, v)| !k.trim().is_empty() && !v.trim().is_empty());
         if server_cfg.transport == McpTransportKind::Stdio
             && clean_allowed_hosts.is_empty()
-            && (!headers.is_empty()
+            && (has_non_empty_headers
                 || bearer_token.as_deref().is_some_and(|t| !t.trim().is_empty()))
         {
             return error_resp(

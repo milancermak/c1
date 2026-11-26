@@ -519,7 +519,7 @@ pub fn resolve_matching_blocked_egress(
         if entry.dismissed_at_ms.is_some() || entry.resolved_at_ms.is_some() {
             continue;
         }
-        if entry.kind != CapabilityKind::NetworkHost {
+        if entry.kind != CapabilityKind::NetworkHost || entry.suggested_grant.is_none() {
             continue;
         }
         let host_match = granted_hosts
@@ -1387,6 +1387,47 @@ pub fn classify_tool_call(
             };
         }
 
+        if let Some(ref segs) = cwd_segments
+            && (is_git_internal_segments(segs) || segs.iter().any(|s| is_sensitive_segment(s)))
+        {
+            return ToolCallClassification {
+                tier: 3,
+                sandbox: Some(tier_sbx),
+                allow_sensitive: false,
+                risk_reason: format!(
+                    "Working directory targets protected or sensitive path{cred_suffix}"
+                ),
+                can_grant_epoch: false,
+                policy_scope_kind: None,
+            };
+        }
+
+        if command_references_secrets(command) {
+            return ToolCallClassification {
+                tier: 3,
+                sandbox: Some(tier_sbx),
+                allow_sensitive: false,
+                risk_reason: format!(
+                    "Command references sensitive secret/credential paths{cred_suffix}"
+                ),
+                can_grant_epoch: false,
+                policy_scope_kind: None,
+            };
+        }
+
+        if command_has_destructive_pattern(command) {
+            return ToolCallClassification {
+                tier: 3,
+                sandbox: Some(tier_sbx),
+                allow_sensitive: false,
+                risk_reason: format!(
+                    "Contains potentially destructive or high-risk command pattern{cred_suffix}"
+                ),
+                can_grant_epoch: false,
+                policy_scope_kind: None,
+            };
+        }
+
         if has_proxy_credentials_param {
             let reason = if requested_credentials.is_empty() {
                 "Sandboxed command requesting host-bound zero-secret proxy credentials".to_owned()
@@ -1401,42 +1442,6 @@ pub fn classify_tool_call(
                 sandbox: Some(tier_sbx),
                 allow_sensitive: false,
                 risk_reason: reason,
-                can_grant_epoch: false,
-                policy_scope_kind: None,
-            };
-        }
-
-        if let Some(ref segs) = cwd_segments
-            && (is_git_internal_segments(segs) || segs.iter().any(|s| is_sensitive_segment(s)))
-        {
-            return ToolCallClassification {
-                tier: 3,
-                sandbox: Some(tier_sbx),
-                allow_sensitive: false,
-                risk_reason: "Working directory targets protected or sensitive path".to_owned(),
-                can_grant_epoch: false,
-                policy_scope_kind: None,
-            };
-        }
-
-        if command_references_secrets(command) {
-            return ToolCallClassification {
-                tier: 3,
-                sandbox: Some(tier_sbx),
-                allow_sensitive: false,
-                risk_reason: "Command references sensitive secret/credential paths".to_owned(),
-                can_grant_epoch: false,
-                policy_scope_kind: None,
-            };
-        }
-
-        if command_has_destructive_pattern(command) {
-            return ToolCallClassification {
-                tier: 3,
-                sandbox: Some(tier_sbx),
-                allow_sensitive: false,
-                risk_reason: "Contains potentially destructive or high-risk command pattern"
-                    .to_owned(),
                 can_grant_epoch: false,
                 policy_scope_kind: None,
             };
@@ -2383,14 +2388,39 @@ mod egress_security_tests {
             },
         );
 
+        let ssrf_c = CapabilityDenied {
+            kind: CapabilityKind::NetworkHost,
+            target: "rebind.a.test".to_owned(),
+            reason: "blocked host resolving to 127.0.0.1".to_owned(),
+            suggested_grant: None,
+        };
+        record_blocked_egress_entry(
+            &mut state,
+            &RecordBlockedEgressInput {
+                denied: &ssrf_c,
+                source: "exec_job",
+                call_id: Some("c3"),
+                epoch: 1,
+                executor_id: "e1",
+                executor_generation: "g1",
+                workspace_root: "/ws",
+                now_ms: 12,
+            },
+        );
+
         // Granting an unrelated host must resolve ZERO entries.
         assert_eq!(
             resolve_matching_blocked_egress(&mut state, &["other.b.test".to_owned()], 20),
             0
         );
-        // Granting matching host resolves ONLY NetworkHost, NEVER SecretHostMismatch.
+        // Granting matching host resolves ONLY grantable NetworkHost, NEVER SecretHostMismatch
+        // or non-grantable SSRF/DNS-rebinding alerts (`suggested_grant: None`).
         assert_eq!(
-            resolve_matching_blocked_egress(&mut state, &["blocked.a.test".to_owned()], 21),
+            resolve_matching_blocked_egress(
+                &mut state,
+                &["blocked.a.test".to_owned(), "rebind.a.test".to_owned()],
+                21
+            ),
             1
         );
         assert!(
@@ -2404,12 +2434,20 @@ mod egress_security_tests {
         assert!(
             state
                 .items
+                .get("network_host:rebind.a.test")
+                .unwrap()
+                .resolved_at_ms
+                .is_none()
+        );
+        assert!(
+            state
+                .items
                 .get("secret_host_mismatch:blocked.a.test")
                 .unwrap()
                 .resolved_at_ms
                 .is_none()
         );
-        assert_eq!(dismiss_all_active_blocked_egress(&mut state, 30), 1);
+        assert_eq!(dismiss_all_active_blocked_egress(&mut state, 30), 2);
         assert!(
             state
                 .items
@@ -2457,6 +2495,25 @@ mod egress_security_tests {
             sec_and_cred.risk_reason.contains("stripe"),
             "got: {}",
             sec_and_cred.risk_reason
+        );
+
+        let destructive_and_cred = classify_tool_call(
+            "exec_job",
+            &serde_json::json!({
+                "command": "rm -rf /tmp/foo",
+                "sandbox": "workspace_write",
+                "credentials": ["github"]
+            }),
+            Some("/ws"),
+            Some("c1.exec"),
+        );
+        assert_eq!(destructive_and_cred.tier, 3);
+        assert!(!destructive_and_cred.can_grant_epoch);
+        assert!(
+            destructive_and_cred.risk_reason.contains("destructive")
+                && destructive_and_cred.risk_reason.contains("github"),
+            "must preserve destructive warning alongside credentials, got: {}",
+            destructive_and_cred.risk_reason
         );
     }
 }

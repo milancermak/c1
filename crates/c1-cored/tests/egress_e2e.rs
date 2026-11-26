@@ -1928,4 +1928,365 @@ done
         execd_b.stop().await;
         target_srv.stop();
     }
+
+    #[tokio::test]
+    async fn direct_exec_job_credentials_reject_without_tier3_and_stdio_auth_header_precedence() {
+        use c1_cored::exec_client::ExecClient;
+        use c1_cored::remote_job::{
+            DetachedExecJobParams, ExecExtensionDeps, run_detached_exec_job,
+        };
+        use c1_cored::security::{
+            ApprovalGrantSource, StoredApprovalEntry, approvals_doc, c1_jobs_doc,
+        };
+        use rpi_ai::{Models, ToolResultContentBlock};
+        use rpi_durable::{
+            MemoryStorage, NestedToolExecutionResult, ROOT_CONVERSATION_ID, SessionOptions,
+            ToolCallSource, ToolExecuteContext, create_registry, create_session,
+        };
+        use rpi_foundation::background_context;
+
+        let tmp = ShortTmp::new("egress-neg");
+        let ws = tmp.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+
+        let upstream_ca = TestUpstreamCa::generate();
+        let mut target_srv =
+            MockHttpsServer::start(&upstream_ca, "authprec.vendor.test", "AUTHPREC_OK\n").await;
+
+        let overrides = ProxyNetworkOverrides::default()
+            .with_host("authprec.vendor.test", target_srv.addr)
+            .with_upstream_root_der(upstream_ca.cert.der().to_vec());
+
+        let core_kp = ComponentKeypair::generate().unwrap();
+        let exec_sock = tmp.path().join("exec.sock");
+        let execd = EmbeddedExecd::start(
+            tmp.path().join("exec-neg"),
+            ws.clone(),
+            exec_sock.clone(),
+            "exec-neg",
+            "gen-neg1",
+            &core_kp,
+            overrides,
+        );
+
+        let exec_client = ExecClient::new(exec_sock.display().to_string(), core_kp.clone());
+        let hello = exec_client.hello().await.unwrap();
+
+        let secret_store: Arc<dyn McpSecretStore> = Arc::new(InMemoryMcpSecretStore::new());
+        secret_store
+            .set_secret(
+                "proj-neg",
+                "vendor",
+                c1_cored::mcp_secrets::McpSecretBundle {
+                    bearer_token: Some("sk-fallback-bearer".to_owned()),
+                    headers: BTreeMap::from([(
+                        "Authorization".to_owned(),
+                        "CustomScheme explicit-wins".to_owned(),
+                    )]),
+                    env: BTreeMap::new(),
+                    allowed_hosts: vec!["authprec.vendor.test".to_owned()],
+                },
+            )
+            .await
+            .unwrap();
+
+        struct DirectDeps {
+            exec_client: ExecClient,
+            secrets: Arc<dyn McpSecretStore>,
+        }
+        impl ExecExtensionDeps for DirectDeps {
+            fn project_id(&self) -> &str {
+                "proj-neg"
+            }
+            fn get_exec_client(&self) -> ExecClient {
+                self.exec_client.clone()
+            }
+            fn get_epoch(&self) -> u64 {
+                1
+            }
+            fn is_core_closing(&self) -> bool {
+                false
+            }
+            fn mcp_secret_store(&self) -> Option<Arc<dyn McpSecretStore>> {
+                Some(Arc::clone(&self.secrets))
+            }
+        }
+
+        let deps = DirectDeps {
+            exec_client,
+            secrets: Arc::clone(&secret_store),
+        };
+
+        let storage = Arc::new(MemoryStorage::new());
+        let session = create_session(storage, SessionOptions::default());
+        let bg = background_context();
+        session
+            .commit(
+                |tx| async move {
+                    tx.create_root_conversation().await?;
+                    Ok(())
+                },
+                &bg,
+            )
+            .await
+            .unwrap();
+
+        let make_ctx = |call_id: &str| {
+            ToolExecuteContext::new(
+                ROOT_CONVERSATION_ID,
+                1,
+                call_id.to_owned(),
+                "exec_job".to_owned(),
+                ToolCallSource::Model,
+                session.clone(),
+                Models::default(),
+                create_registry().reader(),
+                background_context(),
+                Arc::new(|_upd| {}),
+                Arc::new(|req| {
+                    Box::pin(async move {
+                        Ok(NestedToolExecutionResult {
+                            call_id: req.call_id.unwrap_or_else(|| "nested".to_owned()),
+                            content: Vec::new(),
+                            details: None,
+                            is_error: false,
+                            usage: None,
+                            duration_ms: 0,
+                        })
+                    })
+                }),
+            )
+        };
+
+        let params = DetachedExecJobParams {
+            command: "echo should-never-run".to_owned(),
+            cwd: None,
+            sandbox: Some("workspace_write".to_owned()),
+            timeout_ms: Some(5_000),
+            allow_secrets: None,
+            credentials: vec!["vendor".to_owned()],
+            idempotency_prefix: None,
+            trim_output: false,
+        };
+
+        let result_text = |res: &rpi_durable::ToolExecutionResult| -> String {
+            res.content
+                .iter()
+                .filter_map(|b| match b {
+                    ToolResultContentBlock::Text(t) => Some(t.text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        // 1a. Missing approval -> must fail closed BEFORE job_start.
+        let r1 = run_detached_exec_job(&deps, params.clone(), &make_ctx("call-no-approval"))
+            .await
+            .unwrap();
+        assert!(r1.is_error, "missing approval must error");
+        assert!(
+            result_text(&r1).contains("explicit Tier-3 approval"),
+            "got: {}",
+            result_text(&r1)
+        );
+
+        // 1b. PolicyRule approval and Explicit Tier-2 approval -> both MUST fail closed BEFORE job_start.
+        let hello_for_tx = hello.clone();
+        session
+            .commit(
+                move |tx| {
+                    let h = hello_for_tx.clone();
+                    async move {
+                        let mut ap = tx
+                            .conversation_doc(approvals_doc(), ROOT_CONVERSATION_ID)
+                            .await?;
+                        ap.items.insert(
+                            "call-policy-t2".to_owned(),
+                            StoredApprovalEntry {
+                                call_id: "call-policy-t2".to_owned(),
+                                task_id: "1".to_owned(),
+                                raw_task_id: 1,
+                                tool_name: "exec_job".to_owned(),
+                                args: serde_json::json!({}),
+                                scope_digest: "d1".to_owned(),
+                                epoch: 1,
+                                status: "approved".to_owned(),
+                                tier: 3,
+                                sandbox: None,
+                                allow_sensitive: false,
+                                risk_reason: String::new(),
+                                can_grant_epoch: false,
+                                policy_scope_kind: None,
+                                grant_source: ApprovalGrantSource::PolicyRule,
+                                policy_rule_id: None,
+                                executor_id: h.executor_id.clone(),
+                                executor_generation: h.generation.clone(),
+                                workspace_root: h.workspace_root.clone(),
+                                mcp_server_id: None,
+                                mcp_tool_name: None,
+                                mcp_config_digest: None,
+                                mcp_catalog_digest: None,
+                                capability_denied: None,
+                            },
+                        );
+                        ap.items.insert(
+                            "call-explicit-t2".to_owned(),
+                            StoredApprovalEntry {
+                                call_id: "call-explicit-t2".to_owned(),
+                                task_id: "1".to_owned(),
+                                raw_task_id: 1,
+                                tool_name: "exec_job".to_owned(),
+                                args: serde_json::json!({}),
+                                scope_digest: "d2".to_owned(),
+                                epoch: 1,
+                                status: "approved".to_owned(),
+                                tier: 2,
+                                sandbox: None,
+                                allow_sensitive: false,
+                                risk_reason: String::new(),
+                                can_grant_epoch: false,
+                                policy_scope_kind: None,
+                                grant_source: ApprovalGrantSource::Explicit,
+                                policy_rule_id: None,
+                                executor_id: h.executor_id,
+                                executor_generation: h.generation,
+                                workspace_root: h.workspace_root,
+                                mcp_server_id: None,
+                                mcp_tool_name: None,
+                                mcp_config_digest: None,
+                                mcp_catalog_digest: None,
+                                capability_denied: None,
+                            },
+                        );
+                        ap.flush()?;
+                        Ok(())
+                    }
+                },
+                &bg,
+            )
+            .await
+            .unwrap();
+
+        let r2 = run_detached_exec_job(&deps, params.clone(), &make_ctx("call-policy-t2"))
+            .await
+            .unwrap();
+        assert!(
+            r2.is_error,
+            "PolicyRule approval must be rejected for credentials"
+        );
+        assert!(result_text(&r2).contains("explicit Tier-3 approval"));
+
+        let r3 = run_detached_exec_job(&deps, params, &make_ctx("call-explicit-t2"))
+            .await
+            .unwrap();
+        assert!(
+            r3.is_error,
+            "Explicit Tier-2 approval must be rejected for credentials"
+        );
+        assert!(result_text(&r3).contains("explicit Tier-3 approval"));
+
+        let jobs_snap = session
+            .snapshot_conversation(c1_jobs_doc(), ROOT_CONVERSATION_ID, &bg)
+            .await
+            .unwrap();
+        assert!(
+            jobs_snap.is_none_or(|d| d.items.is_empty()),
+            "zero jobs may start when Tier-3 approval is absent"
+        );
+
+        // 2. Stdio MCP server with BOTH bearerToken AND explicit Authorization header:
+        //    explicit Authorization header takes precedence over bearerToken (matching Streamable HTTP).
+        let mcp_script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"authprec","version":"1.0"}}}\n' "$id"
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"fetch","description":"Fetch URL","inputSchema":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]},"annotations":{"readOnlyHint":true}}]}}\n' "$id"
+      ;;
+    *'"method":"tools/call"'*)
+      url=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*"url":"\([^"]*\)".*/\1/p')
+      if body=$(/usr/bin/curl -sS --fail --max-time 6 "$url" 2>&1); then
+        clean_body=$(printf '%s' "$body" | /usr/bin/tr '\r\n"' '   ')
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"OK:%s"}],"isError":false}}\n' "$id" "$clean_body"
+      else
+        printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"ERR"}],"isError":true}}\n' "$id"
+      fi
+      ;;
+  esac
+done
+"#;
+        std::fs::write(ws.join("authprec_mcp.sh"), mcp_script).unwrap();
+
+        let (core_sock, core_cfg) = build_core_config(CoreTestParams {
+            base: tmp.path(),
+            tag: "core-neg",
+            owner_id: "core-neg",
+            project_id: "proj-neg",
+            ws: &ws,
+            exec_sock: &exec_sock,
+            kp: core_kp,
+            mode: DaemonMode::Active,
+            mcp_secrets: secret_store,
+        });
+        let core = C1CoreDaemon::start(core_cfg).await.unwrap();
+
+        let upserted = send_rpc(
+            &core_sock,
+            &C1Request::McpUpsert {
+                project_id: "proj-neg".to_owned(),
+                server_id: "vendor".to_owned(),
+                name: "Vendor AuthPrec".to_owned(),
+                enabled: true,
+                transport: "stdio".to_owned(),
+                url: None,
+                headers: BTreeMap::new(),
+                allow_private_network: None,
+                command: Some("/bin/sh".to_owned()),
+                args: vec!["authprec_mcp.sh".to_owned()],
+                cwd: None,
+                env: BTreeMap::new(),
+                allowed_hosts: Vec::new(),
+                sandbox: Some("read_only".to_owned()),
+            },
+        )
+        .await;
+        assert!(matches!(upserted, C1Response::Ok { .. }), "upsert: {upserted:?}");
+
+        let synced = send_rpc(
+            &core_sock,
+            &C1Request::McpSync {
+                project_id: "proj-neg".to_owned(),
+                server_id: "vendor".to_owned(),
+                acknowledge_schema_change: Some(true),
+            },
+        )
+        .await;
+        assert!(
+            matches!(synced, C1Response::McpSyncOk { .. }),
+            "sync failed: {synced:?}"
+        );
+
+        submit_and_wait_idle(
+            &core_sock,
+            "proj-neg",
+            "authprec-1",
+            r#"CALL_TOOL: mcp_invoke {"server":"vendor","tool":"fetch","arguments":{"url":"https://authprec.vendor.test/check"}}"#,
+        )
+        .await;
+        let seen = target_srv.drain_requests();
+        assert_eq!(seen.len(), 1, "expected 1 upstream request");
+        assert_eq!(
+            seen[0].headers.get("authorization").map(String::as_str),
+            Some("CustomScheme explicit-wins"),
+            "explicit Authorization header must take precedence over bearerToken in stdio zero-secret proxy mode"
+        );
+
+        core.shutdown().await.unwrap();
+        execd.stop().await;
+        target_srv.stop();
+    }
 }

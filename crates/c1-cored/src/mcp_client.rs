@@ -979,7 +979,10 @@ async fn spawn_stdio_transport_session(
                 if kt.is_empty() {
                     continue;
                 }
-                if !is_safe_mcp_env_key(kt) || is_disallowed_mcp_env_key(kt) || v.contains('\0') {
+                if !is_safe_mcp_env_key(kt)
+                    || is_disallowed_mcp_env_key(kt)
+                    || v.chars().any(|c| matches!(c, '\r' | '\n' | '\0'))
+                {
                     return Err(McpClientError::Transport(format!(
                         "Invalid or disallowed secret env var {kt} on MCP stdio server {}",
                         config.server_id
@@ -995,7 +998,13 @@ async fn spawn_stdio_transport_session(
                     allowed_hosts: secret_hosts.clone(),
                 });
             }
-            if let Some(ref bearer) = bundle.bearer_token {
+            let has_explicit_auth_header = bundle
+                .headers
+                .keys()
+                .any(|k| k.trim().eq_ignore_ascii_case("authorization"));
+            if let Some(ref bearer) = bundle.bearer_token
+                && !has_explicit_auth_header
+            {
                 bound_secrets.push(ProxySecretBinding {
                     placeholder_token: String::new(),
                     header_name: "Authorization".to_owned(),

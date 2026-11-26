@@ -422,6 +422,7 @@ async fn has_explicit_call_approval(
     epoch: u64,
     hello: &ExecHelloInfo,
     require_sensitive: bool,
+    require_tier3: bool,
 ) -> Result<bool, DurableError> {
     let approvals = ctx
         .session
@@ -433,6 +434,7 @@ async fn has_explicit_call_approval(
 
     if entry.grant_source != ApprovalGrantSource::Explicit
         || (require_sensitive && !entry.allow_sensitive)
+        || (require_tier3 && entry.tier < 3)
         || entry.epoch != epoch
         || entry.executor_id != hello.executor_id
         || entry.executor_generation != hello.generation
@@ -470,7 +472,7 @@ async fn has_explicit_sensitive_approval(
     epoch: u64,
     hello: &ExecHelloInfo,
 ) -> Result<bool, DurableError> {
-    has_explicit_call_approval(ctx, epoch, hello, true).await
+    has_explicit_call_approval(ctx, epoch, hello, true, true).await
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -876,7 +878,7 @@ pub async fn run_detached_exec_job(
                 allow_sensitive = true;
             }
             if !params.credentials.is_empty()
-                && !has_explicit_call_approval(ctx, epoch, &hello, false).await?
+                && !has_explicit_call_approval(ctx, epoch, &hello, false, true).await?
             {
                 let msg = "Refusing exec_job with zero-secret proxy credentials without an explicit Tier-3 approval for this call";
                 return Ok(ToolExecutionResult::error_text(msg));
