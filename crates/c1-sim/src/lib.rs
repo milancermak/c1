@@ -7,6 +7,7 @@
 //! `Mutex`/`RwLock`.
 
 pub mod authority_sim;
+pub mod browser_sim;
 pub mod core_sim;
 pub mod durable_sim;
 pub mod execd;

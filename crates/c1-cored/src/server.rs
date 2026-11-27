@@ -67,6 +67,10 @@ use crate::backups::{
     CreateProjectBackupParams, create_project_backup_sync, list_project_backups_sync,
     read_verified_backup_bytes_sync, verify_project_backup_sync,
 };
+use crate::browser::{
+    C1BrowserExtensionDeps, create_browser_codemode_globals, create_c1_browser_extension,
+    secondary_browser_catalog_tools,
+};
 use crate::compaction::{
     C1CompactionStrategy, DEFAULT_KEEP_RECENT_TOKENS, DEFAULT_RESERVE_TOKENS,
     KvCacheTelemetryInput, c1_compaction_doc, compaction_doc_to_view, compute_kv_cache_telemetry,
@@ -122,6 +126,7 @@ use crate::profile::{
     ProfileStore, ProfileSyncSnapshot, UpsertHostInput, UpsertOperatorPreferenceInput,
     UpsertProjectInput,
 };
+use crate::records::ProjectRecordsStore;
 use crate::remote_job::{ExecExtensionDeps, create_exec_extension};
 use crate::security::{
     C1SecurityGate, CrossEpochRebindDecision, DecideApprovalParams, ExecutorIdentitySnapshot,
@@ -939,6 +944,7 @@ struct SlotHandle {
     storage: GatedStorage<SqliteStorage>,
     harness: Harness,
     memory: ProjectMemoryStore,
+    records: ProjectRecordsStore,
     mcp_catalog: McpCatalogStore,
     mcp_clients: McpClientManager,
 }
@@ -1017,6 +1023,7 @@ impl SlotHandle {
         let _ = self.harness.close(&bg).await;
         let _ = self.mcp_clients.close_all().await;
         let _ = self.mcp_catalog.close().await;
+        let _ = self.records.close().await;
         let _ = self.memory.close().await;
     }
 }
@@ -1360,6 +1367,11 @@ async fn open_project_slot(
         memory.ensure_schema().await?;
     }
 
+    let records = ProjectRecordsStore::open_lazy(&db_path, read_only)?;
+    if !read_only {
+        records.ensure_schema().await?;
+    }
+
     let mcp_catalog = if read_only && !db_path.exists() {
         McpCatalogStore::in_memory()?
     } else {
@@ -1369,6 +1381,15 @@ async fn open_project_slot(
             Err(err) => return Err(err),
         }
     };
+    if !read_only {
+        let _ = mcp_catalog
+            .replace_server_tools(
+                "c1.browser",
+                "C1 Browser",
+                secondary_browser_catalog_tools(),
+            )
+            .await;
+    }
 
     let initial_epoch = authority.as_ref().map_or(1, |a| a.epoch);
     let epoch = Arc::new(AtomicU64::new(initial_epoch));
@@ -1760,6 +1781,8 @@ async fn open_project_slot(
         });
 
     let epoch_for_mcp = Arc::clone(&epoch);
+    let get_servers_for_browser = Arc::clone(&get_servers);
+    let get_egress_for_browser = Arc::clone(&get_egress_hosts);
     let mcp_ext = create_c1_mcp_extension(C1McpExtensionDeps {
         project_id: params.project_id.clone(),
         get_epoch: Some(Arc::new(move || epoch_for_mcp.load(Ordering::Acquire))),
@@ -1782,6 +1805,7 @@ async fn open_project_slot(
         params.built_models.models.clone(),
         Arc::new(exec_bridge.clone()),
     );
+    base_mod_deps.records = Some(records.clone());
     base_mod_deps.get_epoch = Arc::new(move || epoch_for_mod.load(Ordering::Acquire));
     base_mod_deps.inspect_project = Arc::clone(&params.inspect_cb);
 
@@ -1815,13 +1839,29 @@ async fn open_project_slot(
         })
     });
 
-    let codemode_ext = create_codemode_extension(DurableCodemodeOptions::new(Arc::clone(
-        &params.codemode_sandbox,
-    )));
+    let epoch_for_browser = Arc::clone(&epoch);
+    let exec_rx_for_browser = exec_rx.clone();
+    let change_tx_for_browser = Arc::clone(&params.change_tx);
+    let browser_deps = C1BrowserExtensionDeps {
+        project_id: params.project_id.clone(),
+        get_epoch: Arc::new(move || epoch_for_browser.load(Ordering::Acquire)),
+        get_primary_exec: Arc::new(move || exec_rx_for_browser.borrow().clone()),
+        get_local_desktop_exec: Arc::new(|| None),
+        get_mcp_servers: get_servers_for_browser,
+        get_egress_hosts: get_egress_for_browser,
+        notify_change: Arc::new(move || bump_change(&change_tx_for_browser)),
+    };
+    let browser_globals = create_browser_codemode_globals(browser_deps.clone());
+    let browser_ext = create_c1_browser_extension(browser_deps);
+
+    let codemode_ext = create_codemode_extension(
+        DurableCodemodeOptions::new(Arc::clone(&params.codemode_sandbox))
+            .with_globals(browser_globals),
+    );
     let exec_ext = create_exec_extension(Arc::new(exec_bridge));
     let os_ext = create_c1_os_extension(base_mod_deps.clone());
 
-    let mut extensions = vec![codemode_ext, exec_ext, mcp_ext, os_ext];
+    let mut extensions = vec![codemode_ext, exec_ext, browser_ext, mcp_ext, os_ext];
     sort_extensions_canonically(&mut extensions, |_| usize::MAX);
 
     let (gate_reg_tx, gate_reg_rx) = watch::channel::<Option<RegistryReader>>(None);
@@ -1914,6 +1954,7 @@ async fn open_project_slot(
         storage: gated_storage,
         harness: harness.clone(),
         memory,
+        records,
         mcp_catalog,
         mcp_clients,
     };

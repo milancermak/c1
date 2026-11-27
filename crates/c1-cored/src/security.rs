@@ -26,6 +26,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use uuid::Uuid;
 
+use crate::browser::{C1_BROWSER_EXTENSION_NAME, c1_browser_sessions_doc};
 use crate::exec_client::{ExecClient, parse_sandbox_tier};
 use crate::mcp::{
     MCP_HTTP_EXECUTOR_SENTINEL, StoredMcpServerConfig, c1_mcp_servers_doc,
@@ -84,6 +85,7 @@ pub enum PolicyScopeKind {
     WorkspaceWriteFiles,
     ExecWorkspaceWrite,
     McpServerWrite,
+    BrowserInteract,
     EgressHost,
     EgressPack,
 }
@@ -94,6 +96,7 @@ impl PolicyScopeKind {
             Self::WorkspaceWriteFiles => "workspace_write_files",
             Self::ExecWorkspaceWrite => "exec_workspace_write",
             Self::McpServerWrite => "mcp_server_write",
+            Self::BrowserInteract => "browser_interact",
             Self::EgressHost => "egress_host",
             Self::EgressPack => "egress_pack",
         }
@@ -1138,7 +1141,12 @@ pub fn is_approval_exempt_tool(extension_name: Option<&str>, tool_name: &str) ->
         Some("c1.mcp") | Some("pi.tool-search") => tool_name == "tool_search",
         Some("c1-os") => matches!(
             tool_name,
-            "c1_memory_search" | "c1_memory_write" | "c1_ask_questions" | "c1_classify"
+            "c1_memory_search"
+                | "c1_memory_write"
+                | "c1_records_search"
+                | "c1_records_upsert"
+                | "c1_ask_questions"
+                | "c1_classify"
         ),
         None => matches!(
             tool_name,
@@ -1146,6 +1154,8 @@ pub fn is_approval_exempt_tool(extension_name: Option<&str>, tool_name: &str) ->
                 | "tool_search"
                 | "c1_memory_search"
                 | "c1_memory_write"
+                | "c1_records_search"
+                | "c1_records_upsert"
                 | "c1_ask_questions"
                 | "c1_classify"
         ),
@@ -1462,6 +1472,124 @@ pub fn classify_tool_call(
         };
     }
 
+    let is_browser_extension =
+        extension_name.is_none() || extension_name == Some(C1_BROWSER_EXTENSION_NAME);
+    if is_browser_extension && tool_name.starts_with("browser_") {
+        let profile_id = rec
+            .and_then(|m| m.get("profileId"))
+            .and_then(JsonValue::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default");
+        if profile_id != "default" {
+            return ToolCallClassification {
+                tier: 3,
+                sandbox: None,
+                allow_sensitive: false,
+                risk_reason: format!(
+                    "Attaches or acts on named authenticated browser profile '{profile_id}'"
+                ),
+                can_grant_epoch: false,
+                policy_scope_kind: None,
+            };
+        }
+
+        match tool_name {
+            "browser_snapshot" | "browser_take_screenshot" | "browser_handoff" => {
+                return ToolCallClassification {
+                    tier: 1,
+                    sandbox: None,
+                    allow_sensitive: false,
+                    risk_reason: "Read-only browser inspection or operator Step-In handoff"
+                        .to_owned(),
+                    can_grant_epoch: false,
+                    policy_scope_kind: None,
+                };
+            }
+            "browser_navigate" => {
+                let allow_private = rec
+                    .and_then(|m| m.get("allowPrivateNetwork"))
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                if allow_private {
+                    return ToolCallClassification {
+                        tier: 3,
+                        sandbox: None,
+                        allow_sensitive: false,
+                        risk_reason: "Browser navigation to private/loopback network".to_owned(),
+                        can_grant_epoch: false,
+                        policy_scope_kind: None,
+                    };
+                }
+                return ToolCallClassification {
+                    tier: 2,
+                    sandbox: None,
+                    allow_sensitive: false,
+                    risk_reason: "Opens external URL in C1 browser".to_owned(),
+                    can_grant_epoch: true,
+                    policy_scope_kind: Some(PolicyScopeKind::BrowserInteract),
+                };
+            }
+            "browser_click" => {
+                let force = rec
+                    .and_then(|m| m.get("force"))
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                if force {
+                    return ToolCallClassification {
+                        tier: 3,
+                        sandbox: None,
+                        allow_sensitive: false,
+                        risk_reason: "Forced browser click bypassing overlay hit-test".to_owned(),
+                        can_grant_epoch: false,
+                        policy_scope_kind: None,
+                    };
+                }
+                return ToolCallClassification {
+                    tier: 2,
+                    sandbox: None,
+                    allow_sensitive: false,
+                    risk_reason: "Interactive click in C1 browser".to_owned(),
+                    can_grant_epoch: true,
+                    policy_scope_kind: Some(PolicyScopeKind::BrowserInteract),
+                };
+            }
+            "browser_type" => {
+                let submit = rec
+                    .and_then(|m| m.get("submit"))
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                let has_cred_ref = rec
+                    .and_then(|m| m.get("credentialRef"))
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(|s| !s.trim().is_empty());
+                if submit || has_cred_ref {
+                    return ToolCallClassification {
+                        tier: 3,
+                        sandbox: None,
+                        allow_sensitive: has_cred_ref,
+                        risk_reason: if has_cred_ref {
+                            "Autofills vault credential into browser form".to_owned()
+                        } else {
+                            "Submits form input in C1 browser".to_owned()
+                        },
+                        can_grant_epoch: false,
+                        policy_scope_kind: None,
+                    };
+                }
+                return ToolCallClassification {
+                    tier: 2,
+                    sandbox: None,
+                    allow_sensitive: false,
+                    risk_reason: "Types text into C1 browser field (without submit)".to_owned(),
+                    can_grant_epoch: true,
+                    policy_scope_kind: Some(PolicyScopeKind::BrowserInteract),
+                };
+            }
+            _ => {}
+        }
+    }
+
     let risk_reason = match tool_name {
         "c1_module_upsert" => "Administrative project module modification",
         "c1_inspect_project" => "Cross-project read-only inspection",
@@ -1754,6 +1882,57 @@ impl MandatoryToolGateway for C1SecurityGate {
 
             let live_reg = self.current_registry();
             let ext_name = find_tool_extension_name(live_reg.as_ref(), &ctx.tool_name);
+
+            // Enforce Multiplayer Profile Lockout & Ghost Handoff Lock below extensions BEFORE any exemption!
+            if (ext_name.as_deref() == Some(C1_BROWSER_EXTENSION_NAME) || ext_name.is_none())
+                && ctx.tool_name.starts_with("browser_")
+            {
+                let profile_id = ctx
+                    .arguments
+                    .get("profileId")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("default");
+                let tab_id = ctx
+                    .arguments
+                    .get("tabId")
+                    .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Ok(Some(browser_state)) = ctx
+                    .session
+                    .snapshot_conversation(
+                        c1_browser_sessions_doc(),
+                        ROOT_CONVERSATION_ID,
+                        &ctx.context,
+                    )
+                    .await
+                {
+                    if browser_state.is_profile_blocked_in_multiplayer(ctx.conversation_id, profile_id) {
+                        return Ok(GatewayDecision::Deny {
+                            message: format!(
+                                "Multiplayer profile lockout: personal browser profile '{profile_id}' cannot be attached or controlled in collaborator conversation {}",
+                                ctx.conversation_id
+                            ),
+                            capability_violation: None,
+                        });
+                    }
+                    if ctx.tool_name != "browser_handoff"
+                        && let Some(locked) =
+                            browser_state.is_tab_locked_by_handoff(profile_id, tab_id)
+                    {
+                        return Ok(GatewayDecision::Deny {
+                            message: format!(
+                                "Browser tab '{}/{}' is currently under operator Step-In control (handoff_locked: {}); wait for Hand Back before issuing browser tool calls",
+                                locked.profile_id, locked.tab_id, locked.reason
+                            ),
+                            capability_violation: None,
+                        });
+                    }
+                }
+            }
+
             if is_approval_exempt_tool(ext_name.as_deref(), &ctx.tool_name) {
                 return Ok(GatewayDecision::Allow {
                     modified_args: None,
@@ -1893,12 +2072,62 @@ impl MandatoryToolGateway for C1SecurityGate {
                         });
                     }
                 };
-                classification = classify_tool_call(
+                let raw_cls = classify_tool_call(
                     &ctx.tool_name,
                     &ctx.arguments,
                     Some(&exec_id.workspace_root),
                     ext_name.as_deref(),
                 );
+                // Auto-upgrade `browser_navigate` to Tier 1 when the target URL is `about:blank` or
+                // its host is already permitted by an active `EgressHost` / `EgressPack` policy rule!
+                if ctx.tool_name == "browser_navigate"
+                    && raw_cls.tier == 2
+                    && let Some(url_str) = ctx.arguments.get("url").and_then(JsonValue::as_str)
+                {
+                    let trimmed_url = url_str.trim();
+                    let is_allowed_origin = if trimmed_url.eq_ignore_ascii_case("about:blank") {
+                        true
+                    } else if let Ok(parsed) = url::Url::parse(trimmed_url)
+                        && let Some(host) = parsed.host_str()
+                    {
+                        let policy_state = ctx
+                            .session
+                            .snapshot_conversation(
+                                c1_policy_rules_doc(),
+                                ROOT_CONVERSATION_ID,
+                                &ctx.context,
+                            )
+                            .await?;
+                        let active_hosts = resolve_active_egress_hosts(
+                            policy_state.as_ref(),
+                            self.policy.project_id(),
+                            epoch,
+                            &exec_id.executor_id,
+                            &exec_id.executor_generation,
+                            &exec_id.workspace_root,
+                        );
+                        active_hosts
+                            .iter()
+                            .any(|pat| egress_host_matches_pattern(host, pat))
+                    } else {
+                        false
+                    };
+                    if is_allowed_origin {
+                        classification = ToolCallClassification {
+                            tier: 1,
+                            sandbox: None,
+                            allow_sensitive: false,
+                            risk_reason: "Browser navigation to policy-allowed egress host"
+                                .to_owned(),
+                            can_grant_epoch: false,
+                            policy_scope_kind: None,
+                        };
+                    } else {
+                        classification = raw_cls;
+                    }
+                } else {
+                    classification = raw_cls;
+                }
             }
 
             if classification.tier == 1 {
@@ -2290,8 +2519,14 @@ pub async fn decide_parked_approval(
 
 // ─── Canonical Extension / Tool / Section Ordering (KV Cache Stability) ───
 
-const CANONICAL_BUILTIN_EXTENSION_ORDER: &[&str] =
-    &["codemode", "c1.exec", "c1.mcp", "c1-os", "c1-compaction"];
+const CANONICAL_BUILTIN_EXTENSION_ORDER: &[&str] = &[
+    "codemode",
+    "c1.exec",
+    "c1.browser",
+    "c1.mcp",
+    "c1-os",
+    "c1-compaction",
+];
 
 pub fn canonical_extension_rank(name: &str) -> usize {
     if let Some(idx) = CANONICAL_BUILTIN_EXTENSION_ORDER

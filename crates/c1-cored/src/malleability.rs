@@ -36,6 +36,9 @@ use uuid::Uuid;
 
 use crate::compaction::c1_compaction_doc;
 use crate::memory::{MemoryQueryOptions, MemoryUpsertInput, ProjectMemoryStore};
+use crate::records::{
+    ProjectRecordsStore, RecordMediaRef, RecordQueryOptions, RecordUpsertInput,
+};
 use crate::remote_job::{DetachedExecJobParams, DetachedJobRunner};
 use crate::shared::{BoxFuture, C1_MODULES_DOC_KIND, extract_message_text};
 
@@ -67,15 +70,22 @@ const RESERVED_MODULE_TOOL_NAMES: &[&str] = &[
     "fs_edit",
     "fs_list",
     "fs_search",
+    "browser_navigate",
+    "browser_snapshot",
+    "browser_click",
+    "browser_type",
+    "browser_take_screenshot",
+    "browser_handoff",
 ];
 
 /// Deterministic, clock-free C1 operating guide injected once into the system prompt so provider
 /// KV prefix caches remain byte-identical across turns and Core relocations.
 pub const C1_OPERATING_GUIDE: &str = "\
 You are running inside C1 (Client · Core · Executor), a local-first durable AI OS.
-- Execution & safety: Workspace, external MCP, and module tools (`fs_read`, `fs_edit`, `fs_write`, `fs_list`, `fs_search`, `exec_job`, `mcp_invoke`, `codemode`, module tools) are gated below extensions by C1's mandatory approval boundary. Never claim an unverified side effect succeeded.
+- Execution & safety: Workspace, browser, external MCP, and module tools (`fs_read`, `fs_edit`, `fs_write`, `fs_list`, `fs_search`, `exec_job`, `browser_*`, `mcp_invoke`, `codemode`, module tools) are gated below extensions by C1's mandatory approval boundary. Never claim an unverified side effect succeeded.
 - ACI workspace tools: Prefer `fs_list`, `fs_search` (`<path>:<line>:<2-char-hash>| <text>`), `fs_read` (`<line>:<2-char-hash>| <content>` with pagination), `fs_edit` (hashline range replacement with optimistic concurrency check or `oldText`/`newText` fuzzy fallback), and `fs_write` (atomic sibling temp + rename) over raw shell `cat`/`sed`/`grep`. Compose multi-step reads and edits in `codemode` when appropriate.
-- External integrations & catalog: Call `tool_search` before concluding you lack a capability or falling back to shell/manual workarounds; invoke discovered MCP tools via `mcp_invoke` (directly or inside `codemode`).
+- External integrations & Rule Zero: Call `tool_search` first before concluding you lack a capability or automating a SaaS UI; prefer connected MCP integrations (`mcp_invoke`) over browser scraping whenever available.
+- Browser & Code Mode: Use `browser_navigate`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_take_screenshot`, and `browser_handoff` (for 1-time human `Step In` login/2FA/CAPTCHA); compose multi-step web flows via `page.*` (`page.goto`, `page.click`, `page.fill`, `page.fetchJson`, `page.batch`) inside `codemode`, and persist extracted feed items in `c1_records_upsert` / `c1_records_search`.
 - Project memory: Use `c1_memory_search` (read-only) to recall project facts, decisions, and glossary terms stored in SQLite FTS5; use `c1_memory_write` to automatically persist durable knowledge (operator-inspectable and manageable in Project OS).
 - Clarifying questions: Use `c1_ask_questions` when a structured operator choice is needed; it parks durably across restarts and Core moves.
 - Cross-project visibility: Use `c1_inspect_project` (read-only, approval-gated) to inspect another project's status without acquiring write authority.
@@ -2028,6 +2038,7 @@ pub fn render_exec_template(template: &str, input_arg: &str) -> String {
 pub struct ModuleRuntimeDeps {
     pub project_id: String,
     pub memory: ProjectMemoryStore,
+    pub records: Option<ProjectRecordsStore>,
     pub models: Models,
     pub exec_runner: Arc<dyn DetachedJobRunner>,
     pub get_epoch: Arc<dyn Fn() -> u64 + Send + Sync>,
@@ -2054,6 +2065,7 @@ impl ModuleRuntimeDeps {
         Self {
             project_id: project_id.into(),
             memory,
+            records: ProjectRecordsStore::in_memory().ok(),
             models,
             exec_runner,
             get_epoch: Arc::new(|| 1),
@@ -2991,6 +3003,143 @@ pub fn create_c1_os_extension(deps: ModuleRuntimeDeps) -> Extension {
     module_upsert_tool.replay = ToolReplayPolicy::Unsafe;
     module_upsert_tool.callers = Some(vec![ToolCaller::Model]);
 
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct RecordsSearchArgs {
+        query: String,
+        #[serde(default)]
+        module_id: Option<String>,
+        #[serde(default)]
+        collection: Option<String>,
+        #[serde(default)]
+        pinned_only: Option<bool>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct RecordsUpsertArgs {
+        module_id: String,
+        collection: String,
+        external_id: String,
+        title: String,
+        body: String,
+        #[serde(default)]
+        author: Option<String>,
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        attributes: Option<JsonValue>,
+        #[serde(default)]
+        media: Option<Vec<RecordMediaRef>>,
+        #[serde(default)]
+        pinned: Option<bool>,
+    }
+
+    let records_for_search = deps.records.clone();
+    let mut records_search_tool = define_tool(
+        "c1_records_search",
+        "Search structured curated feed items across all project modules in `c1_records_fts` (<2 ms FTS5).",
+        obj_with(
+            [
+                ("query", req(str_desc("Full-text search query"))),
+                ("moduleId", opt(str_desc("Optional moduleId filter"))),
+                ("collection", opt(str_desc("Optional collection filter"))),
+                ("pinnedOnly", opt(bool_desc("Restrict to pinned records"))),
+            ],
+            ObjectOptions::default(),
+        ),
+        move |args: RecordsSearchArgs, _ctx| {
+            let records = records_for_search.clone();
+            async move {
+                let Some(store) = records else {
+                    return Ok(ToolExecutionResult::text("No project records store configured."));
+                };
+                let hits = store
+                    .search(
+                        &args.query,
+                        RecordQueryOptions {
+                            module_id: args.module_id,
+                            collection: args.collection,
+                            pinned_only: args.pinned_only.unwrap_or(false),
+                            limit: Some(25),
+                        },
+                    )
+                    .await
+                    .map_err(DurableError::custom)?;
+                if hits.is_empty() {
+                    return Ok(ToolExecutionResult::text("No matching records."));
+                }
+                let lines: Vec<String> = hits
+                    .iter()
+                    .map(|r| {
+                        format!(
+                            "[{} | {}/{} | @{}] {}: {}",
+                            r.record_id, r.module_id, r.collection, r.author, r.title, r.body
+                        )
+                    })
+                    .collect();
+                let mut res = ToolExecutionResult::text(lines.join("\n"));
+                res.details = serde_json::to_value(&hits).ok();
+                Ok(res)
+            }
+        },
+    );
+    records_search_tool.replay = ToolReplayPolicy::Safe;
+    records_search_tool.callers = Some(vec![ToolCaller::Model, ToolCaller::Tools]);
+
+    let records_for_upsert = deps.records;
+    let mut records_upsert_tool = define_tool(
+        "c1_records_upsert",
+        "Insert or update a structured curated feed item in `c1_records` (indexed in FTS5; rejects raw HTML and data: blobs).",
+        obj_with(
+            [
+                ("moduleId", req(str_desc("Owning module ID (e.g. 'social')"))),
+                ("collection", req(str_desc("Feed collection (e.g. 'bookmarks')"))),
+                ("externalId", req(str_desc("Stable source item ID for deduplication"))),
+                ("title", req(str_desc("Headline or summary"))),
+                ("body", req(str_desc("Clean extracted text"))),
+                ("author", opt(str_desc("Author handle or name"))),
+                ("url", opt(str_desc("Canonical source URL"))),
+                ("pinned", opt(bool_desc("Pin item to exempt from rolling TTL pruning"))),
+            ],
+            ObjectOptions::default(),
+        ),
+        move |args: RecordsUpsertArgs, _ctx| {
+            let records = records_for_upsert.clone();
+            async move {
+                let Some(store) = records else {
+                    return Err(DurableError::custom("project records store unavailable"));
+                };
+                let saved = store
+                    .upsert(RecordUpsertInput {
+                        module_id: args.module_id,
+                        collection: args.collection,
+                        external_id: args.external_id,
+                        title: args.title,
+                        body: args.body,
+                        author: args.author.unwrap_or_default(),
+                        url: args.url,
+                        attributes: args
+                            .attributes
+                            .unwrap_or_else(|| JsonValue::Object(JsonObject::new())),
+                        media: args.media.unwrap_or_default(),
+                        pinned: args.pinned,
+                        published_at_ms: None,
+                    })
+                    .await
+                    .map_err(DurableError::custom)?;
+                let mut res = ToolExecutionResult::text(format!(
+                    "Saved record {} ({}/{}: {})",
+                    saved.record_id, saved.module_id, saved.collection, saved.external_id
+                ));
+                res.details = serde_json::to_value(&saved).ok();
+                Ok(res)
+            }
+        },
+    );
+    records_upsert_tool.replay = ToolReplayPolicy::Unsafe;
+    records_upsert_tool.callers = Some(vec![ToolCaller::Model, ToolCaller::Tools]);
+
     Extension {
         name: "c1-os".to_owned(),
         sections: vec![operating_guide_section],
@@ -3001,6 +3150,8 @@ pub fn create_c1_os_extension(deps: ModuleRuntimeDeps) -> Extension {
             memory_search_tool,
             memory_write_tool,
             module_upsert_tool,
+            records_search_tool,
+            records_upsert_tool,
         ],
         tasks: vec![
             c1_question_wait_task(),

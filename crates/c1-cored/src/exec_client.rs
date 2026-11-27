@@ -13,6 +13,7 @@ use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
 
+use c1_proto::browser::{BrowserOpRequest, BrowserOpResponse};
 use c1_proto::exec::{
     CapabilityDenied, ExecRequest, ExecResponse, FsListEntry, FsSearchMatch, JobRecord, JobState,
     SandboxCapabilities, SandboxTier,
@@ -760,6 +761,15 @@ pub struct FsSearchOutcome {
     pub truncated: bool,
 }
 
+#[derive(Debug, Clone)]
+pub struct BrowserOpParams {
+    pub project_id: String,
+    pub epoch: u64,
+    pub idempotency_key: String,
+    pub request: BrowserOpRequest,
+    pub expected_hello: Option<ExecHelloInfo>,
+}
+
 /// Actor-managed Ed25519 `ExecClient` for local or remote `c1-execd` instances.
 #[derive(Clone)]
 pub struct ExecClient {
@@ -1493,6 +1503,71 @@ impl ExecClient {
             )),
             other => Err(ExecClientError::protocol(format!(
                 "unexpected fs.search response: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn browser_op(
+        &self,
+        params: BrowserOpParams,
+    ) -> Result<(ExecHelloInfo, BrowserOpResponse), ExecClientError> {
+        let expected = params.expected_hello.clone();
+        let allow_retry = matches!(
+            params.request,
+            BrowserOpRequest::Navigate { .. }
+                | BrowserOpRequest::Snapshot { .. }
+                | BrowserOpRequest::Screenshot { .. }
+                | BrowserOpRequest::ListTabs { .. }
+                | BrowserOpRequest::ScreencastPoll { .. }
+                | BrowserOpRequest::ProbeWebMcp { .. }
+        );
+        let req_clone = params.request.clone();
+        let project_id = params.project_id.clone();
+        let epoch = params.epoch;
+        let idempotency_key = params.idempotency_key.clone();
+
+        let (hello, resp) = self
+            .call_unary(expected, allow_retry, move |live_hello, signer| {
+                let digest = req_clone.digest();
+                let ticket = signer
+                    .try_sign(&TicketClaims {
+                        project_id: &project_id,
+                        epoch,
+                        executor_id: &live_hello.executor_id,
+                        generation: &live_hello.generation,
+                        workspace_root: &live_hello.workspace_root,
+                        action: "browser.op",
+                        idempotency_key: &idempotency_key,
+                        payload_digest: &digest,
+                        expires_at_ms: signer.expires_in_ms(DEFAULT_EXEC_TICKET_TTL_MS),
+                        capabilities_digest: None,
+                    })
+                    .map_err(ExecClientError::protocol)?;
+
+                Ok(ExecRequest::BrowserOp {
+                    project_id: project_id.clone(),
+                    epoch,
+                    idempotency_key: idempotency_key.clone(),
+                    ticket,
+                    request: Box::new(req_clone.clone()),
+                })
+            })
+            .await?;
+
+        match resp {
+            ExecResponse::BrowserOpOk { result } => Ok((hello, *result)),
+            ExecResponse::Error {
+                code,
+                message,
+                capability_denied,
+            } => Err(ExecClientError::from_exec_error(
+                "browser.op",
+                code,
+                message,
+                capability_denied,
+            )),
+            other => Err(ExecClientError::protocol(format!(
+                "unexpected browser.op response: {other:?}"
             ))),
         }
     }

@@ -796,3 +796,118 @@ async fn scale_5x_open_close_fd_leak_check() {
         );
     }
 }
+
+#[tokio::test]
+async fn scale_50k_c1_records_fts5_latency_and_pinned_retention() {
+    use c1_cored::records::{
+        ProjectRecordsStore, RecordQueryOptions, RecordRetentionPolicy, RecordUpsertInput,
+    };
+    use serde_json::json;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db_path = tmp.path().join("records_50k.sqlite");
+    let store = ProjectRecordsStore::open_lazy(&db_path, false).expect("open records store");
+    store.ensure_schema().await.expect("ensure schema");
+
+    // Seed 50,000 structured records across 10 feeds (5,000 per feed) + 25 pinned records!
+    let high_cap_policy = RecordRetentionPolicy {
+        max_unpinned_per_feed: 10_000,
+        max_age_ms: 365 * 24 * 60 * 60 * 1_000,
+    };
+
+    for feed_idx in 0..10 {
+        let collection = format!("feed_{feed_idx}");
+        let mut batch = Vec::with_capacity(5_005);
+        for i in 0..5_000 {
+            let is_needle = feed_idx == 7 && (i == 42 || i == 4_242);
+            batch.push(RecordUpsertInput {
+                module_id: format!("mod_{}", feed_idx % 3),
+                collection: collection.clone(),
+                external_id: format!("item-{feed_idx}-{i}"),
+                title: if is_needle {
+                    format!("ZeroCopyPipeNeedle {i}")
+                } else {
+                    format!("Curated post {feed_idx}:{i}")
+                },
+                body: if is_needle {
+                    "Sub-millisecond cross-source FTS5 curation in C1".to_owned()
+                } else {
+                    format!("Synthetic body payload {i} for feed {feed_idx} systems engineering")
+                },
+                author: format!("user_{}", i % 200),
+                url: Some(format!("https://example.com/{feed_idx}/{i}")),
+                attributes: json!({ "score": i % 100 }),
+                media: Vec::new(),
+                pinned: Some(false),
+                published_at_ms: Some(1_700_000_000_000 + (i as u64)),
+            });
+        }
+        if feed_idx < 5 {
+            for p in 0..5 {
+                batch.push(RecordUpsertInput {
+                    module_id: format!("mod_{}", feed_idx % 3),
+                    collection: collection.clone(),
+                    external_id: format!("pinned-{feed_idx}-{p}"),
+                    title: format!("Pinned Anchor {feed_idx}:{p}"),
+                    body: "Permanent operator-starred reference item".to_owned(),
+                    author: "operator".to_owned(),
+                    url: None,
+                    attributes: json!({ "starred": true }),
+                    media: Vec::new(),
+                    pinned: Some(true),
+                    published_at_ms: Some(1_000),
+                });
+            }
+        }
+        store
+            .upsert_batch(batch, None, high_cap_policy, Some(10_000))
+            .await
+            .expect("bulk upsert 5k records");
+    }
+
+    // Benchmark 30 cross-module FTS5 queries across all 50,025 rows!
+    let mut query_samples = Vec::with_capacity(30);
+    for _ in 0..30 {
+        let t0 = Instant::now();
+        let hits = store
+            .search("ZeroCopyPipeNeedle", RecordQueryOptions::default())
+            .await
+            .expect("fts5 search");
+        assert_eq!(hits.len(), 2);
+        query_samples.push(t0.elapsed());
+    }
+    let stats = LatencyStats::from_samples(&query_samples);
+    stats.report("c1_records_fts5_50k_cross_module");
+    assert!(
+        stats.p95_ms <= budget_ms(2.0, 25.0),
+        "50k c1_records FTS5 p95 ({:.2}ms) exceeded budget",
+        stats.p95_ms
+    );
+
+    // Prune `feed_0` down to 100 unpinned items and verify all 5 `pinned = 1` anchors survive!
+    let pruned = store
+        .prune(
+            "mod_0",
+            "feed_0",
+            RecordRetentionPolicy {
+                max_unpinned_per_feed: 100,
+                max_age_ms: 1_000,
+            },
+            50_000,
+        )
+        .await
+        .expect("prune feed_0");
+    assert_eq!(pruned, 5_000);
+    let surviving_pinned = store
+        .list(RecordQueryOptions {
+            module_id: Some("mod_0".to_owned()),
+            collection: Some("feed_0".to_owned()),
+            pinned_only: true,
+            limit: Some(50),
+        })
+        .await
+        .expect("list surviving pinned");
+    assert_eq!(surviving_pinned.len(), 5);
+
+    store.close().await.expect("close store");
+}

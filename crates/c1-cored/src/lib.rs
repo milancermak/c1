@@ -2,6 +2,7 @@
 
 pub mod authority;
 pub mod backups;
+pub mod browser;
 pub mod compaction;
 pub mod compaction_prompts;
 pub mod credentials;
@@ -21,6 +22,7 @@ pub mod module_share;
 pub mod oauth;
 pub mod paths;
 pub mod profile;
+pub mod records;
 pub mod remote_job;
 pub mod security;
 pub mod server;
