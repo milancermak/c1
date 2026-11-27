@@ -296,7 +296,7 @@ impl std::fmt::Debug for CoreDaemonConfig {
     }
 }
 
-/// Optional in-memory simulation seams for `c1-sim` (`C1CoreDaemon::start_with_sim_hooks`).
+/// Optional in-memory simulation and isolated-eval seams (`C1CoreDaemon::start_with_sim_hooks`).
 #[derive(Clone, Default)]
 pub struct CoreSimHooks {
     /// When set, `C1CoreDaemon` skips binding a real Unix socket on disk and advertises this
@@ -306,6 +306,30 @@ pub struct CoreSimHooks {
     pub peer_stream_opener: Option<ExecStreamOpener>,
     /// Custom Executor stream opener injected into all `ExecClient` instances.
     pub exec_stream_opener: Option<ExecStreamOpener>,
+    /// Optional isolated `CredentialStore` override (e.g. ephemeral `InMemoryCredentialStore`
+    /// for live eval runs so the operator's host OS Keychain is never touched).
+    pub credentials: Option<Arc<dyn rpi_ai::CredentialStore>>,
+    /// Optional additional custom models to register onto `Models` on startup.
+    pub extra_models: Vec<rpi_ai::Model>,
+}
+
+/// Aggregated token, cost, tool-call, and KV prefix-cache metrics for a single conversation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversationEvalMetrics {
+    pub assistant_turns: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub reasoning_tokens: u64,
+    pub total_cost_usd: f64,
+    pub provider_billed_turns: u64,
+    pub tool_calls_total: u64,
+    pub tool_errors_total: u64,
+    pub tool_calls_by_name: BTreeMap<String, u64>,
+    pub tool_errors_by_name: BTreeMap<String, u64>,
+    pub cache_telemetry: c1_proto::core::KvCacheTelemetryView,
 }
 
 /// Phase-1 (`MovePrepare`) result for a fenced project relocation.
@@ -2519,7 +2543,9 @@ impl C1CoreDaemon {
 
         let keychain_bin = resolve_keychain_binary(config.keychain_bin.as_deref());
         let credentials_opt: Option<Arc<dyn rpi_ai::CredentialStore>> =
-            if config.model_mode == C1ModelMode::Live || config.keychain_bin.is_some() {
+            if let Some(override_store) = sim_hooks.credentials.clone() {
+                Some(override_store)
+            } else if config.model_mode == C1ModelMode::Live || config.keychain_bin.is_some() {
                 keychain_bin.as_ref().map(|bin| {
                     let mut opts = KeychainStoreOptions::new(bin);
                     opts.service_name = config.keychain_service.clone();
@@ -2537,6 +2563,9 @@ impl C1CoreDaemon {
             transport: None,
             oauth_http: None,
         });
+        for extra_model in &sim_hooks.extra_models {
+            built_models.models.upsert_custom_model(extra_model.clone());
+        }
 
         let mcp_secrets: Arc<dyn McpSecretStore> = match config.mcp_secrets.clone() {
             Some(store) => store,
@@ -2678,6 +2707,113 @@ impl C1CoreDaemon {
 
     pub fn wait_for_shutdown(&self) -> watch::Receiver<bool> {
         self.inner.shutdown_rx.clone()
+    }
+
+    pub fn lookup_model(&self, provider: &str, model_id: &str) -> Option<rpi_ai::Model> {
+        self.inner
+            .built_models
+            .models
+            .get_model(provider, model_id)
+    }
+
+    pub fn upsert_custom_model(&self, model: rpi_ai::Model) {
+        self.inner.built_models.models.upsert_custom_model(model);
+    }
+
+    /// Reads exact token, billed-cost, tool-call, tool-error, and KV prefix-cache metrics
+    /// from the durable conversation log for eval and benchmark reporting.
+    pub async fn conversation_eval_metrics(
+        &self,
+        project_id: &str,
+        conversation_id: Option<&str>,
+    ) -> Result<ConversationEvalMetrics, String> {
+        let slot = self
+            .ensure_slot_open(
+                project_id,
+                None,
+                None,
+                self.inner.config.mode == DaemonMode::Standby,
+            )
+            .await
+            .map_err(|resp| format!("failed opening project {project_id}: {resp:?}"))?;
+        let conv_id = parse_conversation_id(conversation_id);
+        let bg = background_context();
+        let snap = build_conversation_snapshot(slot.harness.session(), conv_id, &bg)
+            .await
+            .map_err(|e| format!("failed reading conversation snapshot: {e}"))?;
+
+        let mut assistant_turns = 0_u64;
+        let mut input_tokens = 0_u64;
+        let mut output_tokens = 0_u64;
+        let mut cache_read_tokens = 0_u64;
+        let mut cache_write_tokens = 0_u64;
+        let mut reasoning_tokens = 0_u64;
+        let mut total_cost_usd = 0.0_f64;
+        let mut provider_billed_turns = 0_u64;
+        let mut tool_calls_total = 0_u64;
+        let mut tool_errors_total = 0_u64;
+        let mut tool_calls_by_name: BTreeMap<String, u64> = BTreeMap::new();
+        let mut tool_errors_by_name: BTreeMap<String, u64> = BTreeMap::new();
+
+        for msg in &snap.messages {
+            match msg {
+                Message::Assistant(asst) => {
+                    assistant_turns = assistant_turns.saturating_add(1);
+                    input_tokens = input_tokens.saturating_add(asst.usage.input);
+                    output_tokens = output_tokens.saturating_add(asst.usage.output);
+                    cache_read_tokens = cache_read_tokens.saturating_add(asst.usage.cache_read);
+                    cache_write_tokens = cache_write_tokens.saturating_add(asst.usage.cache_write);
+                    reasoning_tokens =
+                        reasoning_tokens.saturating_add(asst.usage.reasoning.unwrap_or(0));
+                    if asst.usage.cost.total.is_finite() && asst.usage.cost.total >= 0.0 {
+                        total_cost_usd += asst.usage.cost.total;
+                    }
+                    if asst.usage.cost.total_from_provider == Some(true) {
+                        provider_billed_turns = provider_billed_turns.saturating_add(1);
+                    }
+                    for block in &asst.content {
+                        if let AssistantContentBlock::ToolCall(tc) = block {
+                            tool_calls_total = tool_calls_total.saturating_add(1);
+                            *tool_calls_by_name.entry(tc.name.clone()).or_insert(0) += 1;
+                        }
+                    }
+                }
+                Message::ToolResult(tr) if tr.is_error => {
+                    tool_errors_total = tool_errors_total.saturating_add(1);
+                    *tool_errors_by_name.entry(tr.tool_name.clone()).or_insert(0) += 1;
+                }
+                _ => {}
+            }
+        }
+
+        let active_model_obj = snap
+            .agent
+            .model
+            .as_ref()
+            .and_then(|sel| slot.harness.models().get_model(&sel.provider, &sel.model_id));
+        let cache_telemetry = compute_kv_cache_telemetry(KvCacheTelemetryInput {
+            messages: &snap.messages,
+            model: active_model_obj.as_ref(),
+            models: Some(slot.harness.models()),
+            cache_retention: snap.agent.cache_retention,
+            now_ms: now_unix_ms(),
+        });
+
+        Ok(ConversationEvalMetrics {
+            assistant_turns,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            reasoning_tokens,
+            total_cost_usd,
+            provider_billed_turns,
+            tool_calls_total,
+            tool_errors_total,
+            tool_calls_by_name,
+            tool_errors_by_name,
+            cache_telemetry,
+        })
     }
 
     /// Cleanly drains all active `Harness` slots, closes MCP sessions/SQLite stores,

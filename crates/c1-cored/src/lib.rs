@@ -5,6 +5,7 @@ pub mod backups;
 pub mod compaction;
 pub mod compaction_prompts;
 pub mod credentials;
+pub mod evals;
 pub mod exec_client;
 pub mod glossary;
 pub mod malleability;

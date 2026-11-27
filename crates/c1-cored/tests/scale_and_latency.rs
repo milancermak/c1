@@ -447,8 +447,7 @@ async fn scale_5x_core_cold_start_project_status_and_kv_telemetry_p100() {
         },
         CoreSimHooks {
             sim_endpoint: Some("sim://scale-core.sock".to_owned()),
-            peer_stream_opener: None,
-            exec_stream_opener: None,
+            ..CoreSimHooks::default()
         },
     ))
     .await

@@ -965,6 +965,7 @@ async fn spawn_sim_core(
             sim_endpoint: Some(endpoint.to_owned()),
             peer_stream_opener: Some(Arc::clone(&opener)),
             exec_stream_opener: Some(opener),
+            ..CoreSimHooks::default()
         },
     ))
     .await?;

@@ -152,8 +152,7 @@ async fn compat_v1_project_authority_upgrades_and_opens_on_live_core_daemon() {
         },
         CoreSimHooks {
             sim_endpoint: Some("sim://compat-core.sock".to_owned()),
-            peer_stream_opener: None,
-            exec_stream_opener: None,
+            ..CoreSimHooks::default()
         },
     ))
     .await
@@ -297,8 +296,7 @@ async fn compat_v1_transfer_wire_frames_accepted_by_live_core_daemon() {
         },
         CoreSimHooks {
             sim_endpoint: Some("sim://core-v2.sock".to_owned()),
-            peer_stream_opener: None,
-            exec_stream_opener: None,
+            ..CoreSimHooks::default()
         },
     ))
     .await
