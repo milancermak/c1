@@ -706,7 +706,7 @@ fn validate_extra_mounts(
     Ok(resolved)
 }
 
-fn validate_sbpl_path(path: &Path) -> Result<String, String> {
+pub fn validate_sbpl_path(path: &Path) -> Result<String, String> {
     let s = path.to_string_lossy();
     if s.contains('\0') || s.contains('\n') || s.contains('\r') {
         return Err("path contains disallowed control characters for sandbox profile".to_owned());
@@ -714,7 +714,7 @@ fn validate_sbpl_path(path: &Path) -> Result<String, String> {
     Ok(s.into_owned())
 }
 
-fn escape_sbpl_string(input: &str) -> String {
+pub fn escape_sbpl_string(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
         match ch {
@@ -1169,7 +1169,7 @@ fn push_bwrap_mask(args: &mut Vec<String>, seen_masks: &mut HashSet<PathBuf>, pa
     }
 }
 
-fn is_valid_env_key(key: &str) -> bool {
+pub fn is_valid_env_key(key: &str) -> bool {
     if key.is_empty() || key.len() > 128 {
         return false;
     }

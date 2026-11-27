@@ -5,6 +5,9 @@ client/.exact/
 # Build outputs
 .build/
 dist/
+fuzz/artifacts/
+fuzz/corpus/
+fuzz/target/
 client/dist.gen/
 client/dist.gen.reaped
 client/dist.leases/

@@ -1,0 +1,72 @@
+[package]
+name = "c1-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+base64 = "0.22.1"
+c1-cored = { path = "../crates/c1-cored" }
+c1-execd = { path = "../crates/c1-execd" }
+c1-proto = { path = "../crates/c1-proto", features = ["transport"] }
+http = "1.2.0"
+libfuzzer-sys = "0.4"
+serde_json = "1.0.140"
+tempfile = "3.27.0"
+tokio = { version = "1.45.0", features = ["io-util", "rt"] }
+url = "2.5.8"
+
+[[bin]]
+name = "proto_frames"
+path = "fuzz_targets/proto_frames.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mcp_ssrf_and_egress"
+path = "fuzz_targets/mcp_ssrf_and_egress.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "execd_path_and_hashline"
+path = "fuzz_targets/execd_path_and_hashline.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "c1mod_import"
+path = "fuzz_targets/c1mod_import.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mcp_oauth_parsers"
+path = "fuzz_targets/mcp_oauth_parsers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mcp_secrets_and_proxy_headers"
+path = "fuzz_targets/mcp_secrets_and_proxy_headers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "sandbox_profile_escaping"
+path = "fuzz_targets/sandbox_profile_escaping.rs"
+test = false
+doc = false
+bench = false

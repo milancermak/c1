@@ -1084,7 +1084,7 @@ fn collect_connection_nominated_headers(src: &HeaderMap) -> Vec<String> {
     nominated
 }
 
-fn is_hop_by_hop_header(name: &str, nominated: &[String]) -> bool {
+pub fn is_hop_by_hop_header(name: &str, nominated: &[String]) -> bool {
     name.eq_ignore_ascii_case("proxy-authorization")
         || name.eq_ignore_ascii_case("proxy-connection")
         || name.eq_ignore_ascii_case("proxy-authenticate")
@@ -1113,7 +1113,7 @@ fn sanitize_outbound_headers(src: &HeaderMap) -> HeaderMap {
     dst
 }
 
-fn sanitize_response_headers(headers: &mut HeaderMap, is_head: bool, status: StatusCode) {
+pub fn sanitize_response_headers(headers: &mut HeaderMap, is_head: bool, status: StatusCode) {
     let nominated = collect_connection_nominated_headers(headers);
     let strip_content_length =
         !is_head && !matches!(status.as_u16(), 100..=199 | 204 | 304);
@@ -1154,7 +1154,7 @@ fn headers_contain_token(headers: &HeaderMap, token: &[u8]) -> bool {
 ///   even if `host` is in `binding.allowed_hosts`.
 /// - When `is_cleartext_http == false` (TLS tunnel), presence of `placeholder_token` is blocked whenever
 ///   `host` does NOT match `binding.allowed_hosts`.
-fn detect_placeholder_violation(
+pub fn detect_placeholder_violation(
     bindings: &[ProxySecretBinding],
     host: &str,
     uri_bytes: &[u8],

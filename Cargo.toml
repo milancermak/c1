@@ -14,6 +14,7 @@ members = [
     "crates/rpi-codemode",
     "crates/rpi-durable",
 ]
+exclude = ["fuzz"]
 
 [workspace.package]
 version = "0.1.0"

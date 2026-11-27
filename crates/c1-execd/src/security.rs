@@ -171,7 +171,6 @@ pub fn is_sensitive_segment(raw_seg: &str) -> bool {
 }
 
 /// Checks whether a workspace-relative path targets a sensitive secret/credential file.
-#[cfg(test)]
 pub fn is_sensitive_workspace_path(requested: &str) -> bool {
     requested.split(['/', '\\']).any(is_sensitive_segment)
 }
