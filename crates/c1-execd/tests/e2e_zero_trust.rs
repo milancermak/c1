@@ -115,6 +115,7 @@ async fn live_daemon_unix_transport_attach_bridge_and_secret_persistence_isolati
         action: "job.start",
         idempotency_key: "e2e-k1",
         payload_digest: &job_digest,
+        expires_at_ms: signer.expires_in_ms(c1_proto::ticket::DEFAULT_EXEC_TICKET_TTL_MS),
         capabilities_digest: Some(&cap_digest),
     });
 

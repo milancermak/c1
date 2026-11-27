@@ -347,6 +347,9 @@ impl LiveExecdHarness {
             action: "job.start",
             idempotency_key: idem_key,
             payload_digest: &job_digest,
+            expires_at_ms: self
+                .signer
+                .expires_in_ms(c1_proto::ticket::DEFAULT_EXEC_TICKET_TTL_MS),
             capabilities_digest: Some(&cap_digest),
         });
 
@@ -748,6 +751,9 @@ async fn live_mcp_stdio_session_subdomain_wildcard_credential_injection() {
         action: "mcp.stdio.start",
         idempotency_key: "vendor-mcp",
         payload_digest: &payload_digest,
+        expires_at_ms: harness
+            .signer
+            .expires_in_ms(c1_proto::ticket::DEFAULT_EXEC_TICKET_TTL_MS),
         capabilities_digest: Some(&cap_digest),
     });
 

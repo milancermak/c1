@@ -344,8 +344,35 @@ mod tests {
             action: "fs.read",
             idempotency_key: "readme.txt",
             payload_digest: &read_digest,
+            expires_at_ms: signer.expires_in_ms(c1_proto::ticket::DEFAULT_FS_TICKET_TTL_MS),
             capabilities_digest: None,
         };
+        // Expired ticket must be rejected by c1-execd even when validly signed by Core.
+        let expired_read_claims = TicketClaims {
+            expires_at_ms: signer
+                .now_unix_ms()
+                .saturating_sub(c1_proto::ticket::TICKET_CLOCK_SKEW_MS + 1_000),
+            ..read_claims
+        };
+        client
+            .send_json(&ExecRequest::FsRead {
+                project_id: "p1".to_owned(),
+                epoch: 1,
+                ticket: signer.sign(&expired_read_claims),
+                path: "readme.txt".to_owned(),
+                offset: None,
+                limit: None,
+                hashline: None,
+                allow_sensitive: false,
+            })
+            .await
+            .unwrap();
+        let expired_resp: ExecResponse = client.recv_json().await.unwrap().unwrap();
+        assert!(matches!(
+            expired_resp,
+            ExecResponse::Error { ref code, ref message, .. }
+                if code == "unauthorized" && message.contains("expired")
+        ));
         client
             .send_json(&ExecRequest::FsRead {
                 project_id: "p1".to_owned(),

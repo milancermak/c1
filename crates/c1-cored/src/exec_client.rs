@@ -19,8 +19,8 @@ use c1_proto::exec::{
 };
 use c1_proto::identity::{ComponentKeypair, ComponentPublicKey};
 use c1_proto::ticket::{
-    TicketClaims, TicketSigner, bool_field, digest_fields, opt_bool_field, opt_str_field,
-    opt_u32_field, opt_u64_field,
+    DEFAULT_EXEC_TICKET_TTL_MS, DEFAULT_FS_TICKET_TTL_MS, TicketClaims, TicketSigner, bool_field,
+    digest_fields, opt_bool_field, opt_str_field, opt_u32_field, opt_u64_field,
 };
 use c1_proto::transport::{
     BoundedJsonReader, DEFAULT_MAX_FRAME_BYTES, JsonLineWriter, RpcConnection, RpcConnector,
@@ -907,6 +907,7 @@ impl ExecClient {
                         action: "job.start",
                         idempotency_key: &params.idempotency_key,
                         payload_digest: &digest,
+                        expires_at_ms: signer.expires_in_ms(DEFAULT_EXEC_TICKET_TTL_MS),
                         capabilities_digest: cap_digest.as_deref(),
                     })
                     .map_err(ExecClientError::protocol)?;
@@ -994,6 +995,7 @@ impl ExecClient {
                         action: "job.cancel",
                         idempotency_key: &params.idempotency_key,
                         payload_digest: &digest,
+                        expires_at_ms: signer.expires_in_ms(DEFAULT_FS_TICKET_TTL_MS),
                         capabilities_digest: None,
                     })
                     .map_err(ExecClientError::protocol)?;
@@ -1153,6 +1155,7 @@ impl ExecClient {
                         action: "fs.read",
                         idempotency_key: &params.path,
                         payload_digest: &digest,
+                        expires_at_ms: signer.expires_in_ms(DEFAULT_FS_TICKET_TTL_MS),
                         capabilities_digest: None,
                     })
                     .map_err(ExecClientError::protocol)?;
@@ -1222,6 +1225,7 @@ impl ExecClient {
                         action: "fs.write",
                         idempotency_key: &params.path,
                         payload_digest: &digest,
+                        expires_at_ms: signer.expires_in_ms(DEFAULT_FS_TICKET_TTL_MS),
                         capabilities_digest: None,
                     })
                     .map_err(ExecClientError::protocol)?;
@@ -1295,6 +1299,7 @@ impl ExecClient {
                         action: "fs.edit",
                         idempotency_key: &params.path,
                         payload_digest: &digest,
+                        expires_at_ms: signer.expires_in_ms(DEFAULT_FS_TICKET_TTL_MS),
                         capabilities_digest: None,
                     })
                     .map_err(ExecClientError::protocol)?;
@@ -1371,6 +1376,7 @@ impl ExecClient {
                         action: "fs.list",
                         idempotency_key: rel_key,
                         payload_digest: &digest,
+                        expires_at_ms: signer.expires_in_ms(DEFAULT_FS_TICKET_TTL_MS),
                         capabilities_digest: None,
                     })
                     .map_err(ExecClientError::protocol)?;
@@ -1443,6 +1449,7 @@ impl ExecClient {
                         action: "fs.search",
                         idempotency_key: rel_key,
                         payload_digest: &digest,
+                        expires_at_ms: signer.expires_in_ms(DEFAULT_FS_TICKET_TTL_MS),
                         capabilities_digest: None,
                     })
                     .map_err(ExecClientError::protocol)?;
@@ -1528,6 +1535,7 @@ impl ExecClient {
             action: "mcp.stdio.start",
             idempotency_key: &request.server_id,
             payload_digest: &payload_digest,
+            expires_at_ms: self.signer.expires_in_ms(DEFAULT_EXEC_TICKET_TTL_MS),
             capabilities_digest: cap_digest.as_deref(),
         })?;
 

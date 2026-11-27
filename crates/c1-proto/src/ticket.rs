@@ -1,8 +1,16 @@
+use core::fmt;
+use std::sync::Arc;
+
 use sha2::{Digest, Sha256};
 
+use crate::clock::{Clock, system_clock};
 use crate::identity::{ComponentKeypair, ComponentPublicKey};
 
 pub const TICKET_DOMAIN: &str = "c1.ticket/1";
+pub const DEFAULT_FS_TICKET_TTL_MS: u64 = 60_000;
+pub const DEFAULT_EXEC_TICKET_TTL_MS: u64 = 300_000;
+pub const MAX_TICKET_TTL_MS: u64 = 15 * 60 * 1_000;
+pub const TICKET_CLOCK_SKEW_MS: u64 = 30_000;
 
 pub fn sha256_hex(input: &str) -> String {
     let mut hasher = Sha256::new();
@@ -64,6 +72,31 @@ fn is_sha256_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn is_ed25519_sig_hex(s: &str) -> bool {
+    s.len() == 128 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Parses a self-carrying `c1.ticket/1` wire token (`"<expires_at_ms>.<ed25519_sig_hex>"`).
+/// Rejects legacy or malformed tickets lacking an explicit expiration timestamp.
+pub fn parse_ticket_token(token: &str) -> Result<(u64, &str), String> {
+    let Some((exp_str, sig_hex)) = token.split_once('.') else {
+        return Err("capability ticket missing required expiration".to_owned());
+    };
+    if exp_str.is_empty() || !exp_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("capability ticket has invalid expiration timestamp".to_owned());
+    }
+    let expires_at_ms = exp_str
+        .parse::<u64>()
+        .map_err(|_| "capability ticket has invalid expiration timestamp".to_owned())?;
+    if expires_at_ms == 0 {
+        return Err("capability ticket expiration must be non-zero".to_owned());
+    }
+    if !is_ed25519_sig_hex(sig_hex) {
+        return Err("capability ticket has malformed signature".to_owned());
+    }
+    Ok((expires_at_ms, sig_hex))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TicketClaims<'a> {
     pub project_id: &'a str,
@@ -74,6 +107,7 @@ pub struct TicketClaims<'a> {
     pub action: &'a str,
     pub idempotency_key: &'a str,
     pub payload_digest: &'a str,
+    pub expires_at_ms: u64,
     pub capabilities_digest: Option<&'a str>,
 }
 
@@ -100,25 +134,27 @@ impl<'a> TicketClaims<'a> {
         if !is_sha256_hex(self.payload_digest) {
             return Err("ticket payload_digest must be a 64-char hex SHA-256 digest".to_owned());
         }
+        if self.expires_at_ms == 0 {
+            return Err("ticket expires_at_ms must be non-zero".to_owned());
+        }
         if let Some(cap_digest) = self.capabilities_digest.filter(|s| !s.is_empty())
             && !is_sha256_hex(cap_digest)
         {
-            return Err("ticket capabilities_digest must be a 64-char hex SHA-256 digest".to_owned());
+            return Err(
+                "ticket capabilities_digest must be a 64-char hex SHA-256 digest".to_owned(),
+            );
         }
         Ok(())
     }
 
     /// Formats the canonical `c1.ticket/1` signing payload.
     ///
-    /// When `capabilities_digest` is `None` (or empty), produces:
-    /// `"c1.ticket/1|{project_id}|{epoch}|{executor_id}|{generation}|{workspace_root}|{action}|{idempotency_key}|{payload_digest}"`.
-    /// When `Some(cap_digest)`, appends `"|cap:{cap_digest}"`. Because `payload_digest` is a 64-char hex digest
-    /// (never starting with `cap:` or containing `|`), `None` and `Some` encodings are strictly disjoint even
-    /// if `workspace_root` or `idempotency_key` contains `|`.
+    /// Always binds an explicit expiration (`|exp:{expires_at_ms}`) after the 64-char hex
+    /// `payload_digest`, and optionally appends `|cap:{cap_digest}`.
     pub fn canonical_string(&self) -> String {
         match self.capabilities_digest.filter(|s| !s.is_empty()) {
             None => format!(
-                "{TICKET_DOMAIN}|{}|{}|{}|{}|{}|{}|{}|{}",
+                "{TICKET_DOMAIN}|{}|{}|{}|{}|{}|{}|{}|{}|exp:{}",
                 self.project_id,
                 self.epoch,
                 self.executor_id,
@@ -127,9 +163,10 @@ impl<'a> TicketClaims<'a> {
                 self.action,
                 self.idempotency_key,
                 self.payload_digest,
+                self.expires_at_ms,
             ),
             Some(cap_digest) => format!(
-                "{TICKET_DOMAIN}|{}|{}|{}|{}|{}|{}|{}|{}|cap:{}",
+                "{TICKET_DOMAIN}|{}|{}|{}|{}|{}|{}|{}|{}|exp:{}|cap:{}",
                 self.project_id,
                 self.epoch,
                 self.executor_id,
@@ -138,6 +175,7 @@ impl<'a> TicketClaims<'a> {
                 self.action,
                 self.idempotency_key,
                 self.payload_digest,
+                self.expires_at_ms,
                 cap_digest,
             ),
         }
@@ -145,14 +183,31 @@ impl<'a> TicketClaims<'a> {
 }
 
 /// Core-side Ed25519 ticket signer (`c1.ticket/1`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TicketSigner {
     keypair: ComponentKeypair,
+    clock: Arc<dyn Clock>,
+}
+
+impl fmt::Debug for TicketSigner {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TicketSigner")
+            .field("public_key", &self.keypair.public_key().to_hex())
+            .finish()
+    }
 }
 
 impl TicketSigner {
     pub fn new(keypair: ComponentKeypair) -> Self {
-        Self { keypair }
+        Self {
+            keypair,
+            clock: system_clock(),
+        }
+    }
+
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     pub fn from_seed(seed: [u8; 32]) -> Self {
@@ -163,9 +218,18 @@ impl TicketSigner {
         self.keypair.public_key()
     }
 
+    pub fn now_unix_ms(&self) -> u64 {
+        self.clock.now_unix_ms()
+    }
+
+    pub fn expires_in_ms(&self, ttl_ms: u64) -> u64 {
+        self.clock.now_unix_ms().saturating_add(ttl_ms)
+    }
+
     pub fn sign(&self, claims: &TicketClaims<'_>) -> String {
         let canonical = claims.canonical_string();
-        self.keypair.sign_hex(canonical.as_bytes())
+        let sig_hex = self.keypair.sign_hex(canonical.as_bytes());
+        format!("{}.{sig_hex}", claims.expires_at_ms)
     }
 
     pub fn try_sign(&self, claims: &TicketClaims<'_>) -> Result<String, String> {
@@ -176,12 +240,24 @@ impl TicketSigner {
 
 /// Executor-side Ed25519 ticket verifier holding ONLY Core's public key.
 /// A compromised Executor never possesses a signing key and cannot forge tickets.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TicketVerifier {
     core_pubkey: ComponentPublicKey,
     executor_id: String,
     generation: String,
     workspace_root: String,
+    clock: Arc<dyn Clock>,
+}
+
+impl fmt::Debug for TicketVerifier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TicketVerifier")
+            .field("core_pubkey", &self.core_pubkey.to_hex())
+            .field("executor_id", &self.executor_id)
+            .field("generation", &self.generation)
+            .field("workspace_root", &self.workspace_root)
+            .finish()
+    }
 }
 
 impl TicketVerifier {
@@ -196,7 +272,13 @@ impl TicketVerifier {
             executor_id,
             generation,
             workspace_root,
+            clock: system_clock(),
         }
+    }
+
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     pub fn core_pubkey(&self) -> &ComponentPublicKey {
@@ -217,7 +299,7 @@ impl TicketVerifier {
 
     pub fn verify(
         &self,
-        ticket_hex: &str,
+        ticket: &str,
         project_id: &str,
         epoch: u64,
         action: &str,
@@ -225,7 +307,7 @@ impl TicketVerifier {
         payload_digest: &str,
     ) -> Result<(), String> {
         self.verify_with_capabilities(
-            ticket_hex,
+            ticket,
             project_id,
             epoch,
             action,
@@ -238,7 +320,7 @@ impl TicketVerifier {
     #[allow(clippy::too_many_arguments)]
     pub fn verify_with_capabilities(
         &self,
-        ticket_hex: &str,
+        ticket: &str,
         project_id: &str,
         epoch: u64,
         action: &str,
@@ -246,6 +328,7 @@ impl TicketVerifier {
         payload_digest: &str,
         capabilities_digest: Option<&str>,
     ) -> Result<(), String> {
+        let (expires_at_ms, _) = parse_ticket_token(ticket)?;
         let claims = TicketClaims {
             project_id,
             epoch,
@@ -255,27 +338,40 @@ impl TicketVerifier {
             action,
             idempotency_key,
             payload_digest,
+            expires_at_ms,
             capabilities_digest,
         };
-        self.verify_claims(ticket_hex, &claims)
+        self.verify_claims(ticket, &claims)
     }
 
-    pub fn verify_claims(
-        &self,
-        ticket_hex: &str,
-        claims: &TicketClaims<'_>,
-    ) -> Result<(), String> {
+    pub fn verify_claims(&self, ticket: &str, claims: &TicketClaims<'_>) -> Result<(), String> {
         if claims.executor_id != self.executor_id
             || claims.generation != self.generation
             || claims.workspace_root != self.workspace_root
         {
             return Err("capability ticket target mismatch".to_owned());
         }
+        let (token_exp, sig_hex) = parse_ticket_token(ticket)?;
+        if token_exp != claims.expires_at_ms {
+            return Err("capability ticket expiration mismatch".to_owned());
+        }
         claims.validate()?;
         let canonical = claims.canonical_string();
         self.core_pubkey
-            .verify(canonical.as_bytes(), ticket_hex)
-            .map_err(|_| "capability ticket verification failed".to_owned())
+            .verify(canonical.as_bytes(), sig_hex)
+            .map_err(|_| "capability ticket verification failed".to_owned())?;
+
+        let now_ms = self.clock.now_unix_ms();
+        if now_ms > claims.expires_at_ms.saturating_add(TICKET_CLOCK_SKEW_MS) {
+            return Err("capability ticket expired".to_owned());
+        }
+        let max_allowed_exp = now_ms
+            .saturating_add(MAX_TICKET_TTL_MS)
+            .saturating_add(TICKET_CLOCK_SKEW_MS);
+        if claims.expires_at_ms > max_allowed_exp {
+            return Err("capability ticket expiration exceeds maximum allowed TTL".to_owned());
+        }
+        Ok(())
     }
 }
 
@@ -283,18 +379,21 @@ impl TicketVerifier {
 #[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::clock::AtomicClock;
 
     #[test]
     fn ed25519_ticket_sign_verify_and_forgery_rejection() {
+        let clock = Arc::new(AtomicClock::new(1_795_700_000_000));
         let core_kp = ComponentKeypair::from_seed([0x11; 32]);
         let exec_kp = ComponentKeypair::from_seed([0x22; 32]);
-        let signer = TicketSigner::new(core_kp.clone());
+        let signer = TicketSigner::new(core_kp.clone()).with_clock(clock.clone());
         let verifier = TicketVerifier::new(
             core_kp.public_key(),
             "exec-local".to_owned(),
             "gen-1".to_owned(),
             "/srv/c1/workspace".to_owned(),
-        );
+        )
+        .with_clock(clock.clone());
 
         let payload_digest = digest_fields(&[
             "job.start",
@@ -304,6 +403,7 @@ mod tests {
             &opt_u64_field(Some(30_000)),
             bool_field(false),
         ]);
+        let exp = signer.expires_in_ms(DEFAULT_EXEC_TICKET_TTL_MS);
         let claims = TicketClaims {
             project_id: "proj-1",
             epoch: 3,
@@ -313,12 +413,13 @@ mod tests {
             action: "job.start",
             idempotency_key: "call-1",
             payload_digest: &payload_digest,
+            expires_at_ms: exp,
             capabilities_digest: None,
         };
         assert_eq!(
             claims.canonical_string(),
             format!(
-                "c1.ticket/1|proj-1|3|exec-local|gen-1|/srv/c1/workspace|job.start|call-1|{payload_digest}"
+                "c1.ticket/1|proj-1|3|exec-local|gen-1|/srv/c1/workspace|job.start|call-1|{payload_digest}|exp:{exp}"
             )
         );
 
@@ -326,6 +427,22 @@ mod tests {
         verifier
             .verify(&ticket, "proj-1", 3, "job.start", "call-1", &payload_digest)
             .unwrap();
+
+        // Bare hex signature without `<exp>.` prefix must fail closed.
+        let (_, bare_sig) = parse_ticket_token(&ticket).unwrap();
+        assert!(
+            verifier
+                .verify(bare_sig, "proj-1", 3, "job.start", "call-1", &payload_digest)
+                .is_err()
+        );
+
+        // Tampering with `<exp>` prefix invalidates the Ed25519 signature.
+        let tampered_exp = format!("{}.{bare_sig}", exp + 1_000);
+        assert!(
+            verifier
+                .verify(&tampered_exp, "proj-1", 3, "job.start", "call-1", &payload_digest)
+                .is_err()
+        );
 
         // Stale epoch, wrong executor generation, or tampered payload must fail closed.
         assert!(
@@ -338,7 +455,8 @@ mod tests {
             "exec-local".to_owned(),
             "gen-2".to_owned(),
             "/srv/c1/workspace".to_owned(),
-        );
+        )
+        .with_clock(clock.clone());
         assert!(
             wrong_gen_verifier
                 .verify(&ticket, "proj-1", 3, "job.start", "call-1", &payload_digest)
@@ -346,7 +464,7 @@ mod tests {
         );
 
         // Executor signing key attempting to forge a ticket must be rejected.
-        let forged_signer = TicketSigner::new(exec_kp);
+        let forged_signer = TicketSigner::new(exec_kp).with_clock(clock.clone());
         let forged_ticket = forged_signer.sign(&claims);
         assert!(
             verifier
@@ -410,6 +528,64 @@ mod tests {
     }
 
     #[test]
+    fn ticket_expiration_clock_skew_and_max_ttl_are_enforced() {
+        let clock = Arc::new(AtomicClock::new(1_795_700_000_000));
+        let core_kp = ComponentKeypair::from_seed([0x55; 32]);
+        let signer = TicketSigner::new(core_kp.clone()).with_clock(clock.clone());
+        let verifier = TicketVerifier::new(
+            core_kp.public_key(),
+            "exec-1".to_owned(),
+            "gen-1".to_owned(),
+            "/ws".to_owned(),
+        )
+        .with_clock(clock.clone());
+
+        let payload_digest = sha256_hex("fs.read");
+        let exp = signer.expires_in_ms(DEFAULT_FS_TICKET_TTL_MS);
+        let claims = TicketClaims {
+            project_id: "proj-1",
+            epoch: 1,
+            executor_id: "exec-1",
+            generation: "gen-1",
+            workspace_root: "/ws",
+            action: "fs.read",
+            idempotency_key: "README.md",
+            payload_digest: &payload_digest,
+            expires_at_ms: exp,
+            capabilities_digest: None,
+        };
+        let ticket = signer.try_sign(&claims).unwrap();
+
+        // Still valid up to `exp + TICKET_CLOCK_SKEW_MS`.
+        clock.set_ms(exp + TICKET_CLOCK_SKEW_MS);
+        verifier
+            .verify(&ticket, "proj-1", 1, "fs.read", "README.md", &payload_digest)
+            .unwrap();
+
+        // 1ms past skew boundary -> rejected as expired.
+        clock.set_ms(exp + TICKET_CLOCK_SKEW_MS + 1);
+        let err = verifier
+            .verify(&ticket, "proj-1", 1, "fs.read", "README.md", &payload_digest)
+            .unwrap_err();
+        assert!(err.contains("expired"), "expected expired error, got: {err}");
+
+        // Overly far-future TTL (> MAX_TICKET_TTL_MS + skew) -> rejected even with valid signature.
+        clock.set_ms(1_795_700_000_000);
+        let far_future = TicketClaims {
+            expires_at_ms: clock.now_unix_ms() + MAX_TICKET_TTL_MS + TICKET_CLOCK_SKEW_MS + 1,
+            ..claims
+        };
+        let far_ticket = signer.try_sign(&far_future).unwrap();
+        let ttl_err = verifier
+            .verify(&far_ticket, "proj-1", 1, "fs.read", "README.md", &payload_digest)
+            .unwrap_err();
+        assert!(
+            ttl_err.contains("maximum allowed TTL"),
+            "expected max TTL error, got: {ttl_err}"
+        );
+    }
+
+    #[test]
     fn ticket_field_encoders_validation_and_verifier_accessors_are_strict() {
         // Field framing & option encoders.
         assert_eq!(bool_field(true), "1");
@@ -431,6 +607,7 @@ mod tests {
         assert_eq!(digest_fields(&["alpha", "beta"]), pair_expected);
         assert_ne!(digest_fields(&["a", "bc"]), digest_fields(&["ab", "c"]));
 
+        let clock = Arc::new(AtomicClock::new(1_795_700_000_000));
         let valid_digest = sha256_hex("payload");
         let base = TicketClaims {
             project_id: "proj-1",
@@ -441,9 +618,11 @@ mod tests {
             action: "job.start",
             idempotency_key: "idem-1",
             payload_digest: &valid_digest,
+            expires_at_ms: clock.now_unix_ms() + DEFAULT_EXEC_TICKET_TTL_MS,
             capabilities_digest: None,
         };
         assert!(base.validate().is_ok());
+        assert!(TicketClaims { expires_at_ms: 0, ..base }.validate().is_err());
 
         // Every forbidden character in token fields must fail validation.
         for bad in ["", "a|b", "a\0b", "a\nb", "a\rb"] {
@@ -485,16 +664,23 @@ mod tests {
             .is_ok()
         );
 
+        // parse_ticket_token rejects malformed tokens.
+        assert!(parse_ticket_token("not-a-ticket").is_err());
+        assert!(parse_ticket_token(&format!("0.{}", "a".repeat(128))).is_err());
+        assert!(parse_ticket_token("12345.short").is_err());
+        assert!(parse_ticket_token(&format!("abc.{}", "a".repeat(128))).is_err());
+
         // Verifier accessors & per-field target mismatch rejection in verify_claims.
         let kp = ComponentKeypair::from_seed([0x33; 32]);
-        let signer = TicketSigner::from_seed([0x33; 32]);
+        let signer = TicketSigner::from_seed([0x33; 32]).with_clock(clock.clone());
         assert_eq!(signer.public_key(), kp.public_key());
         let verifier = TicketVerifier::new(
             kp.public_key(),
             "exec-1".to_owned(),
             "gen-1".to_owned(),
             "/ws".to_owned(),
-        );
+        )
+        .with_clock(clock);
         assert_eq!(verifier.core_pubkey(), &kp.public_key());
         assert_eq!(verifier.executor_id(), "exec-1");
         assert_eq!(verifier.generation(), "gen-1");
