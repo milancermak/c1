@@ -408,4 +408,125 @@ mod tests {
         };
         assert_ne!(injected_claims.canonical_string(), cap_claims.canonical_string());
     }
+
+    #[test]
+    fn ticket_field_encoders_validation_and_verifier_accessors_are_strict() {
+        // Field framing & option encoders.
+        assert_eq!(bool_field(true), "1");
+        assert_eq!(bool_field(false), "0");
+        assert_eq!(opt_str_field(None), "0");
+        assert_eq!(opt_str_field(Some("abc")), "1:abc");
+        assert_eq!(opt_u64_field(None), "0");
+        assert_eq!(opt_u64_field(Some(42)), "1:42");
+        assert_eq!(opt_u32_field(None), "0");
+        assert_eq!(opt_u32_field(Some(7)), "1:7");
+        assert_eq!(opt_bool_field(None), "0");
+        assert_eq!(opt_bool_field(Some(true)), "1:1");
+        assert_eq!(opt_bool_field(Some(false)), "1:0");
+
+        // digest_fields must separate fields with `|` only when idx > 0.
+        let single_expected = sha256_hex(&sha256_hex("alpha"));
+        assert_eq!(digest_fields(&["alpha"]), single_expected);
+        let pair_expected = sha256_hex(&format!("{}|{}", sha256_hex("alpha"), sha256_hex("beta")));
+        assert_eq!(digest_fields(&["alpha", "beta"]), pair_expected);
+        assert_ne!(digest_fields(&["a", "bc"]), digest_fields(&["ab", "c"]));
+
+        let valid_digest = sha256_hex("payload");
+        let base = TicketClaims {
+            project_id: "proj-1",
+            epoch: 1,
+            executor_id: "exec-1",
+            generation: "gen-1",
+            workspace_root: "/ws",
+            action: "job.start",
+            idempotency_key: "idem-1",
+            payload_digest: &valid_digest,
+            capabilities_digest: None,
+        };
+        assert!(base.validate().is_ok());
+
+        // Every forbidden character in token fields must fail validation.
+        for bad in ["", "a|b", "a\0b", "a\nb", "a\rb"] {
+            assert!(TicketClaims { project_id: bad, ..base }.validate().is_err());
+            assert!(TicketClaims { executor_id: bad, ..base }.validate().is_err());
+            assert!(TicketClaims { generation: bad, ..base }.validate().is_err());
+            assert!(TicketClaims { action: bad, ..base }.validate().is_err());
+        }
+        for bad in ["", "/ws\0evil"] {
+            assert!(TicketClaims { workspace_root: bad, ..base }.validate().is_err());
+            assert!(TicketClaims { idempotency_key: bad, ..base }.validate().is_err());
+        }
+        // Payload and capabilities digests must be exact 64-char ASCII hex.
+        assert!(TicketClaims { payload_digest: "deadbeef", ..base }.validate().is_err());
+        let non_hex_64 = "z".repeat(64);
+        assert!(TicketClaims { payload_digest: &non_hex_64, ..base }.validate().is_err());
+        assert!(
+            TicketClaims {
+                capabilities_digest: Some("short"),
+                ..base
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            TicketClaims {
+                capabilities_digest: Some(&non_hex_64),
+                ..base
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            TicketClaims {
+                capabilities_digest: Some(""),
+                ..base
+            }
+            .validate()
+            .is_ok()
+        );
+
+        // Verifier accessors & per-field target mismatch rejection in verify_claims.
+        let kp = ComponentKeypair::from_seed([0x33; 32]);
+        let signer = TicketSigner::from_seed([0x33; 32]);
+        assert_eq!(signer.public_key(), kp.public_key());
+        let verifier = TicketVerifier::new(
+            kp.public_key(),
+            "exec-1".to_owned(),
+            "gen-1".to_owned(),
+            "/ws".to_owned(),
+        );
+        assert_eq!(verifier.core_pubkey(), &kp.public_key());
+        assert_eq!(verifier.executor_id(), "exec-1");
+        assert_eq!(verifier.generation(), "gen-1");
+        assert_eq!(verifier.workspace_root(), "/ws");
+
+        let bad_exec_claims = TicketClaims {
+            executor_id: "exec-other",
+            ..base
+        };
+        let bad_exec_sig = signer.sign(&bad_exec_claims);
+        assert!(verifier.verify_claims(&bad_exec_sig, &bad_exec_claims).is_err());
+
+        let bad_gen_claims = TicketClaims {
+            generation: "gen-other",
+            ..base
+        };
+        let bad_gen_sig = signer.sign(&bad_gen_claims);
+        assert!(verifier.verify_claims(&bad_gen_sig, &bad_gen_claims).is_err());
+
+        let bad_ws_claims = TicketClaims {
+            workspace_root: "/other",
+            ..base
+        };
+        let bad_ws_sig = signer.sign(&bad_ws_claims);
+        assert!(verifier.verify_claims(&bad_ws_sig, &bad_ws_claims).is_err());
+
+        // Signed invalid claims (e.g. pipe in project_id) must still be rejected by verify_claims.
+        let invalid_claims = TicketClaims {
+            project_id: "bad|proj",
+            ..base
+        };
+        let invalid_sig = signer.sign(&invalid_claims);
+        assert!(verifier.verify_claims(&invalid_sig, &invalid_claims).is_err());
+    }
 }

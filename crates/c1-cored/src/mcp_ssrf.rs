@@ -554,3 +554,251 @@ pub fn build_pinned_mcp_http_client(
         .build()
         .map_err(|err| format!("Failed to build pinned MCP HTTP client: {err}"))
 }
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constants_and_ipv4_cidr_boundaries_are_exact() {
+        assert_eq!(MCP_MAX_RESPONSE_BYTES, 4_194_304);
+        assert_eq!(MCP_DEFAULT_CONNECT_TIMEOUT_MS, 15_000);
+
+        // Cloud metadata endpoints (AWS/GCP/Azure, ECS, Alibaba).
+        for ip in ["169.254.169.254", "169.254.170.2", "100.100.100.200"] {
+            assert_eq!(classify_ip_address(ip), IpClassification::Metadata, "ip={ip}");
+        }
+        // Adjacent non-metadata IPs must NOT be misclassified as Metadata.
+        assert_eq!(classify_ip_address("169.254.169.253"), IpClassification::Disallowed);
+        assert_eq!(classify_ip_address("169.254.170.3"), IpClassification::Disallowed);
+        assert_eq!(classify_ip_address("100.100.100.201"), IpClassification::Private);
+
+        // Disallowed IPv4 ranges & exact boundary neighbors.
+        for ip in [
+            "0.0.0.0",
+            "0.255.255.255",
+            "169.254.0.1",
+            "192.0.0.1",
+            "192.0.2.1",
+            "198.51.100.5",
+            "203.0.113.9",
+            "224.0.0.1",
+            "255.255.255.255",
+        ] {
+            assert_eq!(classify_ip_address(ip), IpClassification::Disallowed, "ip={ip}");
+        }
+        for ip in [
+            "1.0.0.1",
+            "169.253.1.1",
+            "192.0.1.1",
+            "192.1.0.1",
+            "198.51.101.1",
+            "203.0.114.1",
+            "223.255.255.254",
+        ] {
+            assert_eq!(classify_ip_address(ip), IpClassification::Public, "ip={ip}");
+        }
+
+        // Private IPv4 ranges & exact boundary neighbors.
+        for ip in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.1.1",
+            "100.64.0.1",
+            "100.127.255.254",
+            "198.18.0.1",
+            "198.19.255.254",
+        ] {
+            assert_eq!(classify_ip_address(ip), IpClassification::Private, "ip={ip}");
+        }
+        for ip in [
+            "172.15.255.254",
+            "172.32.0.1",
+            "192.167.1.1",
+            "100.63.255.254",
+            "100.128.0.1",
+            "198.17.0.1",
+            "198.20.0.1",
+            "93.184.216.34",
+        ] {
+            assert_eq!(classify_ip_address(ip), IpClassification::Public, "ip={ip}");
+        }
+    }
+
+    #[test]
+    fn ipv6_classification_and_transition_embedding_are_strict() {
+        // AWS IMDSv2 IPv6 metadata & neighbor.
+        assert_eq!(classify_ip_address("fd00:ec2::254"), IpClassification::Metadata);
+        assert_eq!(classify_ip_address("[fd00:ec2::254%en0]"), IpClassification::Metadata);
+        assert_eq!(classify_ip_address("fd00:ec2::255"), IpClassification::Private);
+
+        // Unspecified & loopback.
+        assert_eq!(classify_ip_address("::"), IpClassification::Disallowed);
+        assert_eq!(classify_ip_address("::1"), IpClassification::Private);
+        assert_eq!(classify_ip_address("[::1]"), IpClassification::Private);
+
+        // IPv4-mapped ::ffff:0:0/96 & well-known NAT64 64:ff9b::/96.
+        assert_eq!(classify_ip_address("::ffff:169.254.169.254"), IpClassification::Metadata);
+        assert_eq!(classify_ip_address("::ffff:0.0.0.0"), IpClassification::Disallowed);
+        assert_eq!(classify_ip_address("::ffff:127.0.0.1"), IpClassification::Private);
+        assert_eq!(classify_ip_address("::ffff:93.184.216.34"), IpClassification::Private);
+        assert_eq!(classify_ip_address("64:ff9b::169.254.169.254"), IpClassification::Metadata);
+        assert_eq!(classify_ip_address("64:ff9b::192.0.2.1"), IpClassification::Disallowed);
+        assert_eq!(classify_ip_address("64:ff9b::93.184.216.34"), IpClassification::Private);
+
+        // Deprecated IPv4-compatible (::/96), SIIT (::ffff:0:0:0/96), local NAT64 (64:ff9b:1::/48), 6to4 (2002::/16).
+        assert_eq!(classify_ip_address("::169.254.169.254"), IpClassification::Metadata);
+        assert_eq!(classify_ip_address("::93.184.216.34"), IpClassification::Disallowed);
+        assert_eq!(classify_ip_address("::ffff:0:169.254.169.254"), IpClassification::Metadata);
+        assert_eq!(classify_ip_address("::ffff:0:93.184.216.34"), IpClassification::Disallowed);
+        assert_eq!(classify_ip_address("64:ff9b:1::169.254.169.254"), IpClassification::Metadata);
+        assert_eq!(classify_ip_address("64:ff9b:1::1.2.3.4"), IpClassification::Disallowed);
+        assert_eq!(classify_ip_address("2002:a9fe:a9fe::1"), IpClassification::Metadata);
+        assert_eq!(classify_ip_address("2002:0102:0304::1"), IpClassification::Disallowed);
+
+        // Teredo, benchmarking, documentation, discard-only, link-local, site-local, multicast.
+        for ip in [
+            "2001:0::1",
+            "2001:2:0::1",
+            "2001:db8::1",
+            "100::1",
+            "fe80::1",
+            "febf::1",
+            "fec0::1",
+            "ff02::1",
+            "not-an-ip",
+        ] {
+            assert_eq!(classify_ip_address(ip), IpClassification::Disallowed, "ip={ip}");
+        }
+        // Unique local fc00::/7 vs public neighbors (including near-miss prefixes for SIIT & NAT64).
+        assert_eq!(classify_ip_address("fc00::1"), IpClassification::Private);
+        assert_eq!(classify_ip_address("fd12:3456::1"), IpClassification::Private);
+        assert_eq!(classify_ip_address("fbff::1"), IpClassification::Public);
+        assert_eq!(classify_ip_address("2606:4700:4700::1111"), IpClassification::Public);
+        assert_eq!(classify_ip_address("2001:4860:4860::8888"), IpClassification::Public);
+        assert_eq!(classify_ip_address("2606:0:0:0:ffff:0:1:2"), IpClassification::Public);
+        assert_eq!(classify_ip_address("64:ff9b:2::1"), IpClassification::Public);
+        assert_eq!(classify_ip_address("64:ff9a:1::1"), IpClassification::Public);
+        assert_eq!(classify_ip_address("65:ff9b:1::1"), IpClassification::Public);
+    }
+
+    #[test]
+    fn metadata_hostnames_and_url_syntax_guards_block_ssrf_tricks() {
+        assert!(is_metadata_hostname("metadata.google.internal"));
+        assert!(is_metadata_hostname("169.254.169.254"));
+        assert!(is_metadata_hostname("169.254.170.2."));
+        assert!(is_metadata_hostname("[fd00:ec2::254]"));
+        assert!(!is_metadata_hostname("api.example.com"));
+
+        // Scheme, backslash, legacy IPv4, userinfo, fragment, metadata host, plaintext http.
+        assert!(validate_mcp_url_syntax("ftp://example.com/mcp", false).is_err());
+        assert!(validate_mcp_url_syntax("https://example.com\\@127.0.0.1/", false).is_err());
+        assert!(validate_mcp_url_syntax("https://0x7f000001/mcp", true).is_err());
+        assert!(validate_mcp_url_syntax("https://2130706433/mcp", true).is_err());
+        assert!(validate_mcp_url_syntax("https://0177.0.0.1/mcp", true).is_err());
+        assert!(validate_mcp_url_syntax("https://user:pass@example.com/mcp", false).is_err());
+        assert!(validate_mcp_url_syntax("https://user@example.com/mcp", false).is_err());
+        assert!(validate_mcp_url_syntax("https://example.com/mcp#frag", false).is_err());
+        assert!(validate_mcp_url_syntax("https://metadata.google.internal/mcp", true).is_err());
+        assert!(validate_mcp_url_syntax("http://example.com/mcp", false).is_err());
+        assert!(validate_mcp_url_syntax("http://127.0.0.1:8080/mcp", false).is_err());
+        assert!(validate_mcp_url_syntax("http://127.0.0.1:8080/mcp", true).is_ok());
+        assert!(validate_mcp_url_syntax("http://[::1]:8080/mcp", true).is_ok());
+        assert!(validate_mcp_url_syntax("http://93.184.216.34/mcp", true).is_err());
+        assert!(validate_mcp_url_syntax("https://93.184.216.34/mcp", false).is_ok());
+        assert!(validate_mcp_url_syntax("https://[2606:4700::1]/mcp", false).is_ok());
+        assert!(validate_mcp_url_syntax("https://169.254.169.254/latest", true).is_err());
+
+        // OAuth URL syntax: plaintext http only allowed on loopback even when allow_private_network=true.
+        assert!(validate_mcp_oauth_url_syntax("http://localhost:8080/token", true).is_ok());
+        assert!(validate_mcp_oauth_url_syntax("http://127.0.0.1:8080/token", true).is_ok());
+        assert!(validate_mcp_oauth_url_syntax("http://[::1]:8080/token", true).is_ok());
+        assert!(validate_mcp_oauth_url_syntax("http://192.168.1.5:8080/token", true).is_err());
+        assert!(validate_mcp_oauth_url_syntax("http://internal.lan/token", true).is_err());
+        assert!(validate_mcp_oauth_url_syntax("https://192.168.1.5/token", true).is_ok());
+
+        // CIMD URL path & dot-segment validation.
+        assert!(validate_cimd_url("https://example.com/oauth/client.json", false).is_ok());
+        assert!(validate_cimd_url("https://example.com", false).is_err());
+        assert!(validate_cimd_url("https://example.com/", false).is_err());
+        assert!(validate_cimd_url("https://example.com/./client.json", false).is_err());
+        assert!(validate_cimd_url("https://example.com/a/../client.json", false).is_err());
+    }
+
+    #[tokio::test]
+    async fn resolver_pinning_dedups_and_rejects_empty_private_and_non_loopback_oauth_http() {
+        let public_addr: SocketAddr = "93.184.216.34:443".parse().unwrap();
+        let private_addr: SocketAddr = "10.0.0.5:443".parse().unwrap();
+        let loopback_addr: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+
+        // Empty DNS resolution fails closed.
+        assert!(
+            validate_mcp_http_url_with_resolver("https://mcp.example.com/rpc", false, |_, _| async {
+                Ok(Vec::new())
+            })
+            .await
+            .is_err()
+        );
+
+        // Mixed public + private DNS answer rejects when allow_private_network=false.
+        assert!(
+            validate_mcp_http_url_with_resolver("https://mcp.example.com/rpc", false, |_, _| async move {
+                Ok(vec![public_addr, private_addr])
+            })
+            .await
+            .is_err()
+        );
+
+        // Valid public DNS answer pins and deduplicates resolved addrs.
+        let validated = validate_mcp_http_url_with_resolver(
+            "https://mcp.example.com/rpc",
+            false,
+            |_, _| async move { Ok(vec![public_addr, public_addr]) },
+        )
+        .await
+        .unwrap();
+        assert!(validated.is_domain);
+        assert_eq!(validated.port, 443);
+        assert_eq!(validated.resolved_addrs, vec![public_addr]);
+        assert!(build_pinned_mcp_http_client(&validated, Duration::from_secs(5)).is_ok());
+
+        // Literal IPv4/IPv6 bypasses domain resolution and sets is_domain=false.
+        let lit4 = validate_mcp_http_url_with_resolver("https://93.184.216.34/rpc", false, |_, _| async {
+            Err("should not resolve".to_owned())
+        })
+        .await
+        .unwrap();
+        assert!(!lit4.is_domain);
+        assert_eq!(lit4.resolved_addrs, vec![public_addr]);
+
+        let lit6 = validate_mcp_http_url_with_resolver("https://[2606:4700::1]/rpc", false, |_, _| async {
+            Err("should not resolve".to_owned())
+        })
+        .await
+        .unwrap();
+        assert!(!lit6.is_domain);
+
+        // OAuth http://localhost resolving to non-loopback private IP MUST be rejected!
+        assert!(
+            validate_mcp_oauth_http_url_with_resolver(
+                "http://localhost:8080/token",
+                true,
+                |_, _| async move { Ok(vec![private_addr]) }
+            )
+            .await
+            .is_err()
+        );
+        // OAuth http://localhost resolving to loopback IP succeeds when allow_private_network=true.
+        let oauth_ok = validate_mcp_oauth_http_url_with_resolver(
+            "http://localhost:8080/token",
+            true,
+            |_, _| async move { Ok(vec![loopback_addr]) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(oauth_ok.resolved_addrs, vec![loopback_addr]);
+    }
+}

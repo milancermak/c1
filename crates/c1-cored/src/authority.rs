@@ -1161,3 +1161,191 @@ pub mod move_protocol {
         }
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::move_protocol::MoveFrozen;
+    use super::*;
+
+    fn auth(state: AuthorityState, epoch: u64, owner: &str, ts: u64) -> AuthorityRecord {
+        AuthorityRecord {
+            project_id: "p1".to_owned(),
+            state,
+            epoch,
+            owner_id: owner.to_owned(),
+            moved_to: None,
+            updated_at_ms: ts,
+        }
+    }
+
+    fn summary(owner: &str, socket: &str, epoch: u64, ts: u64) -> ProjectSummary {
+        ProjectSummary {
+            project_id: "p1".to_owned(),
+            name: "Demo".to_owned(),
+            workspace_path: "/ws".to_owned(),
+            owner_id: owner.to_owned(),
+            owner_socket: socket.to_owned(),
+            epoch,
+            created_at_ms: 1,
+            updated_at_ms: ts,
+        }
+    }
+
+    #[test]
+    fn move_stage_and_standby_boundaries_kill_all_comparison_mutants() {
+        // Epoch 0 rejected.
+        assert!(transition_move_stage(None, "p1", 0, "core-b").is_err());
+        // Fresh stage succeeds.
+        let s1 = transition_move_stage(None, "p1", 2, "core-b").unwrap();
+        assert_eq!(s1.state, AuthorityState::Staging);
+        assert_eq!(s1.epoch, 2);
+
+        // Idempotent re-stage at EQUAL epoch on Staging MUST succeed; strictly older MUST fail.
+        assert!(transition_move_stage(Some(&s1), "p1", 2, "core-b").is_ok());
+        assert!(transition_move_stage(Some(&s1), "p1", 1, "core-b").is_err());
+
+        // Live Active or Freezing MUST be rejected regardless of epoch.
+        let act = auth(AuthorityState::Active, 2, "core-b", 100);
+        assert!(transition_move_stage(Some(&act), "p1", 3, "core-b").is_err());
+        let frz = auth(AuthorityState::Freezing, 2, "core-b", 100);
+        assert!(transition_move_stage(Some(&frz), "p1", 3, "core-b").is_err());
+
+        // Fenced rejects <= highest_seen (including moved_to.epoch) and allows strictly higher.
+        let mut fenced = auth(AuthorityState::Fenced, 2, "core-b", 100);
+        fenced.moved_to = Some(MovedTarget {
+            owner_id: "core-c".to_owned(),
+            socket: "sim://c".to_owned(),
+            epoch: 3,
+        });
+        assert!(transition_move_stage(Some(&fenced), "p1", 3, "core-b").is_err());
+        assert!(transition_move_stage(Some(&fenced), "p1", 4, "core-b").is_ok());
+
+        // Standby receive: rejects Active, Freezing, Fenced at <= highest_seen, and stale Staging;
+        // allows Staging at equal/higher epoch and Fenced at strictly higher epoch.
+        assert!(transition_standby_receive(Some(&act), "p1", 5, "core-b").is_err());
+        assert!(transition_standby_receive(Some(&frz), "p1", 5, "core-b").is_err());
+        assert!(transition_standby_receive(Some(&fenced), "p1", 3, "core-b").is_err());
+        assert!(transition_standby_receive(Some(&fenced), "p1", 4, "core-b").is_ok());
+        assert!(transition_standby_receive(Some(&s1), "p1", 1, "core-b").is_err());
+        assert!(transition_standby_receive(Some(&s1), "p1", 2, "core-b").is_ok());
+    }
+
+    #[test]
+    fn profile_sync_fence_exact_epoch_timestamp_owner_and_redirect_updates() {
+        let local = auth(AuthorityState::Active, 3, "core-b", 1_000);
+
+        // Wrong project or same owner -> None.
+        let mut wrong_proj = summary("core-c", "sim://c", 9, 9_000);
+        wrong_proj.project_id = "other".to_owned();
+        assert!(transition_profile_sync_fence(&local, "core-b", &wrong_proj).is_none());
+        assert!(
+            transition_profile_sync_fence(&local, "core-b", &summary("core-b", "sim://b", 9, 9_000))
+                .is_none()
+        );
+
+        // Strictly older epoch -> None.
+        assert!(
+            transition_profile_sync_fence(&local, "core-b", &summary("core-z", "sim://z", 2, 9_000))
+                .is_none()
+        );
+
+        // Equal epoch: older timestamp -> None; newer timestamp -> Fenced.
+        assert!(
+            transition_profile_sync_fence(&local, "core-b", &summary("core-z", "sim://z", 3, 999))
+                .is_none()
+        );
+        assert!(
+            transition_profile_sync_fence(&local, "core-b", &summary("core-a", "sim://a", 3, 1_001))
+                .is_some()
+        );
+
+        // Equal epoch + equal timestamp: lexical owner_id tie-break (> wins, < or == does NOT).
+        assert!(
+            transition_profile_sync_fence(&local, "core-b", &summary("core-a", "sim://a", 3, 1_000))
+                .is_none()
+        );
+        let tied_win =
+            transition_profile_sync_fence(&local, "core-b", &summary("core-c", "sim://c", 3, 1_000))
+                .expect("lexically higher owner_id must fence on equal epoch+ts");
+        assert_eq!(tied_win.state, AuthorityState::Fenced);
+        assert_eq!(tied_win.moved_to.as_ref().unwrap().owner_id, "core-c");
+
+        // Already Fenced: only updates redirect when remote epoch is STRICTLY > known_redirect_epoch.
+        let mut already_fenced = auth(AuthorityState::Fenced, 2, "core-b", 1_000);
+        already_fenced.moved_to = Some(MovedTarget {
+            owner_id: "core-c".to_owned(),
+            socket: "sim://c".to_owned(),
+            epoch: 4,
+        });
+        assert!(
+            transition_profile_sync_fence(
+                &already_fenced,
+                "core-b",
+                &summary("core-d", "sim://d", 3, 9_000)
+            )
+            .is_none()
+        );
+        assert!(
+            transition_profile_sync_fence(
+                &already_fenced,
+                "core-b",
+                &summary("core-d", "sim://d", 4, 9_000)
+            )
+            .is_none()
+        );
+        let updated = transition_profile_sync_fence(
+            &already_fenced,
+            "core-b",
+            &summary("core-d", "sim://d", 5, 9_000),
+        )
+        .expect("strictly newer epoch must update fenced redirect");
+        assert_eq!(updated.moved_to.as_ref().unwrap().epoch, 5);
+        assert_eq!(updated.moved_to.as_ref().unwrap().owner_id, "core-d");
+    }
+
+    #[test]
+    fn move_protocol_typestate_rejects_bad_fenced_proofs() {
+        let freezing = auth(AuthorityState::Freezing, 2, "core-a", 100);
+        let make_staged = || {
+            MoveFrozen::from_freezing_authority(&freezing)
+                .unwrap()
+                .into_snapshotted()
+                .into_staged("core-b".to_owned(), "sim://b".to_owned())
+        };
+
+        // Wrong project, wrong state, missing moved_to, wrong moved_to.epoch all rejected.
+        let mut bad_proj = auth(AuthorityState::Fenced, 2, "core-a", 100);
+        bad_proj.project_id = "wrong".to_owned();
+        bad_proj.moved_to = Some(MovedTarget {
+            owner_id: "core-b".to_owned(),
+            socket: "sim://b".to_owned(),
+            epoch: 3,
+        });
+        assert!(make_staged().into_fenced(&bad_proj).is_err());
+
+        let bad_state = auth(AuthorityState::Active, 2, "core-a", 100);
+        assert!(make_staged().into_fenced(&bad_state).is_err());
+
+        let no_target = auth(AuthorityState::Fenced, 2, "core-a", 100);
+        assert!(make_staged().into_fenced(&no_target).is_err());
+
+        let mut wrong_epoch = auth(AuthorityState::Fenced, 2, "core-a", 100);
+        wrong_epoch.moved_to = Some(MovedTarget {
+            owner_id: "core-b".to_owned(),
+            socket: "sim://b".to_owned(),
+            epoch: 4,
+        });
+        assert!(make_staged().into_fenced(&wrong_epoch).is_err());
+
+        let mut good = auth(AuthorityState::Fenced, 2, "core-a", 100);
+        good.moved_to = Some(MovedTarget {
+            owner_id: "core-b".to_owned(),
+            socket: "sim://b".to_owned(),
+            epoch: 3,
+        });
+        let wire = make_staged().into_fenced(&good).unwrap().into_activate_wire();
+        assert_eq!(wire.project_id(), "p1");
+        assert_eq!(wire.expected_epoch(), 3);
+    }
+}
