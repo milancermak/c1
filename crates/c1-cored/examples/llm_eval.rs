@@ -113,6 +113,9 @@ fn print_report(report: &EvalReport) {
             if let Some(ref err) = t.error {
                 println!("         error: {err}");
             }
+            for sample in t.tool_error_samples.iter().take(2) {
+                println!("         tool_err: {}", sample.replace('\n', " "));
+            }
             for c in &t.checks {
                 if !c.passed {
                     println!("         [x] {}: {}", c.name, c.detail);
@@ -158,15 +161,24 @@ async fn main() {
                 return;
             }
             "--list-models" => {
-                println!("Recommended OpenRouter eval models:");
+                println!("Recommended current-generation OpenRouter eval models:");
                 for (slug, desc) in RECOMMENDED_OPENROUTER_MODELS {
                     println!("  {slug:<34} {desc}");
                 }
                 let builtin = list_builtin_openrouter_models();
+                let show_all = args.iter().any(|a| a == "--all");
                 println!(
-                    "\nBuilt-in filtered OpenRouter chat catalog: {} models (plus any unfiltered/new OpenRouter slug works automatically).",
+                    "\nBuilt-in active OpenRouter chat catalog: {} models (crates/rpi-ai/catalog-filter.toml drops only deprecated legacy models like gpt-4/claude-3/gemini-2.5; any unfiltered or brand-new OpenRouter slug also works automatically via --model/--models).",
                     builtin.len()
                 );
+                if show_all {
+                    println!("\nAll built-in OpenRouter chat slugs:");
+                    for m in builtin {
+                        println!("  {}", m.id);
+                    }
+                } else {
+                    println!("Pass `--list-models --all` to print every built-in OpenRouter slug.");
+                }
                 return;
             }
             "--list-tasks" => {

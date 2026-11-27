@@ -329,6 +329,8 @@ pub struct ConversationEvalMetrics {
     pub tool_errors_total: u64,
     pub tool_calls_by_name: BTreeMap<String, u64>,
     pub tool_errors_by_name: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub tool_error_samples: Vec<String>,
     pub cache_telemetry: c1_proto::core::KvCacheTelemetryView,
 }
 
@@ -2754,6 +2756,7 @@ impl C1CoreDaemon {
         let mut tool_errors_total = 0_u64;
         let mut tool_calls_by_name: BTreeMap<String, u64> = BTreeMap::new();
         let mut tool_errors_by_name: BTreeMap<String, u64> = BTreeMap::new();
+        let mut tool_error_samples: Vec<String> = Vec::new();
 
         for msg in &snap.messages {
             match msg {
@@ -2781,6 +2784,13 @@ impl C1CoreDaemon {
                 Message::ToolResult(tr) if tr.is_error => {
                     tool_errors_total = tool_errors_total.saturating_add(1);
                     *tool_errors_by_name.entry(tr.tool_name.clone()).or_insert(0) += 1;
+                    if tool_error_samples.len() < 6 {
+                        let snippet: String = tool_blocks_to_text(&tr.content)
+                            .chars()
+                            .take(240)
+                            .collect();
+                        tool_error_samples.push(format!("{}: {}", tr.tool_name, snippet));
+                    }
                 }
                 _ => {}
             }
@@ -2812,6 +2822,7 @@ impl C1CoreDaemon {
             tool_errors_total,
             tool_calls_by_name,
             tool_errors_by_name,
+            tool_error_samples,
             cache_telemetry,
         })
     }
