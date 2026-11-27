@@ -6,6 +6,7 @@ rust-version.workspace = true
 
 [dependencies]
 bytes.workspace = true
+c1-browser.workspace = true
 c1-proto = { workspace = true, features = ["transport"] }
 c1-sys.workspace = true
 ed25519-dalek.workspace = true

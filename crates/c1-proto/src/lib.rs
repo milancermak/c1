@@ -1,3 +1,4 @@
+pub mod browser;
 pub mod client_routing;
 pub mod clock;
 pub mod core;

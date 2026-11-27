@@ -3,6 +3,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::BTreeMap;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+use crate::browser::{BrowserOpRequest, BrowserOpResponse};
 use crate::ticket::{bool_field, digest_fields, sha256_hex};
 
 pub const PROTOCOL_VERSION: &str = "c1.exec/1";
@@ -358,6 +359,13 @@ pub enum ExecRequest {
         data: String,
     },
     McpStdioClose,
+    BrowserOp {
+        project_id: String,
+        epoch: u64,
+        idempotency_key: String,
+        ticket: String,
+        request: Box<BrowserOpRequest>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -425,6 +433,8 @@ pub enum ExecResponse {
         sandbox_backend: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         executor_pubkey: Option<String>,
+        #[serde(default)]
+        browser_available: bool,
     },
     JobStarted {
         job: JobRecord,
@@ -494,6 +504,9 @@ pub enum ExecResponse {
     McpStdioExited {
         exit_code: Option<i32>,
         signal: Option<i32>,
+    },
+    BrowserOpOk {
+        result: Box<BrowserOpResponse>,
     },
     Error {
         code: String,

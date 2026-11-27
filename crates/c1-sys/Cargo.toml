@@ -8,6 +8,7 @@ rust-version.workspace = true
 libc.workspace = true
 
 [lints.rust]
+unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
 
 [lints.clippy]

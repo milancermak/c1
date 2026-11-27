@@ -619,6 +619,7 @@ mod tests {
                     workspace_root: "/tmp/ws".to_owned(),
                     sandbox_backend: "seatbelt".to_owned(),
                     executor_pubkey: None,
+                    browser_available: false,
                 })
                 .await
                 .unwrap();

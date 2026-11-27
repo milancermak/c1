@@ -209,6 +209,7 @@ pub struct ExecHelloInfo {
     pub workspace_root: String,
     pub sandbox_backend: String,
     pub executor_pubkey: Option<ComponentPublicKey>,
+    pub browser_available: bool,
 }
 
 pub type BoxAsyncRead = Pin<Box<dyn AsyncRead + Send>>;
@@ -383,6 +384,7 @@ async fn perform_hello_handshake(
             workspace_root,
             sandbox_backend,
             executor_pubkey,
+            browser_available,
         })) => {
             let parsed_pub = match executor_pubkey {
                 Some(ref raw) if !raw.trim().is_empty() => {
@@ -399,6 +401,7 @@ async fn perform_hello_handshake(
                 workspace_root,
                 sandbox_backend,
                 executor_pubkey: parsed_pub,
+                browser_available,
             })
         }
         Ok(Some(ExecResponse::Error {

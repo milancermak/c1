@@ -145,6 +145,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
+name = "c1-browser"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "c1-proto",
+ "c1-sys",
+ "hex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "url",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "c1-cored"
 version = "0.1.0"
 dependencies = [
@@ -191,6 +210,7 @@ name = "c1-execd"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "c1-browser",
  "c1-proto",
  "c1-sys",
  "ed25519-dalek",

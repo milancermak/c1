@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/c1-proto",
     "crates/c1-sys",
+    "crates/c1-browser",
     "crates/c1-execd",
     "crates/c1-keychain",
     "crates/c1-cored",
@@ -22,6 +23,7 @@ edition = "2024"
 rust-version = "1.99"
 
 [workspace.dependencies]
+c1-browser = { path = "crates/c1-browser" }
 c1-cored = { path = "crates/c1-cored" }
 c1-proto = { path = "crates/c1-proto" }
 c1-sys = { path = "crates/c1-sys" }

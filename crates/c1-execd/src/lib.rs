@@ -517,6 +517,12 @@ pub async fn handle_client<C: RpcConnection>(
 ) {
     let (_peer, mut reader, mut write_half) =
         conn.into_json_stream(DEFAULT_MAX_FRAME_BYTES).into_parts();
+    let browser_mgr = sandbox_ctx.browser_manager.clone().unwrap_or_else(|| {
+        c1_browser::BrowserManager::spawn(
+            sandbox_ctx.state_dir.clone(),
+            sandbox_ctx.state_dir.join("browser-cache"),
+        )
+    });
 
     loop {
         let req: ExecRequest = match reader.recv_json().await {
@@ -554,6 +560,7 @@ pub async fn handle_client<C: RpcConnection>(
                         workspace_root: workspace_root.display().to_string(),
                         sandbox_backend: sandbox_backend.to_string(),
                         executor_pubkey: Some(executor_pubkey.to_string()),
+                        browser_available: browser_mgr.is_browser_available(),
                     },
                 )
                 .await;
@@ -1084,6 +1091,38 @@ pub async fn handle_client<C: RpcConnection>(
                     ),
                 )
                 .await;
+            }
+            ExecRequest::BrowserOp {
+                project_id,
+                epoch,
+                idempotency_key,
+                ticket,
+                request,
+            } => {
+                let digest = request.digest();
+                if let Err(message) = verifier.verify(
+                    &ticket,
+                    &project_id,
+                    epoch,
+                    "browser.op",
+                    &idempotency_key,
+                    &digest,
+                ) {
+                    let _ = send_response(&mut write_half, &plain_error("unauthorized", message))
+                        .await;
+                    continue;
+                }
+                let resp = match browser_mgr.execute(*request).await {
+                    Ok(result) => ExecResponse::BrowserOpOk {
+                        result: Box::new(result),
+                    },
+                    Err(err) => ExecResponse::Error {
+                        code: err.code,
+                        message: err.message,
+                        capability_denied: err.capability_denied.map(|b| *b),
+                    },
+                };
+                let _ = send_response(&mut write_half, &resp).await;
             }
         }
     }

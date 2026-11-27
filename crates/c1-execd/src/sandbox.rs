@@ -108,6 +108,7 @@ pub struct SandboxContext {
     pub socket_path: PathBuf,
     pub home_override: Option<PathBuf>,
     pub proxy_overrides: Option<Arc<ProxyNetworkOverrides>>,
+    pub browser_manager: Option<c1_browser::BrowserManager>,
 }
 
 impl SandboxContext {
@@ -118,7 +119,13 @@ impl SandboxContext {
             socket_path,
             home_override: None,
             proxy_overrides: None,
+            browser_manager: None,
         }
+    }
+
+    pub fn with_browser_manager(mut self, manager: c1_browser::BrowserManager) -> Self {
+        self.browser_manager = Some(manager);
+        self
     }
 
     pub fn with_proxy_overrides(mut self, overrides: ProxyNetworkOverrides) -> Self {

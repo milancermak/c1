@@ -137,11 +137,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     tokio::spawn(actor.run());
 
-    let sandbox_ctx = Arc::new(SandboxContext::new(
-        (*workspace_root).clone(),
-        canonical_state_dir,
-        canonical_socket_path.clone(),
-    ));
+    let browser_mgr = c1_browser::BrowserManager::spawn(
+        canonical_state_dir.clone(),
+        canonical_state_dir.join("browser-cache"),
+    );
+
+    let sandbox_ctx = Arc::new(
+        SandboxContext::new(
+            (*workspace_root).clone(),
+            canonical_state_dir,
+            canonical_socket_path.clone(),
+        )
+        .with_browser_manager(browser_mgr.clone()),
+    );
 
     let mut listener = UnixRpcListener::bind_with_uid(&canonical_socket_path, uid)?;
 
@@ -186,6 +194,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    browser_mgr.shutdown().await;
     let _ = std::fs::remove_file(&canonical_socket_path);
     Ok(())
 }
