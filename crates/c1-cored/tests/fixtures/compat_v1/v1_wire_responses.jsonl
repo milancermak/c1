@@ -1,0 +1,5 @@
+{"type":"ok"}
+{"type":"error","code":"not_found","message":"missing"}
+{"type":"project_moved","projectId":"proj-legacy","movedTo":{"ownerId":"core-2","socket":"/tmp/core2.sock","epoch":4},"message":"moved"}
+{"type":"projects.list.ok","activeProjectId":"proj-legacy","projects":[{"projectId":"proj-legacy","name":"Legacy","workspacePath":"/ws","ownerId":"core-1","ownerSocket":"/tmp/c1.sock","epoch":3,"createdAtMs":1000,"updatedAtMs":2000}]}
+{"type":"profile.sync.ok","ownerId":"core-1","projects":[],"hosts":[],"preferences":[]}

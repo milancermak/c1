@@ -1,0 +1,38 @@
+[
+  {
+    "job_id": "job-v1-exited",
+    "project_id": "proj-legacy",
+    "idempotency_key": "idem-v1-1",
+    "generation": "gen-v1",
+    "owner_epoch": 2,
+    "command": "echo ok",
+    "cwd": "/workspace/legacy",
+    "started_at_ms": 1700000010000,
+    "bytes_written": 3,
+    "truncated": false,
+    "cancel_requested": false,
+    "state": {
+      "kind": "exited",
+      "exit_code": 0,
+      "signal": null,
+      "finished_at_ms": 1700000011000
+    }
+  },
+  {
+    "job_id": "job-v1-running",
+    "project_id": "proj-legacy",
+    "idempotency_key": "idem-v1-2",
+    "generation": "gen-v1",
+    "owner_epoch": 3,
+    "command": "sleep 600",
+    "cwd": "/workspace/legacy",
+    "started_at_ms": 1700000020000,
+    "bytes_written": 0,
+    "truncated": false,
+    "cancel_requested": false,
+    "state": {
+      "kind": "running",
+      "pid": 99999
+    }
+  }
+]

@@ -1,0 +1,11 @@
+{"type":"hello"}
+{"type":"projects.list"}
+{"type":"project.status","projectId":"proj-legacy"}
+{"type":"draft.set","projectId":"proj-legacy","text":"hello v1"}
+{"type":"work.submit","projectId":"proj-legacy","requestId":"req-v1-1","content":"run tests"}
+{"type":"project.move","projectId":"proj-legacy","targetSocket":"/tmp/core2.sock","targetOwnerId":"core-2"}
+{"type":"standby.sync","projectId":"proj-legacy"}
+{"type":"project.takeover","projectId":"proj-legacy","confirmed":true}
+{"type":"profile.sync","sourceOwnerId":"core-1","projects":[],"hosts":[],"preferences":[]}
+{"type":"mcp.upsert","projectId":"proj-legacy","serverId":"srv1","name":"Srv","enabled":true,"transport":"stdio","command":"echo"}
+{"type":"hosts.verify","kind":"executor","endpoint":"/tmp/execd.sock"}
