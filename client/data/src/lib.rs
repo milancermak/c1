@@ -5890,4 +5890,155 @@ mod tests {
         server.join().unwrap();
         let _ = std::fs::remove_file(&sock_str);
     }
+
+    #[test]
+    fn scale_5x_workspace_projection_p100_budget() {
+        use c1_proto::core::{
+            ChatSummaryView, MemoryNodeView, MessageView, ProjectStatusPayload, ProjectSummary,
+            TimelineEventView,
+        };
+        use std::time::{Duration, Instant};
+
+        let num_messages = 10_000usize;
+        let num_chats = 250usize;
+        let num_memories = 2_500usize;
+        let num_timeline = 1_000usize;
+
+        let messages: Vec<MessageView> = (0..num_messages)
+            .map(|i| MessageView {
+                entry_id: Some(format!("m-{i}")),
+                role: if i % 2 == 0 { "user" } else { "assistant" }.to_owned(),
+                text: format!("Scale message #{i}: checking Exact projection p100 latency."),
+            })
+            .collect();
+        let chats: Vec<ChatSummaryView> = (0..num_chats)
+            .map(|i| ChatSummaryView {
+                chat_id: i.to_string(),
+                title: format!("Chat #{i:03}"),
+                parent_chat_id: None,
+                forked_at_entry_id: None,
+                quote: None,
+                merged_at_ms: None,
+                created_at_ms: 1_700_000_000_000 + (i as u64) * 1_000,
+            })
+            .collect();
+        let memory_nodes: Vec<MemoryNodeView> = (0..num_memories)
+            .map(|i| MemoryNodeView {
+                node_id: format!("mem-{i:05}"),
+                kind: "fact".to_owned(),
+                title: format!("Memory #{i:05}"),
+                body: format!("Stored memory record #{i} for 5x scale client projection check."),
+                tags: vec!["scale".to_owned(), format!("b-{}", i % 10)],
+                source_chat_id: Some("0".to_owned()),
+                source_entry_id: Some(format!("{i}")),
+                created_at_ms: 1_700_000_000_000 + (i as u64) * 100,
+                updated_at_ms: 1_700_000_000_000 + (i as u64) * 100,
+                edges: Vec::new(),
+            })
+            .collect();
+        let timeline: Vec<TimelineEventView> = (0..num_timeline)
+            .map(|i| TimelineEventView {
+                event_id: format!("ev-{i:05}"),
+                kind: "checkpoint".to_owned(),
+                source: "scale".to_owned(),
+                title: format!("Event #{i:05}"),
+                detail: Some(format!("Detail #{i}")),
+                chat_id: Some("0".to_owned()),
+                entry_id: Some(format!("{i}")),
+                created_at_ms: 1_700_000_000_000 + (i as u64) * 1_000,
+            })
+            .collect();
+
+        let template_payload = ProjectStatusPayload {
+            authority: None,
+            read_only: false,
+            conversation_id: "0".to_owned(),
+            model: None,
+            draft: "draft".to_owned(),
+            approvals: Vec::new(),
+            policy_rules: Vec::new(),
+            blocked_egress: Vec::new(),
+            egress_packs: Vec::new(),
+            questions: Vec::new(),
+            jobs: Vec::new(),
+            messages,
+            live_assistant_text: String::new(),
+            live_tools: Vec::new(),
+            run_failure: None,
+            is_idle: true,
+            sleeping_tasks: Vec::new(),
+            submissions: Vec::new(),
+            chats,
+            modules: Vec::new(),
+            mcp_servers: Vec::new(),
+            memory_nodes,
+            timeline,
+            schedules: Vec::new(),
+            verifications: Vec::new(),
+            councils: Vec::new(),
+            standby: None,
+            executor: None,
+            backups: Vec::new(),
+            cache_telemetry: None,
+            compaction: None,
+        };
+
+        let mut samples: Vec<Duration> = Vec::with_capacity(20);
+        for _ in 0..20 {
+            let bundle = WorkspaceBundleResponses {
+                hello: Some(C1Response::HelloOk {
+                    owner_id: "scale-core".to_owned(),
+                    project_id: "proj-scale-5x".to_owned(),
+                    authority: None,
+                    pid: 1,
+                    model_mode: "faux".to_owned(),
+                }),
+                projects: Some(C1Response::ProjectsListOk {
+                    active_project_id: "proj-scale-5x".to_owned(),
+                    projects: vec![ProjectSummary {
+                        project_id: "proj-scale-5x".to_owned(),
+                        name: "Scale 5x".to_owned(),
+                        workspace_path: "/ws".to_owned(),
+                        owner_id: "scale-core".to_owned(),
+                        owner_socket: "/tmp/core.sock".to_owned(),
+                        epoch: 1,
+                        created_at_ms: 1,
+                        updated_at_ms: 1,
+                    }],
+                }),
+                hosts: None,
+                credentials: None,
+                preferences: None,
+                recovery: None,
+                status: Some(C1Response::ProjectStatusOk(Box::new(
+                    template_payload.clone(),
+                ))),
+                models: None,
+                presets: None,
+            };
+            let t0 = Instant::now();
+            let snap = assemble_workspace_from_responses(bundle, Some("proj-scale-5x"));
+            samples.push(t0.elapsed());
+            assert_eq!(snap.messages.len(), num_messages);
+            assert_eq!(snap.chats.len(), num_chats);
+            assert_eq!(snap.memory_nodes.len(), num_memories);
+            assert_eq!(snap.timeline.len(), num_timeline);
+        }
+
+        let mut ms: Vec<f64> = samples.iter().map(|d| d.as_secs_f64() * 1_000.0).collect();
+        ms.sort_by(f64::total_cmp);
+        let n = ms.len();
+        let p50 = ms[((n as f64 * 0.50).ceil() as usize).saturating_sub(1)];
+        let p95 = ms[((n as f64 * 0.95).ceil() as usize).saturating_sub(1)];
+        let p100 = ms[n - 1];
+        eprintln!(
+            "[scale] client_data_projection_5x: n={n} min={:.2}ms p50={p50:.2}ms p95={p95:.2}ms p100={p100:.2}ms",
+            ms[0]
+        );
+        let limit_ms = if cfg!(debug_assertions) { 250.0 } else { 15.0 };
+        assert!(
+            p100 <= limit_ms,
+            "client_data 5x projection p100 ({p100:.2}ms) exceeded {limit_ms:.1}ms budget"
+        );
+    }
 }
