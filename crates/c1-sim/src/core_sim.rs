@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use c1_cored::authority::{project_db_path, read_authority_sync};
-use c1_cored::mcp_secrets::InMemoryMcpSecretStore;
+use c1_cored::mcp_secrets::{InMemoryMcpSecretStore, McpSecretStore};
 use c1_cored::models::C1ModelMode;
 use c1_cored::server::{C1CoreDaemon, CoreDaemonConfig, CoreSimHooks, DaemonMode};
 use c1_proto::client_routing::{ClientEndpointRouter, RedirectDecision};
@@ -41,6 +41,14 @@ pub enum CoreSimStep {
     MoveProject {
         src: usize,
         dst: usize,
+        secret_mode: String,
+    },
+    ConcurrentMoveStorm {
+        src: usize,
+        dst: usize,
+        include_secrets: bool,
+        storm_draft: String,
+        storm_req_id: String,
     },
     StandbySync {
         src: usize,
@@ -81,6 +89,7 @@ struct SimCoreNode {
     workspace_dir: PathBuf,
     initial_mode: DaemonMode,
     daemon: C1CoreDaemon,
+    mcp_secrets: Arc<InMemoryMcpSecretStore>,
     stop_accept_tx: watch::Sender<bool>,
     highest_seen_epoch: u64,
     permanently_fenced_up_to: u64,
@@ -94,6 +103,9 @@ pub struct CoreSimReport {
     pub steps_executed: usize,
     pub moves_succeeded: usize,
     pub moves_aborted_or_fenced: usize,
+    pub concurrent_storms_executed: usize,
+    pub secrets_migrated_ok: usize,
+    pub secret_prompts_returned: usize,
     pub standby_syncs: usize,
     pub takeovers: usize,
     pub profile_syncs: usize,
@@ -149,6 +161,7 @@ pub async fn run_core_daemon_simulation(
         let config_dir = tmp.path().join("cfg");
         let data_dir = tmp.path().join("data");
         let workspace_dir = tmp.path().join("ws");
+        let mcp_secrets = Arc::new(InMemoryMcpSecretStore::new());
         let (daemon, stop_accept_tx) = spawn_sim_core(
             &net,
             owner_id,
@@ -160,6 +173,7 @@ pub async fn run_core_daemon_simulation(
             &exec_endpoint,
             &core_kp,
             mode,
+            Arc::clone(&mcp_secrets),
         )
         .await?;
 
@@ -173,12 +187,68 @@ pub async fn run_core_daemon_simulation(
             workspace_dir,
             initial_mode: mode,
             daemon,
+            mcp_secrets,
             stop_accept_tx,
             highest_seen_epoch: highest_seen,
             permanently_fenced_up_to: 0,
             partitioned: false,
             _tmp: tmp,
         });
+    }
+
+    // Seed a `stdio` MCP server + host-local secret env var via `mcp.upsert` + `mcp.set_secret`
+    // on initial active Core (`mac-core`) — 100% offline/DNS-free — so
+    // `migrate_mcp_secrets: "include" | "skip" | "prompt"` is exercised across moves.
+    let mcp_server_id = "sim-mcp".to_owned();
+    let expected_secret_val = format!("sim-secret-{seed}");
+    let seed_mcp_resp = dispatch_boxed(
+        &nodes[0].daemon,
+        C1Request::McpUpsert {
+            project_id: project_id.clone(),
+            server_id: mcp_server_id.clone(),
+            name: "Sim MCP".to_owned(),
+            enabled: false,
+            transport: "stdio".to_owned(),
+            url: None,
+            headers: BTreeMap::new(),
+            allow_private_network: None,
+            auth_mode: None,
+            oauth_client_id: None,
+            oauth_client_metadata_url: None,
+            oauth_scopes: Vec::new(),
+            command: Some("/bin/echo".to_owned()),
+            args: vec!["ok".to_owned()],
+            cwd: None,
+            env: BTreeMap::new(),
+            sandbox: Some("read_only".to_owned()),
+            allowed_hosts: Vec::new(),
+        },
+    )
+    .await;
+    if !matches!(seed_mcp_resp, C1Response::Ok { .. }) {
+        return Err(format!(
+            "seed {seed}: failed seeding MCP server: {seed_mcp_resp:?}"
+        ));
+    }
+    let mut mcp_secret_env = BTreeMap::new();
+    mcp_secret_env.insert("SIM_API_TOKEN".to_owned(), expected_secret_val.clone());
+    let seed_secret_resp = dispatch_boxed(
+        &nodes[0].daemon,
+        C1Request::McpSetSecret {
+            project_id: project_id.clone(),
+            server_id: mcp_server_id.clone(),
+            bearer_token: None,
+            headers: BTreeMap::new(),
+            env: mcp_secret_env,
+            allowed_hosts: Vec::new(),
+            oauth_client_secret: None,
+        },
+    )
+    .await;
+    if !matches!(seed_secret_resp, C1Response::Ok { .. }) {
+        return Err(format!(
+            "seed {seed}: failed seeding MCP secret: {seed_secret_resp:?}"
+        ));
     }
 
     let mut router = ClientEndpointRouter::new();
@@ -190,6 +260,9 @@ pub async fn run_core_daemon_simulation(
 
     let mut moves_succeeded = 0usize;
     let mut moves_aborted_or_fenced = 0usize;
+    let mut concurrent_storms_executed = 0usize;
+    let mut secrets_migrated_ok = 0usize;
+    let mut secret_prompts_returned = 0usize;
     let mut standby_syncs = 0usize;
     let mut takeovers = 0usize;
     let mut profile_syncs = 0usize;
@@ -205,14 +278,48 @@ pub async fn run_core_daemon_simulation(
             let n = nodes.len();
             let choice = rng.gen_range(100);
 
-            let step = if choice < 22 {
+            let step = if choice < 15 {
                 let src = rng.gen_range(n);
                 let mut dst = rng.gen_range(n);
                 if dst == src {
                     dst = (src + 1) % n;
                 }
-                CoreSimStep::MoveProject { src, dst }
-            } else if choice < 36 {
+                let secret_mode = match rng.gen_range(5) {
+                    0 => "prompt",
+                    1 => "skip",
+                    _ => "include",
+                }
+                .to_owned();
+                CoreSimStep::MoveProject {
+                    src,
+                    dst,
+                    secret_mode,
+                }
+            } else if choice < 26 {
+                // Concurrent `tokio::join!` storm: fire MoveProject + DraftSet + WorkSubmit +
+                // ProjectStatus simultaneously against the current active Core (or random Core).
+                let active_idx = nodes
+                    .iter()
+                    .position(|node| {
+                        read_node_authority(node, &project_id)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|a| a.state == AuthorityState::Active)
+                    })
+                    .unwrap_or_else(|| rng.gen_range(n));
+                let mut dst = rng.gen_range(n);
+                if dst == active_idx {
+                    dst = (active_idx + 1) % n;
+                }
+                req_counter += 1;
+                CoreSimStep::ConcurrentMoveStorm {
+                    src: active_idx,
+                    dst,
+                    include_secrets: rng.chance(75),
+                    storm_draft: format!("storm-draft-s{seed}-step{step_idx}"),
+                    storm_req_id: format!("storm-req-{seed}-{req_counter}"),
+                }
+            } else if choice < 38 {
                 let src = rng.gen_range(n);
                 let mut dst = rng.gen_range(n);
                 if dst == src {
@@ -350,7 +457,16 @@ pub async fn run_core_daemon_simulation(
                         }
                     }
                 }
-                CoreSimStep::MoveProject { src, dst } => {
+                CoreSimStep::MoveProject {
+                    src,
+                    dst,
+                    secret_mode,
+                } => {
+                    let src_had_secret = nodes[src]
+                        .mcp_secrets
+                        .get_secret(&project_id, &mcp_server_id)
+                        .await?
+                        .is_some();
                     let dst_socket = nodes[dst].endpoint.clone();
                     let dst_owner = nodes[dst].owner_id.clone();
                     let resp = dispatch_boxed(
@@ -359,17 +475,35 @@ pub async fn run_core_daemon_simulation(
                             project_id: project_id.clone(),
                             target_socket: dst_socket,
                             target_owner_id: dst_owner,
-                            migrate_mcp_secrets: Some("skip".to_owned()),
+                            migrate_mcp_secrets: Some(secret_mode.clone()),
                         },
                     )
                     .await;
                     match resp {
                         C1Response::Ok { .. } => {
                             moves_succeeded += 1;
+                            if secret_mode == "include" && src_had_secret {
+                                let dst_bundle = nodes[dst]
+                                    .mcp_secrets
+                                    .get_secret(&project_id, &mcp_server_id)
+                                    .await?;
+                                let migrated_val = dst_bundle
+                                    .as_ref()
+                                    .and_then(|b| b.env.get("SIM_API_TOKEN"))
+                                    .map(String::as_str);
+                                if migrated_val != Some(expected_secret_val.as_str()) {
+                                    return Err(format!(
+                                        "seed {seed} step {step_idx}: migrate_mcp_secrets=include succeeded from {} -> {}, but destination secret missing/mismatched: {dst_bundle:?}",
+                                        nodes[src].owner_id, nodes[dst].owner_id
+                                    ));
+                                }
+                                secrets_migrated_ok += 1;
+                            }
+                        }
+                        C1Response::ProjectMoveSecretsRequired { .. } => {
+                            secret_prompts_returned += 1;
                         }
                         C1Response::Error { code, .. } => {
-                            // If Phase 3 durably fenced src before SimNetwork dropped Phase 4 activate,
-                            // record the valid Phase-3 ReleasedReceipt for post-heal idempotent retry.
                             if let Some(src_auth) = read_node_authority(&nodes[src], &project_id)?
                                 && src_auth.state == AuthorityState::Fenced
                                 && let Some(ref moved) = src_auth.moved_to
@@ -388,6 +522,133 @@ pub async fn run_core_daemon_simulation(
                         other => {
                             return Err(format!(
                                 "seed {seed} step {step_idx}: unexpected ProjectMove reply: {other:?}"
+                            ));
+                        }
+                    }
+                }
+                CoreSimStep::ConcurrentMoveStorm {
+                    src,
+                    dst,
+                    include_secrets,
+                    storm_draft,
+                    storm_req_id,
+                } => {
+                    let src_had_secret = nodes[src]
+                        .mcp_secrets
+                        .get_secret(&project_id, &mcp_server_id)
+                        .await?
+                        .is_some();
+                    let dst_socket = nodes[dst].endpoint.clone();
+                    let dst_owner = nodes[dst].owner_id.clone();
+                    let secret_mode = if include_secrets { "include" } else { "skip" }.to_owned();
+                    let src_daemon = nodes[src].daemon.clone();
+                    let (move_resp, draft_resp, submit_resp, status_resp) = tokio::join!(
+                        dispatch_boxed(
+                            &src_daemon,
+                            C1Request::ProjectMove {
+                                project_id: project_id.clone(),
+                                target_socket: dst_socket,
+                                target_owner_id: dst_owner,
+                                migrate_mcp_secrets: Some(secret_mode.clone()),
+                            },
+                        ),
+                        dispatch_boxed(
+                            &src_daemon,
+                            C1Request::DraftSet {
+                                project_id: project_id.clone(),
+                                conversation_id: None,
+                                text: storm_draft,
+                            },
+                        ),
+                        dispatch_boxed(
+                            &src_daemon,
+                            C1Request::WorkSubmit {
+                                project_id: project_id.clone(),
+                                conversation_id: None,
+                                request_id: storm_req_id.clone(),
+                                content: format!("storm-msg-{step_idx}"),
+                                expected_draft: None,
+                                local_time_iso: None,
+                                timezone: None,
+                            },
+                        ),
+                        dispatch_boxed(
+                            &src_daemon,
+                            C1Request::ProjectStatus {
+                                project_id: project_id.clone(),
+                                conversation_id: None,
+                                memory_query: None,
+                            },
+                        ),
+                    );
+                    concurrent_storms_executed += 1;
+                    let _ = status_resp;
+                    if matches!(draft_resp, C1Response::Ok { .. }) {
+                        drafts_saved += 1;
+                    }
+                    if matches!(submit_resp, C1Response::Ok { .. }) {
+                        if !submitted_request_ids.contains(&storm_req_id) {
+                            submitted_request_ids.push(storm_req_id);
+                        }
+                        work_submits_ok += 1;
+                    }
+                    match move_resp {
+                        C1Response::Ok { .. } => {
+                            moves_succeeded += 1;
+                            if include_secrets && src_had_secret {
+                                let dst_bundle = nodes[dst]
+                                    .mcp_secrets
+                                    .get_secret(&project_id, &mcp_server_id)
+                                    .await?;
+                                let migrated_val = dst_bundle
+                                    .as_ref()
+                                    .and_then(|b| b.env.get("SIM_API_TOKEN"))
+                                    .map(String::as_str);
+                                if migrated_val != Some(expected_secret_val.as_str()) {
+                                    return Err(format!(
+                                        "seed {seed} step {step_idx}: concurrent storm move with include_secrets lost secret on {}: {dst_bundle:?}",
+                                        nodes[dst].owner_id
+                                    ));
+                                }
+                                secrets_migrated_ok += 1;
+                            }
+                            // Immediately verify the newly fenced source Core rejects any subsequent write!
+                            let post_move_write = dispatch_boxed(
+                                &src_daemon,
+                                C1Request::DraftSet {
+                                    project_id: project_id.clone(),
+                                    conversation_id: None,
+                                    text: "illegal-post-fence-draft".to_owned(),
+                                },
+                            )
+                            .await;
+                            if matches!(post_move_write, C1Response::Ok { .. }) {
+                                return Err(format!(
+                                    "seed {seed} step {step_idx}: newly Fenced Core {} accepted DraftSet right after concurrent move!",
+                                    nodes[src].owner_id
+                                ));
+                            }
+                        }
+                        C1Response::Error { code, .. } => {
+                            if let Some(src_auth) = read_node_authority(&nodes[src], &project_id)?
+                                && src_auth.state == AuthorityState::Fenced
+                                && let Some(ref moved) = src_auth.moved_to
+                                && moved.owner_id == nodes[dst].owner_id
+                            {
+                                issued_activate_receipts.insert((dst, moved.epoch));
+                            }
+                            if code != "project_not_found"
+                                && code != "project_read_only"
+                                && code != "project_moved"
+                            {
+                                moves_aborted_or_fenced += 1;
+                            }
+                        }
+                        C1Response::ProjectMoved { .. }
+                        | C1Response::ProjectMoveSecretsRequired { .. } => {}
+                        other => {
+                            return Err(format!(
+                                "seed {seed} step {step_idx}: unexpected concurrent storm move reply: {other:?}"
                             ));
                         }
                     }
@@ -638,6 +899,9 @@ pub async fn run_core_daemon_simulation(
             steps_executed: trace.len(),
             moves_succeeded,
             moves_aborted_or_fenced,
+            concurrent_storms_executed,
+            secrets_migrated_ok,
+            secret_prompts_returned,
             standby_syncs,
             takeovers,
             profile_syncs,
@@ -675,6 +939,7 @@ async fn spawn_sim_core(
     exec_endpoint: &str,
     core_kp: &ComponentKeypair,
     mode: DaemonMode,
+    mcp_secrets: Arc<InMemoryMcpSecretStore>,
 ) -> Result<(C1CoreDaemon, watch::Sender<bool>), String> {
     let opener = net.exec_stream_opener();
     let daemon = Box::pin(C1CoreDaemon::start_with_sim_hooks(
@@ -694,7 +959,7 @@ async fn spawn_sim_core(
             keychain_bin: None,
             keychain_service: None,
             allow_insecure_textual_keyring: true,
-            mcp_secrets: Some(Arc::new(InMemoryMcpSecretStore::new())),
+            mcp_secrets: Some(mcp_secrets),
         },
         CoreSimHooks {
             sim_endpoint: Some(endpoint.to_owned()),
@@ -752,6 +1017,7 @@ async fn restart_sim_core(
         exec_endpoint,
         core_kp,
         node.initial_mode,
+        Arc::clone(&node.mcp_secrets),
     )
     .await?;
     node.daemon = fresh_daemon;

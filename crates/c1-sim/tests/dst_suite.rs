@@ -301,6 +301,8 @@ async fn dst_full_core_daemon_cluster_mobility_restarts_and_faults() {
     // Default: 25 seeds (each boots 3 real C1CoreDaemons + 1 SimExecdNode over SimNetwork).
     let seeds = configured_seeds(25);
     let mut total_moves = 0usize;
+    let mut total_storms = 0usize;
+    let mut total_secrets_migrated = 0usize;
     let mut total_standby_syncs = 0usize;
     let mut total_takeovers = 0usize;
     let mut total_restarts = 0usize;
@@ -315,6 +317,8 @@ async fn dst_full_core_daemon_cluster_mobility_restarts_and_faults() {
             .await
             .unwrap_or_else(|err| panic!("DST full C1CoreDaemon failure on seed {seed}: {err}"));
         total_moves += report.moves_succeeded;
+        total_storms += report.concurrent_storms_executed;
+        total_secrets_migrated += report.secrets_migrated_ok;
         total_standby_syncs += report.standby_syncs;
         total_takeovers += report.takeovers;
         total_restarts += report.restarts;
@@ -326,6 +330,14 @@ async fn dst_full_core_daemon_cluster_mobility_restarts_and_faults() {
 
     if seed_count >= 10 {
         assert!(total_moves > 0, "must exercise real C1CoreDaemon 4-phase moves");
+        assert!(
+            total_storms > 0,
+            "must exercise concurrent tokio::join! move-vs-write storms"
+        );
+        assert!(
+            total_secrets_migrated > 0,
+            "must exercise migrate_mcp_secrets=include across real moves"
+        );
         assert!(total_standby_syncs > 0, "must exercise real C1CoreDaemon standby syncs");
         assert!(total_takeovers > 0, "must exercise real C1CoreDaemon break-glass takeovers");
         assert!(total_restarts > 0, "must exercise real C1CoreDaemon restarts");

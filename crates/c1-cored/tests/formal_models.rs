@@ -734,6 +734,565 @@ fn stateright_model1_takeover_and_profile_sync_auto_fences_stale_core() {
     assert!(checker.unique_state_count() > 100);
 }
 
+// ─── Model #1b: 3-Node Split-Brain, Equal-Epoch Tie-Break & Liveness ─────────
+
+const OWNER_NAMES_3: [&str; 3] = ["core-a", "core-b", "core-c"];
+const OWNER_SOCKETS_3: [&str; 3] = ["/tmp/core-a.sock", "/tmp/core-b.sock", "/tmp/core-c.sock"];
+const MAX_EPOCH_3NODE: u64 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct CompactAuth3 {
+    state: CompactAuthState,
+    epoch: u64,
+    owner: u8,
+    moved_to: Option<(u8, u64)>,
+    updated_at_ms: u64,
+}
+
+impl CompactAuth3 {
+    fn idx_from_owner(name: &str) -> u8 {
+        match name {
+            "core-b" => 1,
+            "core-c" => 2,
+            _ => 0,
+        }
+    }
+
+    fn to_prod(self) -> AuthorityRecord {
+        AuthorityRecord {
+            project_id: PROJ_ID.to_owned(),
+            state: self.state.to_prod(),
+            epoch: self.epoch,
+            owner_id: OWNER_NAMES_3[usize::from(self.owner)].to_owned(),
+            moved_to: self.moved_to.map(|(dst, ep)| MovedTarget {
+                owner_id: OWNER_NAMES_3[usize::from(dst)].to_owned(),
+                socket: OWNER_SOCKETS_3[usize::from(dst)].to_owned(),
+                epoch: ep,
+            }),
+            updated_at_ms: self.updated_at_ms,
+        }
+    }
+
+    fn from_prod(auth: &AuthorityRecord) -> Self {
+        Self {
+            state: CompactAuthState::from_prod(&auth.state),
+            epoch: auth.epoch,
+            owner: Self::idx_from_owner(&auth.owner_id),
+            moved_to: auth
+                .moved_to
+                .as_ref()
+                .map(|m| (Self::idx_from_owner(&m.owner_id), m.epoch)),
+            updated_at_ms: auth.updated_at_ms,
+        }
+    }
+
+    fn highest_seen_epoch(self) -> u64 {
+        self.moved_to
+            .map_or(self.epoch, |(_, ep)| self.epoch.max(ep))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct CompactProfile3 {
+    owner: u8,
+    epoch: u64,
+    updated_at_ms: u64,
+}
+
+impl CompactProfile3 {
+    fn to_prod(self) -> ProjectSummary {
+        ProjectSummary {
+            project_id: PROJ_ID.to_owned(),
+            name: "Formal3".to_owned(),
+            workspace_path: "/tmp/ws".to_owned(),
+            owner_id: OWNER_NAMES_3[usize::from(self.owner)].to_owned(),
+            owner_socket: OWNER_SOCKETS_3[usize::from(self.owner)].to_owned(),
+            epoch: self.epoch,
+            created_at_ms: 1,
+            updated_at_ms: self.updated_at_ms,
+        }
+    }
+
+    fn incoming_wins(cur: Self, inc: Self) -> bool {
+        inc.epoch > cur.epoch
+            || (inc.epoch == cur.epoch
+                && (inc.updated_at_ms > cur.updated_at_ms
+                    || (inc.updated_at_ms == cur.updated_at_ms
+                        && OWNER_NAMES_3[usize::from(inc.owner)]
+                            > OWNER_NAMES_3[usize::from(cur.owner)])))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct CoreNode3 {
+    disk: CompactAuth3,
+    profile: CompactProfile3,
+    in_flight_move: Option<PendingMove>,
+    max_observed_epoch: u64,
+    permanently_fenced_up_to: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ThreeNodeAuthorityState {
+    nodes: [CoreNode3; 3],
+    pending_stages: BTreeSet<(u8, u8, u64)>,
+    pending_acks: BTreeSet<(u8, u8, u64)>,
+    pending_activates: BTreeSet<(u8, u64)>,
+    moves_started: u8,
+    takeovers_used: u8,
+    monotonicity_violated: bool,
+    live_active_clobbered_by_stage: bool,
+    fenced_epoch_resurrected: bool,
+    fenced_rollback_succeeded: bool,
+    equal_epoch_dual_takeover_seen: bool,
+    equal_epoch_split_brain_healed: bool,
+    reached_epoch_3_active: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ThreeNodeAction {
+    StartMove { src: u8, dst: u8 },
+    DeliverStage { src: u8, dst: u8, new_epoch: u64 },
+    DeliverStageAckAndFence { src: u8, dst: u8, new_epoch: u64 },
+    RollbackPreFence { src: u8 },
+    DeliverActivate { dst: u8, expected_epoch: u64 },
+    StandbySync { src: u8, dst: u8 },
+    ProfileSync { src: u8, dst: u8 },
+    BreakGlassTakeover { node: u8 },
+}
+
+struct ThreeNodeAuthorityModel;
+
+impl Model for ThreeNodeAuthorityModel {
+    type State = ThreeNodeAuthorityState;
+    type Action = ThreeNodeAction;
+
+    fn init_states(&self) -> Vec<Self::State> {
+        let init_prof = CompactProfile3 {
+            owner: 0,
+            epoch: 1,
+            updated_at_ms: 100,
+        };
+        vec![ThreeNodeAuthorityState {
+            nodes: [
+                CoreNode3 {
+                    disk: CompactAuth3 {
+                        state: CompactAuthState::Active,
+                        epoch: 1,
+                        owner: 0,
+                        moved_to: None,
+                        updated_at_ms: 100,
+                    },
+                    profile: init_prof,
+                    in_flight_move: None,
+                    max_observed_epoch: 1,
+                    permanently_fenced_up_to: 0,
+                },
+                CoreNode3 {
+                    disk: CompactAuth3 {
+                        state: CompactAuthState::Staging,
+                        epoch: 1,
+                        owner: 1,
+                        moved_to: None,
+                        updated_at_ms: 0,
+                    },
+                    profile: init_prof,
+                    in_flight_move: None,
+                    max_observed_epoch: 1,
+                    permanently_fenced_up_to: 0,
+                },
+                CoreNode3 {
+                    disk: CompactAuth3 {
+                        state: CompactAuthState::Staging,
+                        epoch: 1,
+                        owner: 2,
+                        moved_to: None,
+                        updated_at_ms: 0,
+                    },
+                    profile: init_prof,
+                    in_flight_move: None,
+                    max_observed_epoch: 1,
+                    permanently_fenced_up_to: 0,
+                },
+            ],
+            pending_stages: BTreeSet::new(),
+            pending_acks: BTreeSet::new(),
+            pending_activates: BTreeSet::new(),
+            moves_started: 0,
+            takeovers_used: 0,
+            monotonicity_violated: false,
+            live_active_clobbered_by_stage: false,
+            fenced_epoch_resurrected: false,
+            fenced_rollback_succeeded: false,
+            equal_epoch_dual_takeover_seen: false,
+            equal_epoch_split_brain_healed: false,
+            reached_epoch_3_active: false,
+        }]
+    }
+
+    fn actions(&self, state: &Self::State, actions: &mut Vec<Self::Action>) {
+        for src in 0..3u8 {
+            let n = &state.nodes[usize::from(src)];
+            if n.disk.state == CompactAuthState::Active {
+                if state.moves_started < 2 && n.disk.epoch < MAX_EPOCH_3NODE {
+                    for dst in 0..3u8 {
+                        if dst != src {
+                            actions.push(ThreeNodeAction::StartMove { src, dst });
+                        }
+                    }
+                }
+                for dst in 0..3u8 {
+                    if dst != src {
+                        actions.push(ThreeNodeAction::StandbySync { src, dst });
+                    }
+                }
+            }
+            if n.in_flight_move.is_some() {
+                actions.push(ThreeNodeAction::RollbackPreFence { src });
+            }
+            if state.takeovers_used < 2
+                && n.disk.state == CompactAuthState::Staging
+                && n.disk.highest_seen_epoch() < MAX_EPOCH_3NODE
+            {
+                actions.push(ThreeNodeAction::BreakGlassTakeover { node: src });
+            }
+            for dst in 0..3u8 {
+                if dst != src {
+                    actions.push(ThreeNodeAction::ProfileSync { src, dst });
+                }
+            }
+        }
+        for &(src, dst, new_epoch) in &state.pending_stages {
+            actions.push(ThreeNodeAction::DeliverStage {
+                src,
+                dst,
+                new_epoch,
+            });
+        }
+        for &(src, dst, new_epoch) in &state.pending_acks {
+            actions.push(ThreeNodeAction::DeliverStageAckAndFence {
+                src,
+                dst,
+                new_epoch,
+            });
+        }
+        for &(dst, expected_epoch) in &state.pending_activates {
+            actions.push(ThreeNodeAction::DeliverActivate {
+                dst,
+                expected_epoch,
+            });
+        }
+    }
+
+    fn next_state(&self, state: &Self::State, action: Self::Action) -> Option<Self::State> {
+        let mut next = state.clone();
+        match action {
+            ThreeNodeAction::StartMove { src, dst } => {
+                let s = &mut next.nodes[usize::from(src)];
+                let freezing =
+                    transition_move_prepare(&s.disk.to_prod(), OWNER_NAMES_3[usize::from(src)])
+                        .ok()?;
+                let new_epoch = MoveFrozen::from_freezing_authority(&freezing)
+                    .ok()?
+                    .into_snapshotted()
+                    .new_epoch();
+                if new_epoch > MAX_EPOCH_3NODE {
+                    return None;
+                }
+                let compact = CompactAuth3::from_prod(&freezing);
+                if compact.highest_seen_epoch() < s.max_observed_epoch {
+                    next.monotonicity_violated = true;
+                }
+                s.disk = compact;
+                s.in_flight_move = Some(PendingMove {
+                    target: dst,
+                    new_epoch,
+                });
+                next.moves_started = next.moves_started.saturating_add(1);
+                next.pending_stages.insert((src, dst, new_epoch));
+            }
+            ThreeNodeAction::DeliverStage {
+                src,
+                dst,
+                new_epoch,
+            } => {
+                let target = &mut next.nodes[usize::from(dst)];
+                let was_active = target.disk.state == CompactAuthState::Active;
+                let staged = transition_move_stage(
+                    Some(&target.disk.to_prod()),
+                    PROJ_ID,
+                    new_epoch,
+                    OWNER_NAMES_3[usize::from(dst)],
+                )
+                .ok()?;
+                if was_active {
+                    next.live_active_clobbered_by_stage = true;
+                }
+                let compact = CompactAuth3::from_prod(&staged);
+                if compact.highest_seen_epoch() < target.max_observed_epoch {
+                    next.monotonicity_violated = true;
+                }
+                target.disk = compact;
+                target.in_flight_move = None;
+                target.max_observed_epoch = target
+                    .max_observed_epoch
+                    .max(compact.highest_seen_epoch());
+                next.pending_acks.insert((src, dst, new_epoch));
+            }
+            ThreeNodeAction::DeliverStageAckAndFence {
+                src,
+                dst,
+                new_epoch,
+            } => {
+                let s = &mut next.nodes[usize::from(src)];
+                let pending = s.in_flight_move?;
+                if pending.target != dst || pending.new_epoch != new_epoch {
+                    return None;
+                }
+                let disk_prod = s.disk.to_prod();
+                let staged_tok = MoveFrozen::from_freezing_authority(&disk_prod)
+                    .ok()?
+                    .into_snapshotted()
+                    .into_staged(
+                        OWNER_NAMES_3[usize::from(dst)].to_owned(),
+                        OWNER_SOCKETS_3[usize::from(dst)].to_owned(),
+                    );
+                let moved_to = MovedTarget {
+                    owner_id: staged_tok.target_owner_id().to_owned(),
+                    socket: staged_tok.target_socket().to_owned(),
+                    epoch: staged_tok.new_epoch(),
+                };
+                let fenced = transition_move_commit_fence(
+                    &disk_prod,
+                    OWNER_NAMES_3[usize::from(src)],
+                    moved_to,
+                )
+                .ok()?;
+                let wire = staged_tok.into_fenced(&fenced).ok()?.into_activate_wire();
+                if transition_move_rollback(&fenced, OWNER_NAMES_3[usize::from(src)]).is_ok() {
+                    next.fenced_rollback_succeeded = true;
+                }
+                let compact = CompactAuth3::from_prod(&fenced);
+                if compact.highest_seen_epoch() < s.max_observed_epoch {
+                    next.monotonicity_violated = true;
+                }
+                s.permanently_fenced_up_to = s.permanently_fenced_up_to.max(compact.epoch);
+                s.disk = compact;
+                s.in_flight_move = None;
+                s.max_observed_epoch = s.max_observed_epoch.max(compact.highest_seen_epoch());
+                let new_prof = CompactProfile3 {
+                    owner: dst,
+                    epoch: new_epoch,
+                    updated_at_ms: new_epoch.saturating_mul(1_000),
+                };
+                if CompactProfile3::incoming_wins(s.profile, new_prof) {
+                    s.profile = new_prof;
+                }
+                next.pending_activates.insert((dst, wire.expected_epoch()));
+            }
+            ThreeNodeAction::RollbackPreFence { src } => {
+                let s = &mut next.nodes[usize::from(src)];
+                let _pending = s.in_flight_move?;
+                let restored =
+                    transition_move_rollback(&s.disk.to_prod(), OWNER_NAMES_3[usize::from(src)])
+                        .ok()?;
+                s.disk = CompactAuth3::from_prod(&restored);
+                s.in_flight_move = None;
+            }
+            ThreeNodeAction::DeliverActivate {
+                dst,
+                expected_epoch,
+            } => {
+                let d = &mut next.nodes[usize::from(dst)];
+                let mut active = transition_move_activate(
+                    Some(&d.disk.to_prod()),
+                    expected_epoch,
+                    OWNER_NAMES_3[usize::from(dst)],
+                )
+                .ok()?;
+                let ts = expected_epoch.saturating_mul(1_000);
+                active.updated_at_ms = ts;
+                if active.epoch <= d.permanently_fenced_up_to {
+                    next.fenced_epoch_resurrected = true;
+                }
+                let compact = CompactAuth3::from_prod(&active);
+                if compact.highest_seen_epoch() < d.max_observed_epoch {
+                    next.monotonicity_violated = true;
+                }
+                d.disk = compact;
+                d.max_observed_epoch = d.max_observed_epoch.max(compact.highest_seen_epoch());
+                let new_prof = CompactProfile3 {
+                    owner: dst,
+                    epoch: expected_epoch,
+                    updated_at_ms: ts,
+                };
+                if CompactProfile3::incoming_wins(d.profile, new_prof) {
+                    d.profile = new_prof;
+                }
+                if expected_epoch >= 3 {
+                    next.reached_epoch_3_active = true;
+                }
+            }
+            ThreeNodeAction::StandbySync { src, dst } => {
+                let src_epoch = next.nodes[usize::from(src)].disk.epoch;
+                let target = &mut next.nodes[usize::from(dst)];
+                let staged = transition_standby_receive(
+                    Some(&target.disk.to_prod()),
+                    PROJ_ID,
+                    src_epoch,
+                    OWNER_NAMES_3[usize::from(dst)],
+                )
+                .ok()?;
+                let compact = CompactAuth3::from_prod(&staged);
+                if compact.highest_seen_epoch() < target.max_observed_epoch {
+                    next.monotonicity_violated = true;
+                }
+                target.disk = compact;
+                target.max_observed_epoch = target
+                    .max_observed_epoch
+                    .max(compact.highest_seen_epoch());
+            }
+            ThreeNodeAction::ProfileSync { src, dst } => {
+                let inc = next.nodes[usize::from(src)].profile;
+                let target = &mut next.nodes[usize::from(dst)];
+                if CompactProfile3::incoming_wins(target.profile, inc) {
+                    target.profile = inc;
+                }
+                let merged = target.profile;
+                let fenced_opt = transition_profile_sync_fence(
+                    &target.disk.to_prod(),
+                    OWNER_NAMES_3[usize::from(dst)],
+                    &merged.to_prod(),
+                );
+                if let Some(fenced) = fenced_opt {
+                    let compact = CompactAuth3::from_prod(&fenced);
+                    if compact.highest_seen_epoch() < target.max_observed_epoch {
+                        next.monotonicity_violated = true;
+                    }
+                    target.permanently_fenced_up_to =
+                        target.permanently_fenced_up_to.max(compact.epoch);
+                    target.disk = compact;
+                    target.in_flight_move = None;
+                    target.max_observed_epoch = target
+                        .max_observed_epoch
+                        .max(compact.highest_seen_epoch());
+                } else if target.profile == state.nodes[usize::from(dst)].profile {
+                    return None;
+                }
+            }
+            ThreeNodeAction::BreakGlassTakeover { node } => {
+                let n = &mut next.nodes[usize::from(node)];
+                let mut taken = transition_takeover(
+                    Some(&n.disk.to_prod()),
+                    OWNER_NAMES_3[usize::from(node)],
+                )
+                .ok()?;
+                if taken.epoch > MAX_EPOCH_3NODE {
+                    return None;
+                }
+                let ts = taken
+                    .epoch
+                    .saturating_mul(1_000)
+                    .saturating_add(u64::from(node).saturating_mul(10));
+                taken.updated_at_ms = ts;
+                if taken.epoch <= n.permanently_fenced_up_to {
+                    next.fenced_epoch_resurrected = true;
+                }
+                let compact = CompactAuth3::from_prod(&taken);
+                if compact.highest_seen_epoch() < n.max_observed_epoch {
+                    next.monotonicity_violated = true;
+                }
+                n.disk = compact;
+                n.in_flight_move = None;
+                n.max_observed_epoch = n.max_observed_epoch.max(compact.highest_seen_epoch());
+                let new_prof = CompactProfile3 {
+                    owner: node,
+                    epoch: taken.epoch,
+                    updated_at_ms: ts,
+                };
+                if CompactProfile3::incoming_wins(n.profile, new_prof) {
+                    n.profile = new_prof;
+                }
+                next.takeovers_used = next.takeovers_used.saturating_add(1);
+            }
+        }
+
+        // Track equal-epoch dual takeover occurrence & deterministic healing back to 1 Active node.
+        let active_epochs: Vec<u64> = next
+            .nodes
+            .iter()
+            .filter(|n| n.disk.state == CompactAuthState::Active)
+            .map(|n| n.disk.epoch)
+            .collect();
+        if active_epochs.len() >= 2
+            && active_epochs.iter().any(|&ep| {
+                active_epochs.iter().filter(|&&other| other == ep).count() >= 2
+            })
+        {
+            next.equal_epoch_dual_takeover_seen = true;
+        }
+        if next.equal_epoch_dual_takeover_seen && active_epochs.len() == 1 {
+            next.equal_epoch_split_brain_healed = true;
+        }
+
+        Some(next)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![
+            Property::always("3-node: epochs never regress", |_, s: &Self::State| {
+                !s.monotonicity_violated
+            }),
+            Property::always(
+                "3-node: Phase-2 Stage NEVER clobbers a live Active Core",
+                |_, s: &Self::State| !s.live_active_clobbered_by_stage,
+            ),
+            Property::always(
+                "3-node: permanently fenced epoch is NEVER resurrected",
+                |_, s: &Self::State| !s.fenced_epoch_resurrected,
+            ),
+            Property::always("3-node: Fenced Core can NEVER roll back", |_, s: &Self::State| {
+                !s.fenced_rollback_succeeded
+            }),
+            Property::always(
+                "3-node liveness: cluster NEVER deadlocks with zero active/freezing/activatable writers",
+                |_, s: &Self::State| {
+                    let any_active_or_freezing = s.nodes.iter().any(|n| {
+                        matches!(
+                            n.disk.state,
+                            CompactAuthState::Active | CompactAuthState::Freezing
+                        )
+                    });
+                    let any_valid_pending_activate = s.pending_activates.iter().any(|&(dst, ep)| {
+                        let d = s.nodes[usize::from(dst)].disk;
+                        d.state == CompactAuthState::Staging && d.epoch == ep
+                    });
+                    any_active_or_freezing || any_valid_pending_activate
+                },
+            ),
+            Property::sometimes(
+                "3-node: equal-epoch dual takeover heals deterministically back to 1 Active Core",
+                |_, s: &Self::State| s.equal_epoch_split_brain_healed,
+            ),
+            Property::sometimes(
+                "3-node: multi-hop relocation reaches Active epoch 3",
+                |_, s: &Self::State| s.reached_epoch_3_active,
+            ),
+        ]
+    }
+}
+
+#[test]
+fn stateright_model1_three_node_split_brain_liveness_and_fencing() {
+    let checker = ThreeNodeAuthorityModel
+        .checker()
+        .threads(num_checker_threads())
+        .spawn_bfs()
+        .join();
+    checker.assert_properties();
+    assert!(checker.unique_state_count() > 200);
+}
+
 // ═══════════════════════════════════════════════════════════════════════════════
 // Model #2: Detached Job Lifecycle & Executor Generation Fencing
 // ═══════════════════════════════════════════════════════════════════════════════
