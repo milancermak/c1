@@ -1993,7 +1993,7 @@ component C1App
                       text "Connect" font="-exact-subheadline" color="text.on-accent"
             else
               row flex=1 min-height=0 width="100%"
-                column width="14rem" flex-shrink=0 border-right="1px solid border.subtle" padding="8px 0" background-color="surface.sidebar"
+                column width="14rem" flex-shrink=0 min-height=0 border-right="1px solid border.subtle" padding="8px 0" background-color="surface.sidebar"
                   list id="projects" appearance="none" flex=1 min-height=0 testId="project-list"
                     for p in workspace.projects key=p.id
                       row padding="2px 8px"
@@ -2007,15 +2007,16 @@ component C1App
                           text `e${p.epoch}` font="-exact-caption1" color="text.secondary" font-variant-numeric="tabular-nums"
 
                   if workspace.chats.length > 1
-                    column border-top="1px solid border.subtle" padding="8px 0 4px 0" gap=2 testId="chat-list"
-                      for c in workspace.chats key=c.chatId
-                        row padding="2px 8px"
-                          button press=pickChat(c.chatId) appearance="none" flex=1 min-width=0 padding="6px 10px" border-radius=8
-                            background-color=(c.active ? "surface.selected" : "transparent")
-                            display="flex" flex-direction="row" align-items="center" gap=6 testId=`chat-${c.chatId}`
-                            text (c.isFork ? `↳ ${c.title}` : c.title) flex=1 min-width=0 line-clamp=1 font="-exact-footnote" color="text.primary" text-align="left"
-                            if c.merged
-                              text "Merged" font="-exact-caption2" color="text.success"
+                    column flex=1 min-height=0 border-top="1px solid border.subtle" padding="8px 0 4px 0"
+                      list id="chats" appearance="none" virtualized=true flex=1 min-height=0 testId="chat-list"
+                        for c in workspace.chats key=c.chatId
+                          row padding="2px 8px"
+                            button press=pickChat(c.chatId) appearance="none" flex=1 min-width=0 padding="6px 10px" border-radius=8
+                              background-color=(c.active ? "surface.selected" : "transparent")
+                              display="flex" flex-direction="row" align-items="center" gap=6 testId=`chat-${c.chatId}`
+                              text (c.isFork ? `↳ ${c.title}` : c.title) flex=1 min-width=0 line-clamp=1 font="-exact-footnote" color="text.primary" text-align="left"
+                              if c.merged
+                                text "Merged" font="-exact-caption2" color="text.success"
 
                 column flex=1 min-width=0 min-height=0 background-color="surface.canvas"
                   if workspace.authorityState == "fenced" or workspace.authorityState == "unreachable"
