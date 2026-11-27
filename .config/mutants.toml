@@ -1,0 +1,28 @@
+# cargo-mutants configuration for periodic security & correctness mutation sweeps.
+# Run targeted sweeps:
+#   cargo mutants -j 6 -p c1-proto -- --lib
+#   cargo mutants -j 6 -p c1-execd -- --lib -- security:: sandbox:: proxy::
+#   cargo mutants -j 6 -p c1-cored -- --lib
+# Run PR/diff-scoped sweep across the whole workspace:
+#   cargo mutants --in-diff <(git diff origin/main...HEAD)
+
+examine_globs = [
+  "crates/c1-proto/src/client_routing.rs",
+  "crates/c1-proto/src/ticket.rs",
+  "crates/c1-cored/src/authority.rs",
+  "crates/c1-cored/src/mcp_ssrf.rs",
+  "crates/c1-cored/src/mcp_secrets.rs",
+  "crates/c1-cored/src/security.rs",
+  "crates/c1-cored/src/compaction.rs",
+  "crates/c1-execd/src/security.rs",
+  "crates/c1-execd/src/sandbox.rs",
+  "crates/c1-execd/src/proxy.rs",
+]
+
+exclude_re = [
+  "impl .*Debug for",
+  "impl .*Display for",
+]
+
+timeout_multiplier = 4.0
+minimum_test_timeout = 20.0

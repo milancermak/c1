@@ -2518,4 +2518,97 @@ mod tests {
         up_task.abort();
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
+
+    #[test]
+    fn bound_secret_validation_hop_by_hop_sanitization_and_host_boundaries_are_strict() {
+        let valid_placeholder = "p".repeat(MIN_PLACEHOLDER_TOKEN_LEN);
+        let short_placeholder = "p".repeat(MIN_PLACEHOLDER_TOKEN_LEN - 1);
+        let make_binding = |placeholder: String, secret: &str| ProxySecretBinding {
+            placeholder_token: placeholder,
+            header_name: "Authorization".to_owned(),
+            secret_material: SecretValue::new(secret),
+            allowed_hosts: vec!["api.example.com".to_owned()],
+        };
+
+        // Empty placeholder allowed, exact MIN_PLACEHOLDER_TOKEN_LEN allowed, MIN-1 rejected.
+        assert!(validate_bound_secrets(&[make_binding(String::new(), "real-secret")]).is_ok());
+        assert!(validate_bound_secrets(&[make_binding(valid_placeholder.clone(), "real-secret")]).is_ok());
+        assert!(validate_bound_secrets(&[make_binding(short_placeholder.clone(), "real-secret")]).is_err());
+
+        // Control bytes (\r, \n, \0) rejected individually in both placeholder and secret_material.
+        for bad_byte in ['\r', '\n', '\0'] {
+            let mut bad_ph = valid_placeholder.clone();
+            bad_ph.push(bad_byte);
+            assert!(validate_bound_secrets(&[make_binding(bad_ph, "real-secret")]).is_err());
+            assert!(validate_bound_secrets(&[make_binding(valid_placeholder.clone(), &format!("sec{bad_byte}ret"))]).is_err());
+        }
+
+        // Every standard hop-by-hop header must be recognized individually.
+        for h in [
+            "proxy-authorization",
+            "proxy-connection",
+            "proxy-authenticate",
+            "connection",
+            "keep-alive",
+            "te",
+            "trailer",
+            "transfer-encoding",
+            "upgrade",
+        ] {
+            assert!(is_hop_by_hop_header(h, &[]), "expected hop-by-hop: {h}");
+        }
+        assert!(!is_hop_by_hop_header("x-custom-ok", &[]));
+
+        // sanitize_response_headers strips Content-Length on 200 GET, preserves on HEAD and 204/304.
+        let mut h200 = HeaderMap::new();
+        h200.insert("content-length", "42".parse().unwrap());
+        h200.insert("keep-alive", "timeout=5".parse().unwrap());
+        sanitize_response_headers(&mut h200, false, StatusCode::OK);
+        assert!(h200.get("content-length").is_none());
+        assert!(h200.get("keep-alive").is_none());
+
+        let mut h_head = HeaderMap::new();
+        h_head.insert("content-length", "42".parse().unwrap());
+        sanitize_response_headers(&mut h_head, true, StatusCode::OK);
+        assert!(h_head.get("content-length").is_some());
+
+        let mut h204 = HeaderMap::new();
+        h204.insert("content-length", "0".parse().unwrap());
+        sanitize_response_headers(&mut h204, false, StatusCode::NO_CONTENT);
+        assert!(h204.get("content-length").is_some());
+
+        // detect_placeholder_violation catches placeholder in URI, headers, AND body, and enforces exact MIN len.
+        let b_exact = make_binding(valid_placeholder.clone(), "real-secret");
+        let b_short = make_binding(short_placeholder.clone(), "real-secret");
+        let empty_hdrs = HeaderMap::new();
+        assert!(detect_placeholder_violation(&[b_short], "evil.com", short_placeholder.as_bytes(), &empty_hdrs, b"", false).is_none());
+        assert!(detect_placeholder_violation(std::slice::from_ref(&b_exact), "evil.com", valid_placeholder.as_bytes(), &empty_hdrs, b"", false).is_some());
+        assert!(detect_placeholder_violation(std::slice::from_ref(&b_exact), "evil.com", b"/", &empty_hdrs, valid_placeholder.as_bytes(), false).is_some());
+        let mut tok_hdrs = HeaderMap::new();
+        tok_hdrs.insert("x-leak", valid_placeholder.parse().unwrap());
+        assert!(detect_placeholder_violation(std::slice::from_ref(&b_exact), "evil.com", b"/", &tok_hdrs, b"", false).is_some());
+        assert!(detect_placeholder_violation(&[b_exact], "api.example.com", b"/", &tok_hdrs, b"", true).is_some());
+
+        // normalize_host enforces exact 253-char max and rejects control/whitespace/special chars.
+        let ok_253 = format!("{}.{}.{}.{}.com", "a".repeat(61), "a".repeat(61), "a".repeat(61), "a".repeat(63));
+        assert_eq!(ok_253.len(), 253);
+        assert!(normalize_host(&ok_253).is_some());
+        let bad_254 = format!("{}.{}.{}.{}.com", "a".repeat(62), "a".repeat(61), "a".repeat(61), "a".repeat(63));
+        assert_eq!(bad_254.len(), 254);
+        assert!(normalize_host(&bad_254).is_none());
+        let bad_255 = format!("{}.{}.{}.{}.com", "a".repeat(63), "a".repeat(61), "a".repeat(61), "a".repeat(63));
+        assert_eq!(bad_255.len(), 255);
+        assert!(normalize_host(&bad_255).is_none());
+        for bad_host in ["", "a b.com", "a/b.com", "a@b.com", "a\nb.com", "*.example.com", "a%20b.com"] {
+            assert!(normalize_host(bad_host).is_none(), "expected rejected host: {bad_host:?}");
+        }
+
+        // Wildcard allowlist boundaries: `*.example.com` matches subdomain, NOT bare `example.com` or `*.`.
+        assert!(host_matches_network_allowlist("sub.example.com", &["*.example.com".to_owned()]));
+        assert!(!host_matches_network_allowlist("example.com", &["*.example.com".to_owned()]));
+        assert!(!host_matches_network_allowlist("a", &["*.".to_owned()]));
+        assert!(host_matches_secret_allowlist("sub.example.com", &["*.example.com".to_owned()]));
+        assert!(!host_matches_secret_allowlist("example.com", &["*.example.com".to_owned()]));
+        assert!(!host_matches_secret_allowlist("example.com", &["*".to_owned()]));
+    }
 }

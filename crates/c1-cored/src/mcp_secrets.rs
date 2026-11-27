@@ -1322,4 +1322,243 @@ mod tests {
         assert!(!dbg.contains("mcp-rt-secret"));
         assert!(!dbg.contains("mcp-cs-secret"));
     }
+
+    #[test]
+    fn header_env_key_validators_account_keys_and_fingerprints_are_strict() {
+        // Header name length & RFC 9110 token boundaries.
+        assert!(!is_valid_mcp_header_name(""));
+        assert!(is_valid_mcp_header_name(&"a".repeat(128)));
+        assert!(!is_valid_mcp_header_name(&"a".repeat(129)));
+        assert!(is_valid_mcp_header_name("X-Custom_Header.1~"));
+        assert!(!is_valid_mcp_header_name("Bad Header"));
+        assert!(!is_valid_mcp_header_name("Bad:Header"));
+
+        // Forbidden hop-by-hop & session headers vs allowed headers.
+        for h in [
+            "Host",
+            "content-length",
+            "Transfer-Encoding",
+            "Connection",
+            "Keep-Alive",
+            "Upgrade",
+            "TE",
+            "Trailer",
+            "Proxy-Connection",
+            "Mcp-Session-Id",
+        ] {
+            assert!(is_forbidden_mcp_header_name(h), "expected forbidden: {h}");
+        }
+        assert!(!is_forbidden_mcp_header_name("X-Api-Key"));
+
+        // Secret-like header detection.
+        for h in [
+            "Authorization",
+            "Proxy-Authorization",
+            "Cookie",
+            "Set-Cookie",
+            "X-API-Key",
+            "X_Auth_Key",
+            "X-Custom-Token",
+            "X.Secret.Header",
+            "X-User-Password",
+            "X-Credential",
+            "X-ApiKey",
+        ] {
+            assert!(is_secret_like_mcp_header_name(h), "expected secret-like: {h}");
+        }
+        assert!(!is_secret_like_mcp_header_name("Accept"));
+        assert!(!is_secret_like_mcp_header_name("X-Request-Id"));
+
+        // Safe & disallowed env keys.
+        assert!(!is_safe_mcp_env_key(""));
+        assert!(is_safe_mcp_env_key(&"A".repeat(128)));
+        assert!(!is_safe_mcp_env_key(&"A".repeat(129)));
+        assert!(is_safe_mcp_env_key("_FOO_1"));
+        assert!(!is_safe_mcp_env_key("1FOO"));
+        assert!(!is_safe_mcp_env_key("FOO-BAR"));
+
+        for k in [
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "C1_EXECD_SECRET",
+            "PATH",
+            "HOME",
+            "TMPDIR",
+            "BASH_ENV",
+            "IFS",
+            "PROMPT_COMMAND",
+        ] {
+            assert!(is_disallowed_mcp_env_key(k), "expected disallowed: {k}");
+        }
+        assert!(!is_disallowed_mcp_env_key("GITHUB_TOKEN"));
+
+        for k in [
+            "GITHUB_TOKEN",
+            "DB_SECRET",
+            "USER_PASSWORD",
+            "USER_PASSWD",
+            "MY_APIKEY",
+            "APP_CREDENTIAL",
+            "APP_CREDENTIALS",
+            "OPENAI_API_KEY",
+            "SSH_PRIVATE_KEY",
+            "AWS_ACCESS_KEY",
+            "SVC_AUTH_KEY",
+        ] {
+            assert!(is_secret_like_mcp_env_key(k), "expected secret-like env: {k}");
+        }
+        assert!(!is_secret_like_mcp_env_key("LOG_LEVEL"));
+
+        // Account keys must be collision-free across project/server split boundaries.
+        let k1 = make_mcp_secret_account_key("ab", "cd");
+        let k2 = make_mcp_secret_account_key("a", "bcd");
+        assert!(k1.starts_with("mcp."));
+        assert_eq!(k1.len(), 28);
+        assert_ne!(k1, k2);
+
+        // Bundle normalization rejects empty, control chars, forbidden headers, bad env keys.
+        let empty = McpSecretBundle {
+            bearer_token: Some("   ".to_owned()),
+            headers: BTreeMap::new(),
+            env: BTreeMap::new(),
+            allowed_hosts: Vec::new(),
+            oauth: None,
+        };
+        assert!(normalize_secret_bundle(&empty).is_err());
+
+        for bad_tok in ["tok\n1", "tok\r1", "tok\x00a"] {
+            let b = McpSecretBundle {
+                bearer_token: Some(bad_tok.to_owned()),
+                headers: BTreeMap::new(),
+                env: BTreeMap::new(),
+                allowed_hosts: Vec::new(),
+                oauth: None,
+            };
+            assert!(normalize_secret_bundle(&b).is_err());
+        }
+        let forbidden_hdr = McpSecretBundle {
+            bearer_token: None,
+            headers: BTreeMap::from([("Host".to_owned(), "evil.com".to_owned())]),
+            env: BTreeMap::new(),
+            allowed_hosts: Vec::new(),
+            oauth: None,
+        };
+        assert!(normalize_secret_bundle(&forbidden_hdr).is_err());
+
+        let disallowed_env = McpSecretBundle {
+            bearer_token: None,
+            headers: BTreeMap::new(),
+            env: BTreeMap::from([("LD_PRELOAD".to_owned(), "/tmp/x.so".to_owned())]),
+            allowed_hosts: Vec::new(),
+            oauth: None,
+        };
+        assert!(normalize_secret_bundle(&disallowed_env).is_err());
+
+        let nul_env = McpSecretBundle {
+            bearer_token: None,
+            headers: BTreeMap::new(),
+            env: BTreeMap::from([("API_TOKEN".to_owned(), "abc\0def".to_owned())]),
+            allowed_hosts: Vec::new(),
+            oauth: None,
+        };
+        assert!(normalize_secret_bundle(&nul_env).is_err());
+
+        // Host verification short-circuits when there are no HTTP secrets OR when allowed_hosts is empty.
+        let env_only = McpSecretBundle {
+            bearer_token: None,
+            headers: BTreeMap::new(),
+            env: BTreeMap::from([("API_TOKEN".to_owned(), "sec".to_owned())]),
+            allowed_hosts: vec!["api.example.com".to_owned()],
+            oauth: None,
+        };
+        assert!(verify_secret_host_allowed(&env_only, "other.example.com").is_ok());
+        let unbound_http = McpSecretBundle {
+            bearer_token: Some("tok".to_owned()),
+            headers: BTreeMap::new(),
+            env: BTreeMap::new(),
+            allowed_hosts: Vec::new(),
+            oauth: None,
+        };
+        assert!(verify_secret_host_allowed(&unbound_http, "any.example.com").is_ok());
+
+        // Normalization accepts valid header/env/oauth, skips blank keys/vals, rejects bad names and multiline proxy env.
+        let mut rich_oauth = McpOAuthCredentials::default();
+        rich_oauth.access_token = Some("  acc-1  ".to_owned());
+        rich_oauth.refresh_token = Some("   ".to_owned());
+        rich_oauth.expires_at_ms = Some(1234);
+        rich_oauth.token_type = Some("Bearer".to_owned());
+        rich_oauth.issuer = Some("https://auth.example.com".to_owned());
+        let mut rich = McpSecretBundle {
+            bearer_token: None,
+            headers: BTreeMap::from([
+                ("".to_owned(), "ignored".to_owned()),
+                ("X-Empty".to_owned(), "   ".to_owned()),
+                ("X-Api-Key".to_owned(), "  val1  ".to_owned()),
+            ]),
+            env: BTreeMap::from([
+                ("".to_owned(), "ignored".to_owned()),
+                ("EMPTY_VAL".to_owned(), String::new()),
+                ("API_TOKEN".to_owned(), "line1\nline2".to_owned()),
+            ]),
+            allowed_hosts: Vec::new(),
+            oauth: Some(rich_oauth),
+        };
+        let (norm_rich, _) = normalize_secret_bundle(&rich).unwrap();
+        assert_eq!(norm_rich.headers.get("X-Api-Key").map(String::as_str), Some("val1"));
+        assert_eq!(norm_rich.headers.len(), 1);
+        assert_eq!(norm_rich.env.get("API_TOKEN").map(String::as_str), Some("line1\nline2"));
+        assert_eq!(norm_rich.env.len(), 1);
+        let norm_oauth = norm_rich.oauth.as_ref().unwrap();
+        assert_eq!(norm_oauth.access_token.as_deref(), Some("acc-1"));
+        assert_eq!(norm_oauth.refresh_token, None);
+
+        // Adding allowed_hosts makes multiline env fail CR/LF check.
+        rich.allowed_hosts = vec!["api.example.com".to_owned()];
+        assert!(normalize_secret_bundle(&rich).is_err());
+
+        let bad_hdr = McpSecretBundle {
+            bearer_token: None,
+            headers: BTreeMap::from([("Bad Header".to_owned(), "v".to_owned())]),
+            env: BTreeMap::new(),
+            allowed_hosts: Vec::new(),
+            oauth: None,
+        };
+        assert!(normalize_secret_bundle(&bad_hdr).is_err());
+
+        let bad_env = McpSecretBundle {
+            bearer_token: None,
+            headers: BTreeMap::new(),
+            env: BTreeMap::from([("1BAD".to_owned(), "v".to_owned())]),
+            allowed_hosts: Vec::new(),
+            oauth: None,
+        };
+        assert!(normalize_secret_bundle(&bad_env).is_err());
+
+        let mut bad_oauth_creds = McpOAuthCredentials::default();
+        bad_oauth_creds.access_token = Some("bad\ntok".to_owned());
+        let bad_oauth = McpSecretBundle {
+            bearer_token: None,
+            headers: BTreeMap::new(),
+            env: BTreeMap::new(),
+            allowed_hosts: Vec::new(),
+            oauth: Some(bad_oauth_creds),
+        };
+        assert!(normalize_secret_bundle(&bad_oauth).is_err());
+
+        // Fingerprint changes whenever any secret field changes and returns "none" for None.
+        assert_eq!(fingerprint_secret_bundle(None), "none");
+        let b1 = McpSecretBundle {
+            bearer_token: Some("tok1".to_owned()),
+            headers: BTreeMap::from([("X-Key".to_owned(), "v1".to_owned())]),
+            env: BTreeMap::new(),
+            allowed_hosts: vec!["api.example.com".to_owned()],
+            oauth: None,
+        };
+        let mut b2 = b1.clone();
+        b2.bearer_token = Some("tok2".to_owned());
+        let fp1 = fingerprint_secret_bundle(Some(&b1));
+        let fp2 = fingerprint_secret_bundle(Some(&b2));
+        assert_eq!(fp1.len(), 16);
+        assert_ne!(fp1, fp2);
+    }
 }

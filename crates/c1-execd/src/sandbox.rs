@@ -3129,4 +3129,68 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn env_key_sbpl_path_and_extra_mount_validators_are_strict() {
+        // is_valid_env_key exact length (0, 128, 129) and character class boundaries.
+        assert!(!is_valid_env_key(""));
+        assert!(is_valid_env_key(&"A".repeat(128)));
+        assert!(!is_valid_env_key(&"A".repeat(129)));
+        assert!(is_valid_env_key("_VALID_KEY_9"));
+        assert!(!is_valid_env_key("9INVALID"));
+        assert!(!is_valid_env_key("BAD-KEY"));
+        assert!(validate_env_key_allowed("9INVALID").is_err());
+
+        // validate_sbpl_path rejects \0, \n, \r individually.
+        assert!(validate_sbpl_path(Path::new("/tmp/safe/path")).is_ok());
+        assert!(validate_sbpl_path(Path::new("/tmp/bad\0path")).is_err());
+        assert!(validate_sbpl_path(Path::new("/tmp/bad\npath")).is_err());
+        assert!(validate_sbpl_path(Path::new("/tmp/bad\rpath")).is_err());
+
+        // validate_extra_mounts rejects control chars, relative paths, C1 state dirs, and sensitive leaves unless allow_sensitive.
+        let base = std::env::temp_dir().join(format!("c1-extra-mount-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let state = base.join("state");
+        let ok_dir = base.join("extra-ok");
+        let env_file = base.join(".env");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&ok_dir).unwrap();
+        std::fs::write(&env_file, "SECRET=1").unwrap();
+
+        let ctx = SandboxContext::new(
+            std::fs::canonicalize(&ws).unwrap(),
+            std::fs::canonicalize(&state).unwrap(),
+            state.join("execd.sock"),
+        );
+
+        for bad in ["", "/tmp/a\0b", "/tmp/a\nb", "/tmp/a\rb"] {
+            let err_ro = validate_extra_mounts(&ctx, &[bad.to_owned()], false, false).unwrap_err();
+            assert_eq!(err_ro.capability_denied.unwrap().kind, CapabilityKind::FsRead);
+            assert!(err_ro.message.contains("invalid extra mount path"), "msg: {}", err_ro.message);
+            let err_rw = validate_extra_mounts(&ctx, &[bad.to_owned()], true, false).unwrap_err();
+            assert_eq!(err_rw.capability_denied.unwrap().kind, CapabilityKind::FsWrite);
+        }
+        let rel_err = validate_extra_mounts(&ctx, &["relative/path".to_owned()], false, false).unwrap_err();
+        assert!(rel_err.message.contains("must be absolute"));
+        // Protected C1 state dir rejected even when allow_sensitive=true.
+        let state_err =
+            validate_extra_mounts(&ctx, &[state.display().to_string()], false, true).unwrap_err();
+        assert_eq!(state_err.capability_denied.unwrap().kind, CapabilityKind::SecretPath);
+        // Sensitive `.env` leaf rejected when allow_sensitive=false, permitted when allow_sensitive=true.
+        let env_err =
+            validate_extra_mounts(&ctx, &[env_file.display().to_string()], false, false)
+                .unwrap_err();
+        assert_eq!(env_err.capability_denied.unwrap().kind, CapabilityKind::SecretPath);
+        assert!(
+            validate_extra_mounts(&ctx, &[env_file.display().to_string()], false, true).is_ok()
+        );
+        // Normal extra mount succeeds.
+        assert!(
+            validate_extra_mounts(&ctx, &[ok_dir.display().to_string()], true, false).is_ok()
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

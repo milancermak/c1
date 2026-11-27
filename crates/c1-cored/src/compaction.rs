@@ -3186,3 +3186,574 @@ impl CompactionStrategy for C1CompactionStrategy {
         })
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use rpi_ai::{ModelCost, ModelCostTier, ModelPromptCache, UsageCost};
+
+    fn test_anthropic_model() -> Model {
+        Model {
+            id: "claude-opus-4-7".to_owned(),
+            name: "Claude Opus 4.7".to_owned(),
+            api: Api::AnthropicMessages,
+            provider: "anthropic".to_owned(),
+            base_url: "https://api.anthropic.com".to_owned(),
+            reasoning: true,
+            input: Vec::new(),
+            input_limits: None,
+            cost: ModelCost {
+                input: 5.0,
+                output: 25.0,
+                cache_read: 0.5,
+                cache_write: 6.25,
+                tiers: Some(vec![
+                    ModelCostTier {
+                        above_tokens: 200_000,
+                        input: 10.0,
+                        output: 37.5,
+                        cache_read: 1.0,
+                        cache_write: 12.5,
+                    },
+                    ModelCostTier {
+                        above_tokens: 100_000,
+                        input: 5.0,
+                        output: 25.0,
+                        cache_read: 0.5,
+                        cache_write: 6.25,
+                    },
+                ]),
+            },
+            headers: None,
+            thinking_level_map: None,
+            prompt_cache: Some(ModelPromptCache {
+                short: Some(300),
+                long: Some(3_600),
+            }),
+            context_window: 400_000,
+            max_tokens: 32_000,
+            sampling_params: None,
+            sampling_params_by_thinking_level: None,
+            compat: None,
+        }
+    }
+
+    fn approx_eq(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
+    }
+
+    #[test]
+    fn pricing_cliff_and_prompt_cache_warmth_boundaries_are_exact() {
+        let mut model = test_anthropic_model();
+        // Unsorted tiers with non-surcharge and zero-threshold tiers:
+        // 200k cliff has margin min(16_384, floor(200_000 * 0.1)) = 16_384 -> trigger at 183_616.
+        assert!(find_next_pricing_cliff(&model, 183_615, 20_000).is_none());
+        let cliff_200k = find_next_pricing_cliff(&model, 183_616, 199_999).unwrap();
+        assert_eq!(cliff_200k.cliff_tokens, 200_000);
+        assert_eq!(cliff_200k.margin_tokens, 16_384);
+        assert!(approx_eq(cliff_200k.multiplier, 2.0));
+        // post_compact_tokens == cliff_tokens does NOT avoid the cliff.
+        assert!(find_next_pricing_cliff(&model, 183_616, 200_000).is_none());
+
+        // Smaller cliff where 10% < 16_384: 100_000 -> margin 10_000 -> trigger at 90_000.
+        // Also test surcharge via cache_read-only and output-only, plus zero above_tokens skipped,
+        // plus sorting so smaller cliff wins over larger cliff.
+        model.cost.tiers = Some(vec![
+            ModelCostTier {
+                above_tokens: 0,
+                input: 99.0,
+                output: 99.0,
+                cache_read: 99.0,
+                cache_write: 99.0,
+            },
+            ModelCostTier {
+                above_tokens: 200_000,
+                input: 15.0,
+                output: 25.0,
+                cache_read: 0.5,
+                cache_write: 6.25,
+            },
+            ModelCostTier {
+                above_tokens: 100_000,
+                input: 5.0,
+                output: 25.0,
+                cache_read: 0.8, // cache_read-only surcharge
+                cache_write: 6.25,
+            },
+        ]);
+        assert!(find_next_pricing_cliff(&model, 89_999, 20_000).is_none());
+        let cliff_100k = find_next_pricing_cliff(&model, 90_000, 99_999).unwrap();
+        assert_eq!(cliff_100k.cliff_tokens, 100_000);
+        assert_eq!(cliff_100k.margin_tokens, 10_000);
+        assert!(approx_eq(cliff_100k.multiplier, 1.0));
+
+        // Output-only surcharge and base_input == 0.0 -> multiplier defaults to 2.0.
+        model.cost.input = 0.0;
+        model.cost.tiers = Some(vec![ModelCostTier {
+            above_tokens: 50_000,
+            input: 0.0,
+            output: 30.0,
+            cache_read: 0.5,
+            cache_write: 6.25,
+        }]);
+        let cliff_out = find_next_pricing_cliff(&model, 45_000, 10_000).unwrap();
+        assert_eq!(cliff_out.cliff_tokens, 50_000);
+        assert_eq!(cliff_out.margin_tokens, 5_000);
+        assert!(approx_eq(cliff_out.multiplier, 2.0));
+
+        // Volume-discount tier (lower rates than base) must NOT trigger a surcharge cliff.
+        let mut disc_model = test_anthropic_model();
+        disc_model.cost.tiers = Some(vec![ModelCostTier {
+            above_tokens: 50_000,
+            input: 2.0,
+            output: 10.0,
+            cache_read: 0.2,
+            cache_write: 2.0,
+        }]);
+        assert!(find_next_pricing_cliff(&disc_model, 49_000, 10_000).is_none());
+
+        // Empty / None tiers -> None.
+        model.cost.tiers = None;
+        assert!(find_next_pricing_cliff(&model, 195_000, 10_000).is_none());
+
+        // is_prompt_cache_warm exact TTL - 10_000ms margin and ttl <= 10_000ms fallback.
+        let m = test_anthropic_model();
+        let none_w = is_prompt_cache_warm(&m, None, 1_000_000, Some(CacheRetention::Short), false);
+        assert!(!none_w.warm);
+        assert_eq!(none_w.ttl_ms, Some(300_000));
+        assert_eq!(none_w.elapsed_ms, None);
+
+        // Short TTL = 300_000, margin = 10_000 -> warm iff elapsed <= 290_000.
+        let at_edge = is_prompt_cache_warm(
+            &m,
+            Some(1_000_000 - 290_000),
+            1_000_000,
+            Some(CacheRetention::Short),
+            false,
+        );
+        assert!(at_edge.warm);
+        assert_eq!(at_edge.elapsed_ms, Some(290_000));
+        assert_eq!(at_edge.ttl_ms, Some(300_000));
+
+        let past_edge = is_prompt_cache_warm(
+            &m,
+            Some(1_000_000 - 290_001),
+            1_000_000,
+            Some(CacheRetention::Short),
+            false,
+        );
+        assert!(!past_edge.warm);
+        assert_eq!(past_edge.elapsed_ms, Some(290_001));
+
+        // Tiny TTL == CACHE_WARM_SAFETY_MARGIN_MS (10s = 10_000ms) -> margin is 0, warm iff elapsed <= 10_000.
+        let mut tiny_ttl_model = test_anthropic_model();
+        tiny_ttl_model.prompt_cache = Some(ModelPromptCache {
+            short: Some(10),
+            long: None,
+        });
+        assert!(
+            is_prompt_cache_warm(&tiny_ttl_model, Some(90_000), 100_000, Some(CacheRetention::Short), false)
+                .warm
+        );
+        assert!(
+            !is_prompt_cache_warm(&tiny_ttl_model, Some(89_999), 100_000, Some(CacheRetention::Short), false)
+                .warm
+        );
+    }
+
+    #[test]
+    fn should_compact_decision_tree_and_roi_math_boundaries_are_exact() {
+        let model = test_anthropic_model();
+        let now_ms = 1_000_000_u64;
+
+        // 1. Exact USD ROI arithmetic on warm Anthropic cache (short vs long 2x write).
+        let mut warm = ShouldCompactInput::new(model.clone(), "threshold", 100_000, 20_000, 80_000, now_ms);
+        warm.last_response_at_ms = Some(now_ms - 5_000);
+        warm.cache_retention = Some(CacheRetention::Short);
+        warm.expected_remaining_turns = Some(10);
+        warm.summary_output_tokens = Some(1_000);
+        warm.reread_risk_tokens = Some(400);
+        let d_warm = should_compact(&warm);
+        // rates: input=5, output=25, cache_read=0.5, cache_write=6.25 (per 1M)
+        // summarize_input = 80_000 * 0.5e-6 + 1_000 * 6.25e-6 = 0.04625
+        // summarize_output = 1_000 * 25e-6 = 0.025
+        // reread_risk = 400 * 5e-6 = 0.002
+        // reanchor = 20_000 * (6.25 - 0.5)e-6 = 0.115
+        // upfront = 0.18825; per_turn = (100_000 - 20_000) * 0.5e-6 = 0.04; expected = 0.40; net = 0.21175
+        assert!(d_warm.compact);
+        assert_eq!(d_warm.strategy, CompactionGateStrategy::WarmPrefixFork);
+        assert_eq!(d_warm.reason_code, ShouldCompactReasonCode::PositiveRoiWarmCache);
+        assert!(approx_eq(d_warm.metrics.cache_discount_ratio, 0.1));
+        assert!(approx_eq(d_warm.metrics.upfront_cost_usd, 0.18825));
+        assert!(approx_eq(d_warm.metrics.expected_savings_usd, 0.40));
+        assert!(approx_eq(d_warm.metrics.net_savings_usd, 0.21175));
+        assert!(approx_eq(d_warm.metrics.payback_turns, 0.18825 / 0.04));
+
+        // Long Anthropic retention uses input * 2.0 (= 10.0) for effective write rate!
+        let mut warm_long = warm.clone();
+        warm_long.cache_retention = Some(CacheRetention::Long);
+        let d_long = should_compact(&warm_long);
+        // summarize_input = 80_000*0.5e-6 + 1_000*10e-6 = 0.05; reanchor = 20_000*(10-0.5)e-6 = 0.19
+        // upfront = 0.05 + 0.025 + 0.002 + 0.19 = 0.267
+        assert!(approx_eq(d_long.metrics.upfront_cost_usd, 0.267));
+        assert!(approx_eq(d_long.metrics.net_savings_usd, 0.40 - 0.267));
+
+        // Negative ROI on warm cache (only 2 remaining turns -> 0.08 < 0.18825) declines!
+        let mut neg_warm = warm.clone();
+        neg_warm.expected_remaining_turns = Some(2);
+        let d_neg = should_compact(&neg_warm);
+        assert!(!d_neg.compact);
+        assert_eq!(d_neg.strategy, CompactionGateStrategy::Decline);
+        assert_eq!(d_neg.reason_code, ShouldCompactReasonCode::NegativeRoiDeclined);
+        assert!(d_neg.metrics.net_savings_usd < 0.0);
+
+        // 2. ContextWindowHardLimit exact boundary (`context_window - reserve_tokens`)
+        // AND warm-fork headroom boundary (`context + 3_072 < context_window` vs `==`).
+        let mut hard = ShouldCompactInput::new(model.clone(), "threshold", 383_616, 20_000, 363_616, now_ms);
+        hard.last_response_at_ms = Some(now_ms - 1_000);
+        hard.cache_retention = Some(CacheRetention::Short);
+        let d_hard = should_compact(&hard);
+        assert!(d_hard.compact);
+        assert_eq!(d_hard.reason_code, ShouldCompactReasonCode::ContextWindowHardLimit);
+        assert_eq!(d_hard.strategy, CompactionGateStrategy::WarmPrefixFork);
+
+        // Exactly at warm headroom cutoff: 400_000 - 3_072 = 396_928 -> cannot use warm fork -> ColdSerialized.
+        let mut tight = hard.clone();
+        tight.context_tokens = 400_000 - WARM_PREFIX_FORK_MIN_HEADROOM_TOKENS;
+        let d_tight = should_compact(&tight);
+        assert_eq!(d_tight.reason_code, ShouldCompactReasonCode::ContextWindowHardLimit);
+        assert_eq!(d_tight.strategy, CompactionGateStrategy::ColdSerialized);
+        // 1 token below cutoff still uses WarmPrefixFork.
+        tight.context_tokens -= 1;
+        let d_tight_ok = should_compact(&tight);
+        assert_eq!(d_tight_ok.strategy, CompactionGateStrategy::WarmPrefixFork);
+
+        // 3. Minimum reduction gate: BOTH `< 4_000` tokens (even if >= 20%) AND `< 20%` (even if >= 4_000).
+        let mut low_abs = ShouldCompactInput::new(model.clone(), "threshold", 10_000, 6_001, 3_999, now_ms);
+        low_abs.last_response_at_ms = Some(now_ms - 1_000);
+        low_abs.cache_retention = Some(CacheRetention::Short);
+        assert_eq!(
+            should_compact(&low_abs).reason_code,
+            ShouldCompactReasonCode::InsufficientReductionDeclined
+        );
+        let mut low_ratio = ShouldCompactInput::new(model.clone(), "threshold", 100_000, 80_001, 19_999, now_ms);
+        low_ratio.last_response_at_ms = Some(now_ms - 1_000);
+        low_ratio.cache_retention = Some(CacheRetention::Short);
+        let d_low_ratio = should_compact(&low_ratio);
+        assert_eq!(
+            d_low_ratio.reason_code,
+            ShouldCompactReasonCode::InsufficientReductionDeclined
+        );
+        assert!(d_low_ratio.explanation.contains("(20%)"));
+        // Exact 20.0% reduction (>= 4_000 tokens) must pass the minimum-reduction gate!
+        let mut exact_20 = ShouldCompactInput::new(model.clone(), "threshold", 100_000, 80_000, 20_000, now_ms);
+        exact_20.last_response_at_ms = Some(now_ms - 1_000);
+        exact_20.cache_retention = Some(CacheRetention::Short);
+        assert_ne!(
+            should_compact(&exact_20).reason_code,
+            ShouldCompactReasonCode::InsufficientReductionDeclined
+        );
+        // Zero context_window disables hard-limit check (does NOT trigger ContextWindowHardLimit).
+        let mut zero_win_model = model.clone();
+        zero_win_model.context_window = 0;
+        zero_win_model.cost.tiers = None;
+        let zero_win = ShouldCompactInput::new(zero_win_model, "threshold", 100_000, 20_000, 80_000, now_ms);
+        assert_ne!(
+            should_compact(&zero_win).reason_code,
+            ShouldCompactReasonCode::ContextWindowHardLimit
+        );
+        // Zero cache_read rate yields cache_discount_ratio == 1.0 (not 0.0).
+        let mut no_cache_read = model.clone();
+        no_cache_read.cost.cache_read = 0.0;
+        no_cache_read.cost.tiers = None;
+        let d_no_cr = should_compact(&ShouldCompactInput::new(no_cache_read, "threshold", 30_000, 15_000, 15_000, now_ms));
+        assert!(approx_eq(d_no_cr.metrics.cache_discount_ratio, 1.0));
+        // Zero context_tokens -> reduction_ratio 0.0 -> InsufficientReductionDeclined.
+        let zero_ctx = ShouldCompactInput::new(model.clone(), "threshold", 0, 0, 0, now_ms);
+        assert_eq!(
+            should_compact(&zero_ctx).reason_code,
+            ShouldCompactReasonCode::InsufficientReductionDeclined
+        );
+
+        // 4. `background_tokens` threshold gate: `bg_trigger = 400_000 - 16_384 - 32_768 = 350_848`.
+        // Use a model without pricing cliff so we reach the background_tokens gate cleanly.
+        let mut no_cliff_model = model.clone();
+        no_cliff_model.cost.tiers = None;
+        let mut bg = ShouldCompactInput::new(no_cliff_model.clone(), "threshold", 350_847, 20_000, 330_847, now_ms);
+        bg.last_response_at_ms = Some(now_ms - 1_000);
+        bg.cache_retention = Some(CacheRetention::Short);
+        bg.background_tokens = Some(DEFAULT_BACKGROUND_TOKENS);
+        let d_bg_below = should_compact(&bg);
+        assert!(!d_bg_below.compact);
+        assert_eq!(d_bg_below.reason_code, ShouldCompactReasonCode::NegativeRoiDeclined);
+        bg.context_tokens = 350_848;
+        let d_bg_at = should_compact(&bg);
+        assert!(d_bg_at.compact);
+        assert_eq!(d_bg_at.reason_code, ShouldCompactReasonCode::PositiveRoiWarmCache);
+
+        // 5. PhaseBoundaryPositiveRoi on cold cache (tests cold turn-1 write savings & payback_turns).
+        let mut cold_phase = ShouldCompactInput::new(no_cliff_model.clone(), "threshold", 100_000, 20_000, 60_000, now_ms);
+        cold_phase.last_response_at_ms = Some(now_ms - 600_000); // cold
+        cold_phase.cache_retention = Some(CacheRetention::Short);
+        cold_phase.phase_boundary = true;
+        cold_phase.expected_remaining_turns = Some(4);
+        cold_phase.summary_output_tokens = Some(1_000);
+        cold_phase.reread_risk_tokens = Some(400);
+        let d_cold_phase = should_compact(&cold_phase);
+        // Cold summarize_input = min(60_000, 32_000)*5e-6 = 0.16; out=0.025; reread=0.002; reanchor=0 -> upfront=0.187
+        // cold_turn_one_write_savings = (100_000 - 20_000) * 6.25e-6 = 0.50 >= upfront -> payback_turns = 1.0!
+        // expected_savings = 0.50 + (4-1) * 0.04 = 0.62; net = 0.62 - 0.187 = 0.433
+        assert!(d_cold_phase.compact);
+        assert_eq!(d_cold_phase.strategy, CompactionGateStrategy::ColdSerialized);
+        assert_eq!(d_cold_phase.reason_code, ShouldCompactReasonCode::PhaseBoundaryPositiveRoi);
+        assert!(approx_eq(d_cold_phase.metrics.upfront_cost_usd, 0.187));
+        assert!(approx_eq(d_cold_phase.metrics.expected_savings_usd, 0.62));
+        assert!(approx_eq(d_cold_phase.metrics.net_savings_usd, 0.433));
+        assert!(approx_eq(d_cold_phase.metrics.payback_turns, 1.0));
+
+        // PhaseBoundary requires expected_remaining_turns >= 4 AND context_tokens >= 24_000.
+        let mut cold_phase_3 = cold_phase.clone();
+        cold_phase_3.expected_remaining_turns = Some(3);
+        assert_eq!(
+            should_compact(&cold_phase_3).reason_code,
+            ShouldCompactReasonCode::NegativeRoiDeclined
+        );
+        let mut cold_phase_small = cold_phase.clone();
+        cold_phase_small.context_tokens = 23_999;
+        cold_phase_small.post_compact_tokens = 10_000;
+        cold_phase_small.summarized_tokens = 13_999;
+        assert_eq!(
+            should_compact(&cold_phase_small).reason_code,
+            ShouldCompactReasonCode::NegativeRoiDeclined
+        );
+
+        // Cold cache where turn-1 write savings < upfront -> payback_turns = 1 + (upfront - turn1)/per_turn.
+        let mut cold_slow_payback = cold_phase.clone();
+        cold_slow_payback.context_tokens = 30_000;
+        cold_slow_payback.post_compact_tokens = 20_000;
+        cold_slow_payback.summarized_tokens = 32_000;
+        let d_slow = should_compact(&cold_slow_payback);
+        // turn1 = 10_000 * 6.25e-6 = 0.0625 < upfront (0.187); per_turn = 10_000 * 0.5e-6 = 0.005
+        assert!(approx_eq(d_slow.metrics.payback_turns, 1.0 + (0.187 - 0.0625) / 0.005));
+
+        // 6. Uncached / local model (`cost.input == 0.0` or `cache_discount_ratio >= 0.9`).
+        let mut local_model = no_cliff_model.clone();
+        local_model.cost = ModelCost {
+            input: 0.0,
+            output: 0.0,
+            cache_read: 0.0,
+            cache_write: 0.0,
+            tiers: None,
+        };
+        let local_small = ShouldCompactInput::new(local_model.clone(), "threshold", 23_999, 10_000, 13_999, now_ms);
+        let d_local_small = should_compact(&local_small);
+        assert!(!d_local_small.compact);
+        assert_eq!(d_local_small.reason_code, ShouldCompactReasonCode::NegativeRoiDeclined);
+        assert!(d_local_small.metrics.payback_turns.is_infinite() || approx_eq(d_local_small.metrics.payback_turns, 1.0));
+
+        // `context >= 24_000` with `token_reduction == 12_000` (no phase boundary) triggers UncachedOrLocalComputeSavings.
+        let local_ok = ShouldCompactInput::new(local_model.clone(), "threshold", 24_000, 12_000, 12_000, now_ms);
+        assert_eq!(
+            should_compact(&local_ok).reason_code,
+            ShouldCompactReasonCode::UncachedOrLocalComputeSavings
+        );
+        // `token_reduction == 11_999` without phase boundary declines, with phase boundary compacts!
+        let mut local_11999 = ShouldCompactInput::new(local_model, "threshold", 24_000, 12_001, 11_999, now_ms);
+        assert_eq!(
+            should_compact(&local_11999).reason_code,
+            ShouldCompactReasonCode::NegativeRoiDeclined
+        );
+        local_11999.phase_boundary = true;
+        assert_eq!(
+            should_compact(&local_11999).reason_code,
+            ShouldCompactReasonCode::UncachedOrLocalComputeSavings
+        );
+
+        // `cache_discount_ratio == 0.9` also routes to uncached compute path (and skips cold-cache mid-pause decline).
+        let mut low_discount = no_cliff_model;
+        low_discount.cost.cache_read = 4.5; // 4.5 / 5.0 == 0.9
+        low_discount.cost.cache_write = 0.0; // exercises fallback to tier_rates.input
+        let d_low_disc = should_compact(&ShouldCompactInput::new(
+            low_discount,
+            "threshold",
+            30_000,
+            18_000,
+            12_000,
+            now_ms,
+        ));
+        assert_eq!(d_low_disc.reason_code, ShouldCompactReasonCode::UncachedOrLocalComputeSavings);
+        assert!(approx_eq(d_low_disc.metrics.cache_discount_ratio, 0.9));
+
+        // Warm cache with 0 per-turn savings AND 0 upfront cost yields +inf (never NaN).
+        let mut zero_cost_warm = warm;
+        zero_cost_warm.model.cost = ModelCost {
+            input: 0.0,
+            output: 0.0,
+            cache_read: 0.0,
+            cache_write: 0.0,
+            tiers: None,
+        };
+        zero_cost_warm.post_compact_tokens = zero_cost_warm.context_tokens;
+        assert!(should_compact(&zero_cost_warm).metrics.payback_turns.is_infinite());
+    }
+
+    #[test]
+    fn kv_cache_telemetry_boundaries_and_truncation_are_exact() {
+        let zero_usage = Usage {
+            input: 0,
+            output: 10,
+            cache_read: 0,
+            cache_write: 0,
+            cache_write_1h: None,
+            reasoning: None,
+            total_tokens: 10,
+            cost: UsageCost::default(),
+        };
+        assert_eq!(compute_turn_cache_hit_rate(&zero_usage), (0, 0.0));
+
+        let model = test_anthropic_model();
+        let make_msg = |model_id: &str,
+                        stop: StopReason,
+                        input: u64,
+                        cache_read: u64,
+                        cache_write: u64,
+                        ts: i64,
+                        dur: Option<u64>| {
+            Message::Assistant(AssistantMessage {
+                content: vec![AssistantContentBlock::Text(TextContent {
+                    text: "ok".to_owned(),
+                    text_signature: None,
+                })],
+                api: Api::AnthropicMessages,
+                provider: "anthropic".to_owned(),
+                model: model_id.to_owned(),
+                response_model: None,
+                response_id: None,
+                provider_thinking_level: None,
+                thinking_level: None,
+                diagnostics: None,
+                usage: Usage {
+                    input,
+                    output: 10,
+                    cache_read,
+                    cache_write,
+                    cache_write_1h: None,
+                    reasoning: None,
+                    total_tokens: input + cache_read + cache_write + 10,
+                    cost: UsageCost::default(),
+                },
+                stop_reason: stop,
+                deferred: None,
+                error_message: None,
+                raw_stop_reason: None,
+                end_turn: None,
+                timestamp: ts,
+                duration_ms: dur,
+            })
+        };
+
+        let mut msgs = vec![
+            // Ignored stop reasons and zero-token turn:
+            make_msg("claude-opus-4-7", StopReason::Error, 100, 0, 500, 100, None),
+            make_msg("claude-opus-4-7", StopReason::Aborted, 100, 0, 500, 200, None),
+            make_msg("claude-opus-4-7", StopReason::Pending, 100, 0, 500, 300, None),
+            make_msg("claude-opus-4-7", StopReason::Deferred, 100, 0, 500, 400, None),
+            make_msg("claude-opus-4-7", StopReason::Stop, 0, 0, 0, 500, None),
+            // Turn 1 (not steady state):
+            make_msg("claude-opus-4-7", StopReason::Stop, 100, 0, 900, 1_000, Some(50)),
+            // Turn 2 (steady state, exact 255 tokens < 256 -> NO alert even at 0% hit rate):
+            make_msg("claude-opus-4-7", StopReason::Stop, 255, 0, 0, 2_000, Some(50)),
+            // Turn 3 (steady state, exact 256 tokens, 217/256 = 0.8476 < 0.85 -> ALERT!):
+            make_msg("claude-opus-4-7", StopReason::Stop, 39, 217, 0, 3_000, Some(50)),
+            // Turn 4 (steady state, 1000 tokens, 850/1000 == 0.85 -> NO alert!):
+            make_msg("claude-opus-4-7", StopReason::Stop, 150, 850, 0, 4_000, Some(50)),
+            // Turn 5 (model switch resets same_model_turn_count to 1 -> NOT steady state -> NO alert):
+            make_msg("claude-sonnet-4-6", StopReason::Stop, 500, 0, 500, 5_000, Some(200)),
+        ];
+
+        // Also check uncatalogued non-active model without cache observation does NOT inherit active model's TTL,
+        // and cache_write == 0 alone does NOT mark cache observed!
+        let non_cached_msgs = vec![
+            make_msg("other-uncached", StopReason::Stop, 400, 0, 0, 1_000, None),
+            make_msg("other-uncached", StopReason::Stop, 400, 0, 0, 2_000, None),
+        ];
+        let tel_other = compute_kv_cache_telemetry(KvCacheTelemetryInput {
+            messages: &non_cached_msgs,
+            model: Some(&model),
+            models: None,
+            cache_retention: Some(CacheRetention::Short),
+            now_ms: 3_000,
+        });
+        assert_eq!(tel_other.steady_state_turn_count, 1);
+        assert_eq!(tel_other.low_hit_rate_alerts, 0);
+
+        let tel = compute_kv_cache_telemetry(KvCacheTelemetryInput {
+            messages: &msgs,
+            model: Some(&model),
+            models: None,
+            cache_retention: Some(CacheRetention::Short),
+            now_ms: 10_000,
+        });
+        assert_eq!(tel.turn_count, 5);
+        assert_eq!(tel.steady_state_turn_count, 3);
+        assert_eq!(tel.low_hit_rate_alerts, 1);
+        assert_eq!(tel.total_input_tokens, 100 + 255 + 39 + 150 + 500);
+        assert_eq!(tel.total_cache_read_tokens, 217 + 850);
+        assert_eq!(tel.total_cache_write_tokens, 900 + 500);
+        let overall_den = (tel.total_input_tokens + tel.total_cache_read_tokens + tel.total_cache_write_tokens) as f64;
+        assert!(approx_eq(tel.overall_hit_rate, tel.total_cache_read_tokens as f64 / overall_den));
+        let steady_den = (255 + 39 + 150 + 217 + 850) as f64;
+        assert!(approx_eq(tel.steady_state_hit_rate, (217 + 850) as f64 / steady_den));
+        assert!(approx_eq(tel.last_turn_hit_rate.unwrap(), 0.0));
+        // last_response_at_ms tracks latest turn including duration_ms (5_000 + 200 = 5_200).
+        assert_eq!(tel.last_response_at_ms, Some(5_200));
+        // Active model (opus) last responded at 4_050; at now_ms = 10_000 it is warm.
+        assert!(tel.cache_warm);
+        assert_eq!(tel.cache_ttl_ms, Some(300_000));
+        assert!(!tel.recent_turns[0].below_threshold);
+        assert!(!tel.recent_turns[1].below_threshold);
+        assert!(tel.recent_turns[2].below_threshold);
+        assert!(!tel.recent_turns[3].below_threshold);
+        assert!(!tel.recent_turns[4].below_threshold);
+
+        // Verify 20-turn tail truncation on recent_turns and empty telemetry defaults.
+        for i in 0..25_i64 {
+            msgs.push(make_msg(
+                "claude-opus-4-7",
+                StopReason::Stop,
+                10,
+                990,
+                0,
+                6_000 + i * 100,
+                Some(10),
+            ));
+        }
+        let tel_long = compute_kv_cache_telemetry(KvCacheTelemetryInput {
+            messages: &msgs,
+            model: None,
+            models: None,
+            cache_retention: Some(CacheRetention::Short),
+            now_ms: 20_000,
+        });
+        assert_eq!(tel_long.turn_count, 30);
+        assert_eq!(tel_long.recent_turns.len(), 20);
+        assert_eq!(tel_long.recent_turns[0].turn_index, 11);
+        assert_eq!(tel_long.recent_turns[19].turn_index, 30);
+        assert!(!tel_long.cache_warm);
+        assert_eq!(tel_long.cache_ttl_ms, None);
+
+        let tel_empty = compute_kv_cache_telemetry(KvCacheTelemetryInput {
+            messages: &[],
+            model: Some(&model),
+            models: None,
+            cache_retention: Some(CacheRetention::Short),
+            now_ms: 10_000,
+        });
+        assert_eq!(tel_empty.turn_count, 0);
+        assert!(approx_eq(tel_empty.overall_hit_rate, 0.0));
+        assert!(approx_eq(tel_empty.steady_state_hit_rate, 0.0));
+        assert_eq!(tel_empty.last_turn_hit_rate, None);
+        assert!(!tel_empty.cache_warm);
+    }
+}

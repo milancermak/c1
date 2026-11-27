@@ -1707,4 +1707,41 @@ mod tests {
         assert_ne!(d1, d2);
         assert_ne!(d1, d3);
     }
+
+    #[test]
+    fn sensitive_segment_and_file_pattern_cover_every_extension_and_glob() {
+        for seg in [
+            ".env",
+            ".env.local",
+            ".envrc",
+            "prod.env",
+            "cert.pem",
+            "priv.key",
+            "bundle.p12",
+            "cert.pfx",
+            ".npmrc",
+            ".netrc",
+            ".pypirc",
+            ".ssh",
+            ".secrets",
+            "id_rsa",
+            "id_ed25519",
+            "credentials",
+            "secrets",
+            "my-secret.toml",
+            "aws_credentials.json",
+        ] {
+            assert!(is_sensitive_segment(seg), "expected sensitive: {seg}");
+        }
+        for seg in ["", ".", "src", "main.rs", "credentials.ts", "secret_helper.rs"] {
+            assert!(!is_sensitive_segment(seg), "expected safe: {seg}");
+        }
+
+        for pat in ["**/.env*", ".env*", ".env*local", ".env?", "*.env", "keys/*.pem", "dir/.env.prod"] {
+            assert!(is_sensitive_file_pattern(pat), "expected sensitive pattern: {pat}");
+        }
+        for pat in ["", ".", "*", "./src/*.rs", "src/**/*.toml"] {
+            assert!(!is_sensitive_file_pattern(pat), "expected safe pattern: {pat}");
+        }
+    }
 }
