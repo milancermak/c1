@@ -1019,6 +1019,168 @@ async function main() {
 		});
 		assert.equal(delCredDemo.type, "ok", `Expected mcp.delete ok, got ${JSON.stringify(delCredDemo)}`);
 
+		// Wait until Core is idle before running Milestone 3 Browser Pane + Handoff E2E.
+		for (let i = 0; i < 40; i++) {
+			const st = await sendJsonLine(coreSock, { type: "project.status", projectId: betaProjectId });
+			if (st.type === "project.status.ok" && st.isIdle) break;
+			await sleep(150);
+		}
+
+		// 7d2. Milestone 3 Live Browser Pane (X-Frame-Options: DENY JPEG stream + 1-Tap Handoff + Agent Lock + Human Input + Resumption)!
+		const browserFixtureServer = http.createServer((req, res) => {
+			res.writeHead(200, {
+				"content-type": "text/html; charset=utf-8",
+				"x-frame-options": "DENY",
+				"content-security-policy": "frame-ancestors 'none'",
+			});
+			res.end(`<!doctype html><html><head><title>Strict 2FA Gate</title></head>
+<body style="margin:0;padding:40px;font-family:sans-serif;background:#111;color:#fff;">
+  <h1>Two-Factor Challenge</h1>
+  <input id="otp-box" aria-label="2FA Code" autofocus value=""
+    style="display:block;width:80%;height:120px;margin:24px auto;font-size:32px;padding:8px;"
+    onkeydown="if(event.key==='Enter'){document.getElementById('status').textContent='OTP_VERIFIED_'+this.value;}" />
+  <button id="verify-btn"
+    style="display:block;width:80%;height:90px;margin:16px auto;font-size:28px;"
+    onclick="document.getElementById('status').textContent='OTP_VERIFIED_'+document.getElementById('otp-box').value;">Verify 2FA</button>
+  <p id="status" role="status" style="font-size:28px;text-align:center;">WAITING_FOR_2FA</p>
+</body></html>`);
+		});
+		await new Promise((resolvePromise) => browserFixtureServer.listen(0, "127.0.0.1", resolvePromise));
+		const browserFixturePort = browserFixtureServer.address().port;
+		const browserFixtureUrl = `http://127.0.0.1:${browserFixturePort}/gate`;
+		try {
+			await page.locator('[data-testid="browser-pane-toggle"]').click();
+			await page.locator('[data-testid="browser-pane"]').waitFor({ timeout: 10_000 });
+			await page.locator('[data-testid="browser-url-input"]').fill(browserFixtureUrl);
+			await page.locator('[data-testid="browser-url-input"]').press("Enter");
+
+			const frameImg = page.locator('[data-testid="browser-frame-image"]');
+			await frameImg.waitFor({ timeout: 20_000 });
+			const frameProps = await frameImg.evaluate((img) => ({
+				srcPrefix: (img.getAttribute("src") || "").slice(0, 23),
+				naturalWidth: img.naturalWidth,
+			}));
+			assert.equal(
+				frameProps.srcPrefix,
+				"data:image/jpeg;base64,",
+				`Expected streamed JPEG data URL for X-Frame-Options: DENY page, got: ${frameProps.srcPrefix}`,
+			);
+			assert.ok(frameProps.naturalWidth > 0, "Expected decoded JPEG frame naturalWidth > 0");
+			await sleep(200);
+			await page.screenshot({ path: join(SCREENSHOT_DIR, "web-browser-pane-xfo-deny.png") });
+
+			const stBeforeHandoff = await sendJsonLine(coreSock, { type: "project.status", projectId: betaProjectId });
+			const epochBeforeHandoff = stBeforeHandoff.browserTabs?.[0]?.snapshotEpoch ?? 0;
+
+			// Fork a clean side thread before parking main chat on browser_handoff so we can probe concurrent agent locking!
+			const forked = await sendJsonLine(coreSock, {
+				type: "chat.fork",
+				projectId: betaProjectId,
+				sourceConversationId: "0",
+				title: "Concurrent Agent Probe",
+			});
+			assert.equal(forked.type, "ok");
+			const forkConvId = forked.data?.chatId;
+			assert.ok(forkConvId, "Expected forked chatId");
+
+			// Trigger agent browser_handoff -> parks turn durably and surfaces 1-Tap Handoff banner + pane status!
+			await sendJsonLine(coreSock, {
+				type: "work.submit",
+				projectId: betaProjectId,
+				requestId: `web-e2e-handoff-${Date.now()}`,
+				content: 'CALL_TOOL: browser_handoff {"reason":"Solve 2FA challenge","profileId":"default"}',
+			});
+			await page.locator('[data-testid="browser-handoff-queue"]').waitFor({ timeout: 15_000 });
+			await page.locator('[data-testid="browser-handoff-status"]').waitFor({ timeout: 10_000 });
+			const handoffStatusText = (await page.locator('[data-testid="browser-handoff-status"]').textContent()) ?? "";
+			assert.ok(
+				handoffStatusText.includes("Solve 2FA challenge"),
+				`Expected handoff reason in Browser Pane status, got: ${handoffStatusText}`,
+			);
+			await sleep(200);
+			await page.screenshot({ path: join(SCREENSHOT_DIR, "web-browser-handoff-active.png") });
+
+			// Verify agent navigation on the forked conversation is hard-blocked while human holds handoff!
+			await sendJsonLine(coreSock, {
+				type: "work.submit",
+				projectId: betaProjectId,
+				conversationId: forkConvId,
+				requestId: `web-e2e-handoff-lock-${Date.now()}`,
+				content: `CALL_TOOL: browser_navigate {"url":"${browserFixtureUrl}","profileId":"default","allowPrivateNetwork":true}`,
+			});
+			let lockVerified = false;
+			for (let i = 0; i < 40; i++) {
+				const stFork = await sendJsonLine(coreSock, {
+					type: "project.status",
+					projectId: betaProjectId,
+					conversationId: forkConvId,
+				});
+				const forkText = JSON.stringify(stFork.messages ?? []);
+				if (forkText.toLowerCase().includes("handoff")) {
+					lockVerified = true;
+					break;
+				}
+				await sleep(150);
+			}
+			assert.ok(lockVerified, "Expected concurrent agent browser op to be blocked during active human handoff");
+
+			// Dispatch trusted human click + text + Enter through the Browser Pane!
+			const vpBox = await page.locator('[data-testid="browser-viewport"]').boundingBox();
+			assert.ok(vpBox && vpBox.width > 50 && vpBox.height > 50, "Expected visible browser-viewport box");
+			await page.mouse.click(vpBox.x + vpBox.width * 0.5, vpBox.y + vpBox.height * 0.32);
+			await sleep(150);
+			await page.locator('[data-testid="browser-type-input"]').fill("849201");
+			await page.locator('[data-testid="browser-type-send-btn"]').click();
+			await sleep(150);
+			await page.locator('[data-testid="browser-key-enter"]').click();
+			await sleep(250);
+
+			// Click 1-Tap "Hand back" -> clears queue, increments snapshotEpoch, and resumes parked agent turn!
+			await page.locator('[data-testid^="handoff-done-"]').first().click();
+			await page.locator('[data-testid="browser-handoff-queue"]').waitFor({ state: "detached", timeout: 10_000 });
+			let handoffResumed = false;
+			for (let i = 0; i < 50; i++) {
+				const stAfter = await sendJsonLine(coreSock, { type: "project.status", projectId: betaProjectId });
+				const epochAfter = stAfter.browserTabs?.[0]?.snapshotEpoch ?? 0;
+				if (
+					stAfter.type === "project.status.ok" &&
+					stAfter.isIdle &&
+					(stAfter.browserHandoffs?.length ?? 0) === 0 &&
+					epochAfter > epochBeforeHandoff
+				) {
+					handoffResumed = true;
+					break;
+				}
+				await sleep(150);
+			}
+			assert.ok(handoffResumed, "Expected parked browser_handoff turn to resume and increment snapshotEpoch after Hand back");
+
+			// Verify agent browser_snapshot sees the human's 2FA completion ("OTP_VERIFIED_849201")!
+			await sendJsonLine(coreSock, {
+				type: "work.submit",
+				projectId: betaProjectId,
+				requestId: `web-e2e-post-handoff-snap-${Date.now()}`,
+				content: 'CALL_TOOL: browser_snapshot {"profileId":"default"}',
+			});
+			let sawVerifiedOtp = false;
+			for (let i = 0; i < 40; i++) {
+				const stSnap = await sendJsonLine(coreSock, { type: "project.status", projectId: betaProjectId });
+				const allMsgs = JSON.stringify(stSnap.messages ?? []);
+				if (stSnap.isIdle && allMsgs.includes("OTP_VERIFIED_849201")) {
+					sawVerifiedOtp = true;
+					break;
+				}
+				await sleep(150);
+			}
+			assert.ok(sawVerifiedOtp, "Expected post-handoff browser_snapshot to observe OTP_VERIFIED_849201");
+
+			// Close Browser Pane cleanly before move-project verification.
+			await page.locator('[data-testid="browser-pane-toggle"]').click();
+			await page.locator('[data-testid="browser-pane"]').waitFor({ state: "detached", timeout: 10_000 });
+		} finally {
+			await new Promise((resolvePromise) => browserFixtureServer.close(() => resolvePromise()));
+		}
+
 		// Wait until Core is idle before moving the project.
 		for (let i = 0; i < 40; i++) {
 			const st = await sendJsonLine(coreSock, { type: "project.status", projectId: betaProjectId });

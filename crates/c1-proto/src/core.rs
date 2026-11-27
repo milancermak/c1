@@ -1721,8 +1721,73 @@ pub enum C1Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
     },
+    #[serde(rename = "browser.navigate", rename_all = "camelCase")]
+    BrowserNavigate {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab_id: Option<String>,
+        url: String,
+        #[serde(default)]
+        new_tab: bool,
+        #[serde(default)]
+        allow_private_network: bool,
+    },
+    #[serde(rename = "browser.select_tab", rename_all = "camelCase")]
+    BrowserSelectTab {
+        project_id: String,
+        profile_id: String,
+        tab_id: String,
+    },
+    #[serde(rename = "browser.close_tab", rename_all = "camelCase")]
+    BrowserCloseTab {
+        project_id: String,
+        profile_id: String,
+        tab_id: String,
+    },
+    #[serde(rename = "browser.set_handoff", rename_all = "camelCase")]
+    BrowserSetHandoff {
+        project_id: String,
+        profile_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab_id: Option<String>,
+        active: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handoff_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    #[serde(rename = "browser.poll_frame", rename_all = "camelCase")]
+    BrowserPollFrame {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab_id: Option<String>,
+    },
+    #[serde(rename = "browser.dispatch_input", rename_all = "camelCase")]
+    BrowserDispatchInput {
+        project_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab_id: Option<String>,
+        input: crate::browser::BrowserTrustedInput,
+    },
     #[serde(rename = "shutdown")]
     Shutdown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserHandoffView {
+    pub handoff_id: String,
+    pub profile_id: String,
+    pub tab_id: String,
+    pub url: String,
+    pub reason: String,
+    pub status: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1782,6 +1847,10 @@ pub struct ProjectStatusPayload {
     pub cache_telemetry: Option<KvCacheTelemetryView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction: Option<CompactionStatusView>,
+    #[serde(default)]
+    pub browser_tabs: Vec<crate::browser::BrowserTabView>,
+    #[serde(default)]
+    pub browser_handoffs: Vec<BrowserHandoffView>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1908,6 +1977,21 @@ pub enum C1Response {
     },
     #[serde(rename = "project.status.ok")]
     ProjectStatusOk(Box<ProjectStatusPayload>),
+    #[serde(rename = "browser.frame.ok", rename_all = "camelCase")]
+    BrowserFrameOk {
+        profile_id: String,
+        tab_id: String,
+        url: String,
+        title: String,
+        handoff_active: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handoff_reason: Option<String>,
+        snapshot_epoch: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frame_data_url: Option<String>,
+        frame_width: u32,
+        frame_height: u32,
+    },
     #[serde(rename = "ok")]
     Ok {
         #[serde(default, skip_serializing_if = "Option::is_none")]

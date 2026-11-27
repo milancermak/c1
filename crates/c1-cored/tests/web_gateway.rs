@@ -133,6 +133,8 @@ impl MockWebGatewayDaemon {
                                     backups: Vec::new(),
                                     cache_telemetry: None,
                                     compaction: None,
+                                    browser_tabs: Vec::new(),
+                                    browser_handoffs: Vec::new(),
                                 }))
                             }
                             other => C1Response::Error {

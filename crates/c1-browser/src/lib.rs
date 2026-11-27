@@ -870,6 +870,7 @@ async fn capture_page_response(
     tab.title = title.clone();
     tab.snapshot_epoch = tab.snapshot_epoch.saturating_add(1);
     tab.refs = compressed.refs;
+    tab.latest_screencast_jpeg = None;
 
     let challenge: Option<BrowserChallengeInfo> =
         detect_bot_challenge(tab.last_status_code, &tab.last_headers, &title, body_text);
@@ -1228,23 +1229,42 @@ async fn execute_op(
             allow_private_network,
             allowed_origins,
             blocked_origins,
+            new_tab,
+            operator_initiated,
             ..
         } => {
-            let validated_url = validate_navigation_url(
-                &url,
-                allow_private_network,
-                &allowed_origins,
-                &blocked_origins,
-            )
-            .await
-            .map_err(|e| BrowserFailure::from_nav_policy(e, &url))?;
+            let trimmed_nav = url.trim();
+            let history_action = if operator_initiated {
+                match trimmed_nav {
+                    "__back" | "__forward" | "__reload" => Some(trimmed_nav),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let validated_url = if history_action.is_some() {
+                String::new()
+            } else {
+                validate_navigation_url(
+                    &url,
+                    allow_private_network,
+                    &allowed_origins,
+                    &blocked_origins,
+                )
+                .await
+                .map_err(|e| BrowserFailure::from_nav_policy(e, &url))?
+            };
 
-            let tid = match tab_id {
-                Some(ref explicit) => resolve_tab_id(inst, Some(explicit))?,
-                None => match inst.active_tab_id.clone() {
-                    Some(active) if inst.tabs.contains_key(&active) => active,
-                    _ => open_new_tab(inst).await?,
-                },
+            let tid = if new_tab {
+                open_new_tab(inst).await?
+            } else {
+                match tab_id {
+                    Some(ref explicit) => resolve_tab_id(inst, Some(explicit))?,
+                    None => match inst.active_tab_id.clone() {
+                        Some(active) if inst.tabs.contains_key(&active) => active,
+                        _ => open_new_tab(inst).await?,
+                    },
+                }
             };
             inst.active_tab_id = Some(tid.clone());
             let session_id = {
@@ -1252,20 +1272,53 @@ async fn execute_op(
                     .tabs
                     .get_mut(&tid)
                     .ok_or_else(|| BrowserFailure::plain("tab_not_found", "tab missing"))?;
-                check_agent_not_locked_by_handoff(tab)?;
+                if !operator_initiated {
+                    check_agent_not_locked_by_handoff(tab)?;
+                }
                 tab.last_status_code = None;
                 tab.last_headers.clear();
+                tab.latest_screencast_jpeg = None;
                 tab.session_id.clone()
             };
 
-            inst.cdp
-                .call(
-                    Some(&session_id),
-                    "Page.navigate",
-                    json!({ "url": validated_url }),
-                )
-                .await
-                .map_err(|m| BrowserFailure::plain("cdp_error", m))?;
+            match history_action {
+                Some("__reload") => {
+                    let _ = inst
+                        .cdp
+                        .call(Some(&session_id), "Page.reload", json!({}))
+                        .await;
+                }
+                Some("__back") => {
+                    let _ = inst
+                        .cdp
+                        .call(
+                            Some(&session_id),
+                            "Runtime.evaluate",
+                            json!({ "expression": "history.back()" }),
+                        )
+                        .await;
+                }
+                Some("__forward") => {
+                    let _ = inst
+                        .cdp
+                        .call(
+                            Some(&session_id),
+                            "Runtime.evaluate",
+                            json!({ "expression": "history.forward()" }),
+                        )
+                        .await;
+                }
+                _ => {
+                    inst.cdp
+                        .call(
+                            Some(&session_id),
+                            "Page.navigate",
+                            json!({ "url": validated_url }),
+                        )
+                        .await
+                        .map_err(|m| BrowserFailure::plain("cdp_error", m))?;
+                }
+            }
 
             tokio::task::yield_now().await;
             while let Ok((prof_id, ev)) = ev_forward_rx.try_recv() {

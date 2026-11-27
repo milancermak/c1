@@ -13,15 +13,18 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use c1_proto::browser::{
+    BrowserOpRequest, BrowserOpResponse, BrowserReadMode, BrowserTabView, BrowserTrustedInput,
+};
 use c1_proto::core::{
-    AuthorityRecord, AuthorityState, BlockedEgressView, C1Request, C1Response, ChatSummaryView,
-    CouncilView, CredentialStatusEntry, HostVerifyResult, LiveToolView, MessageView,
-    ModelCatalogEntry, ModelSelection, MovedTarget, PendingApprovalView, PendingQuestionView,
-    PolicyRuleView, ProjectExecutorView, ProjectModuleHookSpec, ProjectModuleToolSpec,
-    ProjectModuleView, ProjectStatusPayload, ProjectSummary, RecoveryItemView, RunFailureView,
-    ScheduleView, StandbyPeerView, SubmissionView, TimelineEventView, TrackedJobView,
-    VerificationView, curated_egress_pack_views, find_curated_egress_pack,
-    normalize_egress_host_pattern,
+    AuthorityRecord, AuthorityState, BlockedEgressView, BrowserHandoffView, C1Request, C1Response,
+    ChatSummaryView, CouncilView, CredentialStatusEntry, HostVerifyResult, LiveToolView,
+    MessageView, ModelCatalogEntry, ModelSelection, MovedTarget, PendingApprovalView,
+    PendingQuestionView, PolicyRuleView, ProjectExecutorView, ProjectModuleHookSpec,
+    ProjectModuleToolSpec, ProjectModuleView, ProjectStatusPayload, ProjectSummary,
+    RecoveryItemView, RunFailureView, ScheduleView, StandbyPeerView, SubmissionView,
+    TimelineEventView, TrackedJobView, VerificationView, curated_egress_pack_views,
+    find_curated_egress_pack, normalize_egress_host_pattern,
 };
 use c1_proto::identity::ComponentKeypair;
 use c1_proto::transport::{
@@ -68,7 +71,8 @@ use crate::backups::{
     read_verified_backup_bytes_sync, verify_project_backup_sync,
 };
 use crate::browser::{
-    C1BrowserExtensionDeps, create_browser_codemode_globals, create_c1_browser_extension,
+    C1BrowserExtensionDeps, StoredBrowserHandoff, c1_browser_sessions_doc,
+    create_browser_codemode_globals, create_c1_browser_extension, resolve_browser_handoff,
     secondary_browser_catalog_tools,
 };
 use crate::compaction::{
@@ -78,7 +82,8 @@ use crate::compaction::{
 };
 use crate::credentials::{KeychainCredentialStore, KeychainStoreOptions};
 use crate::exec_client::{
-    ExecClient, ExecHelloInfo, ExecStreamOpener, FsReadParams, JobCancelParams, parse_sandbox_tier,
+    BrowserOpParams, ExecClient, ExecHelloInfo, ExecStreamOpener, FsReadParams, JobCancelParams,
+    parse_sandbox_tier,
 };
 use crate::glossary::{
     C1_MODULE_PRESETS, GlossaryChatMessage, GlossaryScanInput, find_module_preset,
@@ -1249,6 +1254,12 @@ async fn process_commit_hooks(
 }
 
 async fn open_project_slot(
+    params: OpenSlotParams,
+) -> Result<(SlotHandle, Option<ProjectLock>), String> {
+    Box::pin(open_project_slot_inner(params)).await
+}
+
+async fn open_project_slot_inner(
     params: OpenSlotParams,
 ) -> Result<(SlotHandle, Option<ProjectLock>), String> {
     let db_path = project_db_path(&params.data_dir, &params.project_id);
@@ -4545,6 +4556,10 @@ impl C1CoreDaemon {
     // ─── Exhaustive `C1Request` Dispatch ─────────────────────────────────────
 
     pub async fn dispatch_rpc(&self, req: C1Request) -> C1Response {
+        Box::pin(self.dispatch_rpc_inner(req)).await
+    }
+
+    async fn dispatch_rpc_inner(&self, req: C1Request) -> C1Response {
         match req {
             C1Request::Hello => self.rpc_hello().await,
             C1Request::ProjectsList => self.rpc_projects_list().await,
@@ -4607,8 +4622,7 @@ impl C1CoreDaemon {
                 conversation_id,
                 memory_query,
             } => {
-                self.rpc_project_status(project_id, conversation_id, memory_query)
-                    .await
+                Box::pin(self.rpc_project_status(project_id, conversation_id, memory_query)).await
             }
             C1Request::DraftSet {
                 project_id,
@@ -4624,7 +4638,7 @@ impl C1CoreDaemon {
                 local_time_iso,
                 timezone,
             } => {
-                self.rpc_work_submit(WorkSubmitRpcParams {
+                Box::pin(self.rpc_work_submit(WorkSubmitRpcParams {
                     project_id,
                     conversation_id,
                     request_id,
@@ -4632,7 +4646,7 @@ impl C1CoreDaemon {
                     expected_draft,
                     local_time_iso,
                     timezone,
-                })
+                }))
                 .await
             }
             C1Request::WorkAbort {
@@ -5145,6 +5159,70 @@ impl C1CoreDaemon {
                 limit,
             } => {
                 self.rpc_mcp_catalog_search(project_id, query, server_id, limit)
+                    .await
+            }
+            C1Request::BrowserNavigate {
+                project_id,
+                profile_id,
+                tab_id,
+                url,
+                new_tab,
+                allow_private_network,
+            } => {
+                self.rpc_browser_navigate(
+                    project_id,
+                    profile_id,
+                    tab_id,
+                    url,
+                    new_tab,
+                    allow_private_network,
+                )
+                .await
+            }
+            C1Request::BrowserSelectTab {
+                project_id,
+                profile_id,
+                tab_id,
+            } => {
+                self.rpc_browser_select_tab(project_id, profile_id, tab_id)
+                    .await
+            }
+            C1Request::BrowserCloseTab {
+                project_id,
+                profile_id,
+                tab_id,
+            } => {
+                self.rpc_browser_close_tab(project_id, profile_id, tab_id)
+                    .await
+            }
+            C1Request::BrowserSetHandoff {
+                project_id,
+                profile_id,
+                tab_id,
+                active,
+                handoff_id,
+                note,
+            } => {
+                self.rpc_browser_set_handoff(
+                    project_id, profile_id, tab_id, active, handoff_id, note,
+                )
+                .await
+            }
+            C1Request::BrowserPollFrame {
+                project_id,
+                profile_id,
+                tab_id,
+            } => {
+                self.rpc_browser_poll_frame(project_id, profile_id, tab_id)
+                    .await
+            }
+            C1Request::BrowserDispatchInput {
+                project_id,
+                profile_id,
+                tab_id,
+                input,
+            } => {
+                self.rpc_browser_dispatch_input(project_id, profile_id, tab_id, input)
                     .await
             }
             C1Request::Shutdown => {
@@ -6215,6 +6293,38 @@ impl C1CoreDaemon {
 
         let standby = slot.standby_rx.borrow().clone();
 
+        let browser_doc = if root_exists {
+            slot.harness
+                .session()
+                .snapshot_conversation(c1_browser_sessions_doc(), ROOT_CONVERSATION_ID, &bg)
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        let browser_tabs: Vec<BrowserTabView> = browser_doc
+            .as_ref()
+            .map(|d| d.tabs.values().cloned().collect())
+            .unwrap_or_default();
+        let browser_handoffs: Vec<BrowserHandoffView> = browser_doc
+            .as_ref()
+            .map(|d| {
+                d.active_handoffs
+                    .values()
+                    .filter(|h| h.status == "pending")
+                    .map(|h| BrowserHandoffView {
+                        handoff_id: h.handoff_id.clone(),
+                        profile_id: h.profile_id.clone(),
+                        tab_id: h.tab_id.clone(),
+                        url: h.url.clone(),
+                        reason: h.reason.clone(),
+                        status: h.status.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
         C1Response::ProjectStatusOk(Box::new(ProjectStatusPayload {
             authority: slot.authority(),
             read_only: slot.read_only,
@@ -6247,6 +6357,8 @@ impl C1CoreDaemon {
             backups,
             cache_telemetry,
             compaction,
+            browser_tabs,
+            browser_handoffs,
         }))
     }
 
@@ -11224,5 +11336,597 @@ async fn build_executor_view(
         endpoint,
         executor_id,
         workspace_root,
+    }
+}
+
+impl C1CoreDaemon {
+    async fn persist_browser_tab_meta(&self, slot: &SlotHandle, tab: BrowserTabView) {
+        if slot.read_only {
+            return;
+        }
+        let bg = background_context();
+        let _ = slot
+            .harness
+            .session()
+            .commit(
+                move |tx| {
+                    let tab = tab.clone();
+                    async move {
+                        if tx.conversation(ROOT_CONVERSATION_ID).await?.is_none() {
+                            tx.create_root_conversation().await?;
+                        }
+                        let mut doc = tx
+                            .conversation_doc(c1_browser_sessions_doc(), ROOT_CONVERSATION_ID)
+                            .await?;
+                        for existing in doc.tabs.values_mut() {
+                            if existing.profile_id == tab.profile_id {
+                                existing.active = false;
+                            }
+                        }
+                        doc.tabs
+                            .insert(format!("{}:{}", tab.profile_id, tab.tab_id), tab);
+                        doc.flush()?;
+                        Ok(())
+                    }
+                },
+                &bg,
+            )
+            .await;
+        self.note_mutation();
+    }
+
+    async fn rpc_browser_navigate(
+        &self,
+        project_id: String,
+        profile_id: Option<String>,
+        tab_id: Option<String>,
+        url: String,
+        new_tab: bool,
+        allow_private_network: bool,
+    ) -> C1Response {
+        let slot = match self.ensure_writable_slot(&project_id).await {
+            Ok(s) => s,
+            Err(resp) => return resp,
+        };
+        let prof = profile_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_owned();
+        let trimmed = url.trim();
+        let normalized_url = if matches!(trimmed, "__back" | "__forward" | "__reload" | "about:blank")
+            || trimmed.starts_with("http://")
+            || trimmed.starts_with("https://")
+        {
+            trimmed.to_owned()
+        } else if trimmed.starts_with("localhost") || trimmed.starts_with("127.0.0.1") {
+            format!("http://{trimmed}")
+        } else {
+            format!("https://{trimmed}")
+        };
+        let auto_private = allow_private_network
+            || normalized_url.starts_with("http://localhost")
+            || normalized_url.starts_with("http://127.0.0.1");
+
+        let exec = slot.exec_client();
+        let epoch = slot.current_epoch();
+        let nav_res = exec
+            .browser_op(BrowserOpParams {
+                project_id: project_id.clone(),
+                epoch,
+                idempotency_key: format!("ui-nav-{}", Uuid::now_v7().simple()),
+                request: BrowserOpRequest::Navigate {
+                    profile_id: prof.clone(),
+                    tab_id: tab_id.filter(|s| !s.trim().is_empty()),
+                    url: normalized_url,
+                    mode: BrowserReadMode::Axtree,
+                    section: None,
+                    focus: None,
+                    since_last: false,
+                    allow_private_network: auto_private,
+                    allowed_origins: Vec::new(),
+                    blocked_origins: Vec::new(),
+                    new_tab,
+                    operator_initiated: true,
+                },
+                expected_hello: None,
+            })
+            .await;
+
+        let (_, page_resp) = match nav_res {
+            Ok(pair) => pair,
+            Err(err) => return error_resp(err.code, err.message),
+        };
+
+        let resolved_tab_id = match &page_resp {
+            BrowserOpResponse::Page {
+                profile_id: p,
+                tab_id: t,
+                url: u,
+                title,
+                snapshot_epoch,
+                handoff_active,
+                handoff_reason,
+                ..
+            } => {
+                self.persist_browser_tab_meta(
+                    &slot,
+                    BrowserTabView {
+                        tab_id: t.clone(),
+                        profile_id: p.clone(),
+                        url: u.clone(),
+                        title: title.clone(),
+                        active: true,
+                        handoff_active: *handoff_active,
+                        handoff_reason: handoff_reason.clone(),
+                        snapshot_epoch: *snapshot_epoch,
+                    },
+                )
+                .await;
+                t.clone()
+            }
+            _ => String::new(),
+        };
+
+        self.rpc_browser_poll_frame(project_id, Some(prof), Some(resolved_tab_id))
+            .await
+    }
+
+    async fn rpc_browser_select_tab(
+        &self,
+        project_id: String,
+        profile_id: String,
+        tab_id: String,
+    ) -> C1Response {
+        let slot = match self.ensure_writable_slot(&project_id).await {
+            Ok(s) => s,
+            Err(resp) => return resp,
+        };
+        let prof = if profile_id.trim().is_empty() {
+            "default".to_owned()
+        } else {
+            profile_id.trim().to_owned()
+        };
+        match slot
+            .exec_client()
+            .browser_op(BrowserOpParams {
+                project_id: project_id.clone(),
+                epoch: slot.current_epoch(),
+                idempotency_key: format!("ui-sel-{}", Uuid::now_v7().simple()),
+                request: BrowserOpRequest::SelectTab {
+                    profile_id: prof.clone(),
+                    tab_id: tab_id.clone(),
+                },
+                expected_hello: None,
+            })
+            .await
+        {
+            Ok((_, BrowserOpResponse::Tabs { tabs, .. })) => {
+                let bg = background_context();
+                let _ = slot
+                    .harness
+                    .session()
+                    .commit(
+                        move |tx| {
+                            let tabs = tabs.clone();
+                            let prof = prof.clone();
+                            async move {
+                                if tx.conversation(ROOT_CONVERSATION_ID).await?.is_none() {
+                                    tx.create_root_conversation().await?;
+                                }
+                                let mut doc = tx
+                                    .conversation_doc(
+                                        c1_browser_sessions_doc(),
+                                        ROOT_CONVERSATION_ID,
+                                    )
+                                    .await?;
+                                doc.tabs.retain(|_, v| v.profile_id != prof);
+                                for t in tabs {
+                                    doc.tabs
+                                        .insert(format!("{}:{}", t.profile_id, t.tab_id), t);
+                                }
+                                doc.flush()?;
+                                Ok(())
+                            }
+                        },
+                        &bg,
+                    )
+                    .await;
+                self.note_mutation();
+                C1Response::Ok { data: None }
+            }
+            Ok(_) => C1Response::Ok { data: None },
+            Err(err) => error_resp(err.code, err.message),
+        }
+    }
+
+    async fn rpc_browser_close_tab(
+        &self,
+        project_id: String,
+        profile_id: String,
+        tab_id: String,
+    ) -> C1Response {
+        let slot = match self.ensure_writable_slot(&project_id).await {
+            Ok(s) => s,
+            Err(resp) => return resp,
+        };
+        let prof = if profile_id.trim().is_empty() {
+            "default".to_owned()
+        } else {
+            profile_id.trim().to_owned()
+        };
+        match slot
+            .exec_client()
+            .browser_op(BrowserOpParams {
+                project_id: project_id.clone(),
+                epoch: slot.current_epoch(),
+                idempotency_key: format!("ui-close-{}", Uuid::now_v7().simple()),
+                request: BrowserOpRequest::CloseTab {
+                    profile_id: prof.clone(),
+                    tab_id: tab_id.clone(),
+                },
+                expected_hello: None,
+            })
+            .await
+        {
+            Ok((_, BrowserOpResponse::Tabs { tabs, .. })) => {
+                let bg = background_context();
+                let _ = slot
+                    .harness
+                    .session()
+                    .commit(
+                        move |tx| {
+                            let tabs = tabs.clone();
+                            let prof = prof.clone();
+                            async move {
+                                if tx.conversation(ROOT_CONVERSATION_ID).await?.is_none() {
+                                    tx.create_root_conversation().await?;
+                                }
+                                let mut doc = tx
+                                    .conversation_doc(
+                                        c1_browser_sessions_doc(),
+                                        ROOT_CONVERSATION_ID,
+                                    )
+                                    .await?;
+                                doc.tabs.retain(|_, v| v.profile_id != prof);
+                                for t in tabs {
+                                    doc.tabs
+                                        .insert(format!("{}:{}", t.profile_id, t.tab_id), t);
+                                }
+                                doc.flush()?;
+                                Ok(())
+                            }
+                        },
+                        &bg,
+                    )
+                    .await;
+                self.note_mutation();
+                C1Response::Ok { data: None }
+            }
+            Ok(_) => C1Response::Ok { data: None },
+            Err(err) => error_resp(err.code, err.message),
+        }
+    }
+
+    async fn rpc_browser_set_handoff(
+        &self,
+        project_id: String,
+        profile_id: String,
+        tab_id: Option<String>,
+        active: bool,
+        handoff_id: Option<String>,
+        note: Option<String>,
+    ) -> C1Response {
+        let slot = match self.ensure_writable_slot(&project_id).await {
+            Ok(s) => s,
+            Err(resp) => return resp,
+        };
+        let prof = if profile_id.trim().is_empty() {
+            "default".to_owned()
+        } else {
+            profile_id.trim().to_owned()
+        };
+        let bg = background_context();
+        let exec = slot.exec_client();
+        let epoch = slot.current_epoch();
+
+        if !active {
+            // Check if there is an active parked or manual handoff to resolve!
+            let sessions = slot
+                .harness
+                .session()
+                .snapshot_conversation(c1_browser_sessions_doc(), ROOT_CONVERSATION_ID, &bg)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            let target_hid = handoff_id
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    sessions
+                        .is_tab_locked_by_handoff(
+                            &prof,
+                            tab_id.as_deref().filter(|s| !s.trim().is_empty()),
+                        )
+                        .map(|h| h.handoff_id.clone())
+                });
+            if let Some(hid) = target_hid {
+                if let Err(err) = resolve_browser_handoff(
+                    &slot.harness,
+                    &exec,
+                    &project_id,
+                    epoch,
+                    &hid,
+                    note.as_deref().unwrap_or(""),
+                    &bg,
+                )
+                .await
+                {
+                    return error_resp("handoff_error", err);
+                }
+                self.note_mutation();
+                return self.rpc_browser_poll_frame(project_id, Some(prof), tab_id).await;
+            }
+        }
+
+        // Operator-initiated Step In (or direct SetHandoff toggle)
+        let reason_str = note
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Operator Step-In".to_owned());
+        match exec
+            .browser_op(BrowserOpParams {
+                project_id: project_id.clone(),
+                epoch,
+                idempotency_key: format!("ui-handoff-{}", Uuid::now_v7().simple()),
+                request: BrowserOpRequest::SetHandoff {
+                    profile_id: prof.clone(),
+                    tab_id: tab_id.clone().filter(|s| !s.trim().is_empty()),
+                    active,
+                    reason: active.then_some(reason_str.clone()),
+                },
+                expected_hello: None,
+            })
+            .await
+        {
+            Ok((_, BrowserOpResponse::HandoffState {
+                profile_id: p,
+                tab_id: t,
+                url,
+                title,
+                handoff_active,
+                handoff_reason,
+                snapshot_epoch,
+                frame_jpeg_base64,
+                frame_width,
+                frame_height,
+            })) => {
+                let p_clone = p.clone();
+                let t_clone = t.clone();
+                let u_clone = url.clone();
+                let title_clone = title.clone();
+                let hr_clone = handoff_reason.clone();
+                let now_ms = now_unix_ms();
+                let _ = slot
+                    .harness
+                    .session()
+                    .commit(
+                        move |tx| {
+                            let p = p_clone.clone();
+                            let t = t_clone.clone();
+                            let u = u_clone.clone();
+                            let title = title_clone.clone();
+                            let hr = hr_clone.clone();
+                            let reason_str = reason_str.clone();
+                            async move {
+                                if tx.conversation(ROOT_CONVERSATION_ID).await?.is_none() {
+                                    tx.create_root_conversation().await?;
+                                }
+                                let mut doc = tx
+                                    .conversation_doc(
+                                        c1_browser_sessions_doc(),
+                                        ROOT_CONVERSATION_ID,
+                                    )
+                                    .await?;
+                                let tab_key = format!("{p}:{t}");
+                                doc.tabs.insert(
+                                    tab_key.clone(),
+                                    BrowserTabView {
+                                        tab_id: t.clone(),
+                                        profile_id: p.clone(),
+                                        url: u.clone(),
+                                        title,
+                                        active: true,
+                                        handoff_active,
+                                        handoff_reason: hr,
+                                        snapshot_epoch,
+                                    },
+                                );
+                                let manual_hid = format!("manual:{tab_key}");
+                                if handoff_active {
+                                    doc.active_handoffs.insert(
+                                        manual_hid.clone(),
+                                        StoredBrowserHandoff {
+                                            handoff_id: manual_hid,
+                                            call_id: String::new(),
+                                            task_id: String::new(),
+                                            raw_task_id: 0,
+                                            conversation_id: ROOT_CONVERSATION_ID,
+                                            profile_id: p,
+                                            tab_id: t,
+                                            url: u,
+                                            reason: reason_str,
+                                            status: "pending".to_owned(),
+                                            snapshot_epoch_after: None,
+                                            created_at_ms: now_ms,
+                                            resolved_at_ms: None,
+                                        },
+                                    );
+                                } else {
+                                    doc.active_handoffs.remove(&manual_hid);
+                                }
+                                doc.flush()?;
+                                Ok(())
+                            }
+                        },
+                        &bg,
+                    )
+                    .await;
+                self.note_mutation();
+                C1Response::BrowserFrameOk {
+                    profile_id: p,
+                    tab_id: t,
+                    url,
+                    title,
+                    handoff_active,
+                    handoff_reason,
+                    snapshot_epoch,
+                    frame_data_url: frame_jpeg_base64
+                        .map(|b64| format!("data:image/jpeg;base64,{b64}")),
+                    frame_width,
+                    frame_height,
+                }
+            }
+            Ok(_) => error_resp("protocol_error", "Unexpected browser handoff response"),
+            Err(err) => error_resp(err.code, err.message),
+        }
+    }
+
+    async fn rpc_browser_poll_frame(
+        &self,
+        project_id: String,
+        profile_id: Option<String>,
+        tab_id: Option<String>,
+    ) -> C1Response {
+        let slot = match self.ensure_slot_open(&project_id, None, None, false).await {
+            Ok(s) => s,
+            Err(resp) => return resp,
+        };
+        let prof = profile_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_owned();
+        match slot
+            .exec_client()
+            .browser_op(BrowserOpParams {
+                project_id: project_id.clone(),
+                epoch: slot.current_epoch(),
+                idempotency_key: format!("ui-frame-{}", Uuid::now_v7().simple()),
+                request: BrowserOpRequest::ScreencastPoll {
+                    profile_id: prof,
+                    tab_id: tab_id.filter(|s| !s.trim().is_empty()),
+                    max_width: Some(1280),
+                    max_height: Some(800),
+                },
+                expected_hello: None,
+            })
+            .await
+        {
+            Ok((_, BrowserOpResponse::HandoffState {
+                profile_id,
+                tab_id,
+                url,
+                title,
+                handoff_active,
+                handoff_reason,
+                snapshot_epoch,
+                frame_jpeg_base64,
+                frame_width,
+                frame_height,
+            })) => C1Response::BrowserFrameOk {
+                profile_id,
+                tab_id,
+                url,
+                title,
+                handoff_active,
+                handoff_reason,
+                snapshot_epoch,
+                frame_data_url: frame_jpeg_base64
+                    .map(|b64| format!("data:image/jpeg;base64,{b64}")),
+                frame_width,
+                frame_height,
+            },
+            Ok(_) => error_resp("protocol_error", "Unexpected screencast poll response"),
+            Err(err) => error_resp(err.code, err.message),
+        }
+    }
+
+    async fn rpc_browser_dispatch_input(
+        &self,
+        project_id: String,
+        profile_id: Option<String>,
+        tab_id: Option<String>,
+        input: BrowserTrustedInput,
+    ) -> C1Response {
+        let slot = match self.ensure_writable_slot(&project_id).await {
+            Ok(s) => s,
+            Err(resp) => return resp,
+        };
+        let prof = profile_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("default")
+            .to_owned();
+        match slot
+            .exec_client()
+            .browser_op(BrowserOpParams {
+                project_id: project_id.clone(),
+                epoch: slot.current_epoch(),
+                idempotency_key: format!("ui-inp-{}", Uuid::now_v7().simple()),
+                request: BrowserOpRequest::DispatchInput {
+                    profile_id: prof,
+                    tab_id: tab_id.filter(|s| !s.trim().is_empty()),
+                    input,
+                },
+                expected_hello: None,
+            })
+            .await
+        {
+            Ok((_, BrowserOpResponse::HandoffState {
+                profile_id,
+                tab_id,
+                url,
+                title,
+                handoff_active,
+                handoff_reason,
+                snapshot_epoch,
+                frame_jpeg_base64,
+                frame_width,
+                frame_height,
+            })) => {
+                self.persist_browser_tab_meta(
+                    &slot,
+                    BrowserTabView {
+                        tab_id: tab_id.clone(),
+                        profile_id: profile_id.clone(),
+                        url: url.clone(),
+                        title: title.clone(),
+                        active: true,
+                        handoff_active,
+                        handoff_reason: handoff_reason.clone(),
+                        snapshot_epoch,
+                    },
+                )
+                .await;
+                C1Response::BrowserFrameOk {
+                    profile_id,
+                    tab_id,
+                    url,
+                    title,
+                    handoff_active,
+                    handoff_reason,
+                    snapshot_epoch,
+                    frame_data_url: frame_jpeg_base64
+                        .map(|b64| format!("data:image/jpeg;base64,{b64}")),
+                    frame_width,
+                    frame_height,
+                }
+            }
+            Ok(_) => error_resp("protocol_error", "Unexpected browser input response"),
+            Err(err) => error_resp(err.code, err.message),
+        }
     }
 }

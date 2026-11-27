@@ -22,6 +22,7 @@ use std::sync::mpsc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use c1_proto::browser::{BrowserMouseButton, BrowserTrustedInput};
 use c1_proto::core::{
     AuthorityState, C1Request, C1Response, CouncilParticipantInput, McpCatalogToolView,
     McpMoveSecretServiceView, McpOAuthFlowView, McpServerView, McpSyncResultView, MovedTarget,
@@ -45,12 +46,13 @@ pub(crate) mod shapes {
 #[cfg(not(target_arch = "wasm32"))]
 use shapes::FeedbackAttachmentRow;
 use shapes::{
-    Ack, ApprovalItem, BackupRow, BlockedEgressItem, ChatRow, ContractValue, CouncilRow,
-    EgressPackRow, ExplainReply, GlossaryCandidateRow, HostRow, JobItem, LiveToolItem,
-    McpCatalogToolRow, McpOAuthFlowReply, McpServerRow, McpSyncReply, MemoryRow, MessageItem,
-    ModelRow, ModuleRow, MoveProjectReply, MoveSecretService, OAuthFlowReply, PolicyRuleRow,
-    PreferenceRow, PresetRow, ProjectRow, ProviderRow, QuestionItem, QuestionOption, RecoveryItem,
-    ScheduleRow, TimelineRow, VerificationRow, VerifyReply, WorkspaceSnapshot,
+    Ack, ApprovalItem, BackupRow, BlockedEgressItem, BrowserFrameReply, BrowserHandoffItem,
+    BrowserTabRow, ChatRow, ContractValue, CouncilRow, EgressPackRow, ExplainReply,
+    GlossaryCandidateRow, HostRow, JobItem, LiveToolItem, McpCatalogToolRow, McpOAuthFlowReply,
+    McpServerRow, McpSyncReply, MemoryRow, MessageItem, ModelRow, ModuleRow, MoveProjectReply,
+    MoveSecretService, OAuthFlowReply, PolicyRuleRow, PreferenceRow, PresetRow, ProjectRow,
+    ProviderRow, QuestionItem, QuestionOption, RecoveryItem, ScheduleRow, TimelineRow,
+    VerificationRow, VerifyReply, WorkspaceSnapshot,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -190,6 +192,8 @@ pub(crate) fn empty_snapshot() -> WorkspaceSnapshot {
         completed_llm_oauth_error: String::new(),
         completed_mcp_oauth_flow_id: String::new(),
         completed_mcp_oauth_error: String::new(),
+        browser_tabs: Vec::new(),
+        browser_handoffs: Vec::new(),
     }
 }
 
@@ -1320,6 +1324,32 @@ pub(crate) fn assemble_workspace_from_responses(
                 }
             })
             .collect();
+        snap.browser_tabs = st
+            .browser_tabs
+            .into_iter()
+            .map(|t| BrowserTabRow {
+                tab_id: t.tab_id,
+                profile_id: t.profile_id,
+                url: t.url,
+                title: t.title,
+                active: t.active,
+                handoff_active: t.handoff_active,
+                handoff_reason: t.handoff_reason.unwrap_or_default(),
+                snapshot_epoch: t.snapshot_epoch as f64,
+            })
+            .collect();
+        snap.browser_handoffs = st
+            .browser_handoffs
+            .into_iter()
+            .filter(|h| h.status == "pending")
+            .map(|h| BrowserHandoffItem {
+                handoff_id: h.handoff_id,
+                profile_id: h.profile_id,
+                tab_id: h.tab_id,
+                url: h.url,
+                reason: h.reason,
+            })
+            .collect();
 
         snap.run_failure = st
             .run_failure
@@ -1553,7 +1583,40 @@ pub(crate) fn error_for_source(source: &str, message: &str) -> Value {
         | "exportModule"
         | "previewModuleImport"
         | "submitFeedback" => err_verify(message),
+        "browserNavigate"
+        | "browserPollFrame"
+        | "browserClickAt"
+        | "browserWheelAt"
+        | "browserSendKey"
+        | "browserSetHandoff" => err_browser_frame(message),
         _ => err_ack(message),
+    }
+}
+
+pub(crate) fn err_browser_frame(message: impl Into<String>) -> Value {
+    BrowserFrameReply {
+        ok: false,
+        error: message.into(),
+        profile_id: String::new(),
+        tab_id: String::new(),
+        url: String::new(),
+        title: String::new(),
+        handoff_active: false,
+        handoff_reason: String::new(),
+        snapshot_epoch: 0.0,
+        frame_data_url: String::new(),
+        frame_width: 1280.0,
+        frame_height: 800.0,
+    }
+    .to_value()
+}
+
+pub(crate) fn arg_num(args: &[Value], index: usize, source: &str) -> Result<f64, DataError> {
+    match args.get(index) {
+        Some(Value::Number(n)) => Ok(*n),
+        _ => Err(DataError::BadArguments(format!(
+            "{source}: expected number at arg {index}"
+        ))),
     }
 }
 
@@ -1623,6 +1686,175 @@ impl C1Client {
                 input: arg_str(args, 1, source)?.to_owned(),
                 confirmed: true,
             },
+            "browserNavigate" => {
+                let project_id = arg_str(args, 0, source)?.to_owned();
+                let prof = arg_str(args, 1, source)?.trim();
+                let tid = arg_str(args, 2, source)?.trim();
+                let url = arg_str(args, 3, source)?.to_owned();
+                let new_tab = arg_bool(args, 4, source)?;
+                C1Request::BrowserNavigate {
+                    project_id,
+                    profile_id: if prof.is_empty() {
+                        None
+                    } else {
+                        Some(prof.to_owned())
+                    },
+                    tab_id: if tid.is_empty() {
+                        None
+                    } else {
+                        Some(tid.to_owned())
+                    },
+                    url,
+                    new_tab,
+                    allow_private_network: false,
+                }
+            }
+            "browserSelectTab" => C1Request::BrowserSelectTab {
+                project_id: arg_str(args, 0, source)?.to_owned(),
+                profile_id: arg_str(args, 1, source)?.to_owned(),
+                tab_id: arg_str(args, 2, source)?.to_owned(),
+            },
+            "browserCloseTab" => C1Request::BrowserCloseTab {
+                project_id: arg_str(args, 0, source)?.to_owned(),
+                profile_id: arg_str(args, 1, source)?.to_owned(),
+                tab_id: arg_str(args, 2, source)?.to_owned(),
+            },
+            "browserSetHandoff" => {
+                let project_id = arg_str(args, 0, source)?.to_owned();
+                let profile_id = arg_str(args, 1, source)?.to_owned();
+                let tid = arg_str(args, 2, source)?.trim();
+                let active = arg_bool(args, 3, source)?;
+                let hid = arg_str(args, 4, source)?.trim();
+                let note = arg_str(args, 5, source)?.trim();
+                C1Request::BrowserSetHandoff {
+                    project_id,
+                    profile_id,
+                    tab_id: if tid.is_empty() {
+                        None
+                    } else {
+                        Some(tid.to_owned())
+                    },
+                    active,
+                    handoff_id: if hid.is_empty() {
+                        None
+                    } else {
+                        Some(hid.to_owned())
+                    },
+                    note: if note.is_empty() {
+                        None
+                    } else {
+                        Some(note.to_owned())
+                    },
+                }
+            }
+            "browserPollFrame" => {
+                let project_id = arg_str(args, 0, source)?.to_owned();
+                let prof = arg_str(args, 1, source)?.trim();
+                let tid = arg_str(args, 2, source)?.trim();
+                C1Request::BrowserPollFrame {
+                    project_id,
+                    profile_id: if prof.is_empty() {
+                        None
+                    } else {
+                        Some(prof.to_owned())
+                    },
+                    tab_id: if tid.is_empty() {
+                        None
+                    } else {
+                        Some(tid.to_owned())
+                    },
+                }
+            }
+            "browserClickAt" => {
+                let project_id = arg_str(args, 0, source)?.to_owned();
+                let prof = arg_str(args, 1, source)?.trim();
+                let tid = arg_str(args, 2, source)?.trim();
+                let x = arg_num(args, 3, source)?.max(0.0).round() as u32;
+                let y = arg_num(args, 4, source)?.max(0.0).round() as u32;
+                let btn_raw = arg_str(args, 5, source)?.trim();
+                let button = match btn_raw {
+                    "right" => BrowserMouseButton::Right,
+                    "middle" => BrowserMouseButton::Middle,
+                    _ => BrowserMouseButton::Left,
+                };
+                C1Request::BrowserDispatchInput {
+                    project_id,
+                    profile_id: if prof.is_empty() {
+                        None
+                    } else {
+                        Some(prof.to_owned())
+                    },
+                    tab_id: if tid.is_empty() {
+                        None
+                    } else {
+                        Some(tid.to_owned())
+                    },
+                    input: BrowserTrustedInput::MouseClick {
+                        x,
+                        y,
+                        button,
+                        click_count: 1,
+                    },
+                }
+            }
+            "browserWheelAt" => {
+                let project_id = arg_str(args, 0, source)?.to_owned();
+                let prof = arg_str(args, 1, source)?.trim();
+                let tid = arg_str(args, 2, source)?.trim();
+                let x = arg_num(args, 3, source)?.max(0.0).round() as u32;
+                let y = arg_num(args, 4, source)?.max(0.0).round() as u32;
+                let dx = arg_num(args, 5, source)?.round() as i32;
+                let dy = arg_num(args, 6, source)?.round() as i32;
+                C1Request::BrowserDispatchInput {
+                    project_id,
+                    profile_id: if prof.is_empty() {
+                        None
+                    } else {
+                        Some(prof.to_owned())
+                    },
+                    tab_id: if tid.is_empty() {
+                        None
+                    } else {
+                        Some(tid.to_owned())
+                    },
+                    input: BrowserTrustedInput::MouseWheel {
+                        x,
+                        y,
+                        delta_x: dx,
+                        delta_y: dy,
+                    },
+                }
+            }
+            "browserSendKey" => {
+                let project_id = arg_str(args, 0, source)?.to_owned();
+                let prof = arg_str(args, 1, source)?.trim();
+                let tid = arg_str(args, 2, source)?.trim();
+                let key_name = arg_str(args, 3, source)?.to_owned();
+                let text = arg_str(args, 4, source)?.to_owned();
+                let input = if key_name == "InsertText" {
+                    BrowserTrustedInput::InsertText { text }
+                } else {
+                    BrowserTrustedInput::KeyPress {
+                        key: key_name,
+                        text: if text.is_empty() { None } else { Some(text) },
+                        modifiers: 0,
+                    }
+                };
+                C1Request::BrowserDispatchInput {
+                    project_id,
+                    profile_id: if prof.is_empty() {
+                        None
+                    } else {
+                        Some(prof.to_owned())
+                    },
+                    tab_id: if tid.is_empty() {
+                        None
+                    } else {
+                        Some(tid.to_owned())
+                    },
+                    input,
+                }
+            }
             "setProjectExecutor" => {
                 let project_id = arg_str(args, 0, source)?.to_owned();
                 let host_id = arg_str(args, 1, source)?.trim();
@@ -2307,6 +2539,43 @@ impl C1Client {
         response: &Result<C1Response, String>,
     ) -> Option<Value> {
         match source {
+            "browserNavigate"
+            | "browserPollFrame"
+            | "browserClickAt"
+            | "browserWheelAt"
+            | "browserSendKey"
+            | "browserSetHandoff" => Some(match response {
+                Ok(C1Response::BrowserFrameOk {
+                    profile_id,
+                    tab_id,
+                    url,
+                    title,
+                    handoff_active,
+                    handoff_reason,
+                    snapshot_epoch,
+                    frame_data_url,
+                    frame_width,
+                    frame_height,
+                }) => BrowserFrameReply {
+                    ok: true,
+                    error: String::new(),
+                    profile_id: profile_id.clone(),
+                    tab_id: tab_id.clone(),
+                    url: url.clone(),
+                    title: title.clone(),
+                    handoff_active: *handoff_active,
+                    handoff_reason: handoff_reason.clone().unwrap_or_default(),
+                    snapshot_epoch: *snapshot_epoch as f64,
+                    frame_data_url: frame_data_url.clone().unwrap_or_default(),
+                    frame_width: *frame_width as f64,
+                    frame_height: *frame_height as f64,
+                }
+                .to_value(),
+                Ok(C1Response::Error { message, .. })
+                | Ok(C1Response::ProjectMoved { message, .. }) => err_browser_frame(message),
+                Ok(_) => err_browser_frame("Unexpected browser response from Core"),
+                Err(err) => err_browser_frame(err),
+            }),
             "explainPassage" => Some(match response {
                 Ok(C1Response::ChatExplainOk {
                     explanation,
@@ -3739,6 +4008,10 @@ impl C1Client {
         };
         let req = self.build_standard_rpc_request(source, args, local_time_iso, timezone)?;
         let resp = rpc::send_request(endpoint, &req);
+        if let Some(special) = self.map_special_rpc_response(source, &resp) {
+            self.native.changed(TOPIC_WORKSPACE);
+            return Ok(special);
+        }
         Ok(self.apply_standard_rpc_response(source, resp))
     }
 }
@@ -5981,6 +6254,8 @@ mod tests {
             backups: Vec::new(),
             cache_telemetry: None,
             compaction: None,
+            browser_tabs: Vec::new(),
+            browser_handoffs: Vec::new(),
         };
 
         let mut samples: Vec<Duration> = Vec::with_capacity(20);

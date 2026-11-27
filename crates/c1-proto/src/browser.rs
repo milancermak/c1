@@ -199,6 +199,10 @@ pub enum BrowserOpRequest {
         allowed_origins: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         blocked_origins: Vec<String>,
+        #[serde(default)]
+        new_tab: bool,
+        #[serde(default)]
+        operator_initiated: bool,
     },
     Snapshot {
         #[serde(default = "default_profile_id")]
@@ -454,6 +458,8 @@ mod tests {
             allow_private_network: false,
             allowed_origins: vec!["https://example.com".to_owned()],
             blocked_origins: Vec::new(),
+            new_tab: false,
+            operator_initiated: false,
         };
         let json = serde_json::to_string(&req1).unwrap();
         let back: BrowserOpRequest = serde_json::from_str(&json).unwrap();

@@ -128,6 +128,8 @@ async fn sigkill_on_c1_execd_reaps_all_spawned_chromium_processes_immediately() 
         allow_private_network: true,
         allowed_origins: Vec::new(),
         blocked_origins: Vec::new(),
+        new_tab: false,
+        operator_initiated: false,
     };
     let digest = op.digest();
     let ticket = signer.sign(&TicketClaims {

@@ -333,6 +333,8 @@ pub async fn run_browser_state_simulation(
                     allow_private_network: false,
                     allowed_origins: Vec::new(),
                     blocked_origins: Vec::new(),
+                    new_tab: false,
+                    operator_initiated: false,
                 };
                 let digest = op.digest();
                 let stale_ticket = signer.sign(&c1_proto::ticket::TicketClaims {

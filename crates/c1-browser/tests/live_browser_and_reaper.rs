@@ -138,6 +138,8 @@ async fn live_cdp_pipe_axtree_overlay_hit_test_cookie_fetch_and_handoff_fencing(
             allow_private_network: true,
             allowed_origins: Vec::new(),
             blocked_origins: Vec::new(),
+            new_tab: false,
+            operator_initiated: false,
         })
         .await
         .expect("navigate should succeed on localhost when allow_private_network=true");
@@ -425,6 +427,8 @@ async fn live_cdp_pipe_axtree_overlay_hit_test_cookie_fetch_and_handoff_fencing(
             allow_private_network: false,
             allowed_origins: Vec::new(),
             blocked_origins: Vec::new(),
+            new_tab: false,
+            operator_initiated: false,
         })
         .await
         .expect_err("127.0.0.1 must be blocked when allow_private_network=false");

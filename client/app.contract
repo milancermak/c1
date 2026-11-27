@@ -9,6 +9,7 @@ routes nav
     attention "/attention"
     explain "/explain"
     feedback "/feedback"
+    browser "/browser"
 
 shape ProjectRow
   id: string
@@ -252,6 +253,37 @@ shape MoveSecretService
   transport: string
   secretKinds: string
 
+shape BrowserTabRow
+  tabId: string
+  profileId: string
+  url: string
+  title: string
+  active: bool
+  handoffActive: bool
+  handoffReason: string
+  snapshotEpoch: number
+
+shape BrowserHandoffItem
+  handoffId: string
+  profileId: string
+  tabId: string
+  url: string
+  reason: string
+
+shape BrowserFrameReply
+  ok: bool
+  error: string
+  profileId: string
+  tabId: string
+  url: string
+  title: string
+  handoffActive: bool
+  handoffReason: string
+  snapshotEpoch: number
+  frameDataUrl: string
+  frameWidth: number
+  frameHeight: number
+
 shape LiveEvent
   seq: number
 
@@ -312,6 +344,8 @@ shape WorkspaceSnapshot
   completedLlmOauthError: string
   completedMcpOauthFlowId: string
   completedMcpOauthError: string
+  browserTabs: BrowserTabRow[]
+  browserHandoffs: BrowserHandoffItem[]
 
 shape Ack
   ok: bool
@@ -371,6 +405,20 @@ component C1App
   state themeScheme = "system" persist
   state lightTheme = "c1-paper" persist
   state darkTheme = "c1-graphite" persist
+  state browserOpen = false persist
+  state browserProfileId = "default"
+  state browserTabId = ""
+  state browserUrlInput = ""
+  state browserPageTextInput = ""
+  state browserFrameUrl = ""
+  state browserFrameWidth = 1280
+  state browserFrameHeight = 800
+  state browserSurfaceWidth = 640
+  state browserSurfaceHeight = 400
+  state browserHandoffActive = false
+  state browserHandoffReason = ""
+  state browserActiveHandoffId = ""
+  state viewportWidth = 1280
   state draft = ""
   state draftSeeded = false
   state apiKeyProvider = "anthropic"
@@ -558,6 +606,9 @@ component C1App
   mutation screenCaptured as shape Ack refreshes workspace then afterScreenCapture
   mutation captureRemoved as shape Ack refreshes workspace then afterCaptureRemove
   mutation feedbackSent as shape VerifyReply refreshes workspace then afterFeedbackSend
+  mutation browserFrame as shape BrowserFrameReply refreshes workspace then afterBrowserFrame
+  mutation browserTabPicked as shape Ack refreshes workspace then afterBrowserTabPick
+  mutation browserTabClosed as shape Ack refreshes workspace then afterBrowserTabClose
 
   derive activeDraft = draftSeeded ? draft : workspace.draft
   derive lastMessageId = match workspace.messages.at(-1) { case some(m) => m.id, case none => "" }
@@ -591,6 +642,13 @@ component C1App
   derive canAddMemory = memTitleInput.trim() != "" and memBodyInput.trim() != "" and not pending(memSaved)
   derive canAddSchedule = schedTitleInput.trim() != "" and schedPayloadInput.trim() != "" and not pending(schedCreated)
   derive canAddPref = prefKeyInput.trim() != "" and prefValueInput.trim() != "" and not pending(prefSaved)
+  derive activeBrowserTabOpt = first(workspace.browserTabs.filter(t => (browserTabId != "" and t.tabId == browserTabId) or (browserTabId == "" and t.active)))
+  derive effectiveBrowserTabId = browserTabId != "" ? browserTabId : match activeBrowserTabOpt { case some(t) => t.tabId, case none => "" }
+  derive effectiveBrowserProfileId = match activeBrowserTabOpt { case some(t) => t.profileId != "" ? t.profileId : browserProfileId, case none => browserProfileId }
+  derive activeBrowserHandoffOpt = first(workspace.browserHandoffs.filter(h => h.profileId == effectiveBrowserProfileId and (effectiveBrowserTabId == "" or h.tabId == effectiveBrowserTabId)))
+  derive effectiveHandoffActive = browserHandoffActive or match activeBrowserTabOpt { case some(t) => t.handoffActive, case none => false } or match activeBrowserHandoffOpt { case some(_) => true, case none => false }
+  derive effectiveHandoffReason = browserHandoffReason != "" ? browserHandoffReason : match activeBrowserTabOpt { case some(t) => t.handoffReason != "" ? t.handoffReason : (match activeBrowserHandoffOpt { case some(h) => h.reason, case none => "" }), case none => match activeBrowserHandoffOpt { case some(h) => h.reason, case none => "" } }
+  derive browserBadgeCount = workspace.browserHandoffs.length > 0 ? workspace.browserHandoffs.length : workspace.browserTabs.length
 
   action editDraft(v: string)
     draftSeeded = true
@@ -1941,8 +1999,188 @@ component C1App
       themeScheme = "dark"
       setScheme("dark")
 
+  action onRootResize(w: number, h: number)
+    viewportWidth = w
+
+  action toggleBrowserPane
+    actionError = ""
+    if viewportWidth > 0 and viewportWidth < 640
+      nav = push(nav, "/browser")
+      if workspace.connected and workspace.browserTabs.length > 0
+        send browserFrame = browserPollFrame(workspace.projectId, effectiveBrowserProfileId, effectiveBrowserTabId)
+    else
+      let nextOpen = not browserOpen
+      browserOpen = nextOpen
+      if nextOpen and workspace.connected and workspace.browserTabs.length > 0
+        send browserFrame = browserPollFrame(workspace.projectId, effectiveBrowserProfileId, effectiveBrowserTabId)
+
+  action openBrowserSheet
+    actionError = ""
+    nav = push(nav, "/browser")
+    if workspace.connected and workspace.browserTabs.length > 0
+      send browserFrame = browserPollFrame(workspace.projectId, effectiveBrowserProfileId, effectiveBrowserTabId)
+
+  action openHandoffStepIn(handoffId: string, profileId: string, tabId: string, url: string, reason: string)
+    actionError = ""
+    browserProfileId = profileId
+    browserTabId = tabId
+    browserUrlInput = url
+    browserHandoffActive = true
+    browserHandoffReason = reason
+    browserActiveHandoffId = handoffId
+    if viewportWidth > 0 and viewportWidth < 640
+      nav = push(nav, "/browser")
+    else
+      browserOpen = true
+    if workspace.connected
+      send browserFrame = browserPollFrame(workspace.projectId, profileId, tabId)
+
+  action editBrowserUrl(v: string)
+    browserUrlInput = v
+
+  action submitBrowserUrl
+    let u = browserUrlInput.trim()
+    if u != "" and workspace.connected and not workspace.readOnly
+      actionError = ""
+      send browserFrame = browserNavigate(workspace.projectId, effectiveBrowserProfileId, effectiveBrowserTabId, u, false)
+
+  action newBrowserTabAction
+    if workspace.connected and not workspace.readOnly
+      actionError = ""
+      let u = browserUrlInput.trim() == "" ? "about:blank" : browserUrlInput.trim()
+      send browserFrame = browserNavigate(workspace.projectId, effectiveBrowserProfileId, "", u, true)
+
+  action browserBackAction
+    if workspace.connected and not workspace.readOnly and effectiveBrowserTabId != ""
+      send browserFrame = browserNavigate(workspace.projectId, effectiveBrowserProfileId, effectiveBrowserTabId, "__back", false)
+
+  action browserForwardAction
+    if workspace.connected and not workspace.readOnly and effectiveBrowserTabId != ""
+      send browserFrame = browserNavigate(workspace.projectId, effectiveBrowserProfileId, effectiveBrowserTabId, "__forward", false)
+
+  action browserReloadAction
+    if workspace.connected and effectiveBrowserTabId != ""
+      if workspace.readOnly
+        send browserFrame = browserPollFrame(workspace.projectId, effectiveBrowserProfileId, effectiveBrowserTabId)
+      else
+        send browserFrame = browserNavigate(workspace.projectId, effectiveBrowserProfileId, effectiveBrowserTabId, "__reload", false)
+
+  action selectBrowserTabAction(profileId: string, tabId: string, url: string, handoffActive: bool, handoffReason: string)
+    actionError = ""
+    browserProfileId = profileId
+    browserTabId = tabId
+    browserUrlInput = url
+    browserHandoffActive = handoffActive
+    browserHandoffReason = handoffReason
+    if workspace.connected and not workspace.readOnly
+      send browserTabPicked = browserSelectTab(workspace.projectId, profileId, tabId)
+    if workspace.connected
+      send browserFrame = browserPollFrame(workspace.projectId, profileId, tabId)
+
+  action afterBrowserTabPick
+    let err = match browserTabPicked { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+
+  action closeBrowserTabAction(profileId: string, tabId: string)
+    if workspace.connected and not workspace.readOnly
+      actionError = ""
+      if browserTabId == tabId
+        browserTabId = ""
+        browserFrameUrl = ""
+      send browserTabClosed = browserCloseTab(workspace.projectId, profileId, tabId)
+
+  action afterBrowserTabClose
+    let err = match browserTabClosed { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+
+  action toggleBrowserHandoffAction
+    if workspace.connected and not workspace.readOnly
+      actionError = ""
+      let nextActive = not effectiveHandoffActive
+      let hid = nextActive ? "" : (browserActiveHandoffId != "" ? browserActiveHandoffId : match activeBrowserHandoffOpt { case some(h) => h.handoffId, case none => "" })
+      send browserFrame = browserSetHandoff(workspace.projectId, effectiveBrowserProfileId, effectiveBrowserTabId, nextActive, hid, "")
+      if not nextActive
+        browserActiveHandoffId = ""
+        browserHandoffActive = false
+        browserHandoffReason = ""
+
+  action handBackHandoffItem(handoffId: string, profileId: string, tabId: string)
+    if workspace.connected and not workspace.readOnly
+      actionError = ""
+      browserActiveHandoffId = ""
+      browserHandoffActive = false
+      browserHandoffReason = ""
+      send browserFrame = browserSetHandoff(workspace.projectId, profileId, tabId, false, handoffId, "")
+
+  action onBrowserViewportResize(w: number, h: number)
+    if w > 1 and h > 1
+      browserSurfaceWidth = w
+      browserSurfaceHeight = h
+
+  action onBrowserViewportPointer(e: PointerEvent)
+    if workspace.connected and not workspace.readOnly and effectiveBrowserTabId != ""
+      let sw = browserSurfaceWidth > 1 ? browserSurfaceWidth : 640
+      let sh = browserSurfaceHeight > 1 ? browserSurfaceHeight : 400
+      let fw = browserFrameWidth > 1 ? browserFrameWidth : 1280
+      let fh = browserFrameHeight > 1 ? browserFrameHeight : 800
+      let scaleX = sw / fw
+      let scaleY = sh / fh
+      let fitScale = scaleX < scaleY ? scaleX : scaleY
+      let drawnW = fw * fitScale
+      let drawnH = fh * fitScale
+      let padX = (sw - drawnW) / 2
+      let padY = (sh - drawnH) / 2
+      let relX = (e.offsetX - padX) / (fitScale > 0 ? fitScale : 1)
+      let relY = (e.offsetY - padY) / (fitScale > 0 ? fitScale : 1)
+      let clampedX = relX < 0 ? 0 : (relX > fw - 1 ? fw - 1 : relX)
+      let clampedY = relY < 0 ? 0 : (relY > fh - 1 ? fh - 1 : relY)
+      let btn = e.button == 2 ? "right" : (e.button == 1 ? "middle" : "left")
+      send browserFrame = browserClickAt(workspace.projectId, effectiveBrowserProfileId, effectiveBrowserTabId, clampedX, clampedY, btn)
+
+  action onBrowserViewportWheel(e: WheelEvent)
+    if workspace.connected and not workspace.readOnly and effectiveBrowserTabId != ""
+      send browserFrame = browserWheelAt(workspace.projectId, effectiveBrowserProfileId, effectiveBrowserTabId, 640, 400, e.deltaX, e.deltaY)
+
+  action editBrowserPageText(v: string)
+    browserPageTextInput = v
+
+  action submitBrowserPageText
+    let t = browserPageTextInput
+    if t != "" and workspace.connected and not workspace.readOnly and effectiveBrowserTabId != ""
+      browserPageTextInput = ""
+      send browserFrame = browserSendKey(workspace.projectId, effectiveBrowserProfileId, effectiveBrowserTabId, "InsertText", t)
+
+  action pressBrowserSpecialKey(keyName: string)
+    if workspace.connected and not workspace.readOnly and effectiveBrowserTabId != ""
+      send browserFrame = browserSendKey(workspace.projectId, effectiveBrowserProfileId, effectiveBrowserTabId, keyName, "")
+
+  action afterBrowserFrame
+    let err = match browserFrame { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+    else
+      let ok = match browserFrame { case some(r) => r.ok, case none => false }
+      if ok
+        browserProfileId = match browserFrame { case some(r) => r.profileId, case none => browserProfileId }
+        browserTabId = match browserFrame { case some(r) => r.tabId, case none => browserTabId }
+        let nextUrl = match browserFrame { case some(r) => r.url, case none => "" }
+        if nextUrl != ""
+          browserUrlInput = nextUrl
+        browserHandoffActive = match browserFrame { case some(r) => r.handoffActive, case none => false }
+        browserHandoffReason = match browserFrame { case some(r) => r.handoffReason, case none => "" }
+        let fUrl = match browserFrame { case some(r) => r.frameDataUrl, case none => "" }
+        if fUrl != ""
+          browserFrameUrl = fUrl
+        let fW = match browserFrame { case some(r) => r.frameWidth, case none => 1280 }
+        let fH = match browserFrame { case some(r) => r.frameHeight, case none => 800 }
+        if fW > 0 and fH > 0
+          browserFrameWidth = fW
+          browserFrameHeight = fH
+
   view
-    main navigationKey=`${top(nav).id}` navigationBack="sheet-back" interactive-widget="resizes-content" width="100%" height="100%" -exact-mode=`light-theme=${lightTheme} dark-theme=${darkTheme}` background-color="surface.canvas" color="text.primary" testId="app"
+    main navigationKey=`${top(nav).id}` navigationBack="sheet-back" resize=onRootResize interactive-widget="resizes-content" width="100%" height="100%" -exact-mode=`light-theme=${lightTheme} dark-theme=${darkTheme}` background-color="surface.canvas" color="text.primary" testId="app"
       for e in stack(nav) key=e.id
         if e.name == "home"
           column navigationKey=`${e.id}` navigationScroll="transcript" position="absolute" inset=0 display="flex" flex-direction="column" background-color="surface.canvas"
@@ -1972,6 +2210,9 @@ component C1App
               if workspace.connected
                 button press=openProjectOs buttonStyle="bordered" testId="project-os-btn"
                   text "Project"
+              if not workspace.needsAuth
+                button press=toggleBrowserPane buttonStyle=(browserOpen or workspace.browserHandoffs.length > 0 ? "bordered-prominent" : "bordered") testId="browser-pane-toggle"
+                  text (browserBadgeCount > 0 ? `Browser (${browserBadgeCount})` : "Browser")
               if workspace.connected and not workspace.readOnly
                 button press=openMoveProject buttonStyle="bordered" testId="move-project-btn"
                   text "Move"
@@ -2128,6 +2369,21 @@ component C1App
                             button press=approveCall(a.callId, a.scopeDigest) disabled=(workspace.readOnly or pending(decided)) appearance="none" padding="6px 14px" border-radius=8 background-color="accent.fill" color="text.on-accent" opacity=(workspace.readOnly or pending(decided) ? 0.35 : 1) testId=`approve-${a.callId}`
                               text (a.canGrantEpoch ? "Approve once" : "Approve") font="-exact-subheadline" color="text.on-accent"
 
+                  if workspace.browserHandoffs.length > 0
+                    column align-items="center" padding="8px 24px" gap=8 testId="browser-handoff-queue"
+                      for bh in workspace.browserHandoffs key=bh.handoffId
+                        column width="100%" max-width="48rem" box-sizing="border-box" padding="12px 14px" gap=8 border-radius=12 border="1px solid text.warning" background-color="surface.warn" testId=`browser-handoff-${bh.handoffId}`
+                          row gap=8 align-items="center"
+                            text bh.reason font="-exact-headline" color="text.warning" flex=1 min-width=0
+                            text `${bh.profileId} · ${bh.tabId}` font="-exact-caption1" color="text.secondary"
+                          if bh.url != ""
+                            text bh.url font="-exact-footnote" color="text.primary" line-clamp=1 user-select="text"
+                          row gap=8 justify-content="flex-end" flex-wrap="wrap"
+                            button press=handBackHandoffItem(bh.handoffId, bh.profileId, bh.tabId) disabled=(workspace.readOnly or pending(browserFrame)) buttonStyle="bordered" testId=`handoff-done-${bh.handoffId}`
+                              text "Hand back"
+                            button press=openHandoffStepIn(bh.handoffId, bh.profileId, bh.tabId, bh.url, bh.reason) appearance="none" padding="6px 14px" border-radius=8 background-color="accent.fill" testId=`handoff-step-in-${bh.handoffId}`
+                              text "Step in" font="-exact-subheadline" color="text.on-accent"
+
                   if workspace.questions.length > 0
                     column align-items="center" padding="8px 24px" gap=8 testId="question-queue"
                       for q in workspace.questions key=q.questionId
@@ -2155,6 +2411,55 @@ component C1App
                         background-color="accent.fill" opacity=(canSend ? 1 : 0.35)
                         retainFocus=true aria-label="Send" title="Send" testId="send"
                         text "Send" font="-exact-subheadline" color="text.on-accent"
+
+                if browserOpen and (viewportWidth == 0 or viewportWidth >= 640)
+                  column width="44%" min-width="22rem" max-width="44rem" min-height=0 border-left="1px solid border.subtle" background-color="surface.chrome" display="flex" flex-direction="column" testId="browser-pane"
+                    row gap=4 padding="8px 10px" border-bottom="1px solid border.subtle" align-items="center" overflow-x="auto" background-color="surface.sidebar" testId="browser-tab-strip"
+                      for t in workspace.browserTabs key=`${t.profileId}:${t.tabId}`
+                        row align-items="center" gap=4 padding="4px 8px" border-radius=8 background-color=(t.tabId == effectiveBrowserTabId ? "surface.selected" : "transparent") border=(t.handoffActive ? "1px solid text.warning" : "1px solid border.subtle") testId=`browser-tab-${t.tabId}`
+                          button press=selectBrowserTabAction(t.profileId, t.tabId, t.url, t.handoffActive, t.handoffReason) appearance="none" padding=0 background-color="transparent" testId=`browser-tab-select-${t.tabId}`
+                            text (t.title == "" ? (t.url == "" ? t.tabId : t.url) : t.title) font="-exact-caption1" color="text.primary" line-clamp=1 max-width="9rem"
+                          button press=closeBrowserTabAction(t.profileId, t.tabId) appearance="none" padding="0 2px" background-color="transparent" aria-label="Close tab" testId=`browser-tab-close-${t.tabId}`
+                            text "×" font="-exact-caption1" color="text.secondary"
+                      button press=newBrowserTabAction disabled=(not workspace.connected or workspace.readOnly or pending(browserFrame)) buttonStyle="bordered" aria-label="New tab" testId="browser-new-tab-btn"
+                        text "+"
+                      box flex=1
+                      text effectiveBrowserProfileId font="-exact-caption2" color="text.secondary" padding="2px 6px" border-radius=6 background-color="surface.elevated" testId="browser-profile-badge"
+                      button press=openBrowserSheet buttonStyle="bordered" testId="browser-expand-btn"
+                        text "Expand"
+
+                    row gap=6 padding="8px 10px" border-bottom="1px solid border.subtle" align-items="center" background-color="surface.chrome"
+                      button press=browserBackAction disabled=(effectiveBrowserTabId == "" or workspace.readOnly) buttonStyle="bordered" aria-label="Back" testId="browser-back-btn"
+                        text "←"
+                      button press=browserForwardAction disabled=(effectiveBrowserTabId == "" or workspace.readOnly) buttonStyle="bordered" aria-label="Forward" testId="browser-forward-btn"
+                        text "→"
+                      button press=browserReloadAction disabled=(effectiveBrowserTabId == "") buttonStyle="bordered" aria-label="Reload" testId="browser-reload-btn"
+                        text "↻"
+                      input value=browserUrlInput input=editBrowserUrl submit=submitBrowserUrl placeholder="https://" aria-label="Browser URL" testId="browser-url-input" flex=1 min-width=0
+                      button press=toggleBrowserHandoffAction disabled=(not workspace.connected or workspace.readOnly or effectiveBrowserTabId == "") buttonStyle=(effectiveHandoffActive ? "bordered-prominent" : "bordered") testId="browser-handoff-btn"
+                        text (effectiveHandoffActive ? "Hand back" : "Step in")
+
+                    if effectiveHandoffActive
+                      row gap=8 padding="6px 10px" background-color="surface.warn" border-bottom="1px solid border.subtle" align-items="center" testId="browser-handoff-status"
+                        text (effectiveHandoffReason == "" ? "Waiting on you" : `Waiting on you · ${effectiveHandoffReason}`) font="-exact-caption1" color="text.warning" flex=1 min-width=0
+
+                    column flex=1 min-height=0 position="relative" align-items="center" justify-content="center" background-color="surface.elevated" resize=onBrowserViewportResize pointerdown=onBrowserViewportPointer wheel=onBrowserViewportWheel touch-action="none" testId="browser-viewport"
+                      if browserFrameUrl != ""
+                        image browserFrameUrl width="100%" height="100%" object-fit="contain" testId="browser-frame-image"
+                      else
+                        text (workspace.browserTabs.length == 0 ? "Enter a URL above or ask C1 to browse" : "Loading tab view…") font="-exact-footnote" color="text.secondary" testId="browser-empty-label"
+
+                    if effectiveBrowserTabId != "" and not workspace.readOnly
+                      row gap=6 padding="8px 10px" border-top="1px solid border.subtle" background-color="surface.chrome" align-items="center" testId="browser-input-bar"
+                        input value=browserPageTextInput input=editBrowserPageText submit=submitBrowserPageText placeholder="Type into focused element" aria-label="Type into page" testId="browser-type-input" flex=1 min-width=0
+                        button press=submitBrowserPageText disabled=(browserPageTextInput == "") buttonStyle="bordered" testId="browser-type-send-btn"
+                          text "Type"
+                        button press=pressBrowserSpecialKey("Enter") buttonStyle="bordered" testId="browser-key-enter"
+                          text "Enter"
+                        button press=pressBrowserSpecialKey("Tab") buttonStyle="bordered" testId="browser-key-tab"
+                          text "Tab"
+                        button press=pressBrowserSpecialKey("Backspace") buttonStyle="bordered" testId="browser-key-bksp"
+                          text "⌫"
 
             dialog id="confirm-stop" role="alertdialog" aria-label="Stop running work?"
               text "Stop active work and cancel running jobs?"
@@ -3280,6 +3585,38 @@ component C1App
                         text att.sizeLabel font="-exact-footnote" color="text.secondary"
                       button press=removeFeedbackCapture(att.path) buttonStyle="bordered" destructive=true testId=`feedback-remove-${att.id}`
                         text "Remove"
+
+        if e.name == "browser"
+          column navigationKey=`${e.id}` navigationPresentation="modal" position="absolute" inset=0 background-color="surface.canvas" display="flex" flex-direction="column" testId="browser-sheet"
+            header display="flex" flex-direction="row" align-items="center" justify-content="space-between" gap=8 padding="10px 14px" border-bottom="1px solid border.subtle" background-color="surface.chrome" accent-color="accent.fill"
+              button id="sheet-back" press=closeSheet buttonStyle="bordered" testId="browser-sheet-close"
+                text "Done"
+              text `${effectiveBrowserProfileId}${effectiveHandoffActive ? " · Waiting on you" : ""}` role="heading" aria-level=2 font="-exact-headline" color=(effectiveHandoffActive ? "text.warning" : "text.primary") flex=1 text-align="center" line-clamp=1
+              button press=toggleBrowserHandoffAction disabled=(not workspace.connected or workspace.readOnly or effectiveBrowserTabId == "") buttonStyle=(effectiveHandoffActive ? "bordered-prominent" : "bordered") testId="browser-sheet-handoff-btn"
+                text (effectiveHandoffActive ? "Hand back" : "Step in")
+
+            row gap=6 padding="8px 12px" border-bottom="1px solid border.subtle" align-items="center" background-color="surface.chrome"
+              button press=browserBackAction disabled=(effectiveBrowserTabId == "" or workspace.readOnly) buttonStyle="bordered" aria-label="Back" testId="browser-sheet-back-btn"
+                text "←"
+              button press=browserReloadAction disabled=(effectiveBrowserTabId == "") buttonStyle="bordered" aria-label="Reload" testId="browser-sheet-reload-btn"
+                text "↻"
+              input value=browserUrlInput input=editBrowserUrl submit=submitBrowserUrl placeholder="https://" aria-label="Browser URL" testId="browser-sheet-url-input" flex=1 min-width=0
+              button press=newBrowserTabAction disabled=(not workspace.connected or workspace.readOnly) buttonStyle="bordered" testId="browser-sheet-new-tab-btn"
+                text "+"
+
+            column flex=1 min-height=0 position="relative" align-items="center" justify-content="center" background-color="surface.elevated" resize=onBrowserViewportResize pointerdown=onBrowserViewportPointer wheel=onBrowserViewportWheel touch-action="none" testId="browser-sheet-viewport"
+              if browserFrameUrl != ""
+                image browserFrameUrl width="100%" height="100%" object-fit="contain" testId="browser-sheet-frame-image"
+              else
+                text (workspace.browserTabs.length == 0 ? "Enter a URL above or ask C1 to browse" : "Loading tab view…") font="-exact-footnote" color="text.secondary"
+
+            if effectiveBrowserTabId != "" and not workspace.readOnly
+              row gap=6 padding="8px 12px" border-top="1px solid border.subtle" background-color="surface.chrome" align-items="center"
+                input value=browserPageTextInput input=editBrowserPageText submit=submitBrowserPageText placeholder="Type into focused element" aria-label="Type into page" testId="browser-sheet-type-input" flex=1 min-width=0
+                button press=submitBrowserPageText disabled=(browserPageTextInput == "") buttonStyle="bordered" testId="browser-sheet-type-send"
+                  text "Type"
+                button press=pressBrowserSpecialKey("Enter") buttonStyle="bordered" testId="browser-sheet-key-enter"
+                  text "Enter"
 
 component ThemeSwatch
   props

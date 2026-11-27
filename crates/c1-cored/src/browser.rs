@@ -1078,6 +1078,8 @@ pub fn create_c1_browser_extension(deps: C1BrowserExtensionDeps) -> Extension {
                     allow_private_network: args.allow_private_network.unwrap_or(false),
                     allowed_origins,
                     blocked_origins: Vec::new(),
+                    new_tab: false,
+                    operator_initiated: false,
                 };
                 match exec
                     .browser_op(BrowserOpParams {
@@ -1569,6 +1571,8 @@ pub fn create_c1_browser_extension(deps: C1BrowserExtensionDeps) -> Extension {
                                 allow_private_network: false,
                                 allowed_origins,
                                 blocked_origins: Vec::new(),
+                                new_tab: false,
+                                operator_initiated: false,
                             },
                             expected_hello: None,
                         })
