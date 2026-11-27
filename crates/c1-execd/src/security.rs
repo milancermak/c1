@@ -9,7 +9,7 @@ pub use c1_proto::ticket::{
 };
 use rustix::fd::OwnedFd;
 use rustix::fs::{
-    AtFlags, Dir, FileType, Mode, OFlags, mkdirat, openat, renameat, statat, unlinkat,
+    AtFlags, Dir, FileType, Mode, OFlags, fstat, mkdirat, openat, renameat, statat, unlinkat,
 };
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -1122,9 +1122,182 @@ fn matches_file_pattern(file_name: &str, rel_path: &str, pattern: &str) -> bool 
     file_name.contains(pat) || rel_path.contains(pat)
 }
 
-/// Searches contained workspace files for `query` using `openat` + `OFlags::NOFOLLOW`,
-/// returning `<path>:<line>:<2-char-hash>| <text>` matches while skipping sensitive
-/// files and symlinks unless `allow_sensitive == true`.
+enum ContainedSearchTarget {
+    Directory {
+        fd: OwnedFd,
+        rel_prefix: String,
+    },
+    RegularFile {
+        fd: OwnedFd,
+        file_name: String,
+        rel_path: String,
+        size: u64,
+    },
+}
+
+fn open_contained_search_target(
+    workspace_root: &Path,
+    requested: Option<&str>,
+    allow_sensitive: bool,
+) -> Result<ContainedSearchTarget, FsError> {
+    let canonical_root = std::fs::canonicalize(workspace_root).map_err(|err| {
+        FsError::PathForbidden(format!("failed to canonicalize workspace root: {err}"))
+    })?;
+    let raw = requested.unwrap_or(".").trim();
+    let target = if raw.is_empty() { "." } else { raw };
+    let segments = normalize_workspace_relative(&canonical_root, target)?;
+    if !allow_sensitive && has_sensitive_segment(&segments) {
+        return Err(FsError::SecretPathDenied(format!(
+            "access to sensitive workspace path '{}' requires explicit approval",
+            join_display_segments(&segments)
+        )));
+    }
+
+    let mut dir_fd = openat(
+        rustix::fs::CWD,
+        &canonical_root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|err| FsError::PathForbidden(format!("open workspace root failed: {err}")))?;
+
+    if segments.is_empty() {
+        return Ok(ContainedSearchTarget::Directory {
+            fd: dir_fd,
+            rel_prefix: String::new(),
+        });
+    }
+
+    let (parent_segs, last_seg) = (&segments[..segments.len() - 1], segments[segments.len() - 1]);
+    let mut rel_parts = Vec::with_capacity(segments.len());
+    for &seg in parent_segs {
+        rel_parts.push(seg.to_string_lossy().into_owned());
+        dir_fd = openat(
+            &dir_fd,
+            seg,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|err| {
+            FsError::PathForbidden(format!(
+                "open directory segment failed (symlinks forbidden): {err}"
+            ))
+        })?;
+    }
+
+    let last_name = last_seg.to_string_lossy().into_owned();
+    rel_parts.push(last_name.clone());
+    let rel_path = rel_parts.join("/");
+
+    let st = statat(&dir_fd, last_seg, AtFlags::SYMLINK_NOFOLLOW).map_err(|err| {
+        FsError::PathForbidden(format!(
+            "stat search target failed (symlinks forbidden): {err}"
+        ))
+    })?;
+    match FileType::from_raw_mode(st.st_mode) {
+        FileType::Directory => {
+            let sub_fd = openat(
+                &dir_fd,
+                last_seg,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|err| {
+                FsError::PathForbidden(format!(
+                    "open directory segment failed (symlinks forbidden): {err}"
+                ))
+            })?;
+            Ok(ContainedSearchTarget::Directory {
+                fd: sub_fd,
+                rel_prefix: rel_path,
+            })
+        }
+        FileType::RegularFile => {
+            let file_fd = openat(
+                &dir_fd,
+                last_seg,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|err| {
+                FsError::PathForbidden(format!(
+                    "open file target failed (symlinks forbidden): {err}"
+                ))
+            })?;
+            let fd_st = fstat(&file_fd)
+                .map_err(|err| FsError::SearchFailed(format!("fstat failed: {err}")))?;
+            if FileType::from_raw_mode(fd_st.st_mode) != FileType::RegularFile {
+                return Err(FsError::PathForbidden(
+                    "search target is not a regular file or directory".to_owned(),
+                ));
+            }
+            Ok(ContainedSearchTarget::RegularFile {
+                fd: file_fd,
+                file_name: last_name,
+                rel_path,
+                size: fd_st.st_size.max(0) as u64,
+            })
+        }
+        _ => Err(FsError::PathForbidden(
+            "search target must be a regular file or directory (symlinks forbidden)".to_owned(),
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_file_fd(
+    file_fd: OwnedFd,
+    file_name: &str,
+    rel_path: &str,
+    size: u64,
+    needle: &str,
+    case_sensitive: bool,
+    file_pattern: Option<&str>,
+    limit: usize,
+    out: &mut Vec<FsSearchMatch>,
+    truncated: &mut bool,
+) {
+    if let Some(pat) = file_pattern
+        && !matches_file_pattern(file_name, rel_path, pat)
+    {
+        return;
+    }
+    if size == 0 || size > MAX_READ_BYTES {
+        return;
+    }
+    let file = File::from(file_fd);
+    let mut content = String::new();
+    if file
+        .take(MAX_READ_BYTES)
+        .read_to_string(&mut content)
+        .is_err()
+    {
+        return;
+    }
+    for (idx, line) in split_content_lines(&content).into_iter().enumerate() {
+        let matched = if case_sensitive {
+            line.contains(needle)
+        } else {
+            line.to_ascii_lowercase().contains(needle)
+        };
+        if matched {
+            if out.len() >= limit {
+                *truncated = true;
+                return;
+            }
+            out.push(FsSearchMatch {
+                path: rel_path.to_owned(),
+                line: (idx + 1) as u64,
+                hash: line_hash_2char(line),
+                text: line.chars().take(300).collect(),
+            });
+        }
+    }
+}
+
+/// Searches contained workspace files (directory subtree or single regular file) for `query`
+/// using `openat` + `OFlags::NOFOLLOW`, returning `<path>:<line>:<2-char-hash>| <text>` matches
+/// while skipping sensitive files and symlinks unless `allow_sensitive == true`.
 pub fn search_contained_files(
     workspace_root: &Path,
     requested: Option<&str>,
@@ -1147,7 +1320,7 @@ pub fn search_contained_files(
             "searching sensitive file pattern '{pat}' requires explicit approval"
         )));
     }
-    let (root_fd, rel_prefix) = open_contained_dir_fd(workspace_root, requested, allow_sensitive)?;
+    let target = open_contained_search_target(workspace_root, requested, allow_sensitive)?;
     let bounded_limit = limit.clamp(1, 500);
     let needle = if case_sensitive {
         query.to_owned()
@@ -1204,15 +1377,7 @@ pub fn search_contained_files(
             };
             match ftype {
                 FileType::RegularFile => {
-                    if let Some(pat) = file_pattern
-                        && !matches_file_pattern(&name, &rel_path, pat)
-                    {
-                        continue;
-                    }
                     let size = st.st_size.max(0) as u64;
-                    if size == 0 || size > MAX_READ_BYTES {
-                        continue;
-                    }
                     let Ok(file_fd) = openat(
                         &dir_fd,
                         name.as_str(),
@@ -1221,35 +1386,18 @@ pub fn search_contained_files(
                     ) else {
                         continue;
                     };
-                    let file = File::from(file_fd);
-                    let mut content = String::new();
-                    if file
-                        .take(MAX_READ_BYTES)
-                        .read_to_string(&mut content)
-                        .is_err()
-                    {
-                        // Skip non-UTF-8 / binary files.
-                        continue;
-                    }
-                    for (idx, line) in split_content_lines(&content).into_iter().enumerate() {
-                        let matched = if case_sensitive {
-                            line.contains(needle)
-                        } else {
-                            line.to_ascii_lowercase().contains(needle)
-                        };
-                        if matched {
-                            if out.len() >= limit {
-                                *truncated = true;
-                                return Ok(());
-                            }
-                            out.push(FsSearchMatch {
-                                path: rel_path.clone(),
-                                line: (idx + 1) as u64,
-                                hash: line_hash_2char(line),
-                                text: line.chars().take(300).collect(),
-                            });
-                        }
-                    }
+                    search_file_fd(
+                        file_fd,
+                        &name,
+                        &rel_path,
+                        size,
+                        needle,
+                        case_sensitive,
+                        file_pattern,
+                        limit,
+                        out,
+                        truncated,
+                    );
                 }
                 FileType::Directory => {
                     if should_skip_dir(&name, allow_sensitive) || depth >= 8 {
@@ -1284,18 +1432,41 @@ pub fn search_contained_files(
         Ok(())
     }
 
-    search_dir(
-        root_fd,
-        &rel_prefix,
-        1,
-        &needle,
-        case_sensitive,
-        file_pattern,
-        allow_sensitive,
-        bounded_limit,
-        &mut matches,
-        &mut truncated,
-    )?;
+    match target {
+        ContainedSearchTarget::Directory { fd, rel_prefix } => {
+            search_dir(
+                fd,
+                &rel_prefix,
+                1,
+                &needle,
+                case_sensitive,
+                file_pattern,
+                allow_sensitive,
+                bounded_limit,
+                &mut matches,
+                &mut truncated,
+            )?;
+        }
+        ContainedSearchTarget::RegularFile {
+            fd,
+            file_name,
+            rel_path,
+            size,
+        } => {
+            search_file_fd(
+                fd,
+                &file_name,
+                &rel_path,
+                size,
+                &needle,
+                case_sensitive,
+                file_pattern,
+                bounded_limit,
+                &mut matches,
+                &mut truncated,
+            );
+        }
+    }
     Ok((matches, truncated))
 }
 
@@ -1664,6 +1835,73 @@ mod tests {
         let (sec_hits, _) =
             search_contained_files(&ws, None, "edited", false, Some(".env*"), 50, true).unwrap();
         assert!(sec_hits.iter().any(|m| m.path == ".env.example"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn fs_search_accepts_single_regular_file_while_blocking_symlinks_and_secrets() {
+        let base = std::env::temp_dir().join(format!("c1-fs-search-file-{}", Uuid::new_v4()));
+        let ws = base.join("ws");
+        std::fs::create_dir_all(ws.join("services")).unwrap();
+        std::fs::write(
+            ws.join("services/router.py"),
+            "alpha = 1\ntenant = headers.get('X-Tenant-Id')\nTenant = 2\n",
+        )
+        .unwrap();
+        std::fs::write(ws.join(".env"), "API_KEY=secret-value\n").unwrap();
+        std::os::unix::fs::symlink(ws.join("services/router.py"), ws.join("router_link.py"))
+            .unwrap();
+
+        let (hits, truncated) = search_contained_files(
+            &ws,
+            Some("services/router.py"),
+            "tenant",
+            false,
+            None,
+            10,
+            false,
+        )
+        .unwrap();
+        assert!(!truncated);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].path, "services/router.py");
+        assert_eq!(hits[0].line, 2);
+        assert_eq!(hits[1].line, 3);
+
+        // Case-sensitive and limit/truncation apply to single-file targets too.
+        let (cs_hits, cs_trunc) = search_contained_files(
+            &ws,
+            Some("services/router.py"),
+            "Tenant",
+            true,
+            None,
+            1,
+            false,
+        )
+        .unwrap();
+        assert!(cs_trunc);
+        assert_eq!(cs_hits.len(), 1);
+        assert_eq!(cs_hits[0].line, 2);
+
+        // Sensitive single file must fail closed when allow_sensitive == false.
+        let secret_err =
+            search_contained_files(&ws, Some(".env"), "API_KEY", false, None, 10, false)
+                .unwrap_err();
+        assert_eq!(secret_err.code(), "secret_path_denied");
+
+        // Symlink targeting a regular file must be rejected.
+        let sym_err = search_contained_files(
+            &ws,
+            Some("router_link.py"),
+            "tenant",
+            false,
+            None,
+            10,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(sym_err.code(), "path_forbidden");
 
         let _ = std::fs::remove_dir_all(&base);
     }

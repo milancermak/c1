@@ -1898,7 +1898,7 @@ pub fn create_exec_extension(deps: Arc<dyn ExecExtensionDeps>) -> Extension {
         (
             "path",
             opt(str_desc(
-                "Optional workspace-relative subdirectory to scope the search.",
+                "Optional workspace-relative directory or single file path to scope the search.",
             )),
         ),
         (
