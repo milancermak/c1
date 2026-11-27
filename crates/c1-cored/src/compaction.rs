@@ -3454,6 +3454,14 @@ mod tests {
             should_compact(&exact_20).reason_code,
             ShouldCompactReasonCode::InsufficientReductionDeclined
         );
+        // Exact 4_000-token reduction (>= 20%) must pass the minimum-reduction gate!
+        let mut exact_4k = ShouldCompactInput::new(model.clone(), "threshold", 10_000, 6_000, 4_000, now_ms);
+        exact_4k.last_response_at_ms = Some(now_ms - 1_000);
+        exact_4k.cache_retention = Some(CacheRetention::Short);
+        assert_ne!(
+            should_compact(&exact_4k).reason_code,
+            ShouldCompactReasonCode::InsufficientReductionDeclined
+        );
         // Zero context_window disables hard-limit check (does NOT trigger ContextWindowHardLimit).
         let mut zero_win_model = model.clone();
         zero_win_model.context_window = 0;
@@ -3463,12 +3471,22 @@ mod tests {
             should_compact(&zero_win).reason_code,
             ShouldCompactReasonCode::ContextWindowHardLimit
         );
-        // Zero cache_read rate yields cache_discount_ratio == 1.0 (not 0.0).
+        // Zero cache_read & cache_write rates fall back to input rate (5.0) rather than 0.0.
         let mut no_cache_read = model.clone();
         no_cache_read.cost.cache_read = 0.0;
+        no_cache_read.cost.cache_write = 0.0;
         no_cache_read.cost.tiers = None;
-        let d_no_cr = should_compact(&ShouldCompactInput::new(no_cache_read, "threshold", 30_000, 15_000, 15_000, now_ms));
+        let mut no_cr_in = ShouldCompactInput::new(no_cache_read, "threshold", 30_000, 15_000, 15_000, now_ms);
+        no_cr_in.last_response_at_ms = Some(now_ms - 1_000);
+        no_cr_in.cache_retention = Some(CacheRetention::Short);
+        no_cr_in.expected_remaining_turns = Some(2);
+        no_cr_in.summary_output_tokens = Some(1_000);
+        no_cr_in.reread_risk_tokens = Some(0);
+        let d_no_cr = should_compact(&no_cr_in);
         assert!(approx_eq(d_no_cr.metrics.cache_discount_ratio, 1.0));
+        // upfront = (15_000 + 1_000)*5e-6 + 1_000*25e-6 = 0.105; expected = 2 * (30_000 - 15_000)*5e-6 = 0.15
+        assert!(approx_eq(d_no_cr.metrics.upfront_cost_usd, 0.105));
+        assert!(approx_eq(d_no_cr.metrics.expected_savings_usd, 0.15));
         // Zero context_tokens -> reduction_ratio 0.0 -> InsufficientReductionDeclined.
         let zero_ctx = ShouldCompactInput::new(model.clone(), "threshold", 0, 0, 0, now_ms);
         assert_eq!(
@@ -3585,6 +3603,27 @@ mod tests {
         assert_eq!(d_low_disc.reason_code, ShouldCompactReasonCode::UncachedOrLocalComputeSavings);
         assert!(approx_eq(d_low_disc.metrics.cache_discount_ratio, 0.9));
 
+        // Exact break-even (net_savings_usd == 0.0) must decline for BOTH PhaseBoundaryPositiveRoi and PositiveRoiWarmCache.
+        let mut breakeven_model = test_anthropic_model();
+        breakeven_model.cost = ModelCost {
+            input: 1.0,
+            output: 1.0,
+            cache_read: 0.5,
+            cache_write: 1.0,
+            tiers: None,
+        };
+        let mut breakeven = ShouldCompactInput::new(breakeven_model, "threshold", 32_000, 16_000, 16_000, now_ms);
+        breakeven.last_response_at_ms = Some(now_ms - 1_000);
+        breakeven.cache_retention = Some(CacheRetention::Short);
+        breakeven.phase_boundary = true;
+        breakeven.expected_remaining_turns = Some(4);
+        breakeven.summary_output_tokens = Some(15_000);
+        breakeven.reread_risk_tokens = Some(0);
+        let d_be = should_compact(&breakeven);
+        assert_eq!(d_be.metrics.net_savings_usd, 0.0);
+        assert!(!d_be.compact);
+        assert_eq!(d_be.reason_code, ShouldCompactReasonCode::NegativeRoiDeclined);
+
         // Warm cache with 0 per-turn savings AND 0 upfront cost yields +inf (never NaN).
         let mut zero_cost_warm = warm;
         zero_cost_warm.model.cost = ModelCost {
@@ -3673,7 +3712,7 @@ mod tests {
         ];
 
         // Also check uncatalogued non-active model without cache observation does NOT inherit active model's TTL,
-        // and cache_write == 0 alone does NOT mark cache observed!
+        // and either cache_read > 0 OR cache_write > 0 independently marks cache observed!
         let non_cached_msgs = vec![
             make_msg("other-uncached", StopReason::Stop, 400, 0, 0, 1_000, None),
             make_msg("other-uncached", StopReason::Stop, 400, 0, 0, 2_000, None),
@@ -3687,6 +3726,47 @@ mod tests {
         });
         assert_eq!(tel_other.steady_state_turn_count, 1);
         assert_eq!(tel_other.low_hit_rate_alerts, 0);
+
+        let read_only_obs = vec![
+            make_msg("custom-read-obs", StopReason::Stop, 100, 500, 0, 1_000, None),
+            make_msg("custom-read-obs", StopReason::Stop, 400, 0, 0, 2_000, None),
+        ];
+        let tel_read_obs = compute_kv_cache_telemetry(KvCacheTelemetryInput {
+            messages: &read_only_obs,
+            model: Some(&model),
+            models: None,
+            cache_retention: Some(CacheRetention::Short),
+            now_ms: 3_000,
+        });
+        assert_eq!(tel_read_obs.low_hit_rate_alerts, 1);
+
+        let write_only_obs = vec![
+            make_msg("custom-write-obs", StopReason::Stop, 100, 0, 500, 1_000, None),
+            make_msg("custom-write-obs", StopReason::Stop, 400, 0, 0, 2_000, None),
+        ];
+        let tel_write_obs = compute_kv_cache_telemetry(KvCacheTelemetryInput {
+            messages: &write_only_obs,
+            model: Some(&model),
+            models: None,
+            cache_retention: Some(CacheRetention::Short),
+            now_ms: 3_000,
+        });
+        assert_eq!(tel_write_obs.low_hit_rate_alerts, 1);
+
+        // Non-active model responding recently must NOT warm the stale active model's TTL.
+        let stale_active_msgs = vec![
+            make_msg("claude-opus-4-7", StopReason::Stop, 100, 500, 0, 1_000, None),
+            make_msg("claude-sonnet-4-6", StopReason::Stop, 100, 500, 0, 499_000, None),
+        ];
+        let tel_stale_active = compute_kv_cache_telemetry(KvCacheTelemetryInput {
+            messages: &stale_active_msgs,
+            model: Some(&model),
+            models: None,
+            cache_retention: Some(CacheRetention::Short),
+            now_ms: 500_000,
+        });
+        assert_eq!(tel_stale_active.last_response_at_ms, Some(499_000));
+        assert!(!tel_stale_active.cache_warm);
 
         let tel = compute_kv_cache_telemetry(KvCacheTelemetryInput {
             messages: &msgs,
