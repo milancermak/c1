@@ -1104,6 +1104,22 @@ async fn spawn_stdio_transport_session(
                     secret_material: SecretValue::new(format!("Bearer {bearer}")),
                     allowed_hosts: secret_hosts.clone(),
                 });
+            } else if let Some(ref oauth) = bundle.oauth
+                && let Some(ref access_token) = oauth.access_token
+                && !has_explicit_auth_header
+            {
+                let token_type = oauth
+                    .token_type
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Bearer");
+                bound_secrets.push(ProxySecretBinding {
+                    placeholder_token: String::new(),
+                    header_name: "Authorization".to_owned(),
+                    secret_material: SecretValue::new(format!("{token_type} {access_token}")),
+                    allowed_hosts: secret_hosts.clone(),
+                });
             }
             for (hdr, val) in &bundle.headers {
                 let kt = hdr.trim();

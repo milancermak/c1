@@ -421,6 +421,10 @@ pub(crate) fn answer_web(
         "cancelOAuth" => C1Request::AuthOAuthCancel {
             flow_id: arg_str(args, 0, source)?.to_owned(),
         },
+        "discoverMcpAuth" => C1Request::McpDiscoverAuth {
+            url: arg_str(args, 0, source)?.trim().to_owned(),
+            allow_private_network: Some(arg_bool(args, 1, source)?),
+        },
         "startMcpOAuth" => C1Request::McpOAuthStart {
             project_id: arg_str(args, 0, source)?.to_owned(),
             server_id: arg_str(args, 1, source)?.trim().to_lowercase(),

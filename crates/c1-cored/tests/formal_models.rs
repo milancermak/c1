@@ -1960,6 +1960,8 @@ impl SecurityModelState {
             secret_env_keys: sec_envs,
             secret_allowed_hosts: Vec::new(),
             secret_revision: self.mcp_secret_rev,
+            secret_updated_at_ms: None,
+            oauth_available_hint: None,
             config_digest,
             catalog_digest,
             acknowledged_catalog_digest,

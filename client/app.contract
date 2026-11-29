@@ -99,6 +99,10 @@ shape ProviderRow
   providerId: string
   configured: bool
   credentialType: string
+  authPosture: string
+  authPostureLabel: string
+  authPostureTone: string
+  oauthAvailableHint: bool
   supportsApiKey: bool
   supportsOAuth: bool
   oauthLabel: string
@@ -203,6 +207,14 @@ shape FeedbackAttachmentRow
   path: string
   sizeLabel: string
 
+shape McpAuthDiscoveryReply
+  ok: bool
+  error: string
+  oauthSupported: bool
+  issuer: string
+  suggestedScope: string
+  summary: string
+
 shape McpServerRow
   serverId: string
   name: string
@@ -212,6 +224,10 @@ shape McpServerRow
   headersText: string
   allowPrivateNetwork: bool
   authMode: string
+  authPosture: string
+  authPostureLabel: string
+  authPostureTone: string
+  oauthAvailableHint: bool
   oauthClientId: string
   oauthClientMetadataUrl: string
   oauthScopesText: string
@@ -606,6 +622,7 @@ component C1App
   mutation mcpSynced as shape McpSyncReply refreshes workspace then afterMcpSync
   mutation mcpSecretSaved as shape Ack refreshes workspace then afterMcpSecretSave
   mutation mcpSecretRemoved as shape Ack refreshes workspace then afterMcpSecretRemove
+  mutation mcpAuthDiscovered as shape McpAuthDiscoveryReply then afterMcpAuthDiscover
   mutation mcpOAuthState as shape McpOAuthFlowReply refreshes workspace then afterMcpOAuthUpdate
   mutation mcpOAuthDisconnected as shape Ack refreshes workspace then afterMcpOAuthDisconnect
   mutation mcpCatalogSearched as shape Ack refreshes workspace then afterMcpCatalogSearch
@@ -1390,6 +1407,30 @@ component C1App
       actionError = ""
       mcpStatus = ""
       send mcpSecretSaved = setMcpSecret(workspace.projectId, mcpSecretServerId, mcpSecretBearerInput, mcpSecretHeadersInput, mcpSecretEnvInput, mcpSecretAllowedHostsInput, mcpSecretClientSecretInput)
+
+  action discoverMcpAuthAction
+    if mcpUrlInput.trim() != ""
+      actionError = ""
+      mcpStatus = ""
+      send mcpAuthDiscovered = discoverMcpAuth(mcpUrlInput.trim(), mcpAllowPrivateNet)
+
+  action afterMcpAuthDiscover
+    let err = match mcpAuthDiscovered { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+    else
+      let supported = match mcpAuthDiscovered { case some(r) => r.oauthSupported, case none => false }
+      let suggested = match mcpAuthDiscovered { case some(r) => r.suggestedScope, case none => "" }
+      let summary = match mcpAuthDiscovered { case some(r) => r.summary, case none => "" }
+      if supported
+        mcpAuthModeInput = "oauth"
+        if mcpOAuthScopesInput.trim() == "" and suggested != ""
+          mcpOAuthScopesInput = suggested
+      else
+        mcpAuthModeInput = "static"
+      mcpStatusWarning = false
+      if summary != ""
+        mcpStatus = summary
 
   action startMcpOAuthAction(serverId: string)
     actionError = ""
@@ -2671,14 +2712,17 @@ component C1App
                     row gap=8 align-items="center" testId=`cred-${p.providerId}`
                       text p.providerId flex=1 min-width=0
                       if p.configured
-                        text (p.credentialType == "oauth" ? "OAuth" : "API Key") font="-exact-footnote" color="text.success"
+                        text p.authPostureLabel font="-exact-footnote" color=(p.authPostureTone == "warning" ? "text.warning" : (p.authPostureTone == "success" ? "text.success" : "text.secondary")) testId=`cred-posture-${p.providerId}`
+                        if p.oauthAvailableHint
+                          button press=startOAuthAction(p.providerId) disabled=pending(oauthState) buttonStyle="bordered" testId=`oauth-upgrade-${p.providerId}`
+                            text "Switch to OAuth"
                         button press=askRemoveKey(p.providerId) buttonStyle="bordered" testId=`remove-key-${p.providerId}`
                           text "Revoke"
                       else
                         if p.supportsOAuth
                           button press=startOAuthAction(p.providerId) disabled=pending(oauthState) buttonStyle="bordered" testId=`oauth-signin-${p.providerId}`
                             text "Sign In"
-                        text "Not set" font="-exact-footnote" color="text.secondary"
+                        text "Not set" font="-exact-footnote" color="text.secondary" testId=`cred-posture-${p.providerId}`
 
                 section
                   header
@@ -3126,6 +3170,8 @@ component C1App
                         column flex=1 min-width=0 gap=8 padding="4px 0"
                           row gap=8 align-items="center"
                             text s.name font="-exact-body" color="text.primary" flex=1 min-width=0 line-clamp=1
+                            if s.authPostureLabel != ""
+                              text s.authPostureLabel font="-exact-caption1" color=(s.authPostureTone == "warning" ? "text.warning" : (s.authPostureTone == "success" ? "text.success" : "text.secondary")) testId=`mcp-posture-${s.serverId}`
                             text s.statusLabel font="-exact-caption1" color=(s.statusTone == "danger" ? "text.danger" : (s.statusTone == "warning" ? "text.warning" : (s.statusTone == "success" ? "text.success" : "text.secondary"))) testId=`mcp-status-${s.serverId}`
                           text `${s.serverId} · ${s.detailLabel}` font="-exact-footnote" color="text.secondary" line-clamp=2
                           if s.allowedHostsText != ""
@@ -3150,7 +3196,7 @@ component C1App
                               if s.authMode == "oauth"
                                 if s.authRequired or not s.oauthConnected
                                   button press=startMcpOAuthAction(s.serverId) disabled=pending(mcpOAuthState) appearance="none" padding="6px 12px" border-radius=8 background-color="accent.fill" opacity=(pending(mcpOAuthState) ? 0.35 : 1) testId=`oauth-connect-mcp-${s.serverId}`
-                                    text (s.oauthConnected or s.oauthRequiredScope != "" ? "Reconnect OAuth" : "Connect OAuth") font="-exact-subheadline" color="text.on-accent"
+                                    text (s.oauthRequiredScope != "" ? "Grant Scope" : (s.oauthConnected ? "Reconnect OAuth" : "Connect OAuth")) font="-exact-subheadline" color="text.on-accent"
                                 else
                                   button press=startMcpOAuthAction(s.serverId) disabled=pending(mcpOAuthState) buttonStyle="bordered" testId=`oauth-connect-mcp-${s.serverId}`
                                     text "Reconnect OAuth"
@@ -3270,6 +3316,8 @@ component C1App
                         row gap=8 align-items="center"
                           text "URL" width="6rem"
                           input value=mcpUrlInput input=editMcpUrl submit=saveMcpAction placeholder="https://mcp.example.com/mcp" aria-label="MCP server URL" testId="mcp-url-input" flex=1 min-width=0
+                          button press=discoverMcpAuthAction disabled=(mcpUrlInput.trim() == "" or pending(mcpAuthDiscovered)) buttonStyle="bordered" testId="mcp-discover-auth-btn"
+                            text "Detect Auth"
                         row gap=8 align-items="center"
                           text "Auth" width="6rem"
                           select value=mcpAuthModeInput change=pickMcpAuthMode aria-label="MCP authentication mode" testId="mcp-auth-mode-select"

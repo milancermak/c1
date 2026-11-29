@@ -120,7 +120,10 @@ use crate::mcp_client::{
     McpAuthMode, McpClientError, McpClientManager, McpTransportKind, StdioCapabilityDeniedEvent,
     is_mcp_auth_error,
 };
-use crate::mcp_oauth::{McpOAuthManager, McpOAuthRefreshError, McpOAuthStartInput};
+use crate::mcp_oauth::{
+    McpOAuthManager, McpOAuthRefreshError, McpOAuthStartInput, ShortLivedTokenProvider,
+    discover_mcp_auth_for_url,
+};
 use crate::mcp_secrets::{
     InMemoryMcpSecretStore, KeychainMcpSecretStore, KeychainMcpSecretStoreOptions, McpSecretBundle,
     McpSecretStore, McpServerSecretTransferEntry, is_disallowed_mcp_env_key,
@@ -660,6 +663,7 @@ struct SlotExecBridge {
     epoch: Arc<AtomicU64>,
     closing: Arc<AtomicBool>,
     mcp_secrets: Arc<dyn McpSecretStore>,
+    mcp_oauth: McpOAuthManager,
     change_tx: Arc<watch::Sender<u64>>,
 }
 
@@ -682,6 +686,10 @@ impl ExecExtensionDeps for SlotExecBridge {
 
     fn mcp_secret_store(&self) -> Option<Arc<dyn McpSecretStore>> {
         Some(Arc::clone(&self.mcp_secrets))
+    }
+
+    fn short_lived_token_provider(&self) -> Option<Arc<dyn ShortLivedTokenProvider>> {
+        Some(Arc::new(self.mcp_oauth.clone()))
     }
 
     fn notify_state_change(&self) {
@@ -1483,6 +1491,7 @@ async fn open_project_slot_inner(
         epoch: Arc::clone(&epoch),
         closing: Arc::clone(&closing),
         mcp_secrets: Arc::clone(&params.mcp_secrets),
+        mcp_oauth: params.mcp_oauth.clone(),
         change_tx: Arc::clone(&params.change_tx),
     };
 
@@ -5213,6 +5222,13 @@ impl C1CoreDaemon {
                 self.rpc_mcp_delete_secret(project_id, server_id, confirmed)
                     .await
             }
+            C1Request::McpDiscoverAuth {
+                url,
+                allow_private_network,
+            } => {
+                self.rpc_mcp_discover_auth(url, allow_private_network.unwrap_or(false))
+                    .await
+            }
             C1Request::McpOAuthStart {
                 project_id,
                 server_id,
@@ -5760,36 +5776,77 @@ impl C1CoreDaemon {
             all_ids.insert(model.provider);
         }
 
-        let providers = all_ids
-            .into_iter()
-            .map(|pid| {
-                let is_faux = pid == "c1-faux";
-                let kind = by_provider.get(&pid).copied();
-                let configured = is_faux || kind.is_some();
-                let cred_type = if is_faux {
-                    Some("builtin".to_owned())
-                } else {
-                    kind.map(|k| match k {
-                        CredentialKind::ApiKey => "api_key".to_owned(),
-                        CredentialKind::OAuth => "oauth".to_owned(),
-                    })
-                };
-                CredentialStatusEntry {
-                    configured,
-                    credential_type: cred_type,
-                    supports_api_key: Some(!matches!(
-                        pid.as_str(),
-                        "openai-codex"
-                            | "github-copilot"
-                            | "google-gemini-cli"
-                            | "google-antigravity"
-                    )),
-                    supports_oauth: Some(supports_oauth(&pid)),
-                    oauth_label: oauth_provider_label(&pid).map(str::to_owned),
-                    provider_id: pid,
+        let mut providers = Vec::with_capacity(all_ids.len());
+        for pid in all_ids {
+            let is_faux = pid == "c1-faux";
+            let kind = by_provider.get(&pid).copied();
+            let configured = is_faux || kind.is_some();
+            let cred_type = if is_faux {
+                Some("builtin".to_owned())
+            } else {
+                kind.map(|k| match k {
+                    CredentialKind::ApiKey => "api_key".to_owned(),
+                    CredentialKind::OAuth => "oauth".to_owned(),
+                })
+            };
+            let auth_posture = if is_faux {
+                "none"
+            } else {
+                match kind {
+                    Some(CredentialKind::OAuth) => "oauth",
+                    Some(CredentialKind::ApiKey) => "static_secret",
+                    None => "none",
                 }
-            })
-            .collect();
+            };
+            let (token_expires_at_ms, secret_updated_at_ms) = if !is_faux && kind.is_some() {
+                match self
+                    .inner
+                    .built_models
+                    .credentials
+                    .read(&pid, None)
+                    .await
+                    .ok()
+                    .flatten()
+                {
+                    Some(Credential::OAuth { expires, .. }) if expires > 0 => {
+                        (u64::try_from(expires).ok(), None)
+                    }
+                    Some(Credential::ApiKey { metadata, .. }) => (
+                        None,
+                        metadata
+                            .get("updated_at_ms")
+                            .and_then(|s| s.parse::<u64>().ok()),
+                    ),
+                    _ => (None, None),
+                }
+            } else {
+                (None, None)
+            };
+            let can_oauth = supports_oauth(&pid);
+            let oauth_available_hint = if can_oauth && auth_posture == "static_secret" {
+                Some(true)
+            } else {
+                None
+            };
+            providers.push(CredentialStatusEntry {
+                configured,
+                credential_type: cred_type,
+                auth_posture: auth_posture.to_owned(),
+                token_expires_at_ms,
+                secret_updated_at_ms,
+                oauth_available_hint,
+                supports_api_key: Some(!matches!(
+                    pid.as_str(),
+                    "openai-codex"
+                        | "github-copilot"
+                        | "google-gemini-cli"
+                        | "google-antigravity"
+                )),
+                supports_oauth: Some(can_oauth),
+                oauth_label: oauth_provider_label(&pid).map(str::to_owned),
+                provider_id: pid,
+            });
+        }
 
         C1Response::CredentialsListOk { providers }
     }
@@ -5805,10 +5862,12 @@ impl C1CoreDaemon {
         if provider.is_empty() || trimmed_key.is_empty() {
             return error_resp("invalid_argument", "providerId and apiKey are required");
         }
+        let mut metadata = BTreeMap::new();
+        metadata.insert("updated_at_ms".to_owned(), now_unix_ms().to_string());
         let cred = Credential::ApiKey {
             key: trimmed_key.into(),
             allowed_hosts: default_allowed_hosts_for_provider(provider),
-            metadata: BTreeMap::new(),
+            metadata,
         };
         match self
             .inner
@@ -10608,6 +10667,7 @@ impl C1CoreDaemon {
                         srv.secret_env_keys = meta.secret_env_keys;
                         srv.secret_allowed_hosts = meta.allowed_hosts;
                         srv.secret_revision = srv.secret_revision.saturating_add(1);
+                        srv.secret_updated_at_ms = Some(now_ms);
                         if srv.auth_mode == McpAuthMode::Static || meta.has_oauth_tokens {
                             srv.auth_required = false;
                             srv.last_error = None;
@@ -10731,6 +10791,17 @@ impl C1CoreDaemon {
         }
     }
 
+    async fn rpc_mcp_discover_auth(
+        &self,
+        url: String,
+        allow_private_network: bool,
+    ) -> C1Response {
+        match discover_mcp_auth_for_url(&url, allow_private_network).await {
+            Ok(discovery) => C1Response::McpDiscoverAuthOk { discovery },
+            Err(err) => error_resp("mcp_discover_auth_failed", err),
+        }
+    }
+
     async fn rpc_mcp_oauth_start(
         &self,
         project_id: String,
@@ -10787,6 +10858,7 @@ impl C1CoreDaemon {
                 oauth_client_id: server_cfg.oauth_client_id,
                 oauth_client_metadata_url: server_cfg.oauth_client_metadata_url,
                 oauth_scopes: server_cfg.oauth_scopes,
+                granted_scope: server_cfg.oauth_granted_scope,
                 required_scope: server_cfg.oauth_required_scope,
                 extra_scopes,
                 hint_resource_metadata_url: server_cfg.oauth_resource_metadata_url,

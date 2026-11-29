@@ -24,10 +24,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use c1_proto::browser::{BrowserMouseButton, BrowserTrustedInput};
 use c1_proto::core::{
-    AuthorityState, C1Request, C1Response, CouncilParticipantInput, McpCatalogToolView,
-    McpMoveSecretServiceView, McpOAuthFlowView, McpServerView, McpSyncResultView, MovedTarget,
-    OAuthFlowView, PolicyRuleView, ProjectModuleHookSpec, ProjectModuleToolSpec,
-    find_curated_egress_pack,
+    AuthorityState, C1Request, C1Response, CouncilParticipantInput, McpAuthDiscoveryView,
+    McpCatalogToolView, McpMoveSecretServiceView, McpOAuthFlowView, McpServerView,
+    McpSyncResultView, MovedTarget, OAuthFlowView, PolicyRuleView, ProjectModuleHookSpec,
+    ProjectModuleToolSpec, find_curated_egress_pack,
 };
 use c1_proto::exec::CapabilityKind;
 #[cfg(not(target_arch = "wasm32"))]
@@ -37,6 +37,8 @@ use c1_proto::oauth_loopback::{
 #[cfg(target_arch = "wasm32")]
 use exact_runner::Outcome;
 use exact_runner::{Answer, DataError, DataSource, Native, Store, Value};
+
+use crate::shapes::McpAuthDiscoveryReply;
 
 #[allow(dead_code, clippy::all)]
 pub(crate) mod shapes {
@@ -522,9 +524,57 @@ fn format_oauth_status_label(s: &McpServerView) -> String {
     }
 }
 
+const STATIC_KEY_STALE_MS: u64 = 90 * 24 * 60 * 60 * 1000;
+
+fn current_epoch_ms_opt() -> Option<u64> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .ok()
+            .and_then(|d| u64::try_from(d.as_millis()).ok())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        None
+    }
+}
+
+fn format_auth_posture(
+    posture: &str,
+    secret_updated_at_ms: Option<u64>,
+    ref_now_ms: Option<u64>,
+    static_label: &str,
+    none_label: &str,
+) -> (String, String) {
+    match posture {
+        "oauth" => ("OAuth".to_owned(), "success".to_owned()),
+        "static_secret" => {
+            let now_ms = current_epoch_ms_opt().or(ref_now_ms);
+            let is_stale = match (secret_updated_at_ms, now_ms) {
+                (Some(updated), Some(now)) => now.saturating_sub(updated) >= STATIC_KEY_STALE_MS,
+                _ => false,
+            };
+            if is_stale {
+                (format!("{static_label} · stale"), "warning".to_owned())
+            } else {
+                (static_label.to_owned(), "secondary".to_owned())
+            }
+        }
+        _ => (none_label.to_owned(), "muted".to_owned()),
+    }
+}
+
 fn mcp_server_view_to_row(s: McpServerView) -> McpServerRow {
     let secret_summary = format_secret_summary(&s);
     let oauth_status_label = format_oauth_status_label(&s);
+    let (auth_posture_label, auth_posture_tone) = format_auth_posture(
+        &s.auth_posture,
+        s.secret_updated_at_ms,
+        Some(s.updated_at_ms),
+        "Static key",
+        "",
+    );
     let (status_label, status_tone) = if !s.enabled {
         ("Disabled".to_owned(), "muted".to_owned())
     } else if s
@@ -580,6 +630,10 @@ fn mcp_server_view_to_row(s: McpServerView) -> McpServerRow {
         headers_text: format_header_lines(&s.headers),
         allow_private_network: s.allow_private_network,
         auth_mode: s.auth_mode,
+        auth_posture: s.auth_posture,
+        auth_posture_label,
+        auth_posture_tone,
+        oauth_available_hint: s.oauth_available_hint.unwrap_or(false),
         oauth_client_id: s.oauth_client_id.unwrap_or_default(),
         oauth_client_metadata_url: s.oauth_client_metadata_url.unwrap_or_default(),
         oauth_scopes_text: s.oauth_scopes.join(" "),
@@ -912,13 +966,32 @@ pub(crate) fn assemble_workspace_from_responses(
     let providers: Vec<ProviderRow> = match bundle.credentials {
         Some(C1Response::CredentialsListOk { providers }) => providers
             .into_iter()
-            .map(|p| ProviderRow {
-                provider_id: p.provider_id,
-                configured: p.configured,
-                credential_type: p.credential_type.unwrap_or_default(),
-                supports_api_key: p.supports_api_key.unwrap_or(true),
-                supports_o_auth: p.supports_oauth.unwrap_or(false),
-                oauth_label: p.oauth_label.unwrap_or_default(),
+            .map(|p| {
+                let (auth_posture_label, auth_posture_tone) = if p.credential_type.as_deref()
+                    == Some("builtin")
+                {
+                    ("Built-in".to_owned(), "success".to_owned())
+                } else {
+                    format_auth_posture(
+                        &p.auth_posture,
+                        p.secret_updated_at_ms,
+                        None,
+                        "API Key",
+                        "Not set",
+                    )
+                };
+                ProviderRow {
+                    provider_id: p.provider_id,
+                    configured: p.configured,
+                    credential_type: p.credential_type.unwrap_or_default(),
+                    auth_posture: p.auth_posture,
+                    auth_posture_label,
+                    auth_posture_tone,
+                    oauth_available_hint: p.oauth_available_hint.unwrap_or(false),
+                    supports_api_key: p.supports_api_key.unwrap_or(true),
+                    supports_o_auth: p.supports_oauth.unwrap_or(false),
+                    oauth_label: p.oauth_label.unwrap_or_default(),
+                }
             })
             .collect(),
         _ => Vec::new(),
@@ -1568,6 +1641,41 @@ fn mcp_oauth_reply_from_view(flow: McpOAuthFlowView) -> Value {
     .to_value()
 }
 
+fn mcp_discover_auth_reply_from_view(d: McpAuthDiscoveryView) -> Value {
+    let summary = if d.oauth_supported {
+        let issuer = d.issuer.as_deref().unwrap_or("OAuth 2.1 server");
+        match d.suggested_scope.as_deref() {
+            Some(scope) if !scope.is_empty() => {
+                format!("OAuth 2.1 supported ({issuer}) · default scope: {scope}")
+            }
+            _ => format!("OAuth 2.1 supported ({issuer})"),
+        }
+    } else {
+        "No OAuth 2.1 metadata found — using Static / None auth".to_owned()
+    };
+    McpAuthDiscoveryReply {
+        ok: true,
+        error: String::new(),
+        oauth_supported: d.oauth_supported,
+        issuer: d.issuer.unwrap_or_default(),
+        suggested_scope: d.suggested_scope.unwrap_or_default(),
+        summary,
+    }
+    .to_value()
+}
+
+pub(crate) fn err_mcp_discover_auth(message: impl Into<String>) -> Value {
+    McpAuthDiscoveryReply {
+        ok: false,
+        error: message.into(),
+        oauth_supported: false,
+        issuer: String::new(),
+        suggested_scope: String::new(),
+        summary: String::new(),
+    }
+    .to_value()
+}
+
 pub(crate) fn err_mcp_oauth(message: impl Into<String>) -> Value {
     McpOAuthFlowReply {
         ok: false,
@@ -1591,6 +1699,7 @@ pub(crate) fn error_for_source(source: &str, message: &str) -> Value {
         "moveProject" => err_move_project(message),
         "syncMcpServer" => err_mcp_sync(message),
         "startOAuth" | "pollOAuth" | "submitOAuthCode" | "cancelOAuth" => err_oauth(message),
+        "discoverMcpAuth" => err_mcp_discover_auth(message),
         "startMcpOAuth" | "pollMcpOAuth" | "submitMcpOAuth" | "cancelMcpOAuth" => {
             err_mcp_oauth(message)
         }
@@ -2651,6 +2760,15 @@ impl C1Client {
                 Ok(_) => err_oauth("Unexpected response from Core"),
                 Err(err) => err_oauth(err),
             }),
+            "discoverMcpAuth" => Some(match response {
+                Ok(C1Response::McpDiscoverAuthOk { discovery }) => {
+                    mcp_discover_auth_reply_from_view(discovery.clone())
+                }
+                Ok(C1Response::Error { message, .. })
+                | Ok(C1Response::ProjectMoved { message, .. }) => err_mcp_discover_auth(message),
+                Ok(_) => err_mcp_discover_auth("Unexpected response from Core"),
+                Err(err) => err_mcp_discover_auth(err),
+            }),
             "startMcpOAuth" | "pollMcpOAuth" | "submitMcpOAuth" | "cancelMcpOAuth" => {
                 Some(match response {
                     Ok(C1Response::McpOAuthOk { flow, .. }) => {
@@ -3630,6 +3748,27 @@ impl C1Client {
                     Ok(C1Response::Error { message, .. }) => Ok(err_oauth(message)),
                     Ok(_) => Ok(err_oauth("Unexpected response from Core")),
                     Err(err) => Ok(err_oauth(err)),
+                };
+            }
+            "discoverMcpAuth" => {
+                let url = arg_str(args, 0, source)?.trim().to_owned();
+                let allow_private_network = arg_bool(args, 1, source)?;
+                return match rpc::send_request(
+                    endpoint,
+                    &C1Request::McpDiscoverAuth {
+                        url,
+                        allow_private_network: Some(allow_private_network),
+                    },
+                ) {
+                    Ok(C1Response::McpDiscoverAuthOk { discovery }) => {
+                        Ok(mcp_discover_auth_reply_from_view(discovery))
+                    }
+                    Ok(C1Response::Error { message, .. })
+                    | Ok(C1Response::ProjectMoved { message, .. }) => {
+                        Ok(err_mcp_discover_auth(message))
+                    }
+                    Ok(_) => Ok(err_mcp_discover_auth("Unexpected response from Core")),
+                    Err(err) => Ok(err_mcp_discover_auth(err)),
                 };
             }
             "startMcpOAuth" => {

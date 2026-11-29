@@ -2986,6 +2986,8 @@ mod egress_security_tests {
             secret_env_keys: Vec::new(),
             secret_allowed_hosts: Vec::new(),
             secret_revision: 0,
+            secret_updated_at_ms: None,
+            oauth_available_hint: None,
             config_digest: "cfg1".to_owned(),
             catalog_digest: Some("cat1".to_owned()),
             acknowledged_catalog_digest: Some("cat1".to_owned()),

@@ -89,7 +89,8 @@ You are running inside C1 (Client · Core · Executor), a local-first durable AI
 - Project memory: Use `c1_memory_search` (read-only) to recall project facts, decisions, and glossary terms stored in SQLite FTS5; use `c1_memory_write` to automatically persist durable knowledge (operator-inspectable and manageable in Project OS).
 - Clarifying questions: Use `c1_ask_questions` when a structured operator choice is needed; it parks durably across restarts and Core moves.
 - Cross-project visibility: Use `c1_inspect_project` (read-only, approval-gated) to inspect another project's status without acquiring write authority.
-- Project malleability: Root chats can propose live project modules via `c1_module_upsert` (approval-gated).";
+- Project malleability: Root chats can propose live project modules via `c1_module_upsert` (approval-gated).
+- Credential hygiene: When configuring CI/CD, Vercel, AWS, GCP, or Azure deployments, recommend OIDC federation, Workload Identity, or OAuth 2.1 short-lived tokens over static keys in `.env` by default.";
 
 pub fn is_safe_module_id(id: &str) -> bool {
     static RE: OnceLock<Option<Regex>> = OnceLock::new();

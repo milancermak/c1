@@ -107,6 +107,10 @@ pub struct StoredMcpServerConfig {
     pub secret_allowed_hosts: Vec<String>,
     #[serde(default)]
     pub secret_revision: u64,
+    #[serde(default)]
+    pub secret_updated_at_ms: Option<u64>,
+    #[serde(default)]
+    pub oauth_available_hint: Option<bool>,
     pub config_digest: String,
     pub catalog_digest: Option<String>,
     pub acknowledged_catalog_digest: Option<String>,
@@ -617,6 +621,8 @@ pub fn apply_mcp_upsert_transition(
         secret_env_keys: sec_envs,
         secret_allowed_hosts: sec_allowed_hosts,
         secret_revision: next_sec_rev,
+        secret_updated_at_ms: prev.and_then(|p| p.secret_updated_at_ms),
+        oauth_available_hint: prev.and_then(|p| p.oauth_available_hint),
         config_digest,
         catalog_digest,
         acknowledged_catalog_digest,
@@ -690,6 +696,13 @@ pub fn apply_sync_diff_to_server(
 }
 
 pub fn mcp_server_to_view(server: &StoredMcpServerConfig) -> McpServerView {
+    let auth_posture = if server.auth_mode == McpAuthMode::OAuth && server.oauth_connected {
+        "oauth"
+    } else if server.has_secret {
+        "static_secret"
+    } else {
+        "none"
+    };
     McpServerView {
         server_id: server.server_id.clone(),
         name: server.name.clone(),
@@ -699,6 +712,9 @@ pub fn mcp_server_to_view(server: &StoredMcpServerConfig) -> McpServerView {
         headers: server.headers.clone(),
         allow_private_network: server.allow_private_network,
         auth_mode: server.auth_mode.as_str().to_owned(),
+        auth_posture: auth_posture.to_owned(),
+        secret_updated_at_ms: server.secret_updated_at_ms,
+        oauth_available_hint: server.oauth_available_hint,
         oauth_client_id: server.oauth_client_id.clone(),
         oauth_client_metadata_url: server.oauth_client_metadata_url.clone(),
         oauth_scopes: server.oauth_scopes.clone(),

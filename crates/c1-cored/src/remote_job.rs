@@ -30,6 +30,8 @@ use crate::exec_client::{
     parse_sandbox_tier,
 };
 use crate::malleability::{StoredTimelineEvent, c1_timeline_doc, push_timeline_event};
+use crate::mcp::c1_mcp_servers_doc;
+use crate::mcp_oauth::ShortLivedTokenProvider;
 use crate::mcp_secrets::{
     McpSecretStore, is_forbidden_mcp_header_name, is_valid_mcp_header_name,
 };
@@ -60,6 +62,10 @@ pub trait ExecExtensionDeps: Send + Sync + 'static {
     fn is_core_closing(&self) -> bool;
 
     fn mcp_secret_store(&self) -> Option<Arc<dyn McpSecretStore>> {
+        None
+    }
+
+    fn short_lived_token_provider(&self) -> Option<Arc<dyn ShortLivedTokenProvider>> {
         None
     }
 
@@ -601,6 +607,15 @@ async fn resolve_exec_job_capabilities(
                 "Host-local credential store is unavailable for exec_job proxy bindings".to_owned(),
             );
         };
+        let mcp_servers_state = if root_exists {
+            ctx.session
+                .snapshot_conversation(c1_mcp_servers_doc(), ROOT_CONVERSATION_ID, &ctx.context)
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
         let mut used_tokens = BTreeSet::new();
         let mut seen_servers = BTreeSet::new();
         for raw_srv in credentials {
@@ -617,24 +632,65 @@ async fn resolve_exec_job_capabilities(
                         "No host-local credential bundle found for '{sid}'. Configure it via mcp.set_secret first."
                     )
                 })?;
-            if bundle.allowed_hosts.is_empty() {
-                return Err(format!(
-                    "Refusing to bind credential '{sid}' into exec_job because allowedHosts is empty; bind explicit allowedHosts first"
-                ));
-            }
+
+            let allow_private_net = mcp_servers_state
+                .as_ref()
+                .and_then(|d| d.items.get(&sid))
+                .is_some_and(|s| s.allow_private_network);
+
+            let oauth_lease = if bundle.oauth.is_some() {
+                let Some(token_provider) = deps.short_lived_token_provider() else {
+                    return Err(format!(
+                        "Short-lived OAuth token provider is unavailable for credential '{sid}'"
+                    ));
+                };
+                token_provider
+                    .resolve_proxy_token(deps.project_id(), &sid, allow_private_net)
+                    .await?
+            } else {
+                None
+            };
+
             let mut clean_secret_hosts = Vec::new();
+            let mut seen_secret_hosts = BTreeSet::new();
             for host in &bundle.allowed_hosts {
-                if let Ok(norm) = c1_proto::core::normalize_egress_host_pattern(host) {
+                if let Ok(norm) = c1_proto::core::normalize_egress_host_pattern(host)
+                    && seen_secret_hosts.insert(norm.clone())
+                {
                     allowed_hosts_set.insert(norm.clone());
                     clean_secret_hosts.push(norm);
                 }
             }
+            if let Some(ref lease) = oauth_lease {
+                for host in &lease.allowed_hosts {
+                    if let Ok(norm) = c1_proto::core::normalize_egress_host_pattern(host)
+                        && seen_secret_hosts.insert(norm.clone())
+                    {
+                        allowed_hosts_set.insert(norm.clone());
+                        clean_secret_hosts.push(norm);
+                    }
+                }
+            }
             if clean_secret_hosts.is_empty() {
                 return Err(format!(
-                    "Refusing to bind credential '{sid}' into exec_job because no valid allowedHosts remain after validation"
+                    "Refusing to bind credential '{sid}' into exec_job because allowedHosts is empty; bind explicit allowedHosts first"
                 ));
             }
             let srv_slug = sanitize_proxy_token_segment(&sid, 32);
+
+            if let Some(lease) = oauth_lease {
+                let placeholder = allocate_exec_placeholder_token(
+                    &mut used_tokens,
+                    &format!("{srv_slug}_OAUTH_TOKEN"),
+                    &srv_slug,
+                );
+                bound_secrets.push(ProxySecretBinding {
+                    placeholder_token: placeholder,
+                    header_name: lease.header_name,
+                    secret_material: lease.header_value,
+                    allowed_hosts: clean_secret_hosts.clone(),
+                });
+            }
 
             if let Some(ref bearer) = bundle.bearer_token {
                 let placeholder = allocate_exec_placeholder_token(

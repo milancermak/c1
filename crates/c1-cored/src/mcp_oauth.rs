@@ -12,7 +12,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use c1_proto::core::{McpOAuthFlowView, normalize_egress_host_pattern};
+use c1_proto::core::{McpAuthDiscoveryView, McpOAuthFlowView, normalize_egress_host_pattern};
+use c1_proto::exec::SecretValue;
 use c1_proto::oauth_loopback::{constant_time_eq, validate_loopback_redirect_uri};
 use futures_util::StreamExt;
 use rpi_ai::generate_pkce;
@@ -27,6 +28,7 @@ use crate::mcp_ssrf::{
     MCP_DEFAULT_CONNECT_TIMEOUT_MS, build_pinned_mcp_http_client, validate_cimd_url,
     validate_mcp_oauth_http_url, validate_mcp_oauth_url_syntax,
 };
+use crate::shared::BoxFuture;
 
 pub const MCP_OAUTH_SPEC_VERSION: &str = "2025-11-25";
 pub const MCP_OAUTH_MAX_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -553,7 +555,97 @@ struct DiscoveredOAuthMetadata {
     client_id_metadata_document_supported: bool,
     authorization_response_iss_parameter_supported: bool,
     token_endpoint_auth_methods_supported: Vec<String>,
+    scopes_supported: Vec<String>,
     suggested_scope: Option<String>,
+}
+
+fn is_read_only_scope_token(scope: &str) -> bool {
+    let lower = scope.trim().to_ascii_lowercase();
+    matches!(lower.as_str(), "read" | "readonly" | "read_only" | "read-only")
+        || lower.ends_with(":read")
+        || lower.ends_with(".read")
+        || lower.ends_with(":readonly")
+        || lower.ends_with(".readonly")
+        || lower.ends_with(":read_only")
+        || lower.starts_with("read:")
+        || lower.starts_with("read.")
+        || lower.starts_with("read_")
+}
+
+/// Prefer explicit read-only scopes when a server advertises both read and write scopes
+/// so initial OAuth sign-in follows least privilege and steps up on `insufficient_scope`.
+pub fn select_minimal_default_scopes(scopes: &[String]) -> Option<String> {
+    let mut cleaned: Vec<&str> = Vec::new();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for raw in scopes {
+        for tok in raw.split_whitespace() {
+            if !tok.is_empty() && seen.insert(tok) {
+                cleaned.push(tok);
+            }
+        }
+    }
+    if cleaned.is_empty() {
+        return None;
+    }
+    let read_only: Vec<&str> = cleaned
+        .iter()
+        .copied()
+        .filter(|s| is_read_only_scope_token(s))
+        .collect();
+    if !read_only.is_empty() && read_only.len() < cleaned.len() {
+        Some(read_only.join(" "))
+    } else {
+        Some(cleaned.join(" "))
+    }
+}
+
+/// Probes an MCP server URL for RFC 9728 / RFC 8414 OAuth 2.1 metadata before asking the operator
+/// for a static key. Fails closed (`Err`) on invalid URLs or SSRF-blocked addresses; returns
+/// `Ok(McpAuthDiscoveryView { oauth_supported: false, .. })` when OAuth metadata is simply absent.
+pub async fn discover_mcp_auth_for_url(
+    server_url: &str,
+    allow_private_network: bool,
+) -> Result<McpAuthDiscoveryView, String> {
+    let trimmed = server_url.trim();
+    let _ = validate_mcp_oauth_url_syntax(trimmed, allow_private_network)?;
+    let _ = validate_mcp_oauth_http_url(trimmed, allow_private_network)
+        .await
+        .map_err(|err| err.to_string())?;
+
+    match discover_mcp_oauth_metadata(trimmed, allow_private_network, None).await {
+        Ok(meta) => Ok(McpAuthDiscoveryView {
+            oauth_supported: true,
+            issuer: Some(meta.issuer),
+            resource: Some(meta.resource),
+            scopes_supported: meta.scopes_supported,
+            suggested_scope: meta.suggested_scope,
+            supports_dcr: meta.registration_endpoint.is_some(),
+            supports_cimd: meta.client_id_metadata_document_supported,
+            token_endpoint_auth_methods: meta.token_endpoint_auth_methods_supported,
+            detail: None,
+        }),
+        Err(err) => {
+            if err.contains("blocked by SSRF")
+                || err.contains("SSRF")
+                || err.contains("private network")
+                || err.contains("loopback")
+            {
+                Err(err)
+            } else {
+                Ok(McpAuthDiscoveryView {
+                    oauth_supported: false,
+                    issuer: None,
+                    resource: None,
+                    scopes_supported: Vec::new(),
+                    suggested_scope: None,
+                    supports_dcr: false,
+                    supports_cimd: false,
+                    token_endpoint_auth_methods: Vec::new(),
+                    detail: Some(err),
+                })
+            }
+        }
+    }
 }
 
 async fn discover_mcp_oauth_metadata(
@@ -781,20 +873,13 @@ async fn discover_mcp_oauth_metadata(
         );
     }
 
-    let suggested_scope = challenge_scope.or_else(|| {
-        let joined: Vec<&str> = prm
-            .scopes_supported
-            .iter()
-            .map(String::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .collect();
-        if joined.is_empty() {
-            None
-        } else {
-            Some(joined.join(" "))
-        }
-    });
+    let scopes_supported: Vec<String> = prm
+        .scopes_supported
+        .iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let suggested_scope = challenge_scope.or_else(|| select_minimal_default_scopes(&scopes_supported));
 
     Ok(DiscoveredOAuthMetadata {
         resource: canonical_resource,
@@ -808,6 +893,7 @@ async fn discover_mcp_oauth_metadata(
         authorization_response_iss_parameter_supported: as_meta
             .authorization_response_iss_parameter_supported,
         token_endpoint_auth_methods_supported: as_meta.token_endpoint_auth_methods_supported,
+        scopes_supported,
         suggested_scope,
     })
 }
@@ -842,6 +928,7 @@ fn select_client_auth_method(
 fn merge_scope_list(
     extra_scopes: &[String],
     required_scope: Option<&str>,
+    granted_scope: Option<&str>,
     configured_scopes: &[String],
     discovered_scope: Option<&str>,
 ) -> Option<String> {
@@ -858,6 +945,9 @@ fn merge_scope_list(
 
         for s in configured_scopes {
             push_tokens(s);
+        }
+        if let Some(granted) = granted_scope {
+            push_tokens(granted);
         }
         if let Some(req) = required_scope {
             push_tokens(req);
@@ -1082,6 +1172,7 @@ pub struct McpOAuthStartInput {
     pub oauth_client_id: Option<String>,
     pub oauth_client_metadata_url: Option<String>,
     pub oauth_scopes: Vec<String>,
+    pub granted_scope: Option<String>,
     pub required_scope: Option<String>,
     pub extra_scopes: Vec<String>,
     pub hint_resource_metadata_url: Option<String>,
@@ -1867,6 +1958,7 @@ impl McpOAuthManager {
         let requested_scope = merge_scope_list(
             &input.extra_scopes,
             input.required_scope.as_deref(),
+            input.granted_scope.as_deref(),
             &input.oauth_scopes,
             discovered.suggested_scope.as_deref(),
         );
@@ -2136,6 +2228,88 @@ impl McpOAuthManager {
         {
             let _ = rx.await;
         }
+    }
+}
+
+/// Fresh short-lived token lease ready to bind into outer `c1-execd`'s zero-secret egress proxy.
+#[derive(Debug, Clone)]
+pub struct ShortLivedTokenLease {
+    pub header_name: String,
+    pub header_value: SecretValue,
+    pub allowed_hosts: Vec<String>,
+    pub expires_at_ms: Option<u64>,
+}
+
+/// Extensible short-lived credential provider for `c1-execd` proxy bindings (backed by
+/// `McpOAuthManager` today; ready for GitHub App / AWS STS / GCP short-lived token minters).
+pub trait ShortLivedTokenProvider: Send + Sync {
+    fn resolve_proxy_token<'a>(
+        &'a self,
+        project_id: &'a str,
+        server_id: &'a str,
+        allow_private_network: bool,
+    ) -> BoxFuture<'a, Result<Option<ShortLivedTokenLease>, String>>;
+}
+
+impl ShortLivedTokenProvider for McpOAuthManager {
+    fn resolve_proxy_token<'a>(
+        &'a self,
+        project_id: &'a str,
+        server_id: &'a str,
+        allow_private_network: bool,
+    ) -> BoxFuture<'a, Result<Option<ShortLivedTokenLease>, String>> {
+        Box::pin(async move {
+            let outcome = self
+                .ensure_valid_bundle(project_id, server_id, allow_private_network, None)
+                .await
+                .map_err(|err| match err {
+                    McpOAuthRefreshError::AuthRequired(msg)
+                    | McpOAuthRefreshError::Transient(msg) => msg,
+                })?;
+
+            let Some(oauth) = outcome.bundle.oauth.as_ref() else {
+                return Ok(None);
+            };
+            let Some(access_token) = oauth
+                .access_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return Err(format!(
+                    "OAuth credential for '{server_id}' has no valid access token; reconnect OAuth"
+                ));
+            };
+
+            let token_type = oauth
+                .token_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Bearer");
+
+            let mut hosts: Vec<String> = outcome
+                .bundle
+                .allowed_hosts
+                .iter()
+                .filter_map(|h| normalize_egress_host_pattern(h).ok())
+                .collect();
+            if hosts.is_empty()
+                && let Some(resource) = oauth.resource.as_deref()
+                && let Ok(parsed) = Url::parse(resource)
+                && let Some(host_str) = parsed.host_str()
+                && let Ok(norm) = normalize_egress_host_pattern(host_str)
+            {
+                hosts.push(norm);
+            }
+
+            Ok(Some(ShortLivedTokenLease {
+                header_name: "Authorization".to_owned(),
+                header_value: SecretValue::new(format!("{token_type} {access_token}")),
+                allowed_hosts: hosts,
+                expires_at_ms: oauth.expires_at_ms,
+            }))
+        })
     }
 }
 
@@ -2599,5 +2773,92 @@ mod tests {
         let err_http = validate_mcp_oauth_url_syntax("http://evil.example.com/prm", false)
             .expect_err("expected http:// to fail");
         assert!(err_http.contains("SSRF policy"), "got {err_http:?}");
+    }
+
+    #[test]
+    fn minimal_scope_selection_prefers_read_only_and_step_up_preserves_granted_scopes() {
+        let mixed = vec![
+            "tools:read".to_owned(),
+            "tools:write".to_owned(),
+            "issues.read".to_owned(),
+            "issues.write".to_owned(),
+        ];
+        assert_eq!(
+            select_minimal_default_scopes(&mixed).as_deref(),
+            Some("tools:read issues.read")
+        );
+
+        let all_custom = vec!["custom:a".to_owned(), "custom:b".to_owned()];
+        assert_eq!(
+            select_minimal_default_scopes(&all_custom).as_deref(),
+            Some("custom:a custom:b")
+        );
+
+        let stepped = merge_scope_list(
+            &[],
+            Some("tools:write"),
+            Some("tools:read issues.read"),
+            &[],
+            Some("tools:read"),
+        );
+        assert_eq!(stepped.as_deref(), Some("tools:read issues.read tools:write"));
+    }
+
+    #[tokio::test]
+    async fn discover_mcp_auth_fails_closed_on_ssrf_and_short_lived_provider_binds_or_rejects() {
+        let ssrf_err = discover_mcp_auth_for_url("http://127.0.0.1:9999/mcp", false)
+            .await
+            .expect_err("loopback discovery must fail closed when allow_private_network=false");
+        assert!(ssrf_err.contains("SSRF"), "got {ssrf_err}");
+
+        let store = Arc::new(crate::mcp_secrets::InMemoryMcpSecretStore::new());
+        let mut valid_oauth = McpOAuthCredentials::default();
+        valid_oauth.access_token = Some("short-lived-access-1".to_owned());
+        valid_oauth.expires_at_ms = Some(now_unix_ms() + 600_000);
+        valid_oauth.token_type = Some("Bearer".to_owned());
+        valid_oauth.scope = Some("tools:read".to_owned());
+        valid_oauth.issuer = Some("https://auth.example.com".to_owned());
+        valid_oauth.token_endpoint = Some("https://auth.example.com/token".to_owned());
+        valid_oauth.resource = Some("https://mcp.example.com/v1".to_owned());
+        valid_oauth.client_id = Some("cid-1".to_owned());
+        valid_oauth.token_endpoint_auth_method = Some("none".to_owned());
+        let mut valid_bundle = McpSecretBundle::default();
+        valid_bundle.oauth = Some(valid_oauth);
+        store
+            .set_secret("proj-1", "linear", valid_bundle)
+            .await
+            .expect("store valid oauth bundle");
+
+        let mgr = McpOAuthManager::new(store.clone());
+        let lease = mgr
+            .resolve_proxy_token("proj-1", "linear", false)
+            .await
+            .expect("resolve valid short-lived token")
+            .expect("expected Some(lease)");
+        assert_eq!(lease.header_name, "Authorization");
+        assert_eq!(lease.header_value.expose(), "Bearer short-lived-access-1");
+        assert_eq!(lease.allowed_hosts, vec!["mcp.example.com".to_owned()]);
+
+        // Expired token with no refresh token must fail closed (never silently fall back).
+        let mut expired_oauth = McpOAuthCredentials::default();
+        expired_oauth.access_token = Some("expired-access".to_owned());
+        expired_oauth.expires_at_ms = Some(1_000);
+        expired_oauth.token_type = Some("Bearer".to_owned());
+        expired_oauth.resource = Some("https://mcp.example.com/v1".to_owned());
+        let mut expired_bundle = McpSecretBundle::default();
+        expired_bundle.oauth = Some(expired_oauth);
+        store
+            .set_secret("proj-1", "expired-srv", expired_bundle)
+            .await
+            .expect("store expired bundle");
+        let err = mgr
+            .resolve_proxy_token("proj-1", "expired-srv", false)
+            .await
+            .expect_err("expired oauth token without refresh must fail closed");
+        assert!(
+            err.to_ascii_lowercase().contains("expired")
+                || err.to_ascii_lowercase().contains("reconnect"),
+            "unexpected error: {err}"
+        );
     }
 }

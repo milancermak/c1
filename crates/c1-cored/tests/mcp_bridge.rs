@@ -634,6 +634,8 @@ async fn streamable_http_mcp_server_catalog_fts5_invoke_and_rug_pull_detection()
         secret_env_keys: Vec::new(),
         secret_allowed_hosts: meta.allowed_hosts.clone(),
         secret_revision: 1,
+        secret_updated_at_ms: None,
+        oauth_available_hint: None,
         config_digest: cfg_digest,
         catalog_digest: None,
         acknowledged_catalog_digest: None,
@@ -1185,6 +1187,8 @@ async fn sandboxed_stdio_spawner_multiplexing_and_turn_tail_kv_hygiene() {
         secret_env_keys: Vec::new(),
         secret_allowed_hosts: Vec::new(),
         secret_revision: 0,
+        secret_updated_at_ms: None,
+        oauth_available_hint: None,
         config_digest: "d".to_owned(),
         catalog_digest: Some(compute_catalog_digest(&[McpRawTool {
             name: "ping".to_owned(),

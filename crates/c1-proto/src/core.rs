@@ -59,6 +59,10 @@ pub struct ModelCatalogEntry {
     pub configured: bool,
 }
 
+fn default_auth_posture() -> String {
+    "none".to_owned()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CredentialStatusEntry {
@@ -66,6 +70,14 @@ pub struct CredentialStatusEntry {
     pub configured: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_type: Option<String>,
+    #[serde(default = "default_auth_posture")]
+    pub auth_posture: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_expires_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_updated_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_available_hint: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_api_key: Option<bool>,
     #[serde(
@@ -1043,6 +1055,28 @@ fn default_mcp_auth_mode() -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct McpAuthDiscoveryView {
+    pub oauth_supported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes_supported: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_scope: Option<String>,
+    #[serde(default)]
+    pub supports_dcr: bool,
+    #[serde(default)]
+    pub supports_cimd: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub token_endpoint_auth_methods: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct McpServerView {
     pub server_id: String,
     pub name: String,
@@ -1056,6 +1090,12 @@ pub struct McpServerView {
     pub allow_private_network: bool,
     #[serde(default = "default_mcp_auth_mode")]
     pub auth_mode: String,
+    #[serde(default = "default_auth_posture")]
+    pub auth_posture: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_updated_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_available_hint: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth_client_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1681,6 +1721,12 @@ pub enum C1Request {
         server_id: String,
         confirmed: bool,
     },
+    #[serde(rename = "mcp.discover_auth", rename_all = "camelCase")]
+    McpDiscoverAuth {
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_private_network: Option<bool>,
+    },
     #[serde(rename = "mcp.oauth_start", rename_all = "camelCase")]
     McpOAuthStart {
         project_id: String,
@@ -1989,6 +2035,8 @@ pub enum C1Response {
     },
     #[serde(rename = "mcp.catalog_search.ok", rename_all = "camelCase")]
     McpCatalogSearchOk { tools: Vec<McpCatalogToolView> },
+    #[serde(rename = "mcp.discover_auth.ok", rename_all = "camelCase")]
+    McpDiscoverAuthOk { discovery: McpAuthDiscoveryView },
     #[serde(rename = "mcp.oauth.ok", rename_all = "camelCase")]
     McpOAuthOk {
         flow: Box<McpOAuthFlowView>,
