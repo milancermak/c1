@@ -270,6 +270,14 @@ shape BrowserHandoffItem
   url: string
   reason: string
 
+shape BrowserSavedLoginRow
+  key: string
+  profileId: string
+  origin: string
+  usernameHint: string
+  hasTotp: bool
+  autoSaveDisabled: bool
+
 shape BrowserFrameReply
   ok: bool
   error: string
@@ -283,6 +291,7 @@ shape BrowserFrameReply
   frameDataUrl: string
   frameWidth: number
   frameHeight: number
+  savedLoginOrigin: string
 
 shape LiveEvent
   seq: number
@@ -346,6 +355,8 @@ shape WorkspaceSnapshot
   completedMcpOauthError: string
   browserTabs: BrowserTabRow[]
   browserHandoffs: BrowserHandoffItem[]
+  browserSavedLogins: BrowserSavedLoginRow[]
+  attachedBrowserProfiles: string[]
 
 shape Ack
   ok: bool
@@ -418,6 +429,12 @@ component C1App
   state browserHandoffActive = false
   state browserHandoffReason = ""
   state browserActiveHandoffId = ""
+  state browserSavedToastOrigin = ""
+  state browserSavedToastProfile = ""
+  state browserTotpEditKey = ""
+  state browserTotpEditProfile = ""
+  state browserTotpEditOrigin = ""
+  state browserTotpInput = ""
   state viewportWidth = 1280
   state draft = ""
   state draftSeeded = false
@@ -609,6 +626,8 @@ component C1App
   mutation browserFrame as shape BrowserFrameReply refreshes workspace then afterBrowserFrame
   mutation browserTabPicked as shape Ack refreshes workspace then afterBrowserTabPick
   mutation browserTabClosed as shape Ack refreshes workspace then afterBrowserTabClose
+  mutation browserLoginRemoved as shape Ack refreshes workspace then afterBrowserLoginRemove
+  mutation browserTotpSaved as shape Ack refreshes workspace then afterBrowserTotpSave
 
   derive activeDraft = draftSeeded ? draft : workspace.draft
   derive lastMessageId = match workspace.messages.at(-1) { case some(m) => m.id, case none => "" }
@@ -2178,6 +2197,75 @@ component C1App
         if fW > 0 and fH > 0
           browserFrameWidth = fW
           browserFrameHeight = fH
+        let savedOrig = match browserFrame { case some(r) => r.savedLoginOrigin, case none => "" }
+        if savedOrig != ""
+          browserSavedToastOrigin = savedOrig
+          browserSavedToastProfile = match browserFrame { case some(r) => r.profileId, case none => effectiveBrowserProfileId }
+
+  action dismissToastBrowserLogin
+    browserSavedToastOrigin = ""
+    browserSavedToastProfile = ""
+
+  action removeToastBrowserLogin
+    let orig = browserSavedToastOrigin
+    let prof = browserSavedToastProfile == "" ? effectiveBrowserProfileId : browserSavedToastProfile
+    browserSavedToastOrigin = ""
+    browserSavedToastProfile = ""
+    if orig != "" and workspace.connected
+      send browserLoginRemoved = deleteBrowserLogin(prof, orig, true)
+
+  action removeSavedBrowserLogin(profileId: string, origin: string, disableAutoSave: bool)
+    if workspace.connected
+      actionError = ""
+      if browserSavedToastOrigin == origin and (browserSavedToastProfile == "" or browserSavedToastProfile == profileId)
+        browserSavedToastOrigin = ""
+        browserSavedToastProfile = ""
+      send browserLoginRemoved = deleteBrowserLogin(profileId, origin, disableAutoSave)
+
+  action afterBrowserLoginRemove
+    let err = match browserLoginRemoved { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+
+  action openBrowserTotpEditor(key: string, profileId: string, origin: string)
+    actionError = ""
+    browserTotpEditKey = key
+    browserTotpEditProfile = profileId
+    browserTotpEditOrigin = origin
+    browserTotpInput = ""
+
+  action cancelBrowserTotpEditor
+    browserTotpEditKey = ""
+    browserTotpEditProfile = ""
+    browserTotpEditOrigin = ""
+    browserTotpInput = ""
+
+  action editBrowserTotpInput(v: string)
+    browserTotpInput = v
+
+  action saveBrowserTotpAction
+    let sec = browserTotpInput.trim()
+    let prof = browserTotpEditProfile
+    let orig = browserTotpEditOrigin
+    if sec != "" and prof != "" and orig != "" and workspace.connected
+      actionError = ""
+      browserTotpInput = ""
+      send browserTotpSaved = setBrowserLoginTotp(prof, orig, sec)
+
+  action clearBrowserTotpAction(profileId: string, origin: string)
+    if workspace.connected
+      actionError = ""
+      send browserTotpSaved = setBrowserLoginTotp(profileId, origin, "")
+
+  action afterBrowserTotpSave
+    let err = match browserTotpSaved { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+    else
+      browserTotpEditKey = ""
+      browserTotpEditProfile = ""
+      browserTotpEditOrigin = ""
+      browserTotpInput = ""
 
   view
     main navigationKey=`${top(nav).id}` navigationBack="sheet-back" resize=onRootResize interactive-widget="resizes-content" width="100%" height="100%" -exact-mode=`light-theme=${lightTheme} dark-theme=${darkTheme}` background-color="surface.canvas" color="text.primary" testId="app"
@@ -2439,6 +2527,14 @@ component C1App
                       button press=toggleBrowserHandoffAction disabled=(not workspace.connected or workspace.readOnly or effectiveBrowserTabId == "") buttonStyle=(effectiveHandoffActive ? "bordered-prominent" : "bordered") testId="browser-handoff-btn"
                         text (effectiveHandoffActive ? "Hand back" : "Step in")
 
+                    if browserSavedToastOrigin != ""
+                      row gap=8 padding="6px 10px" background-color="surface.elevated" border-bottom="1px solid border.subtle" align-items="center" testId="browser-saved-login-toast"
+                        text `Saved login for ${browserSavedToastOrigin}` font="-exact-caption1" color="text.success" flex=1 min-width=0 line-clamp=1
+                        button press=removeToastBrowserLogin disabled=pending(browserLoginRemoved) buttonStyle="bordered" destructive=true testId="browser-saved-login-remove"
+                          text "Remove"
+                        button press=dismissToastBrowserLogin buttonStyle="bordered" testId="browser-saved-login-dismiss"
+                          text "Dismiss"
+
                     if effectiveHandoffActive
                       row gap=8 padding="6px 10px" background-color="surface.warn" border-bottom="1px solid border.subtle" align-items="center" testId="browser-handoff-status"
                         text (effectiveHandoffReason == "" ? "Waiting on you" : `Waiting on you · ${effectiveHandoffReason}`) font="-exact-caption1" color="text.warning" flex=1 min-width=0
@@ -2583,6 +2679,40 @@ component C1App
                           button press=startOAuthAction(p.providerId) disabled=pending(oauthState) buttonStyle="bordered" testId=`oauth-signin-${p.providerId}`
                             text "Sign In"
                         text "Not set" font="-exact-footnote" color="text.secondary"
+
+                section
+                  header
+                    text "Browser Logins"
+                  if workspace.browserSavedLogins.length == 0
+                    row testId="browser-logins-empty"
+                      text "No saved website logins" font="-exact-footnote" color="text.secondary"
+                  for lg in workspace.browserSavedLogins key=lg.key
+                    row testId=`browser-login-${lg.key}`
+                      column flex=1 min-width=0 gap=6 padding="4px 0"
+                        row gap=8 align-items="center"
+                          column flex=1 min-width=0
+                            text lg.origin font="-exact-body" color="text.primary" line-clamp=1
+                            text (lg.autoSaveDisabled ? `${lg.profileId} · Auto-save off` : (lg.usernameHint == "" ? lg.profileId : `${lg.profileId} · ${lg.usernameHint}`)) font="-exact-footnote" color="text.secondary" line-clamp=1
+                          if lg.autoSaveDisabled
+                            button press=removeSavedBrowserLogin(lg.profileId, lg.origin, false) disabled=pending(browserLoginRemoved) buttonStyle="bordered" testId=`enable-autosave-${lg.key}`
+                              text "Allow Auto-Save"
+                          else
+                            if lg.hasTotp
+                              text "2FA" font="-exact-footnote" color="text.success" testId=`totp-badge-${lg.key}`
+                              button press=clearBrowserTotpAction(lg.profileId, lg.origin) disabled=pending(browserTotpSaved) buttonStyle="bordered" testId=`clear-totp-${lg.key}`
+                                text "Clear 2FA"
+                            else
+                              button press=openBrowserTotpEditor(lg.key, lg.profileId, lg.origin) buttonStyle="bordered" testId=`add-totp-${lg.key}`
+                                text "2FA"
+                            button press=removeSavedBrowserLogin(lg.profileId, lg.origin, false) disabled=pending(browserLoginRemoved) buttonStyle="bordered" destructive=true testId=`remove-browser-login-${lg.key}`
+                              text "Remove"
+                        if browserTotpEditKey == lg.key
+                          row gap=8 align-items="center" testId=`totp-editor-${lg.key}`
+                            input type="password" value=browserTotpInput input=editBrowserTotpInput submit=saveBrowserTotpAction placeholder="otpauth://totp/… or setup key" aria-label="2FA setup key" testId="browser-totp-input" flex=1 min-width=0
+                            button press=cancelBrowserTotpEditor buttonStyle="bordered" testId="browser-totp-cancel-btn"
+                              text "Cancel"
+                            button press=saveBrowserTotpAction disabled=(browserTotpInput.trim() == "" or pending(browserTotpSaved)) appearance="none" padding="6px 12px" border-radius=8 background-color="accent.fill" opacity=(browserTotpInput.trim() == "" ? 0.35 : 1) testId="browser-totp-save-btn"
+                              text "Save" font="-exact-subheadline" color="text.on-accent"
 
                 section
                   header
@@ -3603,6 +3733,14 @@ component C1App
               input value=browserUrlInput input=editBrowserUrl submit=submitBrowserUrl placeholder="https://" aria-label="Browser URL" testId="browser-sheet-url-input" flex=1 min-width=0
               button press=newBrowserTabAction disabled=(not workspace.connected or workspace.readOnly) buttonStyle="bordered" testId="browser-sheet-new-tab-btn"
                 text "+"
+
+            if browserSavedToastOrigin != ""
+              row gap=8 padding="6px 12px" background-color="surface.elevated" border-bottom="1px solid border.subtle" align-items="center" testId="browser-sheet-saved-login-toast"
+                text `Saved login for ${browserSavedToastOrigin}` font="-exact-caption1" color="text.success" flex=1 min-width=0 line-clamp=1
+                button press=removeToastBrowserLogin disabled=pending(browserLoginRemoved) buttonStyle="bordered" destructive=true testId="browser-sheet-saved-login-remove"
+                  text "Remove"
+                button press=dismissToastBrowserLogin buttonStyle="bordered" testId="browser-sheet-saved-login-dismiss"
+                  text "Dismiss"
 
             column flex=1 min-height=0 position="relative" align-items="center" justify-content="center" background-color="surface.elevated" resize=onBrowserViewportResize pointerdown=onBrowserViewportPointer wheel=onBrowserViewportWheel touch-action="none" testId="browser-sheet-viewport"
               if browserFrameUrl != ""

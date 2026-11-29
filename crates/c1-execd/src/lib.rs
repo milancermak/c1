@@ -517,12 +517,7 @@ pub async fn handle_client<C: RpcConnection>(
 ) {
     let (_peer, mut reader, mut write_half) =
         conn.into_json_stream(DEFAULT_MAX_FRAME_BYTES).into_parts();
-    let browser_mgr = sandbox_ctx.browser_manager.clone().unwrap_or_else(|| {
-        c1_browser::BrowserManager::spawn(
-            sandbox_ctx.state_dir.clone(),
-            sandbox_ctx.state_dir.join("browser-cache"),
-        )
-    });
+    let browser_mgr = sandbox_ctx.resolve_browser_manager();
 
     loop {
         let req: ExecRequest = match reader.recv_json().await {

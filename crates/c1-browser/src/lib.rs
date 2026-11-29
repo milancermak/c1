@@ -10,6 +10,7 @@ pub mod installer;
 pub mod profiles;
 pub mod settle_and_ax;
 pub mod ssrf;
+pub mod vault;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -37,6 +38,10 @@ use crate::settle_and_ax::{
     compute_since_last_diff, render_reading_mode,
 };
 use crate::ssrf::{NavigationPolicyError, detect_bot_challenge, validate_navigation_url};
+use crate::vault::{
+    TabVaultCaptureState, check_and_promote_login_success, execute_origin_pinned_autofill,
+    sample_operator_inputs_before_submit,
+};
 
 const SETTLE_TIMEOUT_MS: u64 = 12_000;
 const SETTLE_POLL_MS: u64 = 80;
@@ -95,6 +100,7 @@ struct TabState {
     screencast_running: bool,
     latest_screencast_jpeg: Option<(String, u32, u32)>,
     images_blocked: bool,
+    vault_capture: TabVaultCaptureState,
 }
 
 struct ProfileInstance {
@@ -605,6 +611,7 @@ async fn attach_and_enable_tab(
             screencast_running: false,
             latest_screencast_jpeg: None,
             images_blocked: true,
+            vault_capture: TabVaultCaptureState::default(),
         },
     );
     Ok(tab_id)
@@ -1210,6 +1217,26 @@ async fn execute_op(
             profile_id,
             origin: norm_origin,
             cleared_cookies: cleared,
+        });
+    }
+
+    if let BrowserOpRequest::CheckProfileState { profile_id } = op {
+        validate_profile_id(&profile_id)
+            .map_err(|m| BrowserFailure::plain("invalid_profile", m))?;
+        let user_data = state_dir
+            .join("browser-profiles")
+            .join(&profile_id)
+            .join("user-data");
+        let has_disk_cookies = user_data.join("Default").join("Cookies").exists()
+            || user_data.join("Default").join("Network").join("Cookies").exists();
+        let has_live_nonblank = instances.get(&profile_id).is_some_and(|inst| {
+            inst.tabs
+                .values()
+                .any(|t| !t.url.is_empty() && t.url != "about:blank")
+        });
+        return Ok(BrowserOpResponse::ProfileState {
+            profile_id,
+            has_existing_data: has_disk_cookies || has_live_nonblank,
         });
     }
 
@@ -1897,6 +1924,7 @@ async fn execute_op(
         } => {
             let tid = resolve_tab_id(inst, tab_id.as_deref())?;
             let cdp = inst.cdp.clone();
+            let prof_id = inst.profile_id.clone();
             let tab = inst
                 .tabs
                 .get_mut(&tid)
@@ -1926,6 +1954,16 @@ async fn execute_op(
                     tab.screencast_running = true;
                 }
             } else {
+                check_and_promote_login_success(
+                    &cdp,
+                    &tab.session_id,
+                    &prof_id,
+                    &mut tab.vault_capture,
+                )
+                .await;
+                tab.vault_capture.pending_login = None;
+                tab.vault_capture.pending_usernames.clear();
+
                 // Ghost handoff resume invariant (`oxibrowser` pattern): invalidate all pre-handoff
                 // `@eN` refs and bump `snapshot_epoch` so the agent MUST take a fresh observation!
                 tab.handoff_active = false;
@@ -1940,9 +1978,10 @@ async fn execute_op(
                 }
             }
 
+            let captured_login = tab.vault_capture.ready_captured_login.take();
             let frame = capture_or_cached_jpeg(&cdp, tab, Some(1280), Some(800)).await;
             Ok(BrowserOpResponse::HandoffState {
-                profile_id: inst.profile_id.clone(),
+                profile_id: prof_id,
                 tab_id: tab.tab_id.clone(),
                 url: tab.url.clone(),
                 title: tab.title.clone(),
@@ -1952,6 +1991,7 @@ async fn execute_op(
                 frame_jpeg_base64: frame.as_ref().map(|(d, _, _)| d.clone()),
                 frame_width: frame.as_ref().map_or(1280, |(_, w, _)| *w),
                 frame_height: frame.as_ref().map_or(800, |(_, _, h)| *h),
+                captured_login,
             })
         }
         BrowserOpRequest::ScreencastPoll {
@@ -1962,6 +2002,7 @@ async fn execute_op(
         } => {
             let tid = resolve_tab_id(inst, tab_id.as_deref())?;
             let cdp = inst.cdp.clone();
+            let prof_id = inst.profile_id.clone();
             let tab = inst
                 .tabs
                 .get_mut(&tid)
@@ -1970,9 +2011,19 @@ async fn execute_op(
                 let _ = set_tab_resource_blocking(&cdp, &tab.session_id, false).await;
                 tab.images_blocked = false;
             }
+            if tab.vault_capture.pending_login.is_some() {
+                check_and_promote_login_success(
+                    &cdp,
+                    &tab.session_id,
+                    &prof_id,
+                    &mut tab.vault_capture,
+                )
+                .await;
+            }
+            let captured_login = tab.vault_capture.ready_captured_login.take();
             let frame = capture_or_cached_jpeg(&cdp, tab, max_width, max_height).await;
             Ok(BrowserOpResponse::HandoffState {
-                profile_id: inst.profile_id.clone(),
+                profile_id: prof_id,
                 tab_id: tab.tab_id.clone(),
                 url: tab.url.clone(),
                 title: tab.title.clone(),
@@ -1982,16 +2033,55 @@ async fn execute_op(
                 frame_jpeg_base64: frame.as_ref().map(|(d, _, _)| d.clone()),
                 frame_width: frame.as_ref().map_or(1280, |(_, w, _)| *w),
                 frame_height: frame.as_ref().map_or(800, |(_, _, h)| *h),
+                captured_login,
             })
         }
         BrowserOpRequest::DispatchInput { tab_id, input, .. } => {
             let tid = resolve_tab_id(inst, tab_id.as_deref())?;
             let cdp = inst.cdp.clone();
+            let prof_id = inst.profile_id.clone();
             let tab = inst
                 .tabs
                 .get_mut(&tid)
                 .ok_or_else(|| BrowserFailure::plain("tab_not_found", "missing tab"))?;
+
+            let is_submit_like = matches!(
+                input,
+                BrowserTrustedInput::MouseClick { .. } | BrowserTrustedInput::KeyPress { .. }
+            );
+            let is_text_insert = matches!(input, BrowserTrustedInput::InsertText { .. });
+
+            if is_submit_like {
+                sample_operator_inputs_before_submit(
+                    &cdp,
+                    &tab.session_id,
+                    &mut tab.vault_capture,
+                )
+                .await;
+            }
+
             dispatch_trusted_human_input(&cdp, &tab.session_id, input).await?;
+
+            if is_text_insert {
+                sample_operator_inputs_before_submit(
+                    &cdp,
+                    &tab.session_id,
+                    &mut tab.vault_capture,
+                )
+                .await;
+            } else if is_submit_like {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                if tab.vault_capture.pending_login.is_some() {
+                    check_and_promote_login_success(
+                        &cdp,
+                        &tab.session_id,
+                        &prof_id,
+                        &mut tab.vault_capture,
+                    )
+                    .await;
+                }
+            }
+
             // Refresh live URL/title after human click/key input and return updated JPEG frame.
             if let Ok(meta) = cdp
                 .call(
@@ -2012,10 +2102,11 @@ async fn execute_op(
                     tab.title = t.to_owned();
                 }
             }
+            let captured_login = tab.vault_capture.ready_captured_login.take();
             tab.latest_screencast_jpeg = None;
             let frame = capture_or_cached_jpeg(&cdp, tab, Some(1280), Some(800)).await;
             Ok(BrowserOpResponse::HandoffState {
-                profile_id: inst.profile_id.clone(),
+                profile_id: prof_id,
                 tab_id: tab.tab_id.clone(),
                 url: tab.url.clone(),
                 title: tab.title.clone(),
@@ -2025,12 +2116,69 @@ async fn execute_op(
                 frame_jpeg_base64: frame.as_ref().map(|(d, _, _)| d.clone()),
                 frame_width: frame.as_ref().map_or(1280, |(_, w, _)| *w),
                 frame_height: frame.as_ref().map_or(800, |(_, _, h)| *h),
+                captured_login,
             })
         }
-        BrowserOpRequest::SignOutOrigin { .. } => Err(BrowserFailure::plain(
-            "internal",
-            "sign_out_origin dispatched to tab handler unexpectedly",
-        )),
+        BrowserOpRequest::AutofillCredential {
+            tab_id,
+            credential,
+            submit,
+            ..
+        } => {
+            let tid = resolve_tab_id(inst, tab_id.as_deref())?;
+            let session_id = {
+                let tab = inst
+                    .tabs
+                    .get(&tid)
+                    .ok_or_else(|| BrowserFailure::plain("tab_not_found", "missing tab"))?;
+                check_agent_not_locked_by_handoff(tab)?;
+                tab.session_id.clone()
+            };
+            let summary =
+                execute_origin_pinned_autofill(&inst.cdp, &session_id, credential, submit).await?;
+            let settled = capture_page_response(
+                inst,
+                &tid,
+                BrowserReadMode::Axtree,
+                None,
+                None,
+                false,
+                true,
+                &[],
+                &[],
+                false,
+            )
+            .await?;
+            match settled {
+                BrowserOpResponse::Page {
+                    profile_id,
+                    tab_id,
+                    url,
+                    title,
+                    snapshot_epoch,
+                    content,
+                    ..
+                } => Ok(BrowserOpResponse::AutofillOutcome {
+                    profile_id,
+                    tab_id,
+                    url,
+                    title,
+                    snapshot_epoch,
+                    filled_username: summary.filled_username,
+                    filled_password: summary.filled_password,
+                    filled_totp: summary.filled_totp,
+                    requires_two_factor: summary.requires_two_factor,
+                    content,
+                }),
+                other => Ok(other),
+            }
+        }
+        BrowserOpRequest::SignOutOrigin { .. } | BrowserOpRequest::CheckProfileState { .. } => {
+            Err(BrowserFailure::plain(
+                "internal",
+                "profile-level browser op dispatched to tab handler unexpectedly",
+            ))
+        }
     }
 }
 
@@ -2120,16 +2268,16 @@ async fn dispatch_trusted_human_input(
             text,
             modifiers,
         } => {
-            let vk: u32 = match key.as_str() {
-                "Enter" => 13,
-                "Tab" => 9,
-                "Backspace" => 8,
-                "Escape" => 27,
-                "ArrowUp" => 38,
-                "ArrowDown" => 40,
-                "ArrowLeft" => 37,
-                "ArrowRight" => 39,
-                _ => 0,
+            let (vk, code_str): (u32, &str) = match key.as_str() {
+                "Enter" => (13, "Enter"),
+                "Tab" => (9, "Tab"),
+                "Backspace" => (8, "Backspace"),
+                "Escape" => (27, "Escape"),
+                "ArrowUp" => (38, "ArrowUp"),
+                "ArrowDown" => (40, "ArrowDown"),
+                "ArrowLeft" => (37, "ArrowLeft"),
+                "ArrowRight" => (39, "ArrowRight"),
+                _ => (0, ""),
             };
             let mut down = json!({
                 "type": "keyDown",
@@ -2140,8 +2288,14 @@ async fn dispatch_trusted_human_input(
                 down["windowsVirtualKeyCode"] = json!(vk);
                 down["nativeVirtualKeyCode"] = json!(vk);
             }
+            if !code_str.is_empty() {
+                down["code"] = json!(code_str);
+            }
             if let Some(ref t) = text {
                 down["text"] = json!(t);
+            } else if key == "Enter" {
+                down["text"] = json!("\r");
+                down["unmodifiedText"] = json!("\r");
             } else if key.chars().count() == 1 {
                 down["text"] = json!(key);
             }

@@ -11,6 +11,7 @@ test "main workspace opens with transcript, composer, and keys sheet"
   expect tree has "light-theme-grid"
   expect tree has "dark-theme-grid"
   expect tree has "api-key-input"
+  expect tree has "browser-logins-empty"
   tap "settings-close"
   clock settle
   expect tree has "composer"

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { createHash, generateKeyPairSync } from "node:crypto";
+import { createHash, createHmac, generateKeyPairSync } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import http from "node:http";
 import { createConnection } from "node:net";
@@ -19,6 +19,7 @@ const EXACT_DIR =
 const WEB_DIST = resolve(REPO_ROOT, "client/dist");
 const EXECD_BIN = resolve(REPO_ROOT, "target/debug/c1-execd");
 const CORE_BIN = resolve(REPO_ROOT, "target/debug/c1-cored");
+const KEYCHAIN_BIN = resolve(REPO_ROOT, "target/debug/c1-keychain");
 const WORK_DIR = resolve(REPO_ROOT, "scratch/web-e2e-run");
 const SCREENSHOT_DIR = resolve(REPO_ROOT, "scratch/web-verify");
 const { publicKey: CORE_PUB_OBJ, privateKey: CORE_PRIV_OBJ } = generateKeyPairSync("ed25519");
@@ -68,10 +69,11 @@ async function waitForFile(path, timeoutMs = 10_000) {
 	throw new Error(`Timed out waiting for ${path}`);
 }
 
-function spawnCore(args) {
+function spawnCore(args, extraEnv = {}) {
 	return new Promise((resolvePromise, reject) => {
 		const child = spawn(CORE_BIN, args, {
 			stdio: ["ignore", "pipe", "pipe"],
+			env: { ...process.env, ...extraEnv },
 		});
 		let out = "";
 		let err = "";
@@ -444,6 +446,7 @@ async function main() {
 	assert.ok(existsSync(WEB_DIST), `Missing production web build at ${WEB_DIST}`);
 	assert.ok(existsSync(EXECD_BIN), `Missing c1-execd at ${EXECD_BIN}`);
 	assert.ok(existsSync(CORE_BIN), `Missing Core bundle at ${CORE_BIN}`);
+	assert.ok(existsSync(KEYCHAIN_BIN), `Missing c1-keychain at ${KEYCHAIN_BIN}`);
 
 	const pwModUrl = pathToFileURL(resolve(EXACT_DIR, "node_modules/playwright-core/index.mjs")).href;
 	const { chromium } = await import(pwModUrl);
@@ -455,8 +458,10 @@ async function main() {
 	const dataDir = join(WORK_DIR, "data");
 	const configDir2 = join(WORK_DIR, "config2");
 	const dataDir2 = join(WORK_DIR, "data2");
+	const vaultDir = join(WORK_DIR, "vault");
+	const vaultDir2 = join(WORK_DIR, "vault2");
 	const runDir = join(WORK_DIR, "run");
-	for (const d of [workspaceDir, configDir, dataDir, configDir2, dataDir2, runDir]) {
+	for (const d of [workspaceDir, configDir, dataDir, configDir2, dataDir2, vaultDir, vaultDir2, runDir]) {
 		mkdirSync(d, { recursive: true, mode: 0o700 });
 	}
 
@@ -489,54 +494,64 @@ async function main() {
 	let browser = null;
 	try {
 		await waitForFile(execdSock);
-		const started2 = await spawnCore([
-			"--socket",
-			core2Sock,
-			"--config-dir",
-			configDir2,
-			"--data-dir",
-			dataDir2,
-			"--owner-id",
-			"web-e2e-core2",
-			"--project-id",
-			"standby-seed",
-			"--project-name",
-			"Standby Seed",
-			"--workspace",
-			workspaceDir,
-			"--execd-socket",
-			execdSock,
-			"--core-seed",
-			CORE_SEED_HEX,
-			"--faux",
-		]);
+		const started2 = await spawnCore(
+			[
+				"--socket",
+				core2Sock,
+				"--config-dir",
+				configDir2,
+				"--data-dir",
+				dataDir2,
+				"--owner-id",
+				"web-e2e-core2",
+				"--project-id",
+				"standby-seed",
+				"--project-name",
+				"Standby Seed",
+				"--workspace",
+				workspaceDir,
+				"--execd-socket",
+				execdSock,
+				"--core-seed",
+				CORE_SEED_HEX,
+				"--keychain-bin",
+				KEYCHAIN_BIN,
+				"--faux",
+			],
+			{ C1_KEYCHAIN_DIR: vaultDir2 },
+		);
 		core2Child = started2.child;
 
-		const started = await spawnCore([
-			"--socket",
-			coreSock,
-			"--config-dir",
-			configDir,
-			"--data-dir",
-			dataDir,
-			"--owner-id",
-			"web-e2e-core",
-			"--project-id",
-			"alpha",
-			"--project-name",
-			"Alpha Web",
-			"--workspace",
-			workspaceDir,
-			"--execd-socket",
-			execdSock,
-			"--core-seed",
-			CORE_SEED_HEX,
-			"--faux",
-			"--web-listen",
-			"127.0.0.1:0",
-			"--web-dist",
-			WEB_DIST,
-		]);
+		const started = await spawnCore(
+			[
+				"--socket",
+				coreSock,
+				"--config-dir",
+				configDir,
+				"--data-dir",
+				dataDir,
+				"--owner-id",
+				"web-e2e-core",
+				"--project-id",
+				"alpha",
+				"--project-name",
+				"Alpha Web",
+				"--workspace",
+				workspaceDir,
+				"--execd-socket",
+				execdSock,
+				"--core-seed",
+				CORE_SEED_HEX,
+				"--keychain-bin",
+				KEYCHAIN_BIN,
+				"--faux",
+				"--web-listen",
+				"127.0.0.1:0",
+				"--web-dist",
+				WEB_DIST,
+			],
+			{ C1_KEYCHAIN_DIR: vaultDir },
+		);
 		coreChild = started.child;
 		const hostReg = await sendJsonLine(coreSock, {
 			type: "hosts.upsert",
@@ -1026,13 +1041,68 @@ async function main() {
 			await sleep(150);
 		}
 
-		// 7d2. Milestone 3 Live Browser Pane (X-Frame-Options: DENY JPEG stream + 1-Tap Handoff + Agent Lock + Human Input + Resumption)!
+		// 7d2. Milestone 3 & 4 Live Browser Pane + Website Vault (`c1-keychain`) + TOTP 2FA E2E!
+		// Base32 "JBSWY3DPEHPK3PXP" decodes to ASCII "Hello!\xDE\xAD\xBE\xEF" (10 bytes: 48656c6c6f21deadbeef).
+		const m4TotpKeyBytes = Buffer.from("48656c6c6f21deadbeef", "hex");
+		const computeExpectedTotp = (counterOffset = 0) => {
+			const counter = BigInt(Math.floor(Date.now() / 1000 / 30) + counterOffset);
+			const ctrBuf = Buffer.alloc(8);
+			ctrBuf.writeBigUInt64BE(counter);
+			const mac = createHmac("sha1", m4TotpKeyBytes).update(ctrBuf).digest();
+			const off = mac[mac.length - 1] & 0x0f;
+			const bin = ((mac[off] & 0x7f) << 24) | (mac[off + 1] << 16) | (mac[off + 2] << 8) | mac[off + 3];
+			return String(bin % 1_000_000).padStart(6, "0");
+		};
+
 		const browserFixtureServer = http.createServer((req, res) => {
+			const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
 			res.writeHead(200, {
 				"content-type": "text/html; charset=utf-8",
 				"x-frame-options": "DENY",
 				"content-security-policy": "frame-ancestors 'none'",
 			});
+			if (reqUrl.pathname === "/m4-login") {
+				res.end(`<!doctype html><html><head><title>M4 Vault Login</title></head>
+<body style="margin:0;padding:40px;font-family:sans-serif;background:#111;color:#fff;">
+  <h1>Sign In</h1>
+  <form onsubmit="event.preventDefault(); if(document.getElementById('m4p').value==='M4-Real-Vault!77'){ window.location.href='/m4-dashboard'; } else { document.getElementById('m4err').style.display='block'; }">
+    <div id="m4err" role="alert" style="display:none;color:#f66;">Invalid password</div>
+    <input id="m4u" name="username" type="email" autocomplete="username" autofocus
+      style="display:block;width:80%;height:90px;margin:20px auto;font-size:28px;padding:8px;" />
+    <input id="m4p" name="password" type="password" autocomplete="current-password"
+      style="display:block;width:80%;height:90px;margin:20px auto;font-size:28px;padding:8px;" />
+    <button type="submit" style="display:block;width:80%;height:70px;margin:16px auto;font-size:24px;">Sign In</button>
+  </form>
+</body></html>`);
+				return;
+			}
+			if (reqUrl.pathname === "/m4-2fa") {
+				const validCodes = JSON.stringify([computeExpectedTotp(-1), computeExpectedTotp(0), computeExpectedTotp(1)]);
+				res.end(`<!doctype html><html><head><title>M4 2FA Login</title></head>
+<body style="margin:0;padding:40px;font-family:sans-serif;background:#111;color:#fff;">
+  <div id="step-creds">
+    <h1>Sign In</h1>
+    <form onsubmit="event.preventDefault(); if(document.getElementById('u2').value==='alice@c1.test' && document.getElementById('p2').value==='M4-Real-Vault!77'){ document.getElementById('step-creds').innerHTML=''; document.getElementById('step-otp').style.display='block'; }">
+      <input id="u2" name="username" type="email" autocomplete="username" style="display:block;width:80%;height:70px;margin:16px auto;" />
+      <input id="p2" name="password" type="password" autocomplete="current-password" style="display:block;width:80%;height:70px;margin:16px auto;" />
+      <button type="submit">Continue</button>
+    </form>
+  </div>
+  <div id="step-otp" style="display:none">
+    <h2>Two-Factor Verification</h2>
+    <form onsubmit='event.preventDefault(); const valid=${validCodes}; if(valid.includes(document.getElementById("otp2").value)){ window.location.href="/m4-dashboard?via=totp"; }'>
+      <input id="otp2" name="totp" type="text" autocomplete="one-time-code" style="display:block;width:80%;height:70px;margin:16px auto;" />
+      <button type="submit">Verify Code</button>
+    </form>
+  </div>
+</body></html>`);
+				return;
+			}
+			if (reqUrl.pathname === "/m4-dashboard") {
+				const marker = reqUrl.searchParams.get("via") === "totp" ? "M4_TOTP_VERIFIED_DASHBOARD" : "M4_SIGNED_IN_DASHBOARD";
+				res.end(`<!doctype html><html><head><title>M4 Dashboard</title></head><body><h1>${marker}</h1></body></html>`);
+				return;
+			}
 			res.end(`<!doctype html><html><head><title>Strict 2FA Gate</title></head>
 <body style="margin:0;padding:40px;font-family:sans-serif;background:#111;color:#fff;">
   <h1>Two-Factor Challenge</h1>
@@ -1173,6 +1243,99 @@ async function main() {
 				await sleep(150);
 			}
 			assert.ok(sawVerifiedOtp, "Expected post-handoff browser_snapshot to observe OTP_VERIFIED_849201");
+
+			// 7d3. Milestone 4 Website Vault (`c1-keychain` AES-256-GCM) + Step-In Login Auto-Save Toast + Settings TOTP + `browser_fill_credential`!
+			const browserOrigin = `http://127.0.0.1:${browserFixturePort}`;
+			await page.locator('[data-testid="browser-url-input"]').fill(`${browserOrigin}/m4-login`);
+			await page.locator('[data-testid="browser-url-input"]').press("Enter");
+			await sleep(300);
+
+			// Enter Step-In mode from Browser Pane toolbar!
+			await page.locator('[data-testid="browser-handoff-btn"]').click();
+			await page.locator('[data-testid="browser-handoff-status"]').waitFor({ timeout: 10_000 });
+
+			// Type username (`#m4u` has autofocus), Tab to password, type password, press Enter!
+			await page.locator('[data-testid="browser-type-input"]').fill("alice@c1.test");
+			await page.locator('[data-testid="browser-type-send-btn"]').click();
+			await sleep(120);
+			await page.locator('[data-testid="browser-key-tab"]').click();
+			await sleep(120);
+			await page.locator('[data-testid="browser-type-input"]').fill("M4-Real-Vault!77");
+			await page.locator('[data-testid="browser-type-send-btn"]').click();
+			await sleep(120);
+			await page.locator('[data-testid="browser-key-enter"]').click();
+
+			// 1-line non-blocking toast MUST appear naming exact origin (`Saved login for http://127.0.0.1:<port>`)!
+			const savedToast = page.locator('[data-testid="browser-saved-login-toast"]');
+			await savedToast.waitFor({ timeout: 10_000 });
+			const savedToastText = (await savedToast.textContent()) ?? "";
+			assert.ok(
+				savedToastText.includes(`Saved login for ${browserOrigin}`),
+				`Expected exact origin in saved login toast, got: ${savedToastText}`,
+			);
+			await page.screenshot({ path: join(SCREENSHOT_DIR, "web-browser-saved-login-toast.png") });
+			await page.locator('[data-testid="browser-saved-login-dismiss"]').click();
+			await savedToast.waitFor({ state: "detached", timeout: 10_000 });
+
+			// Hand back control to C1!
+			await page.locator('[data-testid="browser-handoff-btn"]').click();
+			await page.locator('[data-testid="browser-handoff-status"]').waitFor({ state: "detached", timeout: 10_000 });
+
+			// Open Settings -> verify `Browser Logins` shows masked hint `al***@c1.test` (never raw username/password) & attach optional TOTP!
+			await page.locator('[data-testid="settings-btn"]').click();
+			const loginKey = `default:${browserOrigin}`;
+			const loginRow = page.locator(`[data-testid="browser-login-${loginKey}"]`);
+			await loginRow.waitFor({ timeout: 10_000 });
+			const loginRowText = (await loginRow.textContent()) ?? "";
+			assert.ok(loginRowText.includes("al***@c1.test"), `Expected masked username hint in Settings, got: ${loginRowText}`);
+			assert.ok(!loginRowText.includes("alice@c1.test"), "Unmasked email must never appear in Settings row");
+
+			await page.locator(`[data-testid="add-totp-${loginKey}"]`).click();
+			await page.locator('[data-testid="browser-totp-input"]').waitFor({ timeout: 10_000 });
+			await page.locator('[data-testid="browser-totp-input"]').fill("otpauth://totp/C1:alice?secret=JBSWY3DPEHPK3PXP&issuer=C1");
+			await page.locator('[data-testid="browser-totp-save-btn"]').click();
+			await page.locator(`[data-testid="totp-badge-${loginKey}"]`).waitFor({ timeout: 10_000 });
+			await page.screenshot({ path: join(SCREENSHOT_DIR, "web-settings-browser-logins-totp.png") });
+			await page.locator('[data-testid="settings-close"]').click();
+			await sleep(200);
+
+			// Navigate to `/m4-2fa` and let the agent run `browser_fill_credential` -> verifies origin + autofills username, password, AND live RFC 6238 TOTP!
+			await page.locator('[data-testid="browser-url-input"]').fill(`${browserOrigin}/m4-2fa`);
+			await page.locator('[data-testid="browser-url-input"]').press("Enter");
+			await sleep(300);
+
+			await sendJsonLine(coreSock, {
+				type: "work.submit",
+				projectId: betaProjectId,
+				requestId: `web-e2e-m4-autofill-${Date.now()}`,
+				content: 'CALL_TOOL: browser_fill_credential {"profileId":"default"}',
+			});
+			let sawTotpVerifiedDashboard = false;
+			let lastStFill = null;
+			for (let i = 0; i < 50; i++) {
+				const stFill = await sendJsonLine(coreSock, { type: "project.status", projectId: betaProjectId });
+				lastStFill = stFill;
+				const msgsJson = JSON.stringify(stFill.messages ?? []);
+				assert.ok(!msgsJson.includes("M4-Real-Vault!77"), "Vault password must NEVER enter transcript");
+				assert.ok(!msgsJson.includes("JBSWY3DPEHPK3PXP"), "TOTP secret must NEVER enter transcript");
+				if (stFill.isIdle && msgsJson.includes("M4_TOTP_VERIFIED_DASHBOARD")) {
+					sawTotpVerifiedDashboard = true;
+					break;
+				}
+				await sleep(150);
+			}
+			assert.ok(
+				sawTotpVerifiedDashboard,
+				`Expected browser_fill_credential to complete 2-step + RFC 6238 TOTP login to M4_TOTP_VERIFIED_DASHBOARD, got approvals=${JSON.stringify(lastStFill?.approvals)} messages=${JSON.stringify(lastStFill?.messages?.slice(-4))}`,
+			);
+
+			// Remove the saved login from Settings cleanly!
+			await page.locator('[data-testid="settings-btn"]').click();
+			await page.locator(`[data-testid="remove-browser-login-${loginKey}"]`).waitFor({ timeout: 10_000 });
+			await page.locator(`[data-testid="remove-browser-login-${loginKey}"]`).click();
+			await page.locator('[data-testid="browser-logins-empty"]').waitFor({ timeout: 10_000 });
+			await page.locator('[data-testid="settings-close"]').click();
+			await sleep(150);
 
 			// Close Browser Pane cleanly before move-project verification.
 			await page.locator('[data-testid="browser-pane-toggle"]').click();

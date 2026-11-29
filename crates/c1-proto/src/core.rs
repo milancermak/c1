@@ -1775,6 +1775,31 @@ pub enum C1Request {
         tab_id: Option<String>,
         input: crate::browser::BrowserTrustedInput,
     },
+    #[serde(rename = "browser.logins_list", rename_all = "camelCase")]
+    BrowserLoginsList {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_id: Option<String>,
+    },
+    #[serde(rename = "browser.login_delete", rename_all = "camelCase")]
+    BrowserLoginDelete {
+        profile_id: String,
+        origin: String,
+        #[serde(default)]
+        disable_auto_save: bool,
+    },
+    #[serde(rename = "browser.login_set_totp", rename_all = "camelCase")]
+    BrowserLoginSetTotp {
+        profile_id: String,
+        origin: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        totp_secret: Option<String>,
+    },
+    #[serde(rename = "browser.attach_profile", rename_all = "camelCase")]
+    BrowserAttachProfile {
+        project_id: String,
+        profile_id: String,
+        attached: bool,
+    },
     #[serde(rename = "shutdown")]
     Shutdown,
 }
@@ -1851,6 +1876,10 @@ pub struct ProjectStatusPayload {
     pub browser_tabs: Vec<crate::browser::BrowserTabView>,
     #[serde(default)]
     pub browser_handoffs: Vec<BrowserHandoffView>,
+    #[serde(default)]
+    pub browser_saved_logins: Vec<crate::browser::BrowserSavedLoginView>,
+    #[serde(default)]
+    pub attached_browser_profiles: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1991,6 +2020,12 @@ pub enum C1Response {
         frame_data_url: Option<String>,
         frame_width: u32,
         frame_height: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        saved_login_origin: Option<String>,
+    },
+    #[serde(rename = "browser.logins_list.ok", rename_all = "camelCase")]
+    BrowserLoginsListOk {
+        logins: Vec<crate::browser::BrowserSavedLoginView>,
     },
     #[serde(rename = "ok")]
     Ok {

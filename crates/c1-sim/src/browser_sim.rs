@@ -10,6 +10,7 @@ use c1_cored::browser::{
     C1BrowserSessionsState, StoredBrowserHandoff, c1_browser_sessions_doc,
     create_c1_browser_extension, is_account_safety_guardrail_url, route_browser_executor,
 };
+use c1_cored::browser_vault::InMemoryBrowserVaultStore;
 use c1_cored::exec_client::{BrowserOpParams, ExecClient};
 use c1_cored::security::{C1SecurityGate, ExecutorIdentitySnapshot, SecurityPolicyContext};
 use c1_cored::shared::BoxFuture;
@@ -103,6 +104,8 @@ pub async fn run_browser_state_simulation(
         }),
         get_mcp_servers: Arc::new(|| Box::pin(async { BTreeMap::new() })),
         get_egress_hosts: Arc::new(|| Box::pin(async { vec!["example.com".to_owned()] })),
+        browser_vault: Arc::new(InMemoryBrowserVaultStore::new()),
+        on_reauth_succeeded: Arc::new(|_, _, _| Box::pin(async {})),
         notify_change: Arc::new(|| {}),
     };
 

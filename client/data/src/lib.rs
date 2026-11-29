@@ -47,11 +47,11 @@ pub(crate) mod shapes {
 use shapes::FeedbackAttachmentRow;
 use shapes::{
     Ack, ApprovalItem, BackupRow, BlockedEgressItem, BrowserFrameReply, BrowserHandoffItem,
-    BrowserTabRow, ChatRow, ContractValue, CouncilRow, EgressPackRow, ExplainReply,
-    GlossaryCandidateRow, HostRow, JobItem, LiveToolItem, McpCatalogToolRow, McpOAuthFlowReply,
-    McpServerRow, McpSyncReply, MemoryRow, MessageItem, ModelRow, ModuleRow, MoveProjectReply,
-    MoveSecretService, OAuthFlowReply, PolicyRuleRow, PreferenceRow, PresetRow, ProjectRow,
-    ProviderRow, QuestionItem, QuestionOption, RecoveryItem, ScheduleRow, TimelineRow,
+    BrowserSavedLoginRow, BrowserTabRow, ChatRow, ContractValue, CouncilRow, EgressPackRow,
+    ExplainReply, GlossaryCandidateRow, HostRow, JobItem, LiveToolItem, McpCatalogToolRow,
+    McpOAuthFlowReply, McpServerRow, McpSyncReply, MemoryRow, MessageItem, ModelRow, ModuleRow,
+    MoveProjectReply, MoveSecretService, OAuthFlowReply, PolicyRuleRow, PreferenceRow, PresetRow,
+    ProjectRow, ProviderRow, QuestionItem, QuestionOption, RecoveryItem, ScheduleRow, TimelineRow,
     VerificationRow, VerifyReply, WorkspaceSnapshot,
 };
 
@@ -194,6 +194,8 @@ pub(crate) fn empty_snapshot() -> WorkspaceSnapshot {
         completed_mcp_oauth_error: String::new(),
         browser_tabs: Vec::new(),
         browser_handoffs: Vec::new(),
+        browser_saved_logins: Vec::new(),
+        attached_browser_profiles: Vec::new(),
     }
 }
 
@@ -241,6 +243,7 @@ fn format_approval_tier_label(
 fn format_approval_grant_label(policy_scope_kind: Option<&str>) -> String {
     match policy_scope_kind {
         Some("mcp_server_write") => "Trust server & allow writes".to_owned(),
+        Some("browser_profile_attach") => "Allow profile in project".to_owned(),
         _ => "Approve for session".to_owned(),
     }
 }
@@ -249,6 +252,7 @@ fn format_policy_scope_label(rule: &PolicyRuleView) -> String {
     match rule.scope_kind.as_str() {
         "workspace_write_files" => "Workspace file writes (no secrets/.git)".to_owned(),
         "exec_workspace_write" => "Sandboxed workspace commands (no net/secrets)".to_owned(),
+        "browser_profile_attach" => "Browser profile attached".to_owned(),
         "mcp_server_write" => match rule
             .mcp_server_id
             .as_deref()
@@ -1350,6 +1354,22 @@ pub(crate) fn assemble_workspace_from_responses(
                 reason: h.reason,
             })
             .collect();
+        snap.browser_saved_logins = st
+            .browser_saved_logins
+            .into_iter()
+            .map(|lg| {
+                let key = format!("{}:{}", lg.profile_id, lg.origin);
+                BrowserSavedLoginRow {
+                    key,
+                    profile_id: lg.profile_id,
+                    origin: lg.origin,
+                    username_hint: lg.username_hint,
+                    has_totp: lg.has_totp,
+                    auto_save_disabled: lg.auto_save_disabled,
+                }
+            })
+            .collect();
+        snap.attached_browser_profiles = st.attached_browser_profiles;
 
         snap.run_failure = st
             .run_failure
@@ -1607,6 +1627,7 @@ pub(crate) fn err_browser_frame(message: impl Into<String>) -> Value {
         frame_data_url: String::new(),
         frame_width: 1280.0,
         frame_height: 800.0,
+        saved_login_origin: String::new(),
     }
     .to_value()
 }
@@ -1855,6 +1876,30 @@ impl C1Client {
                     input,
                 }
             }
+            "deleteBrowserLogin" => C1Request::BrowserLoginDelete {
+                profile_id: arg_str(args, 0, source)?.to_owned(),
+                origin: arg_str(args, 1, source)?.to_owned(),
+                disable_auto_save: arg_bool(args, 2, source)?,
+            },
+            "setBrowserLoginTotp" => {
+                let profile_id = arg_str(args, 0, source)?.to_owned();
+                let origin = arg_str(args, 1, source)?.to_owned();
+                let secret = arg_str(args, 2, source)?.trim();
+                C1Request::BrowserLoginSetTotp {
+                    profile_id,
+                    origin,
+                    totp_secret: if secret.is_empty() {
+                        None
+                    } else {
+                        Some(secret.to_owned())
+                    },
+                }
+            }
+            "attachBrowserProfile" => C1Request::BrowserAttachProfile {
+                project_id: arg_str(args, 0, source)?.to_owned(),
+                profile_id: arg_str(args, 1, source)?.to_owned(),
+                attached: arg_bool(args, 2, source)?,
+            },
             "setProjectExecutor" => {
                 let project_id = arg_str(args, 0, source)?.to_owned();
                 let host_id = arg_str(args, 1, source)?.trim();
@@ -2556,6 +2601,7 @@ impl C1Client {
                     frame_data_url,
                     frame_width,
                     frame_height,
+                    saved_login_origin,
                 }) => BrowserFrameReply {
                     ok: true,
                     error: String::new(),
@@ -2569,6 +2615,7 @@ impl C1Client {
                     frame_data_url: frame_data_url.clone().unwrap_or_default(),
                     frame_width: *frame_width as f64,
                     frame_height: *frame_height as f64,
+                    saved_login_origin: saved_login_origin.clone().unwrap_or_default(),
                 }
                 .to_value(),
                 Ok(C1Response::Error { message, .. })
@@ -6256,6 +6303,8 @@ mod tests {
             compaction: None,
             browser_tabs: Vec::new(),
             browser_handoffs: Vec::new(),
+            browser_saved_logins: Vec::new(),
+            attached_browser_profiles: Vec::new(),
         };
 
         let mut samples: Vec<Duration> = Vec::with_capacity(20);

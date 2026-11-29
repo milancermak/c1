@@ -182,6 +182,7 @@ dependencies = [
  "rcgen",
  "regex",
  "reqwest",
+ "ring",
  "rpi-ai",
  "rpi-codemode",
  "rpi-durable",
@@ -239,11 +240,17 @@ dependencies = [
 name = "c1-keychain"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "oo7",
+ "ring",
+ "rustix",
  "security-framework",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]

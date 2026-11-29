@@ -109,6 +109,7 @@ pub struct SandboxContext {
     pub home_override: Option<PathBuf>,
     pub proxy_overrides: Option<Arc<ProxyNetworkOverrides>>,
     pub browser_manager: Option<c1_browser::BrowserManager>,
+    lazy_browser_manager: Arc<std::sync::OnceLock<c1_browser::BrowserManager>>,
 }
 
 impl SandboxContext {
@@ -120,7 +121,22 @@ impl SandboxContext {
             home_override: None,
             proxy_overrides: None,
             browser_manager: None,
+            lazy_browser_manager: Arc::new(std::sync::OnceLock::new()),
         }
+    }
+
+    pub fn resolve_browser_manager(&self) -> c1_browser::BrowserManager {
+        if let Some(ref mgr) = self.browser_manager {
+            return mgr.clone();
+        }
+        self.lazy_browser_manager
+            .get_or_init(|| {
+                c1_browser::BrowserManager::spawn(
+                    self.state_dir.clone(),
+                    self.state_dir.join("browser-cache"),
+                )
+            })
+            .clone()
     }
 
     pub fn with_browser_manager(mut self, manager: c1_browser::BrowserManager) -> Self {

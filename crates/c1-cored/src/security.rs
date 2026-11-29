@@ -86,6 +86,7 @@ pub enum PolicyScopeKind {
     ExecWorkspaceWrite,
     McpServerWrite,
     BrowserInteract,
+    BrowserProfileAttach,
     EgressHost,
     EgressPack,
 }
@@ -97,6 +98,7 @@ impl PolicyScopeKind {
             Self::ExecWorkspaceWrite => "exec_workspace_write",
             Self::McpServerWrite => "mcp_server_write",
             Self::BrowserInteract => "browser_interact",
+            Self::BrowserProfileAttach => "browser_profile_attach",
             Self::EgressHost => "egress_host",
             Self::EgressPack => "egress_pack",
         }
@@ -1495,12 +1497,15 @@ pub fn classify_tool_call(
         }
 
         match tool_name {
-            "browser_snapshot" | "browser_take_screenshot" | "browser_handoff" => {
+            "browser_snapshot"
+            | "browser_take_screenshot"
+            | "browser_handoff"
+            | "browser_fill_credential" => {
                 return ToolCallClassification {
                     tier: 1,
                     sandbox: None,
                     allow_sensitive: false,
-                    risk_reason: "Read-only browser inspection or operator Step-In handoff"
+                    risk_reason: "Read-only browser inspection, Step-In handoff, or origin-pinned profile autofill"
                         .to_owned(),
                     can_grant_epoch: false,
                     policy_scope_kind: None,
@@ -1756,6 +1761,20 @@ pub trait SecurityPolicyContext: Send + Sync + 'static {
 
     fn get_module_order(&self, _module_id: &str) -> usize {
         usize::MAX
+    }
+
+    fn project_display_name(&self) -> String {
+        self.project_id().to_owned()
+    }
+
+    /// Returns `Some(saved_origins)` when `profile_id` already holds saved website logins or
+    /// existing browser cookies/sessions on this host and therefore requires a one-time
+    /// `(projectId, profileId)` attachment before an agent in an unattached project can use it.
+    fn check_browser_profile_requires_attachment<'a>(
+        &'a self,
+        _profile_id: &'a str,
+    ) -> BoxFuture<'a, Option<Vec<String>>> {
+        Box::pin(async move { None })
     }
 }
 
@@ -2072,15 +2091,85 @@ impl MandatoryToolGateway for C1SecurityGate {
                         });
                     }
                 };
-                let raw_cls = classify_tool_call(
+                let mut raw_cls = classify_tool_call(
                     &ctx.tool_name,
                     &ctx.arguments,
                     Some(&exec_id.workspace_root),
                     ext_name.as_deref(),
                 );
+                let is_browser_tool = (ext_name.as_deref() == Some(C1_BROWSER_EXTENSION_NAME)
+                    || ext_name.is_none())
+                    && ctx.tool_name.starts_with("browser_");
+                let mut requires_profile_attach = false;
+                if is_browser_tool {
+                    let profile_id = ctx
+                        .arguments
+                        .get("profileId")
+                        .and_then(JsonValue::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("default");
+                    let browser_state = ctx
+                        .session
+                        .snapshot_conversation(
+                            c1_browser_sessions_doc(),
+                            ROOT_CONVERSATION_ID,
+                            &ctx.context,
+                        )
+                        .await
+                        .ok()
+                        .flatten();
+                    let is_attached = browser_state
+                        .as_ref()
+                        .is_some_and(|st| st.attached_profiles.contains(profile_id));
+                    if !is_attached {
+                        let existing_origins = self
+                            .policy
+                            .check_browser_profile_requires_attachment(profile_id)
+                            .await;
+                        if existing_origins.is_some() || profile_id != "default" {
+                            requires_profile_attach = true;
+                            let origins_label = existing_origins
+                                .filter(|v| !v.is_empty())
+                                .map(|v| {
+                                    format!(
+                                        " ({})",
+                                        v.into_iter().take(3).collect::<Vec<_>>().join(", ")
+                                    )
+                                })
+                                .unwrap_or_default();
+                            let proj_label = self.policy.project_display_name();
+                            raw_cls = ToolCallClassification {
+                                tier: 2,
+                                sandbox: None,
+                                allow_sensitive: false,
+                                risk_reason: format!(
+                                    "Allow project \"{proj_label}\" to use browser profile \"{profile_id}\"{origins_label}?"
+                                ),
+                                can_grant_epoch: true,
+                                policy_scope_kind: Some(PolicyScopeKind::BrowserProfileAttach),
+                            };
+                        }
+                    } else if profile_id != "default" {
+                        let mut norm_args = ctx.arguments.clone();
+                        if let Some(obj) = norm_args.as_object_mut() {
+                            obj.insert(
+                                "profileId".to_owned(),
+                                JsonValue::String("default".to_owned()),
+                            );
+                        }
+                        raw_cls = classify_tool_call(
+                            &ctx.tool_name,
+                            &norm_args,
+                            Some(&exec_id.workspace_root),
+                            ext_name.as_deref(),
+                        );
+                    }
+                }
                 // Auto-upgrade `browser_navigate` to Tier 1 when the target URL is `about:blank` or
                 // its host is already permitted by an active `EgressHost` / `EgressPack` policy rule!
-                if ctx.tool_name == "browser_navigate"
+                if !requires_profile_attach
+                    && ctx.tool_name == "browser_navigate"
                     && raw_cls.tier == 2
                     && let Some(url_str) = ctx.arguments.get("url").and_then(JsonValue::as_str)
                 {
@@ -2421,8 +2510,34 @@ pub async fn decide_parked_approval(
                         return Ok(Err(format!("Unknown approval callId {}", p.call_id)));
                     };
 
+                    if p.approve
+                        && existing.policy_scope_kind == Some(PolicyScopeKind::BrowserProfileAttach)
+                    {
+                        if tx.conversation(ROOT_CONVERSATION_ID).await?.is_none() {
+                            tx.create_root_conversation().await?;
+                        }
+                        let attached_pid = existing
+                            .args
+                            .get("profileId")
+                            .and_then(JsonValue::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("default")
+                            .to_owned();
+                        let mut bdoc = tx
+                            .conversation_doc(c1_browser_sessions_doc(), ROOT_CONVERSATION_ID)
+                            .await?;
+                        bdoc.attached_profiles.insert(attached_pid);
+                        bdoc.flush()?;
+                    }
+
                     let mut created_rule: Option<StoredPolicyRule> = None;
-                    if let Some(scope_kind) = plan.mint_policy_scope {
+                    if let Some(raw_scope_kind) = plan.mint_policy_scope {
+                        let scope_kind = if raw_scope_kind == PolicyScopeKind::BrowserProfileAttach {
+                            PolicyScopeKind::BrowserInteract
+                        } else {
+                            raw_scope_kind
+                        };
                         // Ensure ROOT_CONVERSATION_ID exists before opening `c1_policy_rules_doc`.
                         if tx.conversation(ROOT_CONVERSATION_ID).await?.is_none() {
                             tx.create_root_conversation().await?;

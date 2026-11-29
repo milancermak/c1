@@ -1,7 +1,95 @@
+use core::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
+use zeroize::Zeroize;
 
 use crate::ticket::{digest_fields, sha256_hex};
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapturedBrowserLogin {
+    pub profile_id: String,
+    pub origin: String,
+    pub username: String,
+    pub password: String,
+}
+
+impl Zeroize for CapturedBrowserLogin {
+    fn zeroize(&mut self) {
+        self.profile_id.zeroize();
+        self.origin.zeroize();
+        self.username.zeroize();
+        self.password.zeroize();
+    }
+}
+
+impl Drop for CapturedBrowserLogin {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl fmt::Debug for CapturedBrowserLogin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CapturedBrowserLogin")
+            .field("profile_id", &self.profile_id)
+            .field("origin", &self.origin)
+            .field("username", &"[REDACTED]")
+            .field("password", &"[REDACTED]")
+            .finish()
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutofillCredentialPayload {
+    pub expected_origin: String,
+    pub username: String,
+    pub password: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp_code: Option<String>,
+}
+
+impl Zeroize for AutofillCredentialPayload {
+    fn zeroize(&mut self) {
+        self.expected_origin.zeroize();
+        self.username.zeroize();
+        self.password.zeroize();
+        if let Some(ref mut t) = self.totp_code {
+            t.zeroize();
+        }
+        self.totp_code = None;
+    }
+}
+
+impl Drop for AutofillCredentialPayload {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl fmt::Debug for AutofillCredentialPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AutofillCredentialPayload")
+            .field("expected_origin", &self.expected_origin)
+            .field("username", &"[REDACTED]")
+            .field("password", &"[REDACTED]")
+            .field("totp_code", &self.totp_code.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BrowserSavedLoginView {
+    pub profile_id: String,
+    pub origin: String,
+    pub username_hint: String,
+    pub has_totp: bool,
+    #[serde(default)]
+    pub auto_save_disabled: bool,
+    pub updated_at_ms: u64,
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -335,6 +423,19 @@ pub enum BrowserOpRequest {
         profile_id: String,
         origin: String,
     },
+    AutofillCredential {
+        #[serde(default = "default_profile_id")]
+        profile_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tab_id: Option<String>,
+        credential: AutofillCredentialPayload,
+        #[serde(default = "default_true")]
+        submit: bool,
+    },
+    CheckProfileState {
+        #[serde(default = "default_profile_id")]
+        profile_id: String,
+    },
 }
 
 impl BrowserOpRequest {
@@ -354,15 +455,26 @@ impl BrowserOpRequest {
             | Self::SetHandoff { profile_id, .. }
             | Self::ScreencastPoll { profile_id, .. }
             | Self::DispatchInput { profile_id, .. }
-            | Self::SignOutOrigin { profile_id, .. } => profile_id,
+            | Self::SignOutOrigin { profile_id, .. }
+            | Self::AutofillCredential { profile_id, .. }
+            | Self::CheckProfileState { profile_id } => profile_id,
         }
     }
 
     /// Computes a deterministic SHA-256 payload digest binding all fields of this browser operation
     /// into an Ed25519 `c1.ticket/1` capability ticket.
     pub fn digest(&self) -> String {
-        let serialized = serde_json::to_string(self).unwrap_or_default();
-        digest_fields(&["browser.op/1", &sha256_hex(&serialized)])
+        let mut serialized = ZeroizingString(serde_json::to_string(self).unwrap_or_default());
+        let out = digest_fields(&["browser.op/1", &sha256_hex(&serialized.0)]);
+        serialized.0.zeroize();
+        out
+    }
+}
+
+struct ZeroizingString(String);
+impl Drop for ZeroizingString {
+    fn drop(&mut self) {
+        self.0.zeroize();
     }
 }
 
@@ -432,11 +544,29 @@ pub enum BrowserOpResponse {
         frame_jpeg_base64: Option<String>,
         frame_width: u32,
         frame_height: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        captured_login: Option<CapturedBrowserLogin>,
     },
     SignedOut {
         profile_id: String,
         origin: String,
         cleared_cookies: u32,
+    },
+    AutofillOutcome {
+        profile_id: String,
+        tab_id: String,
+        url: String,
+        title: String,
+        snapshot_epoch: u64,
+        filled_username: bool,
+        filled_password: bool,
+        filled_totp: bool,
+        requires_two_factor: bool,
+        content: String,
+    },
+    ProfileState {
+        profile_id: String,
+        has_existing_data: bool,
     },
 }
 

@@ -14,7 +14,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use c1_proto::browser::{
-    BrowserOpRequest, BrowserOpResponse, BrowserReadMode, BrowserTabView, BrowserTrustedInput,
+    BrowserOpRequest, BrowserOpResponse, BrowserReadMode, BrowserSavedLoginView, BrowserTabView,
+    BrowserTrustedInput, CapturedBrowserLogin,
 };
 use c1_proto::core::{
     AuthorityRecord, AuthorityState, BlockedEgressView, BrowserHandoffView, C1Request, C1Response,
@@ -71,9 +72,14 @@ use crate::backups::{
     read_verified_backup_bytes_sync, verify_project_backup_sync,
 };
 use crate::browser::{
-    C1BrowserExtensionDeps, StoredBrowserHandoff, c1_browser_sessions_doc,
+    C1BrowserExtensionDeps, OnBrowserReauthFn, StoredBrowserHandoff, c1_browser_sessions_doc,
     create_browser_codemode_globals, create_c1_browser_extension, resolve_browser_handoff,
-    secondary_browser_catalog_tools,
+    resolve_matching_handoffs_on_slot, secondary_browser_catalog_tools,
+};
+use crate::browser_vault::{
+    BrowserVaultStore, BrowserWebsiteCredential, InMemoryBrowserVaultStore,
+    KeychainBrowserVaultOptions, KeychainBrowserVaultStore, canonical_vault_origin,
+    mask_username_hint, parse_totp_input,
 };
 use crate::compaction::{
     C1CompactionStrategy, DEFAULT_KEEP_RECENT_TOKENS, DEFAULT_RESERVE_TOKENS,
@@ -128,8 +134,8 @@ use crate::module_share::{export_module_bundle, parse_module_bundle_or_link};
 use crate::oauth::{OAuthFlowManager, oauth_provider_label, supports_oauth};
 use crate::paths::load_or_create_core_keypair;
 use crate::profile::{
-    ProfileStore, ProfileSyncSnapshot, UpsertHostInput, UpsertOperatorPreferenceInput,
-    UpsertProjectInput,
+    ProfileStore, ProfileSyncSnapshot, UpsertBrowserLoginMetaInput, UpsertHostInput,
+    UpsertOperatorPreferenceInput, UpsertProjectInput,
 };
 use crate::records::ProjectRecordsStore;
 use crate::remote_job::{ExecExtensionDeps, create_exec_extension};
@@ -319,6 +325,8 @@ pub struct CoreSimHooks {
     /// Optional isolated `CredentialStore` override (e.g. ephemeral `InMemoryCredentialStore`
     /// for live eval runs so the operator's host OS Keychain is never touched).
     pub credentials: Option<Arc<dyn rpi_ai::CredentialStore>>,
+    /// Optional isolated `BrowserVaultStore` override for tests and simulations.
+    pub browser_vault: Option<Arc<dyn BrowserVaultStore>>,
     /// Optional additional custom models to register onto `Models` on startup.
     pub extra_models: Vec<rpi_ai::Model>,
 }
@@ -698,9 +706,11 @@ impl StdioMcpSpawner for SlotExecBridge {
 
 struct SlotSecurityPolicy {
     project_id: String,
+    name_rx: watch::Receiver<String>,
     epoch: Arc<AtomicU64>,
     exec_rx: watch::Receiver<ExecClient>,
     session_rx: watch::Receiver<Option<Session>>,
+    profile: ProfileStore,
     mcp_catalog: McpCatalogStore,
     module_order_rx: watch::Receiver<Arc<Vec<String>>>,
 }
@@ -870,6 +880,51 @@ impl SecurityPolicyContext for SlotSecurityPolicy {
             .iter()
             .position(|m| m == module_id)
             .unwrap_or(usize::MAX)
+    }
+
+    fn project_display_name(&self) -> String {
+        let name = self.name_rx.borrow().clone();
+        if name.trim().is_empty() {
+            self.project_id.clone()
+        } else {
+            name
+        }
+    }
+
+    fn check_browser_profile_requires_attachment<'a>(
+        &'a self,
+        profile_id: &'a str,
+    ) -> BoxFuture<'a, Option<Vec<String>>> {
+        let profile_store = self.profile.clone();
+        let exec_client = self.exec_rx.borrow().clone();
+        let project_id = self.project_id.clone();
+        let epoch = self.get_epoch();
+        Box::pin(async move {
+            let saved = profile_store
+                .list_browser_logins(Some(profile_id), false)
+                .await
+                .unwrap_or_default();
+            if !saved.is_empty() {
+                return Some(saved.into_iter().map(|v| v.origin).collect());
+            }
+            let op_fut = exec_client.browser_op(BrowserOpParams {
+                project_id,
+                epoch,
+                idempotency_key: format!("gate-prof-{}", Uuid::now_v7().simple()),
+                request: BrowserOpRequest::CheckProfileState {
+                    profile_id: profile_id.to_owned(),
+                },
+                expected_hello: None,
+            });
+            if let Ok(Ok((_, BrowserOpResponse::ProfileState {
+                has_existing_data: true,
+                ..
+            }))) = tokio::time::timeout(Duration::from_millis(800), op_fut).await
+            {
+                return Some(Vec::new());
+            }
+            None
+        })
     }
 }
 
@@ -1048,11 +1103,13 @@ struct OpenSlotParams {
     default_model: ModelSelection,
     mcp_secrets: Arc<dyn McpSecretStore>,
     mcp_oauth: McpOAuthManager,
+    browser_vault: Arc<dyn BrowserVaultStore>,
     codemode_sandbox: Arc<CodemodeSandbox>,
     profile: ProfileStore,
     change_tx: Arc<watch::Sender<u64>>,
     standby_sync_tx: mpsc::UnboundedSender<String>,
     inspect_cb: InspectProjectFn,
+    reauth_cb: OnBrowserReauthFn,
     force_read_only: bool,
     existing_lock: Option<ProjectLock>,
 }
@@ -1860,6 +1917,8 @@ async fn open_project_slot_inner(
         get_local_desktop_exec: Arc::new(|| None),
         get_mcp_servers: get_servers_for_browser,
         get_egress_hosts: get_egress_for_browser,
+        browser_vault: Arc::clone(&params.browser_vault),
+        on_reauth_succeeded: Arc::clone(&params.reauth_cb),
         notify_change: Arc::new(move || bump_change(&change_tx_for_browser)),
     };
     let browser_globals = create_browser_codemode_globals(browser_deps.clone());
@@ -1875,12 +1934,17 @@ async fn open_project_slot_inner(
     let mut extensions = vec![codemode_ext, exec_ext, browser_ext, mcp_ext, os_ext];
     sort_extensions_canonically(&mut extensions, |_| usize::MAX);
 
+    let (name_tx, name_rx) = watch::channel(params.name.clone());
+    let _ = name_tx;
+
     let (gate_reg_tx, gate_reg_rx) = watch::channel::<Option<RegistryReader>>(None);
     let sec_policy = SlotSecurityPolicy {
         project_id: params.project_id.clone(),
+        name_rx: name_rx.clone(),
         epoch: Arc::clone(&epoch),
         exec_rx: exec_rx.clone(),
         session_rx,
+        profile: params.profile.clone(),
         mcp_catalog: mcp_catalog.clone(),
         module_order_rx,
     };
@@ -1934,8 +1998,6 @@ async fn open_project_slot_inner(
     let _ = registry_tx.send(Some(harness.registry().clone()));
     let _ = gate_reg_tx.send(Some(harness.registry().reader()));
 
-    let (name_tx, name_rx) = watch::channel(params.name.clone());
-    let _ = name_tx;
     let persisted_standby = harness
         .session()
         .snapshot_conversation(c1_standby_doc(), ROOT_CONVERSATION_ID, &bg)
@@ -2478,6 +2540,7 @@ struct CoreDaemonInner {
     built_models: BuiltModels,
     mcp_secrets: Arc<dyn McpSecretStore>,
     mcp_oauth: McpOAuthManager,
+    browser_vault: Arc<dyn BrowserVaultStore>,
     oauth_manager: OAuthFlowManager,
     codemode_sandbox: Arc<CodemodeSandbox>,
     actor_tx: mpsc::UnboundedSender<DaemonActorCmd>,
@@ -2625,15 +2688,30 @@ impl C1CoreDaemon {
             Some(store) => store,
             None => {
                 if (config.model_mode == C1ModelMode::Live || config.keychain_bin.is_some())
-                    && let Some(bin) = keychain_bin
+                    && let Some(ref bin) = keychain_bin
                 {
                     Arc::new(KeychainMcpSecretStore::new(KeychainMcpSecretStoreOptions {
-                        binary_path: bin,
+                        binary_path: bin.clone(),
                         base_service_name: config.keychain_service.clone(),
                         allow_insecure_textual_keyring: config.allow_insecure_textual_keyring,
                     }))
                 } else {
                     Arc::new(InMemoryMcpSecretStore::new())
+                }
+            }
+        };
+
+        let browser_vault: Arc<dyn BrowserVaultStore> = match sim_hooks.browser_vault.clone() {
+            Some(store) => store,
+            None => {
+                if (config.model_mode == C1ModelMode::Live || config.keychain_bin.is_some())
+                    && let Some(bin) = keychain_bin
+                {
+                    let mut opts = KeychainBrowserVaultOptions::new(bin);
+                    opts.allow_insecure_textual_keyring = config.allow_insecure_textual_keyring;
+                    Arc::new(KeychainBrowserVaultStore::new(opts))
+                } else {
+                    Arc::new(InMemoryBrowserVaultStore::new())
                 }
             }
         };
@@ -2688,6 +2766,7 @@ impl C1CoreDaemon {
                 built_models,
                 mcp_secrets,
                 mcp_oauth,
+                browser_vault,
                 oauth_manager,
                 codemode_sandbox,
                 actor_tx,
@@ -3156,6 +3235,118 @@ impl C1CoreDaemon {
         })
     }
 
+    pub fn browser_vault(&self) -> &Arc<dyn BrowserVaultStore> {
+        &self.inner.browser_vault
+    }
+
+    fn build_reauth_callback(&self, source_project_id: &str) -> OnBrowserReauthFn {
+        let weak_inner = Arc::downgrade(&self.inner);
+        let source_pid = source_project_id.to_owned();
+        Arc::new(
+            move |profile_id: String,
+                  expected_origin: Option<String>,
+                  snapshot_epoch: u64| {
+                let weak_inner = weak_inner.clone();
+                let source_pid = source_pid.clone();
+                Box::pin(async move {
+                    let Some(inner) = weak_inner.upgrade() else {
+                        return;
+                    };
+                    let daemon = C1CoreDaemon { inner };
+                    daemon
+                        .wake_sibling_handoffs(
+                            &source_pid,
+                            &profile_id,
+                            expected_origin.as_deref(),
+                            snapshot_epoch,
+                        )
+                        .await;
+                })
+            },
+        )
+    }
+
+    async fn wake_sibling_handoffs(
+        &self,
+        source_project_id: &str,
+        profile_id: &str,
+        expected_origin: Option<&str>,
+        snapshot_epoch: u64,
+    ) {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .inner
+            .actor_tx
+            .send(DaemonActorCmd::ListOpenSlots { reply: tx })
+            .is_err()
+        {
+            return;
+        }
+        let Ok(slots) = rx.await else {
+            return;
+        };
+        let bg = background_context();
+        let mut any_woke = false;
+        for slot in slots {
+            if slot.project_id == source_project_id || slot.read_only {
+                continue;
+            }
+            if let Ok(count) = resolve_matching_handoffs_on_slot(
+                &slot.harness,
+                profile_id,
+                expected_origin,
+                snapshot_epoch,
+                &bg,
+            )
+            .await
+                && count > 0
+            {
+                any_woke = true;
+            }
+        }
+        if any_woke {
+            self.note_mutation();
+        }
+    }
+
+    fn build_open_slot_params(
+        &self,
+        project_id: String,
+        name: String,
+        workspace_path: String,
+        daemon_mode: DaemonMode,
+        force_read_only: bool,
+        existing_lock: Option<ProjectLock>,
+    ) -> OpenSlotParams {
+        let default_model = self.inner.default_model_rx.borrow().clone();
+        let reauth_cb = self.build_reauth_callback(&project_id);
+        OpenSlotParams {
+            project_id,
+            name,
+            workspace_path,
+            data_dir: self.inner.config.data_dir.clone(),
+            owner_id: self.inner.config.owner_id.clone(),
+            owner_socket: self.inner.socket_str.clone(),
+            default_execd_socket: self.inner.config.execd_socket.clone(),
+            exec_stream_opener: self.inner.sim_hooks.exec_stream_opener.clone(),
+            core_keypair: self.inner.core_keypair.clone(),
+            daemon_mode,
+            built_models: self.inner.built_models.clone(),
+            default_model,
+            mcp_secrets: Arc::clone(&self.inner.mcp_secrets),
+            mcp_oauth: self.inner.mcp_oauth.clone(),
+            browser_vault: Arc::clone(&self.inner.browser_vault),
+            codemode_sandbox: Arc::clone(&self.inner.codemode_sandbox),
+            profile: self.inner.profile.clone(),
+            change_tx: Arc::clone(&self.inner.change_tx),
+            standby_sync_tx: self.inner.standby_sync_tx.clone(),
+            inspect_cb: self.build_inspect_callback(),
+            reauth_cb,
+            force_read_only,
+            existing_lock,
+        }
+    }
+
     async fn acquire_transition(
         &self,
         project_id: &str,
@@ -3297,30 +3488,14 @@ impl C1CoreDaemon {
             .resolve_project_metadata(project_id, name_hint, ws_hint)
             .await;
 
-        let default_model = self.inner.default_model_rx.borrow().clone();
-        match open_project_slot(OpenSlotParams {
-            project_id: project_id.to_owned(),
+        match open_project_slot(self.build_open_slot_params(
+            project_id.to_owned(),
             name,
             workspace_path,
-            data_dir: self.inner.config.data_dir.clone(),
-            owner_id: self.inner.config.owner_id.clone(),
-            owner_socket: self.inner.socket_str.clone(),
-            default_execd_socket: self.inner.config.execd_socket.clone(),
-            exec_stream_opener: self.inner.sim_hooks.exec_stream_opener.clone(),
-            core_keypair: self.inner.core_keypair.clone(),
-            daemon_mode: self.inner.config.mode,
-            built_models: self.inner.built_models.clone(),
-            default_model,
-            mcp_secrets: Arc::clone(&self.inner.mcp_secrets),
-            mcp_oauth: self.inner.mcp_oauth.clone(),
-            codemode_sandbox: Arc::clone(&self.inner.codemode_sandbox),
-            profile: self.inner.profile.clone(),
-            change_tx: Arc::clone(&self.inner.change_tx),
-            standby_sync_tx: self.inner.standby_sync_tx.clone(),
-            inspect_cb: self.build_inspect_callback(),
+            self.inner.config.mode,
             force_read_only,
-            existing_lock: None,
-        })
+            None,
+        ))
         .await
         {
             Ok((handle, lock)) => {
@@ -3623,30 +3798,14 @@ impl C1CoreDaemon {
             let (name, workspace_path) = self
                 .resolve_project_metadata(project_id, name_hint.as_deref(), ws_hint.as_deref())
                 .await;
-            let default_model = self.inner.default_model_rx.borrow().clone();
-            if let Ok((ro_handle, ro_lock)) = open_project_slot(OpenSlotParams {
-                project_id: project_id.clone(),
+            if let Ok((ro_handle, ro_lock)) = open_project_slot(self.build_open_slot_params(
+                project_id.clone(),
                 name,
                 workspace_path,
-                data_dir: self.inner.config.data_dir.clone(),
-                owner_id: self.inner.config.owner_id.clone(),
-                owner_socket: self.inner.socket_str.clone(),
-                default_execd_socket: self.inner.config.execd_socket.clone(),
-            exec_stream_opener: self.inner.sim_hooks.exec_stream_opener.clone(),
-                core_keypair: self.inner.core_keypair.clone(),
-                daemon_mode: self.inner.config.mode,
-                built_models: self.inner.built_models.clone(),
-                default_model,
-                mcp_secrets: Arc::clone(&self.inner.mcp_secrets),
-            mcp_oauth: self.inner.mcp_oauth.clone(),
-                codemode_sandbox: Arc::clone(&self.inner.codemode_sandbox),
-                profile: self.inner.profile.clone(),
-                change_tx: Arc::clone(&self.inner.change_tx),
-                standby_sync_tx: self.inner.standby_sync_tx.clone(),
-                inspect_cb: self.build_inspect_callback(),
-                force_read_only: true,
-                existing_lock: None,
-            })
+                self.inner.config.mode,
+                true,
+                None,
+            ))
             .await
             {
                 guard.finish(Some(SlotEntry::Open {
@@ -3936,30 +4095,14 @@ impl C1CoreDaemon {
             }),
         )?;
 
-        let default_model = self.inner.default_model_rx.borrow().clone();
-        let (handle, held_lock) = open_project_slot(OpenSlotParams {
-            project_id: project_id.to_owned(),
-            name: record.prepared.name,
-            workspace_path: record.prepared.workspace_path,
-            data_dir: self.inner.config.data_dir.clone(),
-            owner_id: self.inner.config.owner_id.clone(),
-            owner_socket: self.inner.socket_str.clone(),
-            default_execd_socket: self.inner.config.execd_socket.clone(),
-            exec_stream_opener: self.inner.sim_hooks.exec_stream_opener.clone(),
-            core_keypair: self.inner.core_keypair.clone(),
-            daemon_mode: DaemonMode::Active,
-            built_models: self.inner.built_models.clone(),
-            default_model,
-            mcp_secrets: Arc::clone(&self.inner.mcp_secrets),
-            mcp_oauth: self.inner.mcp_oauth.clone(),
-            codemode_sandbox: Arc::clone(&self.inner.codemode_sandbox),
-            profile: self.inner.profile.clone(),
-            change_tx: Arc::clone(&self.inner.change_tx),
-            standby_sync_tx: self.inner.standby_sync_tx.clone(),
-            inspect_cb: self.build_inspect_callback(),
-            force_read_only: false,
-            existing_lock: lock,
-        })
+        let (handle, held_lock) = open_project_slot(self.build_open_slot_params(
+            project_id.to_owned(),
+            record.prepared.name,
+            record.prepared.workspace_path,
+            DaemonMode::Active,
+            false,
+            lock,
+        ))
         .await?;
 
         guard.finish(Some(SlotEntry::Open {
@@ -4264,31 +4407,14 @@ impl C1CoreDaemon {
         let (name, workspace_path) = self
             .resolve_project_metadata(project_id, None, None)
             .await;
-        let default_model = self.inner.default_model_rx.borrow().clone();
-
-        let (handle, held_lock) = match open_project_slot(OpenSlotParams {
-            project_id: project_id.to_owned(),
+        let (handle, held_lock) = match open_project_slot(self.build_open_slot_params(
+            project_id.to_owned(),
             name,
             workspace_path,
-            data_dir: self.inner.config.data_dir.clone(),
-            owner_id: self.inner.config.owner_id.clone(),
-            owner_socket: self.inner.socket_str.clone(),
-            default_execd_socket: self.inner.config.execd_socket.clone(),
-            exec_stream_opener: self.inner.sim_hooks.exec_stream_opener.clone(),
-            core_keypair: self.inner.core_keypair.clone(),
-            daemon_mode: DaemonMode::Active,
-            built_models: self.inner.built_models.clone(),
-            default_model,
-            mcp_secrets: Arc::clone(&self.inner.mcp_secrets),
-            mcp_oauth: self.inner.mcp_oauth.clone(),
-            codemode_sandbox: Arc::clone(&self.inner.codemode_sandbox),
-            profile: self.inner.profile.clone(),
-            change_tx: Arc::clone(&self.inner.change_tx),
-            standby_sync_tx: self.inner.standby_sync_tx.clone(),
-            inspect_cb: self.build_inspect_callback(),
-            force_read_only: false,
-            existing_lock: Some(lock),
-        })
+            DaemonMode::Active,
+            false,
+            Some(lock),
+        ))
         .await
         {
             Ok(pair) => pair,
@@ -4386,30 +4512,14 @@ impl C1CoreDaemon {
             })
             .await;
 
-        let default_model = self.inner.default_model_rx.borrow().clone();
-        let ro_slot = open_project_slot(OpenSlotParams {
-            project_id: project_id.to_owned(),
-            name: record.prepared.name,
-            workspace_path: record.prepared.workspace_path,
-            data_dir: self.inner.config.data_dir.clone(),
-            owner_id: self.inner.config.owner_id.clone(),
-            owner_socket: self.inner.socket_str.clone(),
-            default_execd_socket: self.inner.config.execd_socket.clone(),
-            exec_stream_opener: self.inner.sim_hooks.exec_stream_opener.clone(),
-            core_keypair: self.inner.core_keypair.clone(),
-            daemon_mode: self.inner.config.mode,
-            built_models: self.inner.built_models.clone(),
-            default_model,
-            mcp_secrets: Arc::clone(&self.inner.mcp_secrets),
-            mcp_oauth: self.inner.mcp_oauth.clone(),
-            codemode_sandbox: Arc::clone(&self.inner.codemode_sandbox),
-            profile: self.inner.profile.clone(),
-            change_tx: Arc::clone(&self.inner.change_tx),
-            standby_sync_tx: self.inner.standby_sync_tx.clone(),
-            inspect_cb: self.build_inspect_callback(),
-            force_read_only: true,
-            existing_lock: None,
-        })
+        let ro_slot = open_project_slot(self.build_open_slot_params(
+            project_id.to_owned(),
+            record.prepared.name,
+            record.prepared.workspace_path,
+            self.inner.config.mode,
+            true,
+            None,
+        ))
         .await
         .ok();
 
@@ -4515,30 +4625,14 @@ impl C1CoreDaemon {
             })
             .await;
 
-        let default_model = self.inner.default_model_rx.borrow().clone();
-        if let Ok((ro_handle, ro_lock)) = open_project_slot(OpenSlotParams {
-            project_id: project_id.to_owned(),
-            name: name.to_owned(),
-            workspace_path: workspace_path.to_owned(),
-            data_dir: self.inner.config.data_dir.clone(),
-            owner_id: self.inner.config.owner_id.clone(),
-            owner_socket: self.inner.socket_str.clone(),
-            default_execd_socket: self.inner.config.execd_socket.clone(),
-            exec_stream_opener: self.inner.sim_hooks.exec_stream_opener.clone(),
-            core_keypair: self.inner.core_keypair.clone(),
-            daemon_mode: DaemonMode::Standby,
-            built_models: self.inner.built_models.clone(),
-            default_model,
-            mcp_secrets: Arc::clone(&self.inner.mcp_secrets),
-            mcp_oauth: self.inner.mcp_oauth.clone(),
-            codemode_sandbox: Arc::clone(&self.inner.codemode_sandbox),
-            profile: self.inner.profile.clone(),
-            change_tx: Arc::clone(&self.inner.change_tx),
-            standby_sync_tx: self.inner.standby_sync_tx.clone(),
-            inspect_cb: self.build_inspect_callback(),
-            force_read_only: true,
-            existing_lock: None,
-        })
+        if let Ok((ro_handle, ro_lock)) = open_project_slot(self.build_open_slot_params(
+            project_id.to_owned(),
+            name.to_owned(),
+            workspace_path.to_owned(),
+            DaemonMode::Standby,
+            true,
+            None,
+        ))
         .await
         {
             guard.finish(Some(SlotEntry::Open {
@@ -5223,6 +5317,33 @@ impl C1CoreDaemon {
                 input,
             } => {
                 self.rpc_browser_dispatch_input(project_id, profile_id, tab_id, input)
+                    .await
+            }
+            C1Request::BrowserLoginsList { profile_id } => {
+                self.rpc_browser_logins_list(profile_id).await
+            }
+            C1Request::BrowserLoginDelete {
+                profile_id,
+                origin,
+                disable_auto_save,
+            } => {
+                self.rpc_browser_login_delete(profile_id, origin, disable_auto_save)
+                    .await
+            }
+            C1Request::BrowserLoginSetTotp {
+                profile_id,
+                origin,
+                totp_secret,
+            } => {
+                self.rpc_browser_login_set_totp(profile_id, origin, totp_secret)
+                    .await
+            }
+            C1Request::BrowserAttachProfile {
+                project_id,
+                profile_id,
+                attached,
+            } => {
+                self.rpc_browser_attach_profile(project_id, profile_id, attached)
                     .await
             }
             C1Request::Shutdown => {
@@ -6324,6 +6445,16 @@ impl C1CoreDaemon {
                     .collect()
             })
             .unwrap_or_default();
+        let attached_browser_profiles: Vec<String> = browser_doc
+            .as_ref()
+            .map(|d| d.attached_profiles.iter().cloned().collect())
+            .unwrap_or_default();
+        let browser_saved_logins: Vec<BrowserSavedLoginView> = self
+            .inner
+            .profile
+            .list_browser_logins(None, true)
+            .await
+            .unwrap_or_default();
 
         C1Response::ProjectStatusOk(Box::new(ProjectStatusPayload {
             authority: slot.authority(),
@@ -6359,6 +6490,8 @@ impl C1CoreDaemon {
             compaction,
             browser_tabs,
             browser_handoffs,
+            browser_saved_logins,
+            attached_browser_profiles,
         }))
     }
 
@@ -7286,6 +7419,7 @@ impl C1CoreDaemon {
         let projects = self.inner.profile.list_projects().await.unwrap_or_default();
         let scanned_projects = projects.len() as u64;
         let mut items: Vec<RecoveryItemView> = Vec::new();
+        let mut seen_browser_handoffs: BTreeSet<(String, String)> = BTreeSet::new();
         let bg = background_context();
 
         for proj in projects {
@@ -7418,6 +7552,40 @@ impl C1CoreDaemon {
                         detail: draft.text.chars().take(120).collect(),
                         severity: "info".to_owned(),
                     });
+                }
+
+                if let Ok(Some(browser_doc)) = slot
+                    .harness
+                    .session()
+                    .snapshot_conversation(c1_browser_sessions_doc(), ROOT_CONVERSATION_ID, &bg)
+                    .await
+                {
+                    for h in browser_doc
+                        .active_handoffs
+                        .values()
+                        .filter(|h| h.status == "pending")
+                    {
+                        let origin_key = canonical_vault_origin(&h.url)
+                            .unwrap_or_else(|_| h.url.trim().to_ascii_lowercase());
+                        if seen_browser_handoffs.insert((h.profile_id.clone(), origin_key.clone()))
+                        {
+                            items.push(RecoveryItemView {
+                                project_id: proj.project_id.clone(),
+                                project_name: proj.name.clone(),
+                                owner_id: proj.owner_id.clone(),
+                                owner_socket: proj.owner_socket.clone(),
+                                conversation_id: Some(h.conversation_id.to_string()),
+                                chat_title: Some("Main".to_owned()),
+                                kind: "browser_handoff".to_owned(),
+                                title: format!(
+                                    "Browser Step-In needed on profile \"{}\"",
+                                    h.profile_id
+                                ),
+                                detail: format!("{} ({})", h.reason, origin_key),
+                                severity: "warning".to_owned(),
+                            });
+                        }
+                    }
                 }
 
                 if let Ok(Some(mcp_doc)) = slot
@@ -8614,31 +8782,15 @@ impl C1CoreDaemon {
         let (name, workspace_path) = self
             .resolve_project_metadata(&project_id, None, None)
             .await;
-        let default_model = self.inner.default_model_rx.borrow().clone();
 
-        match open_project_slot(OpenSlotParams {
-            project_id: project_id.clone(),
+        match open_project_slot(self.build_open_slot_params(
+            project_id.clone(),
             name,
             workspace_path,
-            data_dir: self.inner.config.data_dir.clone(),
-            owner_id: self.inner.config.owner_id.clone(),
-            owner_socket: self.inner.socket_str.clone(),
-            default_execd_socket: self.inner.config.execd_socket.clone(),
-            exec_stream_opener: self.inner.sim_hooks.exec_stream_opener.clone(),
-            core_keypair: self.inner.core_keypair.clone(),
-            daemon_mode: DaemonMode::Active,
-            built_models: self.inner.built_models.clone(),
-            default_model,
-            mcp_secrets: Arc::clone(&self.inner.mcp_secrets),
-            mcp_oauth: self.inner.mcp_oauth.clone(),
-            codemode_sandbox: Arc::clone(&self.inner.codemode_sandbox),
-            profile: self.inner.profile.clone(),
-            change_tx: Arc::clone(&self.inner.change_tx),
-            standby_sync_tx: self.inner.standby_sync_tx.clone(),
-            inspect_cb: self.build_inspect_callback(),
-            force_read_only: false,
-            existing_lock: Some(lock),
-        })
+            DaemonMode::Active,
+            false,
+            Some(lock),
+        ))
         .await
         {
             Ok((handle, held_lock)) => {
@@ -9373,30 +9525,14 @@ impl C1CoreDaemon {
             return error_resp("restore_failed", err);
         }
 
-        let default_model = self.inner.default_model_rx.borrow().clone();
-        match open_project_slot(OpenSlotParams {
-            project_id: project_id.clone(),
+        match open_project_slot(self.build_open_slot_params(
+            project_id.clone(),
             name,
             workspace_path,
-            data_dir: self.inner.config.data_dir.clone(),
-            owner_id: self.inner.config.owner_id.clone(),
-            owner_socket: self.inner.socket_str.clone(),
-            default_execd_socket: self.inner.config.execd_socket.clone(),
-            exec_stream_opener: self.inner.sim_hooks.exec_stream_opener.clone(),
-            core_keypair: self.inner.core_keypair.clone(),
-            daemon_mode: DaemonMode::Active,
-            built_models: self.inner.built_models.clone(),
-            default_model,
-            mcp_secrets: Arc::clone(&self.inner.mcp_secrets),
-            mcp_oauth: self.inner.mcp_oauth.clone(),
-            codemode_sandbox: Arc::clone(&self.inner.codemode_sandbox),
-            profile: self.inner.profile.clone(),
-            change_tx: Arc::clone(&self.inner.change_tx),
-            standby_sync_tx: self.inner.standby_sync_tx.clone(),
-            inspect_cb: self.build_inspect_callback(),
-            force_read_only: false,
+            DaemonMode::Active,
+            false,
             existing_lock,
-        })
+        ))
         .await
         {
             Ok((reopened, held_lock)) => {
@@ -11358,6 +11494,7 @@ impl C1CoreDaemon {
                         let mut doc = tx
                             .conversation_doc(c1_browser_sessions_doc(), ROOT_CONVERSATION_ID)
                             .await?;
+                        doc.attached_profiles.insert(tab.profile_id.clone());
                         for existing in doc.tabs.values_mut() {
                             if existing.profile_id == tab.profile_id {
                                 existing.active = false;
@@ -11373,6 +11510,74 @@ impl C1CoreDaemon {
             )
             .await;
         self.note_mutation();
+    }
+
+    async fn maybe_persist_captured_login(
+        &self,
+        captured: Option<CapturedBrowserLogin>,
+    ) -> Option<String> {
+        let mut cap = captured?;
+        let prof = if cap.profile_id.trim().is_empty() {
+            "default".to_owned()
+        } else {
+            cap.profile_id.trim().to_owned()
+        };
+        let Ok(orig) = canonical_vault_origin(&cap.origin) else {
+            cap.zeroize();
+            return None;
+        };
+        if let Ok((Some(meta), _)) = self
+            .inner
+            .profile
+            .get_browser_login_meta(&prof, &orig)
+            .await
+            && meta.auto_save_disabled
+        {
+            cap.zeroize();
+            return None;
+        }
+
+        let existing_totp = self
+            .inner
+            .browser_vault
+            .get_credential(&prof, &orig)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|c| c.totp_secret.clone());
+        let has_totp = existing_totp
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        let hint = mask_username_hint(&cap.username);
+        let now_ms = now_unix_ms();
+        let cred = BrowserWebsiteCredential {
+            profile_id: prof.clone(),
+            origin: orig.clone(),
+            username: cap.username.clone(),
+            password: cap.password.clone(),
+            totp_secret: existing_totp,
+            updated_at_ms: now_ms,
+        };
+        cap.zeroize();
+
+        if self.inner.browser_vault.set_credential(cred).await.is_err() {
+            return None;
+        }
+        let _ = self
+            .inner
+            .profile
+            .upsert_browser_login_meta(UpsertBrowserLoginMetaInput {
+                profile_id: prof,
+                origin: orig.clone(),
+                username_hint: hint,
+                has_totp,
+                auto_save_disabled: false,
+                has_saved_credential: true,
+                updated_at_ms: Some(now_ms),
+            })
+            .await;
+        self.note_mutation();
+        Some(orig)
     }
 
     async fn rpc_browser_navigate(
@@ -11652,7 +11857,7 @@ impl C1CoreDaemon {
                         .map(|h| h.handoff_id.clone())
                 });
             if let Some(hid) = target_hid {
-                if let Err(err) = resolve_browser_handoff(
+                let (resolved_handoff, captured_login) = match resolve_browser_handoff(
                     &slot.harness,
                     &exec,
                     &project_id,
@@ -11663,10 +11868,31 @@ impl C1CoreDaemon {
                 )
                 .await
                 {
-                    return error_resp("handoff_error", err);
-                }
+                    Ok(pair) => pair,
+                    Err(err) => return error_resp("handoff_error", err),
+                };
+                let saved_from_release = self.maybe_persist_captured_login(captured_login).await;
+                let resolved_origin = canonical_vault_origin(&resolved_handoff.url).ok();
+                self.wake_sibling_handoffs(
+                    &project_id,
+                    &resolved_handoff.profile_id,
+                    resolved_origin.as_deref(),
+                    resolved_handoff.snapshot_epoch_after.unwrap_or(1),
+                )
+                .await;
                 self.note_mutation();
-                return self.rpc_browser_poll_frame(project_id, Some(prof), tab_id).await;
+                let mut frame_resp = self
+                    .rpc_browser_poll_frame(project_id, Some(prof), tab_id)
+                    .await;
+                if let C1Response::BrowserFrameOk {
+                    ref mut saved_login_origin,
+                    ..
+                } = frame_resp
+                    && saved_login_origin.is_none()
+                {
+                    *saved_login_origin = saved_from_release;
+                }
+                return frame_resp;
             }
         }
 
@@ -11700,7 +11926,19 @@ impl C1CoreDaemon {
                 frame_jpeg_base64,
                 frame_width,
                 frame_height,
+                captured_login,
             })) => {
+                let saved_login_origin = self.maybe_persist_captured_login(captured_login).await;
+                if !handoff_active {
+                    let resolved_origin = canonical_vault_origin(&url).ok();
+                    self.wake_sibling_handoffs(
+                        &project_id,
+                        &p,
+                        resolved_origin.as_deref(),
+                        snapshot_epoch,
+                    )
+                    .await;
+                }
                 let p_clone = p.clone();
                 let t_clone = t.clone();
                 let u_clone = url.clone();
@@ -11728,6 +11966,7 @@ impl C1CoreDaemon {
                                         ROOT_CONVERSATION_ID,
                                     )
                                     .await?;
+                                doc.attached_profiles.insert(p.clone());
                                 let tab_key = format!("{p}:{t}");
                                 doc.tabs.insert(
                                     tab_key.clone(),
@@ -11785,6 +12024,7 @@ impl C1CoreDaemon {
                         .map(|b64| format!("data:image/jpeg;base64,{b64}")),
                     frame_width,
                     frame_height,
+                    saved_login_origin,
                 }
             }
             Ok(_) => error_resp("protocol_error", "Unexpected browser handoff response"),
@@ -11835,19 +12075,24 @@ impl C1CoreDaemon {
                 frame_jpeg_base64,
                 frame_width,
                 frame_height,
-            })) => C1Response::BrowserFrameOk {
-                profile_id,
-                tab_id,
-                url,
-                title,
-                handoff_active,
-                handoff_reason,
-                snapshot_epoch,
-                frame_data_url: frame_jpeg_base64
-                    .map(|b64| format!("data:image/jpeg;base64,{b64}")),
-                frame_width,
-                frame_height,
-            },
+                captured_login,
+            })) => {
+                let saved_login_origin = self.maybe_persist_captured_login(captured_login).await;
+                C1Response::BrowserFrameOk {
+                    profile_id,
+                    tab_id,
+                    url,
+                    title,
+                    handoff_active,
+                    handoff_reason,
+                    snapshot_epoch,
+                    frame_data_url: frame_jpeg_base64
+                        .map(|b64| format!("data:image/jpeg;base64,{b64}")),
+                    frame_width,
+                    frame_height,
+                    saved_login_origin,
+                }
+            }
             Ok(_) => error_resp("protocol_error", "Unexpected screencast poll response"),
             Err(err) => error_resp(err.code, err.message),
         }
@@ -11896,7 +12141,9 @@ impl C1CoreDaemon {
                 frame_jpeg_base64,
                 frame_width,
                 frame_height,
+                captured_login,
             })) => {
+                let saved_login_origin = self.maybe_persist_captured_login(captured_login).await;
                 self.persist_browser_tab_meta(
                     &slot,
                     BrowserTabView {
@@ -11923,10 +12170,176 @@ impl C1CoreDaemon {
                         .map(|b64| format!("data:image/jpeg;base64,{b64}")),
                     frame_width,
                     frame_height,
+                    saved_login_origin,
                 }
             }
             Ok(_) => error_resp("protocol_error", "Unexpected browser input response"),
             Err(err) => error_resp(err.code, err.message),
         }
+    }
+
+    async fn rpc_browser_logins_list(&self, profile_id: Option<String>) -> C1Response {
+        let filter = profile_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        match self.inner.profile.list_browser_logins(filter, true).await {
+            Ok(logins) => C1Response::BrowserLoginsListOk { logins },
+            Err(e) => error_resp("profile_error", e),
+        }
+    }
+
+    async fn rpc_browser_login_delete(
+        &self,
+        profile_id: String,
+        origin: String,
+        disable_auto_save: bool,
+    ) -> C1Response {
+        let prof = if profile_id.trim().is_empty() {
+            "default".to_owned()
+        } else {
+            profile_id.trim().to_owned()
+        };
+        let orig = match canonical_vault_origin(&origin) {
+            Ok(o) => o,
+            Err(e) => return error_resp("invalid_origin", e),
+        };
+        let _ = self.inner.browser_vault.delete_credential(&prof, &orig).await;
+        match self
+            .inner
+            .profile
+            .delete_browser_login_meta(&prof, &orig, disable_auto_save)
+            .await
+        {
+            Ok(_) => {
+                self.note_mutation();
+                C1Response::Ok { data: None }
+            }
+            Err(e) => error_resp("profile_error", e),
+        }
+    }
+
+    async fn rpc_browser_login_set_totp(
+        &self,
+        profile_id: String,
+        origin: String,
+        totp_secret: Option<String>,
+    ) -> C1Response {
+        let prof = if profile_id.trim().is_empty() {
+            "default".to_owned()
+        } else {
+            profile_id.trim().to_owned()
+        };
+        let orig = match canonical_vault_origin(&origin) {
+            Ok(o) => o,
+            Err(e) => return error_resp("invalid_origin", e),
+        };
+        let mut raw_secret = totp_secret.unwrap_or_default();
+        let clean_totp = {
+            let trimmed = raw_secret.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                if let Err(err) = parse_totp_input(trimmed) {
+                    raw_secret.zeroize();
+                    return error_resp("invalid_totp", err);
+                }
+                Some(trimmed.to_owned())
+            }
+        };
+        raw_secret.zeroize();
+
+        let existing = match self.inner.browser_vault.get_credential(&prof, &orig).await {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                return error_resp(
+                    "credential_not_found",
+                    format!(
+                        "No saved login found in c1-keychain for ({prof}, {orig}); sign in once via Step In first."
+                    ),
+                );
+            }
+            Err(e) => return error_resp("vault_error", e),
+        };
+
+        let has_totp = clean_totp.is_some();
+        let hint = mask_username_hint(&existing.username);
+        let now_ms = now_unix_ms();
+        let updated = BrowserWebsiteCredential {
+            profile_id: prof.clone(),
+            origin: orig.clone(),
+            username: existing.username.clone(),
+            password: existing.password.clone(),
+            totp_secret: clean_totp,
+            updated_at_ms: now_ms,
+        };
+        if let Err(e) = self.inner.browser_vault.set_credential(updated).await {
+            return error_resp("vault_error", e);
+        }
+        if let Err(e) = self
+            .inner
+            .profile
+            .upsert_browser_login_meta(UpsertBrowserLoginMetaInput {
+                profile_id: prof,
+                origin: orig,
+                username_hint: hint,
+                has_totp,
+                auto_save_disabled: false,
+                has_saved_credential: true,
+                updated_at_ms: Some(now_ms),
+            })
+            .await
+        {
+            return error_resp("profile_error", e);
+        }
+        self.note_mutation();
+        C1Response::Ok { data: None }
+    }
+
+    async fn rpc_browser_attach_profile(
+        &self,
+        project_id: String,
+        profile_id: String,
+        attached: bool,
+    ) -> C1Response {
+        let slot = match self.ensure_writable_slot(&project_id).await {
+            Ok(s) => s,
+            Err(resp) => return resp,
+        };
+        let prof = profile_id.trim().to_owned();
+        if prof.is_empty() || !is_safe_id(&prof) {
+            return error_resp("invalid_profile_id", format!("Invalid profileId: {prof}"));
+        }
+        let bg = background_context();
+        if let Err(e) = slot
+            .harness
+            .session()
+            .commit(
+                move |tx| {
+                    let prof = prof.clone();
+                    async move {
+                        if tx.conversation(ROOT_CONVERSATION_ID).await?.is_none() {
+                            tx.create_root_conversation().await?;
+                        }
+                        let mut doc = tx
+                            .conversation_doc(c1_browser_sessions_doc(), ROOT_CONVERSATION_ID)
+                            .await?;
+                        if attached {
+                            doc.attached_profiles.insert(prof);
+                        } else {
+                            doc.attached_profiles.remove(&prof);
+                        }
+                        doc.flush()?;
+                        Ok(())
+                    }
+                },
+                &bg,
+            )
+            .await
+        {
+            return error_resp("storage_error", e.to_string());
+        }
+        self.note_mutation();
+        C1Response::Ok { data: None }
     }
 }

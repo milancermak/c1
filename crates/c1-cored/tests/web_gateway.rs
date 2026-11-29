@@ -135,6 +135,8 @@ impl MockWebGatewayDaemon {
                                     compaction: None,
                                     browser_tabs: Vec::new(),
                                     browser_handoffs: Vec::new(),
+                                    browser_saved_logins: Vec::new(),
+                                    attached_browser_profiles: Vec::new(),
                                 }))
                             }
                             other => C1Response::Error {

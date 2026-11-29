@@ -48,6 +48,7 @@ num-bigint = "0.4.8"
 rcgen = { version = "0.13.2", default-features = false, features = ["crypto", "pem", "ring"] }
 regex = "1.13.1"
 reqwest = { version = "0.12.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+ring = "0.17.14"
 rusqlite = { version = "0.38.0", features = ["bundled"] }
 rustix = { version = "1.0.7", features = ["fs", "process"] }
 rustls = { version = "0.23.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -79,3 +80,15 @@ unimplemented = "deny"
 dbg_macro = "deny"
 disallowed_types = "deny"
 disallowed_methods = "deny"
+
+[profile.dev.package.wasmi]
+opt-level = 2
+
+[profile.dev.package.wasmi_collections]
+opt-level = 2
+
+[profile.dev.package.wasmi_core]
+opt-level = 2
+
+[profile.dev.package.wasmi_ir]
+opt-level = 2

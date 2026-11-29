@@ -3,6 +3,7 @@
 pub mod authority;
 pub mod backups;
 pub mod browser;
+pub mod browser_vault;
 pub mod compaction;
 pub mod compaction_prompts;
 pub mod credentials;

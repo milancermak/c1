@@ -9,13 +9,13 @@
 //! - 110-domain Account-Safety Guardrail catalog + asleep-local-Executor fail-closed routing
 //! - `C1BrowserSessionsDoc` (`c1.browser.sessions`) + `c1.browser.handoff.resumed` durable park/signal
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use c1_proto::browser::{
-    BrowserBatchStep, BrowserClip, BrowserMouseButton, BrowserOpRequest, BrowserOpResponse,
-    BrowserReadMode, BrowserTabView, BrowserTypeField,
+    AutofillCredentialPayload, BrowserBatchStep, BrowserClip, BrowserMouseButton, BrowserOpRequest,
+    BrowserOpResponse, BrowserReadMode, BrowserTabView, BrowserTypeField,
 };
 use rpi_ai::{ImageContent, TextContent, ToolResultContentBlock};
 use rpi_durable::{
@@ -36,6 +36,9 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 use uuid::Uuid;
 
+use crate::browser_vault::{
+    BrowserVaultStore, canonical_vault_origin, compute_current_totp,
+};
 use crate::exec_client::{BrowserOpParams, ExecClient, ExecClientError};
 use crate::mcp::StoredMcpServerConfig;
 use crate::mcp_catalog::{McpRawTool, McpToolAnnotations};
@@ -384,6 +387,8 @@ pub struct C1BrowserSessionsState {
     #[serde(default)]
     pub profiles: BTreeMap<String, BrowserProfilePolicy>,
     #[serde(default)]
+    pub attached_profiles: BTreeSet<String>,
+    #[serde(default)]
     pub tabs: BTreeMap<String, BrowserTabView>,
     #[serde(default)]
     pub active_handoffs: BTreeMap<String, StoredBrowserHandoff>,
@@ -535,7 +540,7 @@ pub async fn resolve_browser_handoff(
     handoff_id: &str,
     note: &str,
     context: &Context,
-) -> Result<StoredBrowserHandoff, String> {
+) -> Result<(StoredBrowserHandoff, Option<c1_proto::browser::CapturedBrowserLogin>), String> {
     let sessions = harness
         .session()
         .snapshot_conversation(c1_browser_sessions_doc(), ROOT_CONVERSATION_ID, context)
@@ -564,9 +569,14 @@ pub async fn resolve_browser_handoff(
         .await
         .map_err(|e| e.to_string())?;
 
-    let next_snapshot_epoch = match resp {
-        BrowserOpResponse::HandoffState { snapshot_epoch, .. } => snapshot_epoch,
-        _ => 1,
+    let (next_snapshot_epoch, live_url, captured_login) = match resp {
+        BrowserOpResponse::HandoffState {
+            snapshot_epoch,
+            url,
+            captured_login,
+            ..
+        } => (snapshot_epoch, Some(url), captured_login),
+        _ => (1, None, None),
     };
 
     let hid = handoff_id.to_owned();
@@ -583,6 +593,7 @@ pub async fn resolve_browser_handoff(
             move |tx| {
                 let hid = hid.clone();
                 let note_clean = note_clean.clone();
+                let live_url = live_url.clone();
                 async move {
                     if tx.conversation(ROOT_CONVERSATION_ID).await?.is_none() {
                         tx.create_root_conversation().await?;
@@ -614,6 +625,11 @@ pub async fn resolve_browser_handoff(
                             ));
                         }
                     }
+                    if let Some(ref u) = live_url
+                        && !u.is_empty()
+                    {
+                        rec.url = u.clone();
+                    }
                     rec.status = "resumed".to_owned();
                     rec.snapshot_epoch_after = Some(next_snapshot_epoch);
                     rec.resolved_at_ms = Some(now_ms);
@@ -622,7 +638,13 @@ pub async fn resolve_browser_handoff(
                         tab_meta.handoff_active = false;
                         tab_meta.handoff_reason = None;
                         tab_meta.snapshot_epoch = next_snapshot_epoch;
+                        if let Some(u) = live_url
+                            && !u.is_empty()
+                        {
+                            tab_meta.url = u;
+                        }
                     }
+                    doc.attached_profiles.insert(rec.profile_id.clone());
                     doc.active_handoffs.insert(hid, rec.clone());
                     doc.flush()?;
                     Ok(rec)
@@ -635,7 +657,103 @@ pub async fn resolve_browser_handoff(
 
     harness.scheduler().resume();
     harness.scheduler().wake();
-    Ok(updated)
+    Ok((updated, captured_login))
+}
+
+/// Resolves any pending `browser_handoff` entries on a sibling project's `Harness` that are
+/// waiting on the same `(profile_id, canonical_origin)` (or same `profile_id` when `origin` is
+/// empty/blank) so completing a login once wakes all projects sharing that profile!
+pub async fn resolve_matching_handoffs_on_slot(
+    harness: &Harness,
+    profile_id: &str,
+    canonical_origin: Option<&str>,
+    next_snapshot_epoch: u64,
+    context: &Context,
+) -> Result<usize, String> {
+    let sessions = harness
+        .session()
+        .snapshot_conversation(c1_browser_sessions_doc(), ROOT_CONVERSATION_ID, context)
+        .await
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+
+    let matching_ids: Vec<String> = sessions
+        .active_handoffs
+        .values()
+        .filter(|h| {
+            if h.status != "pending" || h.profile_id != profile_id {
+                return false;
+            }
+            match canonical_origin {
+                None => true,
+                Some(expected) => match canonical_vault_origin(&h.url) {
+                    Ok(actual) => actual == expected,
+                    Err(_) => h.url.is_empty() || h.url == "about:blank",
+                },
+            }
+        })
+        .map(|h| h.handoff_id.clone())
+        .collect();
+
+    if matching_ids.is_empty() {
+        return Ok(0);
+    }
+
+    let now_ms = now_unix_ms();
+    let count = matching_ids.len();
+    harness
+        .session()
+        .commit(
+            move |tx| {
+                let matching_ids = matching_ids.clone();
+                async move {
+                    let mut doc = tx
+                        .conversation_doc(c1_browser_sessions_doc(), ROOT_CONVERSATION_ID)
+                        .await?;
+                    for hid in matching_ids {
+                        let Some(mut rec) = doc.active_handoffs.get(&hid).cloned() else {
+                            continue;
+                        };
+                        if rec.status != "pending" {
+                            continue;
+                        }
+                        if rec.raw_task_id > 0 {
+                            let _ = tx
+                                .signal(
+                                    rec.raw_task_id,
+                                    browser_handoff_resumed_signal(),
+                                    &hid,
+                                    BrowserHandoffResumedSignal {
+                                        handoff_id: hid.clone(),
+                                        note: "Operator completed re-authentication on shared browser profile.".to_owned(),
+                                        snapshot_epoch: next_snapshot_epoch,
+                                    },
+                                )
+                                .await;
+                        }
+                        rec.status = "resumed".to_owned();
+                        rec.snapshot_epoch_after = Some(next_snapshot_epoch);
+                        rec.resolved_at_ms = Some(now_ms);
+                        let tab_key = format!("{}:{}", rec.profile_id, rec.tab_id);
+                        if let Some(tab_meta) = doc.tabs.get_mut(&tab_key) {
+                            tab_meta.handoff_active = false;
+                            tab_meta.handoff_reason = None;
+                            tab_meta.snapshot_epoch = next_snapshot_epoch;
+                        }
+                        doc.active_handoffs.insert(hid, rec);
+                    }
+                    doc.flush()?;
+                    Ok(())
+                }
+            },
+            context,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+
+    harness.scheduler().resume();
+    harness.scheduler().wake();
+    Ok(count)
 }
 
 fn now_unix_ms() -> u64 {
@@ -650,6 +768,8 @@ pub type GetMcpServersFn =
     Arc<dyn Fn() -> BoxFuture<'static, BTreeMap<String, StoredMcpServerConfig>> + Send + Sync>;
 pub type GetAllowedEgressFn = Arc<dyn Fn() -> BoxFuture<'static, Vec<String>> + Send + Sync>;
 pub type GetOptionalExecClientFn = Arc<dyn Fn() -> Option<ExecClient> + Send + Sync>;
+pub type OnBrowserReauthFn =
+    Arc<dyn Fn(String, Option<String>, u64) -> BoxFuture<'static, ()> + Send + Sync>;
 
 #[derive(Clone)]
 pub struct C1BrowserExtensionDeps {
@@ -660,6 +780,8 @@ pub struct C1BrowserExtensionDeps {
     pub get_local_desktop_exec: GetOptionalExecClientFn,
     pub get_mcp_servers: GetMcpServersFn,
     pub get_egress_hosts: GetAllowedEgressFn,
+    pub browser_vault: Arc<dyn BrowserVaultStore>,
+    pub on_reauth_succeeded: OnBrowserReauthFn,
     pub notify_change: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -785,6 +907,7 @@ async fn sync_tab_from_response(
                         let mut doc = tx
                             .conversation_doc(c1_browser_sessions_doc(), ROOT_CONVERSATION_ID)
                             .await?;
+                        doc.attached_profiles.insert(tab.profile_id.clone());
                         for existing in doc.tabs.values_mut() {
                             if existing.profile_id == tab.profile_id {
                                 existing.active = false;
@@ -995,6 +1118,19 @@ struct HandoffArgs {
     tab_id: Option<String>,
     #[serde(default)]
     url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FillCredentialArgs {
+    #[serde(default)]
+    origin: Option<String>,
+    #[serde(default)]
+    profile_id: Option<String>,
+    #[serde(default)]
+    tab_id: Option<String>,
+    #[serde(default)]
+    submit: Option<bool>,
 }
 
 /// Builds the static `c1.browser` extension with the 6 RL-aligned `@playwright/mcp`-named
@@ -1467,7 +1603,7 @@ pub fn create_c1_browser_extension(deps: C1BrowserExtensionDeps) -> Extension {
     browser_take_screenshot.callers.clone_from(&both_callers);
 
     // 6. `browser_handoff` (Ghost Handoff: locks tab in `c1-execd` + parks durably until Hand Back!)
-    let deps_handoff = deps;
+    let deps_handoff = deps.clone();
     let mut browser_handoff = define_tool(
         "browser_handoff",
         "Park durably and invite the operator to `Step In` on the live browser tab (e.g. for 1-time login, 2FA, passkey, or CAPTCHA). Resumes automatically when the operator clicks Hand Back.",
@@ -1703,10 +1839,406 @@ pub fn create_c1_browser_extension(deps: C1BrowserExtensionDeps) -> Extension {
         },
     );
     browser_handoff.replay = ToolReplayPolicy::Safe;
-    browser_handoff.callers = both_callers;
+    browser_handoff.callers.clone_from(&both_callers);
+
+    // 7. `browser_fill_credential` (Origin-pinned blind autofill from C1 Website Vault; 2FA defaults to Step-In unless TOTP configured!)
+    let deps_fill = deps;
+    let mut browser_fill_credential = define_tool(
+        "browser_fill_credential",
+        "Autofill a saved website login from C1's built-in Website Vault (`c1-keychain`) onto the active tab after verifying its live HTTPS frame origin. Plaintext credentials never enter context; if the site challenges 2FA and no TOTP key is configured, automatically invites the operator to Step In.",
+        obj_with(
+            [
+                ("origin", opt(str_desc("Expected https:// origin (defaults to active tab origin)"))),
+                ("profileId", opt(str_desc("Browser profile (default 'default')"))),
+                ("tabId", opt(str_desc("Target tabId"))),
+                ("submit", opt(bool_desc("Submit login form after filling (default true)"))),
+            ],
+            ObjectOptions::default(),
+        ),
+        move |args: FillCredentialArgs, ctx: ToolExecuteContext| {
+            let deps = deps_fill.clone();
+            async move {
+                let handoff_id = format!("bh:{}", ctx.call_id);
+                let sessions = ctx
+                    .session
+                    .snapshot_conversation(
+                        c1_browser_sessions_doc(),
+                        ROOT_CONVERSATION_ID,
+                        &ctx.context,
+                    )
+                    .await?
+                    .unwrap_or_default();
+
+                // Replay path if `browser_fill_credential` previously parked for 2FA Step-In!
+                if let Some(existing) = sessions.active_handoffs.get(&handoff_id) {
+                    if existing.status == "resumed" {
+                        return Ok(ToolExecutionOutcome::Completed(ToolExecutionResult::text(
+                            format!(
+                                "Autofilled saved login and operator completed 2FA Step-In for '{}' (snapshot_epoch={}); call browser_snapshot to inspect the authenticated page.",
+                                existing.url,
+                                existing.snapshot_epoch_after.unwrap_or(1)
+                            ),
+                        )));
+                    }
+                    if let Some(wait_rec) = ctx
+                        .session
+                        .storage()
+                        .task(existing.raw_task_id, &ctx.context)
+                        .await
+                        .map_err(DurableError::from)?
+                    {
+                        if let Ok(Some(SignalState::Value(sig_val))) = read_signal(
+                            wait_rec.memos.as_ref(),
+                            browser_handoff_resumed_signal(),
+                            &handoff_id,
+                        ) {
+                            return Ok(ToolExecutionOutcome::Completed(ToolExecutionResult::text(
+                                format!(
+                                    "Autofilled saved login and operator completed 2FA Step-In for '{}' (snapshot_epoch={}); call browser_snapshot to inspect the authenticated page.",
+                                    existing.url, sig_val.snapshot_epoch
+                                ),
+                            )));
+                        }
+                        if !matches!(wait_rec.state, TaskState::Terminal { .. }) {
+                            return Ok(ToolExecutionOutcome::WaitOnChildren(vec![existing.raw_task_id]));
+                        }
+                    }
+                }
+
+                let profile_id = args
+                    .profile_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("default")
+                    .to_owned();
+
+                let raw_origin_candidate = match args.origin.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(explicit) => Some(explicit.to_owned()),
+                    None => {
+                        let tab_match = match args.tab_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                            Some(tid) => sessions.tabs.get(&format!("{profile_id}:{tid}")),
+                            None => sessions
+                                .tabs
+                                .values()
+                                .find(|t| t.profile_id == profile_id && t.active)
+                                .or_else(|| sessions.tabs.values().find(|t| t.profile_id == profile_id)),
+                        };
+                        tab_match.map(|t| t.url.clone())
+                    }
+                };
+
+                let exec = match route_browser_executor(
+                    &deps,
+                    &sessions,
+                    &profile_id,
+                    raw_origin_candidate.as_deref(),
+                )
+                .await
+                {
+                    Ok(c) => c,
+                    Err(err) => return Ok(ToolExecutionOutcome::Completed(format_browser_err(err))),
+                };
+
+                let resolved_url = match raw_origin_candidate {
+                    Some(u) if !u.is_empty() && u != "about:blank" => u,
+                    _ => {
+                        let (_, tabs_resp) = match exec
+                            .browser_op(BrowserOpParams {
+                                project_id: deps.project_id.clone(),
+                                epoch: (deps.get_epoch)(),
+                                idempotency_key: format!("fill-tabs-{}", ctx.call_id),
+                                request: BrowserOpRequest::ListTabs {
+                                    profile_id: profile_id.clone(),
+                                },
+                                expected_hello: None,
+                            })
+                            .await
+                        {
+                            Ok(r) => r,
+                            Err(err) => {
+                                return Ok(ToolExecutionOutcome::Completed(format_browser_err(err)));
+                            }
+                        };
+                        match tabs_resp {
+                            BrowserOpResponse::Tabs { tabs, .. } => tabs
+                                .iter()
+                                .find(|t| t.active)
+                                .or_else(|| tabs.first())
+                                .map(|t| t.url.clone())
+                                .unwrap_or_default(),
+                            _ => String::new(),
+                        }
+                    }
+                };
+
+                let expected_origin = match canonical_vault_origin(&resolved_url) {
+                    Ok(o) => o,
+                    Err(err) => {
+                        return Ok(ToolExecutionOutcome::Completed(
+                            ToolExecutionResult::error_text(format!(
+                                "[origin_mismatch] Cannot autofill credential on '{resolved_url}': {err}"
+                            )),
+                        ));
+                    }
+                };
+
+                let maybe_cred = match deps
+                    .browser_vault
+                    .get_credential(&profile_id, &expected_origin)
+                    .await
+                {
+                    Ok(c) => c,
+                    Err(err) => {
+                        return Ok(ToolExecutionOutcome::Completed(
+                            ToolExecutionResult::error_text(format!("[vault_error] {err}")),
+                        ));
+                    }
+                };
+                let Some(cred) = maybe_cred else {
+                    return Ok(ToolExecutionOutcome::Completed(
+                        ToolExecutionResult::error_text(format!(
+                            "[credential_not_found] No saved website login found in C1 Keychain for '{expected_origin}' on profile '{profile_id}'. Call `browser_handoff` so the operator can Step In once (C1 auto-saves the login on completion)."
+                        )),
+                    ));
+                };
+
+                let totp_code = match cred.totp_secret.as_deref() {
+                    Some(raw_totp) => match compute_current_totp(raw_totp) {
+                        Ok(code) => Some(code.as_str().to_owned()),
+                        Err(err) => {
+                            return Ok(ToolExecutionOutcome::Completed(
+                                ToolExecutionResult::error_text(format!(
+                                    "[totp_error] Saved TOTP key for '{expected_origin}' is invalid: {err}"
+                                )),
+                            ));
+                        }
+                    },
+                    None => None,
+                };
+
+                let payload = AutofillCredentialPayload {
+                    expected_origin: expected_origin.clone(),
+                    username: cred.username.clone(),
+                    password: cred.password.clone(),
+                    totp_code,
+                };
+                let submit = args.submit.unwrap_or(true);
+
+                let (_, resp) = match exec
+                    .browser_op(BrowserOpParams {
+                        project_id: deps.project_id.clone(),
+                        epoch: (deps.get_epoch)(),
+                        idempotency_key: format!("fill-cred-{}", ctx.call_id),
+                        request: BrowserOpRequest::AutofillCredential {
+                            profile_id: profile_id.clone(),
+                            tab_id: args.tab_id.clone(),
+                            credential: payload,
+                            submit,
+                        },
+                        expected_hello: None,
+                    })
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(err) => return Ok(ToolExecutionOutcome::Completed(format_browser_err(err))),
+                };
+
+                let BrowserOpResponse::AutofillOutcome {
+                    profile_id: out_prof,
+                    tab_id: out_tab,
+                    url: out_url,
+                    title: out_title,
+                    snapshot_epoch,
+                    filled_username,
+                    filled_password,
+                    filled_totp,
+                    requires_two_factor,
+                    content,
+                } = resp
+                else {
+                    return Ok(ToolExecutionOutcome::Completed(format_page_tool_result(
+                        resp, None,
+                    )));
+                };
+
+                // If 2FA was challenged and no TOTP key is stored, automatically transition into
+                // `Step In` handoff so the operator can enter the 6-digit code in 1 tap!
+                if requires_two_factor {
+                    let reason = format!("Enter 2FA verification code for {expected_origin}");
+                    let _ = exec
+                        .browser_op(BrowserOpParams {
+                            project_id: deps.project_id.clone(),
+                            epoch: (deps.get_epoch)(),
+                            idempotency_key: format!("fill-2fa-handoff-{}", ctx.call_id),
+                            request: BrowserOpRequest::SetHandoff {
+                                profile_id: out_prof.clone(),
+                                tab_id: Some(out_tab.clone()),
+                                active: true,
+                                reason: Some(reason.clone()),
+                            },
+                            expected_hello: None,
+                        })
+                        .await;
+
+                    let wait_spec = c1_browser_handoff_wait_spec();
+                    let parent_tid = ctx.task_id;
+                    let conv_id: ConversationId = ctx.conversation_id;
+                    let call_id = ctx.call_id.clone();
+                    let now_ms = u64::try_from(ctx.session.now_ms().max(0)).unwrap_or(0);
+                    let wait_tid = ctx
+                        .session
+                        .commit(
+                            move |tx| {
+                                let wait_spec = wait_spec.clone();
+                                let hid = handoff_id.clone();
+                                let call_id = call_id.clone();
+                                let out_prof = out_prof.clone();
+                                let out_tab = out_tab.clone();
+                                let out_url = out_url.clone();
+                                let out_title = out_title.clone();
+                                let reason = reason.clone();
+                                async move {
+                                    if tx.conversation(ROOT_CONVERSATION_ID).await?.is_none() {
+                                        tx.create_root_conversation().await?;
+                                    }
+                                    let mut opts = TaskOptions::task_owned(parent_tid);
+                                    opts.conversation_id = Some(conv_id);
+                                    opts.abandon_on_restart = false;
+                                    let w_tid = tx
+                                        .create_task(
+                                            &wait_spec,
+                                            HandoffWaitInput {
+                                                handoff_id: hid.clone(),
+                                            },
+                                            opts,
+                                        )
+                                        .await?;
+                                    let mut doc = tx
+                                        .conversation_doc(
+                                            c1_browser_sessions_doc(),
+                                            ROOT_CONVERSATION_ID,
+                                        )
+                                        .await?;
+                                    doc.tabs.insert(
+                                        format!("{out_prof}:{out_tab}"),
+                                        BrowserTabView {
+                                            tab_id: out_tab.clone(),
+                                            profile_id: out_prof.clone(),
+                                            url: out_url.clone(),
+                                            title: out_title,
+                                            active: true,
+                                            handoff_active: true,
+                                            handoff_reason: Some(reason.clone()),
+                                            snapshot_epoch,
+                                        },
+                                    );
+                                    doc.active_handoffs.insert(
+                                        hid.clone(),
+                                        StoredBrowserHandoff {
+                                            handoff_id: hid,
+                                            call_id,
+                                            task_id: w_tid.to_string(),
+                                            raw_task_id: w_tid,
+                                            conversation_id: conv_id,
+                                            profile_id: out_prof,
+                                            tab_id: out_tab,
+                                            url: out_url,
+                                            reason,
+                                            status: "pending".to_owned(),
+                                            snapshot_epoch_after: None,
+                                            created_at_ms: now_ms,
+                                            resolved_at_ms: None,
+                                        },
+                                    );
+                                    doc.flush()?;
+                                    Ok::<TaskId, SessionError>(w_tid)
+                                }
+                            },
+                            &ctx.context,
+                        )
+                        .await?;
+                    (deps.notify_change)();
+                    return Ok(ToolExecutionOutcome::WaitOnChildren(vec![wait_tid]));
+                }
+
+                // Persist updated tab metadata & wake any sibling projects parked on `(out_prof, expected_origin)`!
+                if !ctx.session.is_read_only() {
+                    let p_c = out_prof.clone();
+                    let t_c = out_tab.clone();
+                    let u_c = out_url.clone();
+                    let title_c = out_title.clone();
+                    let _ = ctx
+                        .session
+                        .commit(
+                            move |tx| {
+                                let p_c = p_c.clone();
+                                let t_c = t_c.clone();
+                                let u_c = u_c.clone();
+                                let title_c = title_c.clone();
+                                async move {
+                                    if tx.conversation(ROOT_CONVERSATION_ID).await?.is_none() {
+                                        tx.create_root_conversation().await?;
+                                    }
+                                    let mut doc = tx
+                                        .conversation_doc(
+                                            c1_browser_sessions_doc(),
+                                            ROOT_CONVERSATION_ID,
+                                        )
+                                        .await?;
+                                    doc.attached_profiles.insert(p_c.clone());
+                                    doc.tabs.insert(
+                                        format!("{p_c}:{t_c}"),
+                                        BrowserTabView {
+                                            tab_id: t_c,
+                                            profile_id: p_c,
+                                            url: u_c,
+                                            title: title_c,
+                                            active: true,
+                                            handoff_active: false,
+                                            handoff_reason: None,
+                                            snapshot_epoch,
+                                        },
+                                    );
+                                    doc.flush()?;
+                                    Ok(())
+                                }
+                            },
+                            &ctx.context,
+                        )
+                        .await;
+                }
+                (deps.on_reauth_succeeded)(
+                    out_prof.clone(),
+                    Some(expected_origin.clone()),
+                    snapshot_epoch,
+                )
+                .await;
+                (deps.notify_change)();
+
+                let mut res = ToolExecutionResult::text(format!(
+                    "[profile={out_prof} tab={out_tab} epoch={snapshot_epoch} autofill=ok username={filled_username} password={filled_password} totp={filled_totp}] {out_title} ({out_url})\n{content}"
+                ));
+                res.details = Some(serde_json::json!({
+                    "profileId": out_prof,
+                    "tabId": out_tab,
+                    "url": out_url,
+                    "title": out_title,
+                    "snapshotEpoch": snapshot_epoch,
+                    "filledUsername": filled_username,
+                    "filledPassword": filled_password,
+                    "filledTotp": filled_totp,
+                }));
+                Ok(ToolExecutionOutcome::Completed(res))
+            }
+        },
+    );
+    browser_fill_credential.replay = ToolReplayPolicy::Safe;
+    browser_fill_credential.callers = both_callers;
 
     let mut tools: Vec<ToolRegistration> = vec![
         browser_click,
+        browser_fill_credential,
         browser_handoff,
         browser_navigate,
         browser_snapshot,
@@ -2036,6 +2568,15 @@ pub fn create_browser_codemode_globals(deps: C1BrowserExtensionDeps) -> Vec<Code
                     )
                     .await?
                     .unwrap_or_default();
+                if !sessions.attached_profiles.contains(&profile_id) {
+                    ctx.call_nested_tool(NestedToolCallInput {
+                        name: "browser_snapshot".to_owned(),
+                        arguments: serde_json::json!({ "profileId": profile_id }),
+                        call_id: None,
+                        source: None,
+                    })
+                    .await?;
+                }
                 if sessions.is_profile_blocked_in_multiplayer(ctx.conversation_id, &profile_id) {
                     return Err(DurableError::custom(format!(
                         "Multiplayer profile lockout: browser profile '{profile_id}' is not enabled for collaborator threads"
@@ -2113,6 +2654,15 @@ pub fn create_browser_codemode_globals(deps: C1BrowserExtensionDeps) -> Vec<Code
                     )
                     .await?
                     .unwrap_or_default();
+                if !sessions.attached_profiles.contains(&profile_id) {
+                    ctx.call_nested_tool(NestedToolCallInput {
+                        name: "browser_snapshot".to_owned(),
+                        arguments: serde_json::json!({ "profileId": profile_id }),
+                        call_id: None,
+                        source: None,
+                    })
+                    .await?;
+                }
                 if sessions.is_profile_blocked_in_multiplayer(ctx.conversation_id, &profile_id) {
                     return Err(DurableError::custom(format!(
                         "Multiplayer profile lockout: browser profile '{profile_id}' is not enabled for collaborator threads"
@@ -2189,6 +2739,15 @@ pub fn create_browser_codemode_globals(deps: C1BrowserExtensionDeps) -> Vec<Code
                     )
                     .await?
                     .unwrap_or_default();
+                if !sessions.attached_profiles.contains(&profile_id) {
+                    ctx.call_nested_tool(NestedToolCallInput {
+                        name: "browser_snapshot".to_owned(),
+                        arguments: serde_json::json!({ "profileId": profile_id }),
+                        call_id: None,
+                        source: None,
+                    })
+                    .await?;
+                }
                 if sessions.is_profile_blocked_in_multiplayer(ctx.conversation_id, &profile_id) {
                     return Err(DurableError::custom(format!(
                         "Multiplayer profile lockout: browser profile '{profile_id}' is not enabled for collaborator threads"
@@ -2233,11 +2792,38 @@ pub fn create_browser_codemode_globals(deps: C1BrowserExtensionDeps) -> Vec<Code
         }),
     };
 
+    let page_fill_credential = CodemodeGlobal {
+        name: "page.fillCredential".to_owned(),
+        description: Some(
+            "Autofill saved website login from C1 Website Vault (`{ origin?, profileId?, tabId?, submit? }`)."
+                .to_owned(),
+        ),
+        input_schema: None,
+        output_schema: None,
+        signature: None,
+        spread: false,
+        execute: Arc::new(|raw_args, ctx| {
+            Box::pin(async move {
+                let args = raw_args.unwrap_or_else(|| JsonValue::Object(JsonObject::new()));
+                let res = ctx
+                    .call_nested_tool(NestedToolCallInput {
+                        name: "browser_fill_credential".to_owned(),
+                        arguments: args,
+                        call_id: None,
+                        source: None,
+                    })
+                    .await?;
+                nested_to_json("page.fillCredential", res)
+            })
+        }),
+    };
+
     vec![
         page_batch,
         page_click,
         page_fetch_json,
         page_fill,
+        page_fill_credential,
         page_goto,
         page_snapshot,
         page_tabs,

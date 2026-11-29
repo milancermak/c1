@@ -10,6 +10,7 @@ use std::path::Path;
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use c1_proto::browser::BrowserSavedLoginView;
 use c1_proto::core::{
     HostEntry, ModelSelection, OperatorPreferenceView, PreferenceEntry, ProjectSummary,
 };
@@ -47,6 +48,16 @@ CREATE TABLE IF NOT EXISTS preferences (
     updated_at_ms INTEGER NOT NULL,
     writer_host_id TEXT NOT NULL DEFAULT '',
     deleted INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS browser_saved_logins (
+    profile_id TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    username_hint TEXT NOT NULL DEFAULT '',
+    has_totp INTEGER NOT NULL DEFAULT 0,
+    auto_save_disabled INTEGER NOT NULL DEFAULT 0,
+    has_saved_credential INTEGER NOT NULL DEFAULT 1,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (profile_id, origin)
 );
 ";
 
@@ -293,6 +304,26 @@ enum ProfileCmd {
         writer_host_id: String,
         reply: Reply<u64>,
     },
+    ListBrowserLogins {
+        profile_id: Option<String>,
+        include_disabled: bool,
+        reply: Reply<Vec<BrowserSavedLoginView>>,
+    },
+    GetBrowserLoginMeta {
+        profile_id: String,
+        origin: String,
+        reply: Reply<(Option<BrowserSavedLoginView>, bool)>,
+    },
+    UpsertBrowserLoginMeta {
+        input: UpsertBrowserLoginMetaInput,
+        reply: Reply<BrowserSavedLoginView>,
+    },
+    DeleteBrowserLoginMeta {
+        profile_id: String,
+        origin: String,
+        disable_auto_save: bool,
+        reply: Reply<bool>,
+    },
     ExportSyncSnapshot {
         reply: Reply<ProfileSyncSnapshot>,
     },
@@ -303,6 +334,19 @@ enum ProfileCmd {
     Close {
         reply: Reply<()>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertBrowserLoginMetaInput {
+    pub profile_id: String,
+    pub origin: String,
+    pub username_hint: String,
+    pub has_totp: bool,
+    pub auto_save_disabled: bool,
+    pub has_saved_credential: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_at_ms: Option<u64>,
 }
 
 struct ProfileDbWorker {
@@ -836,6 +880,152 @@ impl ProfileDbWorker {
         Ok(next)
     }
 
+    fn row_to_browser_login(row: &rusqlite::Row<'_>) -> rusqlite::Result<(BrowserSavedLoginView, bool)> {
+        let profile_id: String = row.get(0)?;
+        let origin: String = row.get(1)?;
+        let username_hint: String = row.get(2)?;
+        let has_totp_i64: i64 = row.get(3)?;
+        let auto_save_disabled_i64: i64 = row.get(4)?;
+        let has_saved_cred_i64: i64 = row.get(5)?;
+        let updated_i64: i64 = row.get(6)?;
+        Ok((
+            BrowserSavedLoginView {
+                profile_id,
+                origin,
+                username_hint,
+                has_totp: has_totp_i64 != 0,
+                auto_save_disabled: auto_save_disabled_i64 != 0,
+                updated_at_ms: u64::try_from(updated_i64.max(0)).unwrap_or(0),
+            },
+            has_saved_cred_i64 != 0,
+        ))
+    }
+
+    fn list_browser_logins(
+        &self,
+        profile_id: Option<&str>,
+        include_disabled: bool,
+    ) -> Result<Vec<BrowserSavedLoginView>, String> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT profile_id, origin, username_hint, has_totp, auto_save_disabled, has_saved_credential, updated_at_ms
+                 FROM browser_saved_logins
+                 ORDER BY profile_id ASC, origin ASC",
+            )
+            .map_err(|e| format!("failed to prepare list_browser_logins: {e}"))?;
+        let rows = stmt
+            .query_map([], Self::row_to_browser_login)
+            .map_err(|e| format!("failed to query browser_saved_logins: {e}"))?;
+        let mut out = Vec::new();
+        for item in rows {
+            let (view, has_cred) =
+                item.map_err(|e| format!("failed to decode browser_saved_logins row: {e}"))?;
+            if let Some(pid) = profile_id
+                && view.profile_id != pid
+            {
+                continue;
+            }
+            if !has_cred && !include_disabled {
+                continue;
+            }
+            out.push(view);
+        }
+        Ok(out)
+    }
+
+    fn get_browser_login_meta(
+        &self,
+        profile_id: &str,
+        origin: &str,
+    ) -> Result<(Option<BrowserSavedLoginView>, bool), String> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT profile_id, origin, username_hint, has_totp, auto_save_disabled, has_saved_credential, updated_at_ms
+                 FROM browser_saved_logins WHERE profile_id = ?1 AND origin = ?2",
+                params![profile_id, origin],
+                Self::row_to_browser_login,
+            )
+            .optional()
+            .map_err(|e| format!("failed to get browser_saved_logins ({profile_id}, {origin}): {e}"))?;
+        match row {
+            Some((view, has_cred)) => Ok((Some(view), has_cred)),
+            None => Ok((None, false)),
+        }
+    }
+
+    fn upsert_browser_login_meta(
+        &self,
+        input: &UpsertBrowserLoginMetaInput,
+    ) -> Result<BrowserSavedLoginView, String> {
+        let updated_at_ms = input.updated_at_ms.unwrap_or_else(now_unix_ms);
+        let updated_i64 = i64::try_from(updated_at_ms).unwrap_or(i64::MAX);
+        self.conn
+            .execute(
+                "INSERT INTO browser_saved_logins (profile_id, origin, username_hint, has_totp, auto_save_disabled, has_saved_credential, updated_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(profile_id, origin) DO UPDATE SET
+                   username_hint = excluded.username_hint,
+                   has_totp = excluded.has_totp,
+                   auto_save_disabled = excluded.auto_save_disabled,
+                   has_saved_credential = excluded.has_saved_credential,
+                   updated_at_ms = excluded.updated_at_ms",
+                params![
+                    input.profile_id,
+                    input.origin,
+                    input.username_hint,
+                    i64::from(input.has_totp),
+                    i64::from(input.auto_save_disabled),
+                    i64::from(input.has_saved_credential),
+                    updated_i64,
+                ],
+            )
+            .map_err(|e| format!("failed to upsert browser_saved_logins: {e}"))?;
+        Ok(BrowserSavedLoginView {
+            profile_id: input.profile_id.clone(),
+            origin: input.origin.clone(),
+            username_hint: input.username_hint.clone(),
+            has_totp: input.has_totp,
+            auto_save_disabled: input.auto_save_disabled,
+            updated_at_ms,
+        })
+    }
+
+    fn delete_browser_login_meta(
+        &self,
+        profile_id: &str,
+        origin: &str,
+        disable_auto_save: bool,
+    ) -> Result<bool, String> {
+        if disable_auto_save {
+            let now_i64 = i64::try_from(now_unix_ms()).unwrap_or(i64::MAX);
+            self.conn
+                .execute(
+                    "INSERT INTO browser_saved_logins (profile_id, origin, username_hint, has_totp, auto_save_disabled, has_saved_credential, updated_at_ms)
+                     VALUES (?1, ?2, '', 0, 1, 0, ?3)
+                     ON CONFLICT(profile_id, origin) DO UPDATE SET
+                       username_hint = '',
+                       has_totp = 0,
+                       auto_save_disabled = 1,
+                       has_saved_credential = 0,
+                       updated_at_ms = excluded.updated_at_ms",
+                    params![profile_id, origin, now_i64],
+                )
+                .map_err(|e| format!("failed disabling auto-save for ({profile_id}, {origin}): {e}"))?;
+            Ok(true)
+        } else {
+            let changes = self
+                .conn
+                .execute(
+                    "DELETE FROM browser_saved_logins WHERE profile_id = ?1 AND origin = ?2",
+                    params![profile_id, origin],
+                )
+                .map_err(|e| format!("failed deleting browser_saved_logins ({profile_id}, {origin}): {e}"))?;
+            Ok(changes > 0)
+        }
+    }
+
     fn export_sync_snapshot(&self) -> Result<ProfileSyncSnapshot, String> {
         Ok(ProfileSyncSnapshot {
             projects: self.list_projects()?,
@@ -990,6 +1180,37 @@ impl ProfileStore {
                             reply,
                         } => {
                             reply.send(worker.increment_explain_count(&writer_host_id));
+                        }
+                        ProfileCmd::ListBrowserLogins {
+                            profile_id,
+                            include_disabled,
+                            reply,
+                        } => {
+                            reply.send(
+                                worker.list_browser_logins(profile_id.as_deref(), include_disabled),
+                            );
+                        }
+                        ProfileCmd::GetBrowserLoginMeta {
+                            profile_id,
+                            origin,
+                            reply,
+                        } => {
+                            reply.send(worker.get_browser_login_meta(&profile_id, &origin));
+                        }
+                        ProfileCmd::UpsertBrowserLoginMeta { input, reply } => {
+                            reply.send(worker.upsert_browser_login_meta(&input));
+                        }
+                        ProfileCmd::DeleteBrowserLoginMeta {
+                            profile_id,
+                            origin,
+                            disable_auto_save,
+                            reply,
+                        } => {
+                            reply.send(worker.delete_browser_login_meta(
+                                &profile_id,
+                                &origin,
+                                disable_auto_save,
+                            ));
                         }
                         ProfileCmd::ExportSyncSnapshot { reply } => {
                             reply.send(worker.export_sync_snapshot());
@@ -1289,6 +1510,60 @@ impl ProfileStore {
             writer_host_id: writer,
             reply,
         })
+    }
+
+    pub async fn list_browser_logins(
+        &self,
+        profile_id: Option<&str>,
+        include_disabled: bool,
+    ) -> Result<Vec<BrowserSavedLoginView>, String> {
+        let pid = profile_id.map(str::to_owned);
+        self.call_async(|reply| ProfileCmd::ListBrowserLogins {
+            profile_id: pid,
+            include_disabled,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn get_browser_login_meta(
+        &self,
+        profile_id: &str,
+        origin: &str,
+    ) -> Result<(Option<BrowserSavedLoginView>, bool), String> {
+        let pid = profile_id.to_owned();
+        let orig = origin.to_owned();
+        self.call_async(|reply| ProfileCmd::GetBrowserLoginMeta {
+            profile_id: pid,
+            origin: orig,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn upsert_browser_login_meta(
+        &self,
+        input: UpsertBrowserLoginMetaInput,
+    ) -> Result<BrowserSavedLoginView, String> {
+        self.call_async(|reply| ProfileCmd::UpsertBrowserLoginMeta { input, reply })
+            .await
+    }
+
+    pub async fn delete_browser_login_meta(
+        &self,
+        profile_id: &str,
+        origin: &str,
+        disable_auto_save: bool,
+    ) -> Result<bool, String> {
+        let pid = profile_id.to_owned();
+        let orig = origin.to_owned();
+        self.call_async(|reply| ProfileCmd::DeleteBrowserLoginMeta {
+            profile_id: pid,
+            origin: orig,
+            disable_auto_save,
+            reply,
+        })
+        .await
     }
 
     pub async fn export_sync_snapshot(&self) -> Result<ProfileSyncSnapshot, String> {

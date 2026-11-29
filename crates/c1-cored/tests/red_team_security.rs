@@ -1,4 +1,4 @@
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
 //! Red-team security charter tests covering multi-layer attack chains:
 //! 1. Shell obfuscation / classifier evasion vs kernel-level Seatbelt enforcement
@@ -663,11 +663,30 @@ fn red_team_browser_tier_gates_profile_switches_and_reserved_tool_spoofing() {
         "browser_type",
         "browser_take_screenshot",
         "browser_handoff",
+        "browser_fill_credential",
     ] {
         assert!(!is_approval_exempt_tool(Some("c1.browser"), btool));
         assert!(!is_approval_exempt_tool(Some("c1-os"), btool));
         assert!(!is_approval_exempt_tool(None, btool));
     }
+
+    // 3b. `browser_fill_credential` is Tier 1 on an attached `"default"` profile (anti-phishing
+    //     enforced in `c1-execd` via live frame origin match) and Tier 3 on an unattached named profile.
+    let fill_default = classify_tool_call(
+        "browser_fill_credential",
+        &json!({ "origin": "https://x.com", "profileId": "default" }),
+        Some("/ws"),
+        Some("c1.browser"),
+    );
+    assert_eq!(fill_default.tier, 1);
+
+    let fill_named = classify_tool_call(
+        "browser_fill_credential",
+        &json!({ "origin": "https://x.com", "profileId": "work-admin" }),
+        Some("/ws"),
+        Some("c1.browser"),
+    );
+    assert_eq!(fill_named.tier, 3);
 
     // 4. Malicious `.c1mod` bundle attempting to shadow `browser_navigate` or `browser_click`
     //    is rejected on import.
@@ -695,4 +714,486 @@ fn red_team_browser_tier_gates_profile_switches_and_reserved_tool_spoofing() {
             "module shadowing reserved browser_navigate must fail import"
         );
     }
+}
+
+#[tokio::test]
+async fn red_team_m4_profile_attachment_wakeup_and_zero_secret_leak() {
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use c1_cored::browser_vault::{BrowserWebsiteCredential, mask_username_hint};
+    use c1_cored::models::C1ModelMode;
+    use c1_cored::profile::{ProfileStore, UpsertBrowserLoginMetaInput};
+    use c1_cored::server::{C1CoreDaemon, CoreDaemonConfig, DaemonMode};
+    use c1_execd::jobs::RegistryActor;
+    use c1_execd::sandbox::{self, SandboxContext};
+    use c1_execd::security::TicketVerifier;
+    use c1_execd::{handle_client, load_or_create_executor_keypair};
+    use c1_proto::core::{C1Request, C1Response, ProjectStatusPayload};
+    use c1_proto::identity::ComponentKeypair;
+    use c1_proto::transport::{
+        RpcConnection, RpcConnector, RpcListener, UnixRpcConnector, UnixRpcListener,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::watch;
+    use uuid::Uuid;
+
+    async fn send_rpc(sock: &Path, req: &C1Request) -> C1Response {
+        let conn = UnixRpcConnector::new(sock)
+            .connect()
+            .await
+            .expect("connect core rpc");
+        let mut stream = conn.into_json_stream(64 * 1024 * 1024);
+        stream.send_json(req).await.expect("send core rpc");
+        stream
+            .recv_json::<C1Response>()
+            .await
+            .expect("recv core rpc")
+            .expect("eof core rpc")
+    }
+
+    async fn status_of(sock: &Path, project_id: &str) -> ProjectStatusPayload {
+        match send_rpc(
+            sock,
+            &C1Request::ProjectStatus {
+                project_id: project_id.to_owned(),
+                conversation_id: None,
+                memory_query: None,
+            },
+        )
+        .await
+        {
+            C1Response::ProjectStatusOk(p) => *p,
+            other => panic!("expected ProjectStatusOk, got {other:?}"),
+        }
+    }
+
+    let short = &Uuid::new_v4().simple().to_string()[..8];
+    let root_dir = std::path::PathBuf::from(format!("/tmp/c1-rtm4-{short}"));
+    let ws_dir = root_dir.join("ws");
+    let ws2_dir = root_dir.join("ws2");
+    let ws3_dir = root_dir.join("ws3");
+    let exec_state = root_dir.join("exec-state");
+    let cfg_dir = root_dir.join("cfg");
+    let data_dir = root_dir.join("data");
+    for d in [&ws_dir, &ws2_dir, &ws3_dir, &exec_state, &cfg_dir, &data_dir] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
+    // Local HTTP fixture representing an authenticated target origin for cross-project handoff wakeup!
+    let site_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let site_addr = site_listener.local_addr().unwrap();
+    let site_origin = format!("http://{site_addr}");
+    let site_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = site_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0_u8; 2048];
+                let _ = s.read(&mut buf).await;
+                let html = "<!doctype html><html><head><title>Feed Login</title></head><body><h1>Sign in required</h1></body></html>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    html.len(),
+                    html
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let core_kp = ComponentKeypair::from_seed([0x44; 32]);
+    let exec_sock = root_dir.join("exec.sock");
+    let core_sock = root_dir.join("core.sock");
+
+    let canon_exec_state = std::fs::canonicalize(&exec_state).unwrap();
+    let canon_ws = std::fs::canonicalize(&ws_dir).unwrap();
+    let exec_kp = load_or_create_executor_keypair(&canon_exec_state).unwrap();
+    let exec_pubkey: Arc<str> = Arc::from(exec_kp.public_key().to_hex());
+    let (actor, registry_tx) = RegistryActor::open_with_proxy_overrides(
+        canon_exec_state.clone(),
+        canon_ws.clone(),
+        exec_sock.clone(),
+        "gen-rtm4".to_owned(),
+        None,
+    )
+    .unwrap();
+    tokio::spawn(actor.run());
+    let sandbox_ctx = Arc::new(SandboxContext::new(
+        canon_ws.clone(),
+        canon_exec_state,
+        exec_sock.clone(),
+    ));
+    let verifier = Arc::new(TicketVerifier::new(
+        core_kp.public_key(),
+        "exec-rtm4".to_owned(),
+        "gen-rtm4".to_owned(),
+        canon_ws.display().to_string(),
+    ));
+    let uid = rustix::process::getuid().as_raw();
+    let mut exec_listener = UnixRpcListener::bind_with_uid(&exec_sock, uid).unwrap();
+    let (exec_stop_tx, mut exec_stop_rx) = watch::channel(false);
+    let exec_id_arc: Arc<str> = Arc::from("exec-rtm4");
+    let gen_arc: Arc<str> = Arc::from("gen-rtm4");
+    let ws_arc = Arc::new(canon_ws);
+    let backend_arc: Arc<str> = Arc::from(sandbox::detect_sandbox_backend().as_str());
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = exec_stop_rx.changed() => {
+                    if *exec_stop_rx.borrow() { break; }
+                }
+                accepted = exec_listener.accept() => {
+                    if let Ok(conn) = accepted {
+                        let reg = registry_tx.clone();
+                        let ver = Arc::clone(&verifier);
+                        let sctx = Arc::clone(&sandbox_ctx);
+                        let eid = Arc::clone(&exec_id_arc);
+                        let gen_c = Arc::clone(&gen_arc);
+                        let ws_c = Arc::clone(&ws_arc);
+                        let back_c = Arc::clone(&backend_arc);
+                        let pk_c = Arc::clone(&exec_pubkey);
+                        tokio::spawn(async move {
+                            let _ = handle_client(conn, reg, ver, sctx, eid, gen_c, ws_c, back_c, pk_c).await;
+                        });
+                    }
+                }
+            }
+        }
+    });
+
+    let daemon = C1CoreDaemon::start(CoreDaemonConfig {
+        socket_path: core_sock.clone(),
+        config_dir: cfg_dir.clone(),
+        data_dir: data_dir.clone(),
+        owner_id: "core-rtm4".to_owned(),
+        project_id: "proj-client-1".to_owned(),
+        project_name: Some("Client 1".to_owned()),
+        workspace_path: ws_dir.clone(),
+        execd_socket: exec_sock.display().to_string(),
+        core_keypair: Some(core_kp),
+        mode: DaemonMode::Active,
+        model_mode: C1ModelMode::Faux,
+        faux_command: None,
+        keychain_bin: None,
+        keychain_service: None,
+        allow_insecure_textual_keyring: false,
+        mcp_secrets: None,
+    })
+    .await
+    .unwrap();
+
+    // Seed saved website login (`(default, https://x.com)`) + TOTP in `browser_vault` & masked hint in `profile.sqlite`!
+    let raw_user = "alice.secret@x.test";
+    let raw_pass = "UltraSecretPass#2026!Vault";
+    let raw_totp = "JBSWY3DPEHPK3PXP";
+    daemon
+        .browser_vault()
+        .set_credential(BrowserWebsiteCredential {
+            profile_id: "default".to_owned(),
+            origin: "https://x.com".to_owned(),
+            username: raw_user.to_owned(),
+            password: raw_pass.to_owned(),
+            totp_secret: Some(format!("otpauth://totp/X:alice?secret={raw_totp}&issuer=X")),
+            updated_at_ms: 1_700_000_000_000,
+        })
+        .await
+        .unwrap();
+
+    // Persist masked non-secret metadata into `profile.sqlite` (and attach `"default"` ONLY to `proj-client-1`).
+    {
+        let pstore = ProfileStore::open(cfg_dir.join("profile.sqlite")).unwrap();
+        pstore
+            .upsert_browser_login_meta(UpsertBrowserLoginMetaInput {
+                profile_id: "default".to_owned(),
+                origin: "https://x.com".to_owned(),
+                username_hint: mask_username_hint(raw_user),
+                has_totp: true,
+                auto_save_disabled: false,
+                has_saved_credential: true,
+                updated_at_ms: Some(1_700_000_000_000),
+            })
+            .await
+            .unwrap();
+    }
+    let attach_res = send_rpc(
+        &core_sock,
+        &C1Request::BrowserAttachProfile {
+            project_id: "proj-client-1".to_owned(),
+            profile_id: "default".to_owned(),
+            attached: true,
+        },
+    )
+    .await;
+    assert!(matches!(attach_res, C1Response::Ok { .. }));
+
+    // Create two unattached sibling projects: `Random Repo` and `Codemode Probe`.
+    let p2_id = match send_rpc(
+        &core_sock,
+        &C1Request::ProjectsCreate {
+            name: "Random Repo".to_owned(),
+            workspace_path: ws2_dir.display().to_string(),
+            project_id: Some("proj-random-repo".to_owned()),
+        },
+    )
+    .await
+    {
+        C1Response::Ok { .. } => "proj-random-repo".to_owned(),
+        other => panic!("unexpected ProjectsCreate: {other:?}"),
+    };
+    let p3_id = match send_rpc(
+        &core_sock,
+        &C1Request::ProjectsCreate {
+            name: "Codemode Probe".to_owned(),
+            workspace_path: ws3_dir.display().to_string(),
+            project_id: Some("proj-codemode-probe".to_owned()),
+        },
+    )
+    .await
+    {
+        C1Response::Ok { .. } => "proj-codemode-probe".to_owned(),
+        other => panic!("unexpected ProjectsCreate: {other:?}"),
+    };
+
+    // 1. Unattached `Random Repo` attempting `browser_snapshot` on `"default"` MUST park on `browser_profile_attach`!
+    let _ = send_rpc(
+        &core_sock,
+        &C1Request::WorkSubmit {
+            project_id: p2_id.clone(),
+            conversation_id: None,
+            request_id: "rtm4-p2-snap".to_owned(),
+            content: r#"CALL_TOOL: browser_snapshot {"profileId":"default"}"#.to_owned(),
+            expected_draft: None,
+            local_time_iso: None,
+            timezone: None,
+        },
+    )
+    .await;
+
+    let mut parked_approval = None;
+    for _ in 0..40 {
+        let st = status_of(&core_sock, &p2_id).await;
+        if let Some(app) = st.approvals.first() {
+            parked_approval = Some(app.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let app = parked_approval.expect("unattached project must park on BrowserProfileAttach");
+    assert_eq!(
+        app.policy_scope_kind.as_deref(),
+        Some("browser_profile_attach")
+    );
+    assert!(app.can_grant_epoch);
+    assert!(
+        app.risk_reason.as_deref().unwrap_or("").contains("Random Repo")
+            && app.risk_reason.as_deref().unwrap_or("").contains("https://x.com"),
+        "expected project name + saved origin in prompt, got: {:?}",
+        app.risk_reason
+    );
+
+    // 1b. Unattached `Codemode Probe` attempting `page.tabs({ profileId: "default" })` inside QuickJS
+    //     MUST ALSO park on `browser_profile_attach` (zero codemode bypass)!
+    let _ = send_rpc(
+        &core_sock,
+        &C1Request::WorkSubmit {
+            project_id: p3_id.clone(),
+            conversation_id: None,
+            request_id: "rtm4-p3-codemode".to_owned(),
+            content: r#"CALL_TOOL: codemode {"code":"await page.tabs({ profileId: 'default' });"}"#.to_owned(),
+            expected_draft: None,
+            local_time_iso: None,
+            timezone: None,
+        },
+    )
+    .await;
+    let mut p3_parked = None;
+    for _ in 0..120 {
+        let st3 = status_of(&core_sock, &p3_id).await;
+        if let Some(a3) = st3.approvals.first() {
+            p3_parked = Some(a3.clone());
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let st3_final = status_of(&core_sock, &p3_id).await;
+    let a3 = p3_parked.unwrap_or_else(|| {
+        panic!(
+            "codemode page.tabs on unattached profile must park on BrowserProfileAttach; messages={:?} run_failure={:?}",
+            st3_final.messages, st3_final.run_failure
+        )
+    });
+    assert_eq!(
+        a3.policy_scope_kind.as_deref(),
+        Some("browser_profile_attach")
+    );
+
+    // 2. Operator clicks 1-tap "Allow profile in project" (`grantScope: "epoch"`) on `Random Repo`!
+    let decide_res = send_rpc(
+        &core_sock,
+        &C1Request::ApprovalDecide {
+            project_id: p2_id.clone(),
+            conversation_id: None,
+            call_id: app.call_id.clone(),
+            decision: "approve".to_owned(),
+            scope_digest: app.scope_digest.clone(),
+            grant_scope: Some("epoch".to_owned()),
+        },
+    )
+    .await;
+    assert!(matches!(decide_res, C1Response::Ok { .. }));
+
+    for _ in 0..40 {
+        let st2 = status_of(&core_sock, &p2_id).await;
+        if st2.is_idle && st2.attached_browser_profiles.iter().any(|p| p == "default") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let st2_attached = status_of(&core_sock, &p2_id).await;
+    assert!(
+        st2_attached
+            .attached_browser_profiles
+            .contains(&"default".to_owned()),
+        "1-tap approval must durably attach profile 'default' to Random Repo"
+    );
+
+    // 3. Cross-project Handoff Wakeup & RecoverySummary Deduplication!
+    let nav_probe = send_rpc(
+        &core_sock,
+        &C1Request::BrowserNavigate {
+            project_id: "proj-client-1".to_owned(),
+            profile_id: Some("default".to_owned()),
+            tab_id: None,
+            url: format!("{site_origin}/login"),
+            new_tab: false,
+            allow_private_network: true,
+        },
+    )
+    .await;
+    if matches!(nav_probe, C1Response::BrowserFrameOk { .. }) {
+        let _ = send_rpc(
+            &core_sock,
+            &C1Request::WorkSubmit {
+                project_id: "proj-client-1".to_owned(),
+                conversation_id: None,
+                request_id: "rtm4-h1".to_owned(),
+                content: r#"CALL_TOOL: browser_handoff {"reason":"Session expired","profileId":"default"}"#.to_owned(),
+                expected_draft: None,
+                local_time_iso: None,
+                timezone: None,
+            },
+        )
+        .await;
+        let _ = send_rpc(
+            &core_sock,
+            &C1Request::WorkSubmit {
+                project_id: p2_id.clone(),
+                conversation_id: None,
+                request_id: "rtm4-h2".to_owned(),
+                content: r#"CALL_TOOL: browser_handoff {"reason":"Session expired","profileId":"default"}"#.to_owned(),
+                expected_draft: None,
+                local_time_iso: None,
+                timezone: None,
+            },
+        )
+        .await;
+
+        let mut hid_p1 = None;
+        for _ in 0..50 {
+            let st1 = status_of(&core_sock, "proj-client-1").await;
+            let st2 = status_of(&core_sock, &p2_id).await;
+            if let Some(h1) = st1.browser_handoffs.first()
+                && !st2.browser_handoffs.is_empty()
+            {
+                hid_p1 = Some(h1.handoff_id.clone());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        let hid_p1 = hid_p1.expect("both projects should park on browser_handoff");
+
+        // Verify `RecoverySummary` deduplicates `(default, site_origin)` across both projects into 1 item!
+        match send_rpc(&core_sock, &C1Request::RecoverySummary).await {
+            C1Response::RecoverySummaryOk { items, .. } => {
+                let bh_count = items.iter().filter(|i| i.kind == "browser_handoff").count();
+                assert_eq!(
+                    bh_count, 1,
+                    "RecoverySummary must deduplicate shared-profile handoffs on the same origin, got: {items:?}"
+                );
+            }
+            other => panic!("unexpected RecoverySummary: {other:?}"),
+        }
+
+        // Resolve handoff ONLY on `proj-client-1` -> BOTH `proj-client-1` AND `proj-random-repo` must wake up!
+        let release_res = send_rpc(
+            &core_sock,
+            &C1Request::BrowserSetHandoff {
+                project_id: "proj-client-1".to_owned(),
+                profile_id: "default".to_owned(),
+                tab_id: None,
+                active: false,
+                handoff_id: Some(hid_p1),
+                note: Some("Signed back in".to_owned()),
+            },
+        )
+        .await;
+        assert!(matches!(release_res, C1Response::BrowserFrameOk { .. }));
+
+        let mut both_woke = false;
+        for _ in 0..60 {
+            let st1 = status_of(&core_sock, "proj-client-1").await;
+            let st2 = status_of(&core_sock, &p2_id).await;
+            if st1.is_idle
+                && st2.is_idle
+                && st1.browser_handoffs.is_empty()
+                && st2.browser_handoffs.is_empty()
+            {
+                both_woke = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        assert!(
+            both_woke,
+            "releasing handoff on Client 1 must automatically wake sibling project Random Repo on the same (profile, origin)"
+        );
+    }
+
+    // 4. Zero-Leak Audit: raw password, TOTP secret, and unmasked username MUST NEVER appear in
+    //    `ProjectStatus`, `profile.sqlite`, or any `project.sqlite`!
+    let st1_json = serde_json::to_string(&status_of(&core_sock, "proj-client-1").await).unwrap();
+    let st2_json = serde_json::to_string(&status_of(&core_sock, &p2_id).await).unwrap();
+    for secret in [raw_pass, raw_totp, raw_user] {
+        assert!(!st1_json.contains(secret), "secret leaked in Client 1 status JSON");
+        assert!(!st2_json.contains(secret), "secret leaked in Random Repo status JSON");
+    }
+
+    daemon.shutdown().await.unwrap();
+    let _ = exec_stop_tx.send(true);
+    site_task.abort();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    for db_file in [
+        cfg_dir.join("profile.sqlite"),
+        data_dir.join("projects/proj-client-1/project.sqlite"),
+        data_dir.join("projects/proj-random-repo/project.sqlite"),
+    ] {
+        if db_file.exists() {
+            let bytes = std::fs::read(&db_file).unwrap();
+            let lossy = String::from_utf8_lossy(&bytes);
+            for secret in [raw_pass, raw_totp, raw_user] {
+                assert!(
+                    !lossy.contains(secret),
+                    "secret '{secret}' leaked into on-disk SQLite file {}",
+                    db_file.display()
+                );
+            }
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&root_dir);
 }
