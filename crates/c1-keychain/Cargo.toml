@@ -3,6 +3,7 @@ name = "c1-keychain"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [dependencies]
 hex.workspace = true

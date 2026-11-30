@@ -18,4 +18,8 @@
 - [Ideas](docs/IDEAS.md) — future capabilities, orchestration, and hooks
 - [Exact platform notes](docs/EXACT_PLATFORM_NOTES.md) & [Exact dev diary](docs/EXACT_DEV_DIARY.md) — preserved macOS/Exact/keyring lessons
 
-Brand assets (`c1.svg`, `c1.png`, `c1.icns`) and licensed Geist / Geist Mono fonts live in [assets/](assets/).
+Brand assets (`c1.svg`, `c1.png`, `c1.icns`) live in [assets/](assets/).
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE). Third-party notices and attributions live in [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES).

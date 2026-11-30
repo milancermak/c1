@@ -28,6 +28,12 @@ project.lock
 # Secrets & environment
 .env
 .env.*
+.envrc
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
 
 # OS clutter
 .DS_Store

@@ -3,6 +3,7 @@ name = "c1-cored"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 
 [lib]
 name = "c1_cored"
