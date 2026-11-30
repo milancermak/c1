@@ -100,11 +100,17 @@ fn clamp_rlimit(desired: u64, current: libc::rlimit) -> libc::rlimit {
     libc::rlimit { rlim_cur, rlim_max }
 }
 
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+type RlimitResource = libc::__rlimit_resource_t;
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+type RlimitResource = libc::c_int;
+
 #[expect(
     unsafe_code,
     reason = "POSIX getrlimit requires an out-pointer to stack-allocated libc::rlimit"
 )]
-fn get_rlimit(resource: libc::c_int) -> Result<libc::rlimit, String> {
+fn get_rlimit(resource: RlimitResource) -> Result<libc::rlimit, String> {
     let mut cur = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
