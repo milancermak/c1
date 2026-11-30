@@ -1,24 +1,16 @@
 # C1
 
-**Be useful.** A fast, native, local-first, malleable AI OS built with [Exact](https://github.com/expo/exact), a pure-Rust Core (`c1-cored`) powered by `rpi-*` (`rpi-durable`, `rpi-ai`, `rpi-codemode` — our Rust port of [`@earendil-works/pi-*`](https://github.com/earendil-works/pi)), and a detached Rust Executor (`c1-execd`).
+A fast, native, local-first, malleable AI OS.
 
-## Architecture at a glance
+## Architecture
 
-- **Client** (`client/`, `client/data/`): Native Exact UI (macOS first; Linux, Windows, iOS, Android, and Web later). Pure observer and commander; closing or reloading a Client never interrupts running work.
-- **Core** (`crates/c1-cored/`, `crates/rpi-*`): Headless per-project durable Rust coordinator (`c1-cored`, `#![forbid(unsafe_code)]`) built on `rpi-durable`, `rpi-ai`, and deterministic `wasmi`/QuickJS Code Mode (`rpi-codemode`). Owns `project.sqlite`, single-writer epochs, project moves, and mandatory policy gates.
-- **Executor** (`crates/c1-execd/`): Detached local and remote Rust daemon (`#![forbid(unsafe_code)]`) that persists running jobs on disk so builds, tests, and tools keep running across Client closes and Core relocations.
+C1 is split into three decoupled components:
 
-## Documents
+- **Client** — the UI layer, currently supporting macOS, Web, and Linux for now. iOS & Android coming soon.
+- **Core** (`c1-cored`) — the durable project coordinator that owns state, sessions, approvals, and model orchestration.
+- **Executor** (`c1-execd`) — the detached tool daemon that runs workspace and command operations locally or remotely.
 
-- [Vision](docs/VISION.md) — living product direction
-- [Architecture](docs/ARCHITECTURE.md) — clean-slate Path A technical specification (Client · Core · Executor)
-- [Design](docs/DESIGN.md) — interaction, clarity, and accessibility principles
-- [Security](docs/SECURITY.md) — security, credential, and authorization boundaries
-- [Development](docs/DEVELOPMENT.md) — verification, fault-injection rules, and enforced lints
-- [Ideas](docs/IDEAS.md) — future capabilities, orchestration, and hooks
-- [Exact platform notes](docs/EXACT_PLATFORM_NOTES.md) & [Exact dev diary](docs/EXACT_DEV_DIARY.md) — preserved macOS/Exact/keyring lessons
-
-Brand assets (`c1.svg`, `c1.png`, `c1.icns`) live in [assets/](assets/).
+Core and Executor are standalone Rust binaries and can run nearly anywhere — on your laptop, a remote server, or in a container.
 
 ## License
 
