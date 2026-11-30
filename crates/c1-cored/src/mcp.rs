@@ -13,12 +13,12 @@ use rpi_durable::{
     DocSpec, DocToken, DocumentForkPolicy, Extension, ToolDiagnostic, ToolExecuteContext,
     ToolExecutionResult, ToolReplayPolicy, define_extension, define_tool, latest_semantics,
 };
+use ring::digest::{SHA256, digest as sha256_digest};
 use rpi_foundation::{JsonObject, JsonValue};
 use rpi_schema::{
     NumberOptions, bool_desc, int_with, map_schema, obj, opt, req, str_desc, unknown_schema,
 };
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::mcp_catalog::{
     CatalogSearchOptions, CatalogToolRecord, McpCatalogStore, ServerCatalogDiff,
@@ -327,7 +327,7 @@ pub fn compute_mcp_server_config_digest(spec: &McpServerConfigDigestSpec<'_>) ->
         "secretRevision": spec.secret_revision,
     }));
     let encoded = serde_json::to_string(&payload).unwrap_or_default();
-    hex::encode(Sha256::digest(encoded.as_bytes()))
+    hex::encode(sha256_digest(&SHA256, encoded.as_bytes()).as_ref())
 }
 
 pub fn recompute_server_config_digest(server: &StoredMcpServerConfig) -> String {
@@ -804,7 +804,7 @@ pub fn mcp_server_to_move_secret_view(
 // ─── KV-Safe Turn-Tail Injection ─────────────────────────────────────────────
 
 fn hash_prompt_section(text: &str) -> String {
-    let full = hex::encode(Sha256::digest(text.as_bytes()));
+    let full = hex::encode(sha256_digest(&SHA256, text.as_bytes()).as_ref());
     full[..16].to_owned()
 }
 

@@ -5,8 +5,8 @@ use serde_json::Value;
 
 use crate::types::{AnyModel, ClassifierModel, ImageModel, Model};
 
-/// Embedded `catalog-filter.toml` rules.
-pub const DEFAULT_CATALOG_FILTER_TOML: &str = include_str!("../catalog-filter.toml");
+/// Embedded `catalog-filter.json` rules.
+pub const DEFAULT_CATALOG_FILTER_JSON: &str = include_str!("../catalog-filter.json");
 
 const ANTHROPIC_JSON: &str = include_str!("../data/anthropic.json");
 const BASETEN_JSON: &str = include_str!("../data/baseten.json");
@@ -66,7 +66,7 @@ pub const EMBEDDED_PROVIDER_CATALOGS: [(&str, &str); 27] = [
     ("zai", ZAI_JSON),
 ];
 
-/// Declarative provider and model pruning filter loaded from `catalog-filter.toml`.
+/// Declarative provider and model pruning filter loaded from `catalog-filter.json`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CatalogFilter {
     #[serde(default)]
@@ -79,11 +79,11 @@ pub struct CatalogFilter {
 
 impl CatalogFilter {
     pub fn default_builtin() -> Result<Self, String> {
-        Self::from_toml_str(DEFAULT_CATALOG_FILTER_TOML)
+        Self::from_json_str(DEFAULT_CATALOG_FILTER_JSON)
     }
 
-    pub fn from_toml_str(raw: &str) -> Result<Self, String> {
-        toml::from_str(raw).map_err(|e| format!("Invalid catalog-filter.toml: {e}"))
+    pub fn from_json_str(raw: &str) -> Result<Self, String> {
+        serde_json::from_str(raw).map_err(|e| format!("Invalid catalog-filter.json: {e}"))
     }
 
     pub fn is_provider_active(&self, provider: &str) -> bool {
@@ -285,7 +285,7 @@ pub fn load_catalog_with_filter(filter: &CatalogFilter) -> Result<FilteredCatalo
     })
 }
 
-/// Loads the default built-in filtered catalog using `crates/rpi-ai/catalog-filter.toml`.
+/// Loads the default built-in filtered catalog using `crates/rpi-ai/catalog-filter.json`.
 pub fn load_builtin_catalog() -> Result<FilteredCatalog, String> {
     let filter = CatalogFilter::default_builtin()?;
     load_catalog_with_filter(&filter)

@@ -1,7 +1,7 @@
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use ring::digest::{SHA256, digest as sha256_digest};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use url::Url;
 use uuid::Uuid;
 
@@ -18,12 +18,10 @@ pub fn base64url_encode(bytes: &[u8]) -> String {
 
 /// Deterministically derives an S256 PKCE challenge from `verifier` (`BASE64URL(SHA256(ASCII(verifier)))`).
 pub fn pkce_from_verifier(verifier: &str) -> PkcePair {
-    let mut hasher = Sha256::new();
-    hasher.update(verifier.as_bytes());
-    let digest = hasher.finalize();
+    let digest = sha256_digest(&SHA256, verifier.as_bytes());
     PkcePair {
         verifier: verifier.to_owned(),
-        challenge: base64url_encode(&digest),
+        challenge: base64url_encode(digest.as_ref()),
     }
 }
 

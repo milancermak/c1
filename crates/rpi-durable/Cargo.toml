@@ -6,22 +6,16 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
-base64.workspace = true
 bytes.workspace = true
-futures-util.workspace = true
-hex.workspace = true
 rpi-ai.workspace = true
 rpi-codemode.workspace = true
 rpi-foundation.workspace = true
 rpi-schema.workspace = true
 rpi-telemetry.workspace = true
-regex.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
 tokio.workspace = true
-tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

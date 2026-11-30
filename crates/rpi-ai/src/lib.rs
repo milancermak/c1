@@ -47,7 +47,7 @@ pub use cache_rules::{
     resolve_cache_safe_fork_reasoning, should_warm_cache,
 };
 pub use catalog::{
-    CatalogFilter, DEFAULT_CATALOG_FILTER_TOML, EMBEDDED_PROVIDER_CATALOGS, FilteredCatalog,
+    CatalogFilter, DEFAULT_CATALOG_FILTER_JSON, EMBEDDED_PROVIDER_CATALOGS, FilteredCatalog,
     glob_match, load_builtin_catalog, load_catalog_with_filter, parse_provider_catalog_json,
 };
 pub use event_stream::{

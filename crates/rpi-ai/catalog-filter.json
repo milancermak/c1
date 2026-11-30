@@ -1,7 +1,5 @@
-# Declarative provider & deprecated model filter for `rpi-ai`.
-# Upstream JSON catalogs in `crates/rpi-ai/data/*.json` remain untouched for 1:1 diffing.
-
-active_providers = [
+{
+  "active_providers": [
     "anthropic",
     "baseten",
     "cerebras",
@@ -28,12 +26,9 @@ active_providers = [
     "typesafe",
     "vercel-ai-gateway",
     "xai",
-    "zai",
-]
-
-# Glob patterns matched against both full `model.id` and vendor-stripped suffixes
-# (e.g. `openai/gpt-4o-2024-08-06` -> `gpt-4o-2024-08-06`).
-drop_model_patterns = [
+    "zai"
+  ],
+  "drop_model_patterns": [
     "gpt-4",
     "gpt-4-*",
     "gpt-4o-2024-*",
@@ -53,8 +48,7 @@ drop_model_patterns = [
     "claude-3-5-*",
     "claude-3.5-*",
     "claude-3.7-*",
-    "claude-opus-4.1*",
-]
-
-# Explicit model IDs (`provider/id` or bare `id`) always retained even if a pattern above matches.
-keep_models = []
+    "claude-opus-4.1*"
+  ],
+  "keep_models": []
+}

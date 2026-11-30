@@ -1,7 +1,7 @@
 use core::fmt;
 use std::sync::Arc;
 
-use sha2::{Digest, Sha256};
+use ring::digest::{SHA256, digest as sha256_digest};
 
 use crate::clock::{Clock, system_clock};
 use crate::identity::{ComponentKeypair, ComponentPublicKey};
@@ -13,9 +13,7 @@ pub const MAX_TICKET_TTL_MS: u64 = 15 * 60 * 1_000;
 pub const TICKET_CLOCK_SKEW_MS: u64 = 30_000;
 
 pub fn sha256_hex(input: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(input.as_bytes());
-    hex::encode(hasher.finalize())
+    hex::encode(sha256_digest(&SHA256, input.as_bytes()).as_ref())
 }
 
 /// Collision-free nested SHA-256 framing: hashes each field individually (64 hex chars,
@@ -714,5 +712,21 @@ mod tests {
         };
         let invalid_sig = signer.sign(&invalid_claims);
         assert!(verifier.verify_claims(&invalid_sig, &invalid_claims).is_err());
+    }
+
+    #[test]
+    fn sha256_known_fips_180_4_vectors() {
+        assert_eq!(
+            sha256_hex(""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
     }
 }

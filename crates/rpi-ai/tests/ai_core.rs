@@ -195,6 +195,48 @@ fn filtered_catalog_drops_deprecated_models_and_retains_active_models() {
     assert!(catalog.get_chat_model("xai", "grok-4.7").is_some());
 }
 
+#[test]
+fn catalog_filter_rules_and_pkce_s256_rfc7636_vector() {
+    use rpi_ai::CatalogFilter;
+
+    let builtin = CatalogFilter::default_builtin().expect("builtin filter loads");
+    assert_eq!(builtin.active_providers.len(), 27);
+    assert!(builtin.is_provider_active("openai"));
+    assert!(builtin.is_provider_active("anthropic"));
+    assert!(builtin.is_provider_active("deepseek"));
+    assert!(builtin.is_provider_active("zai"));
+    assert!(!builtin.is_provider_active("minimax-cn"));
+    assert!(!builtin.is_model_allowed("openai", "gpt-4"));
+    assert!(!builtin.is_model_allowed("openrouter", "openai/gpt-4o-2024-08-06"));
+    assert!(builtin.is_model_allowed("openai", "gpt-5.4"));
+    assert!(builtin.keep_models.is_empty());
+    assert!(CatalogFilter::from_json_str("{not-json").is_err());
+    let parsed = CatalogFilter::from_json_str(
+        r#"{"active_providers":["openai"],"drop_model_patterns":["gpt-4*"],"keep_models":[]}"#,
+    )
+    .expect("valid filter JSON parses");
+    assert_eq!(parsed.active_providers, vec!["openai"]);
+
+    // Custom filter: keep_models overrides drop_model_patterns for both bare and qualified IDs.
+    let custom = CatalogFilter {
+        active_providers: vec!["openai".to_owned(), "openrouter".to_owned()],
+        drop_model_patterns: vec!["gpt-4*".to_owned()],
+        keep_models: vec![
+            "gpt-4-special".to_owned(),
+            "openrouter/openai/gpt-4-pinned".to_owned(),
+        ],
+    };
+    assert!(custom.is_model_allowed("openai", "gpt-4-special"));
+    assert!(custom.is_model_allowed("openrouter", "openai/gpt-4-pinned"));
+    assert!(!custom.is_model_allowed("openai", "gpt-4-turbo"));
+    assert!(!custom.is_model_allowed("anthropic", "claude-opus-5-5"));
+
+    // RFC 7636 Appendix B S256 PKCE test vector.
+    let pkce = pkce_from_verifier("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk");
+    assert_eq!(pkce.verifier, "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk");
+    assert_eq!(pkce.challenge, "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM");
+}
+
 // ---------- 2. Cliff Tier Cost Math, Reasoning Clamping & ApiCacheRules ----------
 
 #[test]

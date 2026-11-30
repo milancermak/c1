@@ -55,9 +55,9 @@ use rpi_ai::{
     CredentialStore, InMemoryCredentialStore, ModelsError, OAuthHttpClient, OAuthHttpRequest,
     OAuthHttpResponse,
 };
+use ring::digest::{SHA256, digest as sha256_digest};
 use rpi_foundation::AbortSignal;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
 use url::Url;
@@ -408,8 +408,8 @@ impl MockOAuthMcpServer {
                         };
 
                         // Verify PKCE S256 strictly!
-                        let computed_challenge =
-                            URL_SAFE_NO_PAD.encode(Sha256::digest(code_verifier.as_bytes()));
+                        let computed_challenge = URL_SAFE_NO_PAD
+                            .encode(sha256_digest(&SHA256, code_verifier.as_bytes()).as_ref());
                         if computed_challenge != issued.code_challenge {
                             let _ = reply.send(Err((
                                 StatusCode::BAD_REQUEST,

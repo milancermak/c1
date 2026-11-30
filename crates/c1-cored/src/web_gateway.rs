@@ -34,7 +34,7 @@ use hyper::{Request, Response};
 use hyper_util::rt::TokioIo;
 use serde::Serialize;
 use serde_json::{Value as JsonValue, json};
-use sha2::{Digest, Sha256};
+use ring::digest::{SHA256, digest as sha256_raw};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -1723,9 +1723,10 @@ fn load_or_init_pair_token(
 }
 
 fn sha256_digest(value: &str) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(value.as_bytes());
-    hasher.finalize().into()
+    let digest = sha256_raw(&SHA256, value.as_bytes());
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    out
 }
 
 fn constant_time_equals(a: &str, b: &str) -> bool {
@@ -1760,9 +1761,9 @@ fn fill_csprng_bytes(dest: &mut [u8]) {
     // Fallback to OS CSPRNG backing `Uuid::new_v4` if `/dev/urandom` was unreachable.
     for chunk in dest.chunks_mut(16) {
         let uuid_bytes = *Uuid::new_v4().as_bytes();
-        let mixed = Sha256::digest(uuid_bytes);
+        let mixed = sha256_raw(&SHA256, &uuid_bytes);
         let len = chunk.len();
-        chunk.copy_from_slice(&mixed[..len]);
+        chunk.copy_from_slice(&mixed.as_ref()[..len]);
     }
 }
 

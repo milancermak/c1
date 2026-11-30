@@ -7,12 +7,12 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use c1_proto::core::{AuthorityRecord, AuthorityState, MovedTarget, ProjectSummary};
+use ring::digest::{SHA256, digest as sha256_digest};
 use rpi_durable::{SqliteOpenOptions, SqliteStorage};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use rustix::io::Errno;
 use rustix::process::{Pid, test_kill_process};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 pub const CREATE_AUTHORITY_SQL: &str = "
@@ -68,9 +68,7 @@ pub fn project_lock_path(data_dir: &Path, project_id: &str) -> PathBuf {
 }
 
 pub fn sha256_bytes(data: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(data);
-    hex::encode(hasher.finalize())
+    hex::encode(sha256_digest(&SHA256, data).as_ref())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

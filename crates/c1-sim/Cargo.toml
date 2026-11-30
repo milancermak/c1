@@ -11,7 +11,6 @@ c1-execd = { path = "../c1-execd" }
 c1-proto = { workspace = true, features = ["transport"] }
 rpi-durable.workspace = true
 rpi-foundation.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

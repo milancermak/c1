@@ -4,12 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use ring::digest::{SHA256, digest as sha256_digest};
 use rpi_codemode::{RenderToolOptions, ToolDeclaration, render_tool_sample};
 use rpi_durable::canonicalize_json_value;
 use rusqlite::{Connection, types::Value as SqlValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as JsonValue};
-use sha2::{Digest, Sha256};
 
 use crate::project_db::{ProjectDb, ProjectSchemaSlot};
 
@@ -191,7 +191,7 @@ fn now_epoch_ms() -> u64 {
 }
 
 fn sha256_hex(text: &str) -> String {
-    hex::encode(Sha256::digest(text.as_bytes()))
+    hex::encode(sha256_digest(&SHA256, text.as_bytes()).as_ref())
 }
 
 pub fn make_catalog_tool_key(server_id: &str, tool_name: &str) -> String {

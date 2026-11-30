@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use num_bigint::BigInt;
 use serde_json::Value;
 
 use crate::formats::FormatFn;
@@ -74,28 +73,57 @@ pub fn code_points(s: &str) -> usize {
     s.chars().count()
 }
 
-fn parse_decimal(x: f64) -> Option<(BigInt, i32)> {
-    let formatted = format!("{}", x.abs());
-    let (mantissa, exp_str) = match formatted.split_once(['e', 'E']) {
-        Some((m, e)) => (m, e),
-        None => (formatted.as_str(), "0"),
-    };
-    let exp = exp_str.parse::<i32>().ok()?;
-    let (digits, frac_len) = match mantissa.split_once('.') {
-        Some((int_part, frac_part)) => {
-            let len = i32::try_from(frac_part.len()).ok()?;
-            (format!("{int_part}{frac_part}"), len)
+fn parse_decimal(x: f64) -> Option<(u64, i32)> {
+    // Scientific notation guarantees at most 17 significant digits for IEEE-754 f64.
+    let formatted = format!("{:e}", x.abs());
+    let (mantissa, exp_str) = formatted.split_once('e')?;
+    let mut exp = exp_str.parse::<i32>().ok()?;
+    let mut coeff: u64 = 0;
+    let mut frac_len: i32 = 0;
+    let mut seen_dot = false;
+    for b in mantissa.bytes() {
+        if b == b'.' {
+            seen_dot = true;
+            continue;
         }
-        None => (mantissa.to_owned(), 0),
-    };
-    let coeff = digits.parse::<BigInt>().ok()?;
-    Some((coeff, exp - frac_len))
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        coeff = coeff.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+        if seen_dot {
+            frac_len = frac_len.checked_add(1)?;
+        }
+    }
+    exp = exp.checked_sub(frac_len)?;
+    while coeff > 0 && coeff.is_multiple_of(10) {
+        coeff /= 10;
+        exp = exp.checked_add(1)?;
+    }
+    Some((coeff, exp))
+}
+
+fn mod_pow_u128(mut base: u128, mut exp: u32, modulus: u128) -> u128 {
+    let mut acc = 1u128 % modulus;
+    base %= modulus;
+    while exp > 0 {
+        if exp & 1 == 1 {
+            acc = (acc * base) % modulus;
+        }
+        exp >>= 1;
+        if exp > 0 {
+            base = (base * base) % modulus;
+        }
+    }
+    acc
 }
 
 /// Exact decimal `multipleOf` check (`0.0075` is a multiple of `0.0001`).
 pub fn is_multiple_of(value: f64, divisor: f64) -> bool {
     if divisor <= 0.0 || !value.is_finite() || !divisor.is_finite() {
         return false;
+    }
+    if value == 0.0 {
+        return true;
     }
     let q = value / divisor;
     if q.is_finite() && q.fract() == 0.0 {
@@ -104,22 +132,22 @@ pub fn is_multiple_of(value: f64, divisor: f64) -> bool {
     let (Some((vc, ve)), Some((dc, de))) = (parse_decimal(value), parse_decimal(divisor)) else {
         return (value % divisor) == 0.0;
     };
-    let zero = BigInt::from(0);
-    if dc == zero {
+    if dc == 0 {
         return false;
     }
-    let ten = BigInt::from(10);
-    if ve >= de {
-        let Ok(diff) = u32::try_from(ve - de) else {
-            return false;
-        };
-        (vc * ten.pow(diff)) % dc == zero
-    } else {
-        let Ok(diff) = u32::try_from(de - ve) else {
-            return false;
-        };
-        vc % (dc * ten.pow(diff)) == zero
+    if vc == 0 {
+        return true;
     }
+    // After stripping trailing zeros, vc % 10 != 0, so dc * 10^(de - ve) cannot divide vc when ve < de.
+    if ve < de {
+        return false;
+    }
+    let Ok(diff) = u32::try_from(ve - de) else {
+        return false;
+    };
+    let dc_u128 = u128::from(dc);
+    let pow10 = mod_pow_u128(10, diff, dc_u128);
+    ((u128::from(vc) % dc_u128) * pow10).is_multiple_of(dc_u128)
 }
 
 #[derive(Default)]

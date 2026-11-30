@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
+use ring::digest::{SHA256, digest as sha256_digest};
 use serde_json::{Value as JsonValue, json};
-use sha2::{Digest, Sha256};
 
 /// Environment variable allowing tests or operators to pin a specific Chromium/Chrome binary.
 pub const ENV_BROWSER_EXECUTABLE: &str = "C1_BROWSER_EXECUTABLE";
@@ -114,9 +114,7 @@ pub fn verify_sha256_bytes(bytes: &[u8], expected_sha256_hex: &str) -> Result<()
     if normalized.len() != 64 || !normalized.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("expected_sha256_hex must be a 64-character hex SHA-256 digest".to_owned());
     }
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    let actual = hex::encode(hasher.finalize());
+    let actual = hex::encode(sha256_digest(&SHA256, bytes).as_ref());
     if actual != normalized {
         return Err(format!(
             "browser artifact SHA-256 mismatch: expected {normalized}, got {actual}"
@@ -274,9 +272,7 @@ mod tests {
     #[test]
     fn sha256_verifier_accepts_exact_digest_and_rejects_mismatch() {
         let payload = b"c1-browser-verified-artifact";
-        let mut h = Sha256::new();
-        h.update(payload);
-        let digest = hex::encode(h.finalize());
+        let digest = hex::encode(sha256_digest(&SHA256, payload).as_ref());
 
         verify_sha256_bytes(payload, &digest).unwrap();
         verify_sha256_bytes(payload, &digest.to_ascii_uppercase()).unwrap();

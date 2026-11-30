@@ -7,8 +7,8 @@ use base64::Engine;
 use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use c1_proto::core::{ModuleImportPreview, ProjectModuleHookSpec, ProjectModuleToolSpec};
 use regex::Regex;
+use ring::digest::{SHA256, digest as sha256_digest};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::malleability::{StoredModuleSpec, is_safe_module_id, is_safe_tool_name};
@@ -70,9 +70,7 @@ fn contains_secret_like_material(text: &str) -> bool {
 
 fn compute_payload_sha256(payload: &CanonicalModulePayload) -> Result<String, String> {
     let canonical_bytes = serde_json::to_vec(payload).map_err(|e| e.to_string())?;
-    let mut hasher = Sha256::new();
-    hasher.update(&canonical_bytes);
-    Ok(hex::encode(hasher.finalize()))
+    Ok(hex::encode(sha256_digest(&SHA256, &canonical_bytes).as_ref()))
 }
 
 fn format_c1mod_deep_link(bundle: &PortableModuleBundle) -> Result<String, String> {

@@ -3,9 +3,11 @@ pub mod client_routing;
 pub mod clock;
 pub mod core;
 pub mod exec;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod identity;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod oauth_loopback;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod ticket;
 #[cfg(feature = "transport")]
 pub mod transport;

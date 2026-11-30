@@ -12,9 +12,9 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use ring::digest::{Context as Sha256Context, SHA256};
 use ring::hmac::{HMAC_SHA1_FOR_LEGACY_USE_ONLY, HMAC_SHA256, HMAC_SHA512, Key, sign};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -131,11 +131,11 @@ pub fn mask_username_hint(username: &str) -> String {
 }
 
 pub fn make_browser_vault_account_key(profile_id: &str, canonical_origin: &str) -> String {
-    let mut hasher = Sha256::new();
+    let mut hasher = Sha256Context::new(&SHA256);
     hasher.update(profile_id.as_bytes());
-    hasher.update([0u8]);
+    hasher.update(&[0u8]);
     hasher.update(canonical_origin.as_bytes());
-    let hex_digest = hex::encode(hasher.finalize());
+    let hex_digest = hex::encode(hasher.finish().as_ref());
     format!("{profile_id}.{}", &hex_digest[..24])
 }
 

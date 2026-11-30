@@ -7,11 +7,11 @@ pub use c1_proto::ticket::{
     TicketVerifier, bool_field, digest_fields, opt_bool_field, opt_str_field, opt_u32_field,
     opt_u64_field,
 };
+use ring::digest::{SHA256, digest as sha256_digest};
 use rustix::fd::OwnedFd;
 use rustix::fs::{
     AtFlags, Dir, FileType, Mode, OFlags, fstat, mkdirat, openat, renameat, statat, unlinkat,
 };
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 const MAX_READ_BYTES: u64 = 4 * 1024 * 1024;
@@ -21,10 +21,8 @@ const MAX_WRITE_BYTES: usize = 2 * 1024 * 1024;
 /// (ignoring any trailing `\r`).
 pub fn line_hash_2char(line: &str) -> String {
     let clean = line.strip_suffix('\r').unwrap_or(line);
-    let mut hasher = Sha256::new();
-    hasher.update(clean.as_bytes());
-    let digest = hasher.finalize();
-    format!("{:02x}", digest[0])
+    let digest = sha256_digest(&SHA256, clean.as_bytes());
+    format!("{:02x}", digest.as_ref()[0])
 }
 
 fn split_content_lines(content: &str) -> Vec<&str> {

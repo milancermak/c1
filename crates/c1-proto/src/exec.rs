@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::browser::{BrowserOpRequest, BrowserOpResponse};
+#[cfg(not(target_arch = "wasm32"))]
 use crate::ticket::{bool_field, digest_fields, sha256_hex};
 
 pub const PROTOCOL_VERSION: &str = "c1.exec/1";
@@ -64,6 +65,7 @@ pub struct ProxySecretBinding {
     pub allowed_hosts: Vec<String>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl ProxySecretBinding {
     pub fn digest(&self) -> String {
         let secret_hash = sha256_hex(self.secret_material.expose());
@@ -136,6 +138,7 @@ impl Default for SandboxCapabilities {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl SandboxCapabilities {
     pub fn digest(&self) -> String {
         let ro_refs: Vec<&str> = self.extra_ro_mounts.iter().map(String::as_str).collect();

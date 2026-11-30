@@ -179,3 +179,81 @@ fn three_pass_coercion_and_tool_argument_validation() {
     assert_eq!(format_validation_path("/edits/0/old~1Text"), "edits.0.old/Text");
     assert_eq!(format_validation_path(""), "root");
 }
+
+#[test]
+fn exact_decimal_multiple_of_edge_cases() {
+    use rpi_schema::checks::is_multiple_of;
+
+    // Classic IEEE-754 decimal pitfalls that must be exact multiples.
+    let multiples = [
+        (0.0, 0.1),
+        (-0.0, 0.1),
+        (0.0075, 0.0001),
+        (-0.0075, 0.0001),
+        (0.3, 0.1),
+        (0.6, 0.2),
+        (1.2, 0.2),
+        (12.34, 0.01),
+        (10.0, 2.5),
+        (-10.0, 2.5),
+        (1e-5, 1e-7),
+        (1e20, 0.5),
+        (1e20, 0.25),
+        (1e30, 1e-5),
+        (1e300, 1e298),
+        (1e308, 1e307),
+        (1e308, 1e-308),
+        (1e-300, 1e-305),
+        (5e-324, 5e-324),
+        (1.234567890123456, 1e-15),
+        (9_007_199_254_740_992.0, 2.0),
+        (7.5, 0.0001),
+        (1.5e-20, 5e-22),
+    ];
+    for (value, divisor) in multiples {
+        assert!(
+            is_multiple_of(value, divisor),
+            "expected {value} to be a multiple of {divisor}"
+        );
+    }
+
+    // Non-multiples & invalid inputs that must be rejected.
+    let non_multiples = [
+        (0.00751, 0.0001),
+        (0.00755, 0.0001),
+        (0.3, 0.2),
+        (1.0, 0.3),
+        (0.1, 1.0),
+        (1e-5, 1e-4),
+        (1e-300, 1e-299),
+        (9_007_199_254_740_991.0, 2.0),
+        (1.234567890123456, 1e-14),
+        (0.0, 0.0),
+        (1.0, 0.0),
+        (1.0, -0.5),
+        (f64::NAN, 1.0),
+        (1.0, f64::NAN),
+        (f64::INFINITY, 1.0),
+        (f64::NEG_INFINITY, 1.0),
+        (1.0, f64::INFINITY),
+    ];
+    for (value, divisor) in non_multiples {
+        assert!(
+            !is_multiple_of(value, divisor),
+            "expected {value} NOT to be a multiple of {divisor}"
+        );
+    }
+
+    // Full JSON Schema validator check on scientific and fractional multiples.
+    let v = compile(
+        json!({ "type": "number", "multipleOf": 0.01 }),
+        CompileOptions::default(),
+    )
+    .expect("compile multipleOf");
+    assert!(v.check(&json!(0.0)));
+    assert!(v.check(&json!(19.99)));
+    assert!(v.check(&json!(-0.07)));
+    assert!(v.check(&json!(1e18)));
+    assert!(!v.check(&json!(19.991)));
+    assert!(!v.check(&json!(0.005)));
+}

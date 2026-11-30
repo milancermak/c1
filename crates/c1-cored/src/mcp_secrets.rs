@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
 
+use ring::digest::{Context as Sha256Context, SHA256, digest as sha256_digest};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -508,11 +508,11 @@ pub fn verify_secret_host_allowed(
 }
 
 pub fn make_mcp_secret_account_key(project_id: &str, server_id: &str) -> String {
-    let mut hasher = Sha256::new();
+    let mut hasher = Sha256Context::new(&SHA256);
     hasher.update(project_id.as_bytes());
-    hasher.update([0u8]);
+    hasher.update(&[0u8]);
     hasher.update(server_id.as_bytes());
-    let full_hex = hex::encode(hasher.finalize());
+    let full_hex = hex::encode(hasher.finish().as_ref());
     let prefix = &full_hex[..24];
     format!("mcp.{prefix}")
 }
@@ -699,7 +699,7 @@ pub fn fingerprint_secret_bundle(bundle: Option<&McpSecretBundle>) -> String {
         "oauth": oauth_fp,
     });
     let serialized = serde_json::to_string(&payload).unwrap_or_default();
-    let digest = hex::encode(Sha256::digest(serialized.as_bytes()));
+    let digest = hex::encode(sha256_digest(&SHA256, serialized.as_bytes()).as_ref());
     digest[..16].to_owned()
 }
 

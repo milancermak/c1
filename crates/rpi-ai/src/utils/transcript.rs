@@ -431,10 +431,8 @@ pub fn sanitize_tool_call_id(raw_id: &str) -> String {
         cleaned.push_str("call_0");
     }
     if cleaned.len() > 64 {
-        use sha2::{Digest, Sha256};
-        let mut hasher = Sha256::new();
-        hasher.update(raw_id.as_bytes());
-        let suffix = hex::encode(&hasher.finalize()[..6]);
+        let digest = ring::digest::digest(&ring::digest::SHA256, raw_id.as_bytes());
+        let suffix = hex::encode(&digest.as_ref()[..6]);
         cleaned.truncate(51);
         cleaned.push('_');
         cleaned.push_str(&suffix);

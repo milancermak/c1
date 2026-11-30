@@ -21,8 +21,8 @@ use rpi_durable::{
 use rpi_foundation::{Context, JsonObject, JsonValue};
 use rpi_schema::{lit, obj, req, str_schema, union_of};
 use regex::Regex;
+use ring::digest::{SHA256, digest as sha256_digest};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use uuid::Uuid;
 
@@ -965,9 +965,7 @@ pub fn compute_scope_digest(params: &ScopeDigestParams<'_>) -> String {
 
     let canonical = canonicalize_json_value(&JsonValue::Object(obj));
     let raw = serde_json::to_string(&canonical).unwrap_or_default();
-    let mut hasher = Sha256::new();
-    hasher.update(raw.as_bytes());
-    hex::encode(hasher.finalize())
+    hex::encode(sha256_digest(&SHA256, raw.as_bytes()).as_ref())
 }
 
 // ─── Secret-Segment Floor & Command Risk Classification ───────────────────

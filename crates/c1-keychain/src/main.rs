@@ -136,9 +136,9 @@ mod sealed_store {
     use std::path::{Path, PathBuf};
 
     use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+    use ring::digest::{Context as Sha256Context, SHA256};
     use ring::hkdf::{HKDF_SHA256, KeyType, Salt};
     use ring::rand::{SecureRandom, SystemRandom};
-    use sha2::{Digest, Sha256};
     use zeroize::Zeroizing;
 
     const SEALED_MAGIC: &[u8; 5] = b"C1KV\x01";
@@ -350,11 +350,11 @@ mod sealed_store {
     }
 
     fn entry_filename(service: &str, account: &str) -> String {
-        let mut hasher = Sha256::new();
+        let mut hasher = Sha256Context::new(&SHA256);
         hasher.update(service.as_bytes());
-        hasher.update([0u8]);
+        hasher.update(&[0u8]);
         hasher.update(account.as_bytes());
-        format!("{}.enc", hex::encode(hasher.finalize()))
+        format!("{}.enc", hex::encode(hasher.finish().as_ref()))
     }
 
     fn entry_aad(service: &str, account: &str) -> Vec<u8> {

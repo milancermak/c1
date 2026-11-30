@@ -36,16 +36,13 @@ rpi-schema = { path = "crates/rpi-schema" }
 rpi-telemetry = { path = "crates/rpi-telemetry" }
 base64 = "0.22.1"
 bytes = "1.10.0"
-ed25519-dalek = { version = "2.2.0", default-features = false, features = ["alloc", "fast", "zeroize"] }
-futures-util = "0.3.34"
+futures-util = { version = "0.3.34", default-features = false, features = ["alloc", "std"] }
 hex = "0.4.3"
 http = "1.2.0"
 http-body-util = "0.1.5"
 hyper = { version = "1.13.0", features = ["client", "http1", "server"] }
-hyper-rustls = { version = "0.27.10", default-features = false, features = ["http1", "ring", "tls12", "webpki-tokio"] }
 hyper-util = { version = "0.1.21", features = ["client-legacy", "http1", "server", "tokio"] }
 libc = "0.2.191"
-num-bigint = "0.4.8"
 rcgen = { version = "0.13.2", default-features = false, features = ["crypto", "pem", "ring"] }
 regex = "1.13.1"
 reqwest = { version = "0.12.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
@@ -56,12 +53,9 @@ rustls = { version = "0.23.23", default-features = false, features = ["ring", "s
 rustls-pki-types = "1.12.0"
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.140"
-sha2 = "0.10.9"
 tempfile = "3.27.0"
 tokio = { version = "1.45.0", features = ["fs", "io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-rustls = { version = "0.26.2", default-features = false, features = ["ring", "tls12"] }
-toml = "1.1.8"
-tracing = "0.1.44"
 url = "2.5.8"
 uuid = { version = "1.16.0", features = ["v4", "v7"] }
 wasmi = "2.0.0"

@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use zeroize::Zeroize;
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::ticket::{digest_fields, sha256_hex};
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -469,6 +470,7 @@ impl BrowserOpRequest {
 
     /// Computes a deterministic SHA-256 payload digest binding all fields of this browser operation
     /// into an Ed25519 `c1.ticket/1` capability ticket.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn digest(&self) -> String {
         let mut serialized = ZeroizingString(serde_json::to_string(self).unwrap_or_default());
         let out = digest_fields(&["browser.op/1", &sha256_hex(&serialized.0)]);
@@ -477,7 +479,9 @@ impl BrowserOpRequest {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 struct ZeroizingString(String);
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for ZeroizingString {
     fn drop(&mut self) {
         self.0.zeroize();
