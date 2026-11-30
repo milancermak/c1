@@ -451,9 +451,11 @@ pub struct BrowserHandoffResumedSignal {
     pub snapshot_epoch: u64,
 }
 
-pub fn browser_handoff_resumed_signal() -> &'static SignalToken<BrowserHandoffResumedSignal> {
-    static SIG: OnceLock<Option<SignalToken<BrowserHandoffResumedSignal>>> = OnceLock::new();
-    let opt_ref = SIG.get_or_init(|| {
+pub fn browser_handoff_resumed_signal()
+-> Result<&'static SignalToken<BrowserHandoffResumedSignal>, String> {
+    static SIG: OnceLock<Result<SignalToken<BrowserHandoffResumedSignal>, String>> =
+        OnceLock::new();
+    SIG.get_or_init(|| {
         let schema = obj_open([
             ("handoffId", req(str_schema())),
             ("note", req(str_schema())),
@@ -465,14 +467,9 @@ pub fn browser_handoff_resumed_signal() -> &'static SignalToken<BrowserHandoffRe
             schema,
             migrate: None,
         })
-        .ok()
-    });
-    match opt_ref {
-        Some(tok) => tok,
-        None => loop {
-            std::hint::spin_loop();
-        },
-    }
+    })
+    .as_ref()
+    .map_err(Clone::clone)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -498,11 +495,8 @@ pub fn c1_browser_handoff_wait_task() -> ExecutableTask {
             let input: HandoffWaitInput = serde_json::from_value(ctx.record.input.clone())
                 .map_err(|e| DurableError::invalid_argument(e.to_string()))?;
 
-            match read_signal(
-                ctx.record.memos.as_ref(),
-                browser_handoff_resumed_signal(),
-                &input.handoff_id,
-            ) {
+            let sig_tok = browser_handoff_resumed_signal().map_err(DurableError::custom)?;
+            match read_signal(ctx.record.memos.as_ref(), sig_tok, &input.handoff_id) {
                 Ok(Some(SignalState::Value(sig_val))) => Ok(TaskStepResult::Done {
                     result: serde_json::json!({
                         "handoffId": input.handoff_id,
@@ -515,7 +509,7 @@ pub fn c1_browser_handoff_wait_task() -> ExecutableTask {
                     result: None,
                 }),
                 Ok(None) => {
-                    let sig_key = browser_handoff_resumed_signal()
+                    let sig_key = sig_tok
                         .key(&input.handoff_id)
                         .map_err(DurableError::invalid_argument)?;
                     Ok(TaskStepResult::Sleep(TaskSleepOptions {
@@ -607,10 +601,12 @@ pub async fn resolve_browser_handoff(
                         )));
                     };
                     if rec.raw_task_id > 0 {
+                        let sig_tok = browser_handoff_resumed_signal()
+                            .map_err(SessionError::Transaction)?;
                         let sig_res = tx
                             .signal(
                                 rec.raw_task_id,
-                                browser_handoff_resumed_signal(),
+                                sig_tok,
                                 &hid,
                                 BrowserHandoffResumedSignal {
                                     handoff_id: hid.clone(),
@@ -717,11 +713,13 @@ pub async fn resolve_matching_handoffs_on_slot(
                         if rec.status != "pending" {
                             continue;
                         }
-                        if rec.raw_task_id > 0 {
+                        if rec.raw_task_id > 0
+                            && let Ok(sig_tok) = browser_handoff_resumed_signal()
+                        {
                             let _ = tx
                                 .signal(
                                     rec.raw_task_id,
-                                    browser_handoff_resumed_signal(),
+                                    sig_tok,
                                     &hid,
                                     BrowserHandoffResumedSignal {
                                         handoff_id: hid.clone(),
@@ -1647,11 +1645,13 @@ pub fn create_c1_browser_extension(deps: C1BrowserExtensionDeps) -> Extension {
                         .await
                         .map_err(DurableError::from)?
                     {
-                        if let Ok(Some(SignalState::Value(sig_val))) = read_signal(
-                            wait_rec.memos.as_ref(),
-                            browser_handoff_resumed_signal(),
-                            &handoff_id,
-                        ) {
+                        if let Ok(sig_tok) = browser_handoff_resumed_signal()
+                            && let Ok(Some(SignalState::Value(sig_val))) = read_signal(
+                                wait_rec.memos.as_ref(),
+                                sig_tok,
+                                &handoff_id,
+                            )
+                        {
                             return Ok(ToolExecutionOutcome::Completed(ToolExecutionResult::text(
                                 format!(
                                     "{} (snapshot_epoch={}; call browser_snapshot before acting)",
@@ -1887,11 +1887,13 @@ pub fn create_c1_browser_extension(deps: C1BrowserExtensionDeps) -> Extension {
                         .await
                         .map_err(DurableError::from)?
                     {
-                        if let Ok(Some(SignalState::Value(sig_val))) = read_signal(
-                            wait_rec.memos.as_ref(),
-                            browser_handoff_resumed_signal(),
-                            &handoff_id,
-                        ) {
+                        if let Ok(sig_tok) = browser_handoff_resumed_signal()
+                            && let Ok(Some(SignalState::Value(sig_val))) = read_signal(
+                                wait_rec.memos.as_ref(),
+                                sig_tok,
+                                &handoff_id,
+                            )
+                        {
                             return Ok(ToolExecutionOutcome::Completed(ToolExecutionResult::text(
                                 format!(
                                     "Autofilled saved login and operator completed 2FA Step-In for '{}' (snapshot_epoch={}); call browser_snapshot to inspect the authenticated page.",
@@ -2025,6 +2027,10 @@ pub fn create_c1_browser_extension(deps: C1BrowserExtensionDeps) -> Extension {
                 };
                 let submit = args.submit.unwrap_or(true);
 
+                let allow_private_network = expected_origin.starts_with("http://127.0.0.1")
+                    || expected_origin.starts_with("http://localhost")
+                    || expected_origin.starts_with("http://[::1]");
+                let allowed_origins = (deps.get_egress_hosts)().await;
                 let (_, resp) = match exec
                     .browser_op(BrowserOpParams {
                         project_id: deps.project_id.clone(),
@@ -2035,6 +2041,9 @@ pub fn create_c1_browser_extension(deps: C1BrowserExtensionDeps) -> Extension {
                             tab_id: args.tab_id.clone(),
                             credential: payload,
                             submit,
+                            allow_private_network,
+                            allowed_origins,
+                            blocked_origins: Vec::new(),
                         },
                         expected_hello: None,
                     })

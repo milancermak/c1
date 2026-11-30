@@ -2728,9 +2728,10 @@ impl C1Client {
                     frame_width,
                     frame_height,
                     saved_login_origin,
+                    vault_warning,
                 }) => BrowserFrameReply {
                     ok: true,
-                    error: String::new(),
+                    error: vault_warning.clone().unwrap_or_default(),
                     profile_id: profile_id.clone(),
                     tab_id: tab_id.clone(),
                     url: url.clone(),

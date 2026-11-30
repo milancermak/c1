@@ -622,7 +622,11 @@ pub fn apply_mcp_upsert_transition(
         secret_allowed_hosts: sec_allowed_hosts,
         secret_revision: next_sec_rev,
         secret_updated_at_ms: prev.and_then(|p| p.secret_updated_at_ms),
-        oauth_available_hint: prev.and_then(|p| p.oauth_available_hint),
+        oauth_available_hint: if input.auth_mode == McpAuthMode::OAuth || reset_oauth {
+            None
+        } else {
+            prev.and_then(|p| p.oauth_available_hint)
+        },
         config_digest,
         catalog_digest,
         acknowledged_catalog_digest,

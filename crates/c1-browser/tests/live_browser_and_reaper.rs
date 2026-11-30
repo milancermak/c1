@@ -858,6 +858,9 @@ async fn live_chromium_vault_autosave_totp_and_antiphishing_guards() {
                 totp_code: None,
             },
             submit: true,
+            allow_private_network: true,
+            allowed_origins: Vec::new(),
+            blocked_origins: Vec::new(),
         })
         .await
         .expect_err("open redirect to attacker origin must fail closed with origin_mismatch");
@@ -891,6 +894,9 @@ async fn live_chromium_vault_autosave_totp_and_antiphishing_guards() {
                 totp_code: None,
             },
             submit: true,
+            allow_private_network: true,
+            allowed_origins: Vec::new(),
+            blocked_origins: Vec::new(),
         })
         .await
         .expect_err("cross-origin login iframe must fail closed with origin_mismatch");
@@ -924,6 +930,9 @@ async fn live_chromium_vault_autosave_totp_and_antiphishing_guards() {
                 totp_code: None,
             },
             submit: true,
+            allow_private_network: true,
+            allowed_origins: Vec::new(),
+            blocked_origins: Vec::new(),
         })
         .await
         .expect_err("2-step redirect to phishing origin before password screen must abort");
@@ -962,6 +971,9 @@ async fn live_chromium_vault_autosave_totp_and_antiphishing_guards() {
                 totp_code: None,
             },
             submit: true,
+            allow_private_network: true,
+            allowed_origins: Vec::new(),
+            blocked_origins: Vec::new(),
         })
         .await
         .unwrap();
@@ -1009,6 +1021,9 @@ async fn live_chromium_vault_autosave_totp_and_antiphishing_guards() {
                 totp_code: Some("654321".to_owned()),
             },
             submit: true,
+            allow_private_network: true,
+            allowed_origins: Vec::new(),
+            blocked_origins: Vec::new(),
         })
         .await
         .unwrap();

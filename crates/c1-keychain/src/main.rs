@@ -50,6 +50,7 @@ enum Response {
 struct CliConfig {
     service: String,
     allow_insecure_textual_keyring: bool,
+    allow_headless_sealed_vault: bool,
     vault_dir: Option<PathBuf>,
 }
 
@@ -452,6 +453,7 @@ mod store {
         service: &str,
         account: &str,
         _allow_insecure_textual: bool,
+        _allow_headless_sealed: bool,
     ) -> Result<Option<String>, String> {
         match get_generic_password(service, account) {
             Ok(bytes) => String::from_utf8(bytes)
@@ -467,10 +469,11 @@ mod store {
         account: &str,
         value: &str,
         allow_insecure_textual: bool,
+        allow_headless_sealed: bool,
     ) -> Result<(), String> {
         set_generic_password(service, account, value.as_bytes())
             .map_err(|err| format!("keychain set failed: {err}"))?;
-        let readback = get(service, account, allow_insecure_textual)?;
+        let readback = get(service, account, allow_insecure_textual, allow_headless_sealed)?;
         if readback.as_deref() != Some(value) {
             return Err("keychain readback verification mismatch".to_owned());
         }
@@ -481,6 +484,7 @@ mod store {
         service: &str,
         account: &str,
         _allow_insecure_textual: bool,
+        _allow_headless_sealed: bool,
     ) -> Result<(), String> {
         match delete_generic_password(service, account) {
             Ok(()) => Ok(()),
@@ -574,7 +578,10 @@ mod store {
         HeadlessSealed(PathBuf),
     }
 
-    async fn resolve_backend(allow_insecure_textual: bool) -> Result<LinuxBackend, String> {
+    async fn resolve_backend(
+        allow_insecure_textual: bool,
+        allow_headless_sealed: bool,
+    ) -> Result<LinuxBackend, String> {
         match oo7::dbus::Service::new().await {
             Ok(service) => {
                 // D-Bus Secret Service IS active: enforce encrypted keyring verification (never downgrade to sealed file!).
@@ -595,7 +602,12 @@ mod store {
                 }
                 Ok(LinuxBackend::SecretService(collection))
             }
-            Err(_) => {
+            Err(dbus_err) => {
+                if !allow_headless_sealed {
+                    return Err(format!(
+                        "Linux Secret Service (D-Bus) is unavailable ({dbus_err}); refusing silent fallback to file-backed sealed keychain. Configure an encrypted Secret Service keyring or explicitly opt in with --vault-dir / C1_KEYCHAIN_DIR / --allow-headless-sealed-vault"
+                    ));
+                }
                 let dir = sealed_store::default_vault_dir()?;
                 Ok(LinuxBackend::HeadlessSealed(dir))
             }
@@ -614,9 +626,10 @@ mod store {
         service: &str,
         account: &str,
         allow_insecure_textual: bool,
+        allow_headless_sealed: bool,
     ) -> Result<Option<String>, String> {
         run_async(async {
-            match resolve_backend(allow_insecure_textual).await? {
+            match resolve_backend(allow_insecure_textual, allow_headless_sealed).await? {
                 LinuxBackend::HeadlessSealed(dir) => sealed_store::get(&dir, service, account),
                 LinuxBackend::SecretService(collection) => {
                     let attrs = item_attrs(service, account);
@@ -644,9 +657,10 @@ mod store {
         account: &str,
         value: &str,
         allow_insecure_textual: bool,
+        allow_headless_sealed: bool,
     ) -> Result<(), String> {
         let used_sealed = run_async(async {
-            match resolve_backend(allow_insecure_textual).await? {
+            match resolve_backend(allow_insecure_textual, allow_headless_sealed).await? {
                 LinuxBackend::HeadlessSealed(dir) => {
                     sealed_store::set(&dir, service, account, value)?;
                     Ok::<bool, String>(true)
@@ -664,7 +678,12 @@ mod store {
             }
         })?;
         if !used_sealed {
-            let readback = get(service, account, allow_insecure_textual)?;
+            let readback = get(
+                service,
+                account,
+                allow_insecure_textual,
+                allow_headless_sealed,
+            )?;
             if readback.as_deref() != Some(value) {
                 return Err("Secret Service readback verification mismatch".to_owned());
             }
@@ -676,9 +695,10 @@ mod store {
         service: &str,
         account: &str,
         allow_insecure_textual: bool,
+        allow_headless_sealed: bool,
     ) -> Result<(), String> {
         run_async(async {
-            match resolve_backend(allow_insecure_textual).await? {
+            match resolve_backend(allow_insecure_textual, allow_headless_sealed).await? {
                 LinuxBackend::HeadlessSealed(dir) => sealed_store::delete(&dir, service, account),
                 LinuxBackend::SecretService(collection) => {
                     let attrs = item_attrs(service, account);
@@ -706,6 +726,7 @@ mod store {
         service: &str,
         account: &str,
         _allow_insecure_textual: bool,
+        _allow_headless_sealed: bool,
     ) -> Result<Option<String>, String> {
         let dir = sealed_store::default_vault_dir()?;
         sealed_store::get(&dir, service, account)
@@ -716,6 +737,7 @@ mod store {
         account: &str,
         value: &str,
         _allow_insecure_textual: bool,
+        _allow_headless_sealed: bool,
     ) -> Result<(), String> {
         let dir = sealed_store::default_vault_dir()?;
         sealed_store::set(&dir, service, account, value)
@@ -725,6 +747,7 @@ mod store {
         service: &str,
         account: &str,
         _allow_insecure_textual: bool,
+        _allow_headless_sealed: bool,
     ) -> Result<(), String> {
         let dir = sealed_store::default_vault_dir()?;
         sealed_store::delete(&dir, service, account)
@@ -746,21 +769,37 @@ fn backend_get(cfg: &CliConfig, account: &str) -> Result<Option<String>, String>
     if let Some(ref dir) = explicit_vault_dir(cfg) {
         return sealed_store::get(dir, &cfg.service, account);
     }
-    store::get(&cfg.service, account, cfg.allow_insecure_textual_keyring)
+    store::get(
+        &cfg.service,
+        account,
+        cfg.allow_insecure_textual_keyring,
+        cfg.allow_headless_sealed_vault,
+    )
 }
 
 fn backend_set(cfg: &CliConfig, account: &str, value: &str) -> Result<(), String> {
     if let Some(ref dir) = explicit_vault_dir(cfg) {
         return sealed_store::set(dir, &cfg.service, account, value);
     }
-    store::set(&cfg.service, account, value, cfg.allow_insecure_textual_keyring)
+    store::set(
+        &cfg.service,
+        account,
+        value,
+        cfg.allow_insecure_textual_keyring,
+        cfg.allow_headless_sealed_vault,
+    )
 }
 
 fn backend_delete(cfg: &CliConfig, account: &str) -> Result<(), String> {
     if let Some(ref dir) = explicit_vault_dir(cfg) {
         return sealed_store::delete(dir, &cfg.service, account);
     }
-    store::delete(&cfg.service, account, cfg.allow_insecure_textual_keyring)
+    store::delete(
+        &cfg.service,
+        account,
+        cfg.allow_insecure_textual_keyring,
+        cfg.allow_headless_sealed_vault,
+    )
 }
 
 fn read_index(cfg: &CliConfig) -> Result<Vec<CredentialMeta>, String> {
@@ -784,6 +823,9 @@ fn parse_cli_args() -> Result<CliConfig, String> {
     let mut args = std::env::args().skip(1);
     let mut service = DEFAULT_SERVICE.to_owned();
     let mut allow_insecure_textual_keyring = false;
+    let mut allow_headless_sealed_vault = std::env::var("C1_ALLOW_HEADLESS_SEALED_VAULT")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"));
     let mut vault_dir: Option<PathBuf> = None;
     while let Some(flag) = args.next() {
         match flag.as_str() {
@@ -808,12 +850,16 @@ fn parse_cli_args() -> Result<CliConfig, String> {
             "--allow-insecure-textual-keyring" => {
                 allow_insecure_textual_keyring = true;
             }
+            "--allow-headless-sealed-vault" => {
+                allow_headless_sealed_vault = true;
+            }
             other => return Err(format!("unknown flag {other}")),
         }
     }
     Ok(CliConfig {
         service,
         allow_insecure_textual_keyring,
+        allow_headless_sealed_vault,
         vault_dir,
     })
 }
@@ -963,11 +1009,13 @@ mod tests {
         let cfg_browser = CliConfig {
             service: "dev.c1.credentials.browser".to_owned(),
             allow_insecure_textual_keyring: false,
+            allow_headless_sealed_vault: false,
             vault_dir: Some(vault_dir.clone()),
         };
         let cfg_other = CliConfig {
             service: "dev.c1.credentials".to_owned(),
             allow_insecure_textual_keyring: false,
+            allow_headless_sealed_vault: false,
             vault_dir: Some(vault_dir.clone()),
         };
 

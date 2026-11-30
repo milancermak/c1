@@ -2123,6 +2123,9 @@ async fn execute_op(
             tab_id,
             credential,
             submit,
+            allow_private_network,
+            allowed_origins,
+            blocked_origins,
             ..
         } => {
             let tid = resolve_tab_id(inst, tab_id.as_deref())?;
@@ -2143,10 +2146,10 @@ async fn execute_op(
                 None,
                 None,
                 false,
+                allow_private_network,
+                &allowed_origins,
+                &blocked_origins,
                 true,
-                &[],
-                &[],
-                false,
             )
             .await?;
             match settled {

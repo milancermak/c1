@@ -144,14 +144,14 @@ use crate::profile::{
 use crate::records::ProjectRecordsStore;
 use crate::remote_job::{ExecExtensionDeps, create_exec_extension};
 use crate::security::{
-    C1SecurityGate, CrossEpochRebindDecision, DecideApprovalParams, ExecutorIdentitySnapshot,
-    GrantScope, McpGateResolution, PolicyRevokeFilter, PolicyScopeKind, RecordBlockedEgressInput,
-    SecurityPolicyContext, StoredPolicyRule, ToolCallClassification, approvals_doc,
-    blocked_egress_to_view, c1_blocked_egress_doc, c1_draft_doc, c1_jobs_doc, c1_policy_rules_doc,
-    decide_parked_approval, dismiss_all_active_blocked_egress, is_sensitive_workspace_path,
-    plan_cross_epoch_rebind, policy_rule_to_view, record_blocked_egress_entry,
-    resolve_active_egress_hosts, resolve_matching_blocked_egress, revoke_policy_rules,
-    sort_extensions_canonically, stored_approval_to_view,
+    BrowserProfileAttachCheck, C1SecurityGate, CrossEpochRebindDecision, DecideApprovalParams,
+    ExecutorIdentitySnapshot, GrantScope, McpGateResolution, PolicyRevokeFilter, PolicyScopeKind,
+    RecordBlockedEgressInput, SecurityPolicyContext, StoredPolicyRule, ToolCallClassification,
+    approvals_doc, blocked_egress_to_view, c1_blocked_egress_doc, c1_draft_doc, c1_jobs_doc,
+    c1_policy_rules_doc, decide_parked_approval, dismiss_all_active_blocked_egress,
+    is_sensitive_workspace_path, plan_cross_epoch_rebind, policy_rule_to_view,
+    record_blocked_egress_entry, resolve_active_egress_hosts, resolve_matching_blocked_egress,
+    revoke_policy_rules, sort_extensions_canonically, stored_approval_to_view,
 };
 use crate::shared::{
     BoxFuture, StdioMcpSessionHandle, StdioMcpSpawner, StdioMcpStartRequest, WebGatewayDaemon,
@@ -903,18 +903,27 @@ impl SecurityPolicyContext for SlotSecurityPolicy {
     fn check_browser_profile_requires_attachment<'a>(
         &'a self,
         profile_id: &'a str,
-    ) -> BoxFuture<'a, Option<Vec<String>>> {
+    ) -> BoxFuture<'a, BrowserProfileAttachCheck> {
         let profile_store = self.profile.clone();
         let exec_client = self.exec_rx.borrow().clone();
         let project_id = self.project_id.clone();
         let epoch = self.get_epoch();
         Box::pin(async move {
-            let saved = profile_store
+            let saved = match profile_store
                 .list_browser_logins(Some(profile_id), false)
                 .await
-                .unwrap_or_default();
+            {
+                Ok(list) => list,
+                Err(err) => {
+                    return BrowserProfileAttachCheck::ExecutorUnavailable(format!(
+                        "failed querying profile browser logins: {err}"
+                    ));
+                }
+            };
             if !saved.is_empty() {
-                return Some(saved.into_iter().map(|v| v.origin).collect());
+                return BrowserProfileAttachCheck::Required {
+                    saved_origins: saved.into_iter().map(|v| v.origin).collect(),
+                };
             }
             let op_fut = exec_client.browser_op(BrowserOpParams {
                 project_id,
@@ -925,14 +934,31 @@ impl SecurityPolicyContext for SlotSecurityPolicy {
                 },
                 expected_hello: None,
             });
-            if let Ok(Ok((_, BrowserOpResponse::ProfileState {
-                has_existing_data: true,
-                ..
-            }))) = tokio::time::timeout(Duration::from_millis(800), op_fut).await
-            {
-                return Some(Vec::new());
+            match tokio::time::timeout(Duration::from_millis(800), op_fut).await {
+                Ok(Ok((
+                    _,
+                    BrowserOpResponse::ProfileState {
+                        has_existing_data: true,
+                        ..
+                    },
+                ))) => BrowserProfileAttachCheck::Required {
+                    saved_origins: Vec::new(),
+                },
+                Ok(Ok((
+                    _,
+                    BrowserOpResponse::ProfileState {
+                        has_existing_data: false,
+                        ..
+                    },
+                ))) => BrowserProfileAttachCheck::NotRequired,
+                Ok(Ok(_)) => BrowserProfileAttachCheck::ExecutorUnavailable(
+                    "unexpected response to CheckProfileState".to_owned(),
+                ),
+                Ok(Err(err)) => BrowserProfileAttachCheck::ExecutorUnavailable(err.message),
+                Err(_) => BrowserProfileAttachCheck::ExecutorUnavailable(
+                    "CheckProfileState timed out after 800ms".to_owned(),
+                ),
             }
-            None
         })
     }
 }
@@ -10441,6 +10467,9 @@ impl C1CoreDaemon {
                                     }
                                     if rm_hint_tx.is_some() {
                                         s.oauth_resource_metadata_url = rm_hint_tx;
+                                        if s.auth_mode == McpAuthMode::Static {
+                                            s.oauth_available_hint = Some(true);
+                                        }
                                     }
                                     s.last_error = Some(msg_tx);
                                     s.updated_at_ms = now_ms;
@@ -10805,7 +10834,81 @@ impl C1CoreDaemon {
         allow_private_network: bool,
     ) -> C1Response {
         match discover_mcp_auth_for_url(&url, allow_private_network).await {
-            Ok(discovery) => C1Response::McpDiscoverAuthOk { discovery },
+            Ok(discovery) => {
+                if discovery.oauth_supported {
+                    let target_norm = url.trim().trim_end_matches('/').to_ascii_lowercase();
+                    let (tx, rx) = oneshot::channel();
+                    if self
+                        .inner
+                        .actor_tx
+                        .send(DaemonActorCmd::ListOpenSlots { reply: tx })
+                        .is_ok()
+                        && let Ok(slots) = rx.await
+                    {
+                        let bg = background_context();
+                        let now_ms = now_unix_ms();
+                        let mut mutated = false;
+                        for slot in slots {
+                            if slot.read_only {
+                                continue;
+                            }
+                            let target_c = target_norm.clone();
+                            let changed = slot
+                                .harness
+                                .session()
+                                .commit(
+                                    move |tx| {
+                                        let target_c = target_c.clone();
+                                        async move {
+                                            if tx.conversation(ROOT_CONVERSATION_ID).await?.is_none()
+                                            {
+                                                return Ok(false);
+                                            }
+                                            let mut doc = tx
+                                                .conversation_doc(
+                                                    c1_mcp_servers_doc(),
+                                                    ROOT_CONVERSATION_ID,
+                                                )
+                                                .await?;
+                                            let mut any = false;
+                                            for srv in doc.items.values_mut() {
+                                                if srv.auth_mode == McpAuthMode::Static
+                                                    && srv
+                                                        .url
+                                                        .as_deref()
+                                                        .map(|u| {
+                                                            u.trim()
+                                                                .trim_end_matches('/')
+                                                                .to_ascii_lowercase()
+                                                        })
+                                                        .as_deref()
+                                                        == Some(target_c.as_str())
+                                                    && srv.oauth_available_hint != Some(true)
+                                                {
+                                                    srv.oauth_available_hint = Some(true);
+                                                    srv.updated_at_ms = now_ms;
+                                                    any = true;
+                                                }
+                                            }
+                                            if any {
+                                                doc.flush()?;
+                                            }
+                                            Ok(any)
+                                        }
+                                    },
+                                    &bg,
+                                )
+                                .await
+                                .unwrap_or(false);
+                            mutated |= changed;
+                        }
+                        if mutated {
+                            self.note_mutation();
+                        }
+                    }
+                }
+                C1Response::McpDiscoverAuthOk { discovery }
+            }
             Err(err) => error_resp("mcp_discover_auth_failed", err),
         }
     }
@@ -11746,16 +11849,21 @@ impl C1CoreDaemon {
     async fn maybe_persist_captured_login(
         &self,
         captured: Option<CapturedBrowserLogin>,
-    ) -> Option<String> {
-        let mut cap = captured?;
+    ) -> Result<Option<String>, String> {
+        let Some(mut cap) = captured else {
+            return Ok(None);
+        };
         let prof = if cap.profile_id.trim().is_empty() {
             "default".to_owned()
         } else {
             cap.profile_id.trim().to_owned()
         };
-        let Ok(orig) = canonical_vault_origin(&cap.origin) else {
-            cap.zeroize();
-            return None;
+        let orig = match canonical_vault_origin(&cap.origin) {
+            Ok(o) => o,
+            Err(err) => {
+                cap.zeroize();
+                return Err(format!("Skipped auto-save for ineligible origin: {err}"));
+            }
         };
         if let Ok((Some(meta), _)) = self
             .inner
@@ -11765,7 +11873,7 @@ impl C1CoreDaemon {
             && meta.auto_save_disabled
         {
             cap.zeroize();
-            return None;
+            return Ok(None);
         }
 
         let existing_totp = self
@@ -11791,10 +11899,12 @@ impl C1CoreDaemon {
         };
         cap.zeroize();
 
-        if self.inner.browser_vault.set_credential(cred).await.is_err() {
-            return None;
+        if let Err(err) = self.inner.browser_vault.set_credential(cred).await {
+            return Err(format!(
+                "Login succeeded for {orig}, but saving to C1 Keychain failed: {err}"
+            ));
         }
-        let _ = self
+        if let Err(err) = self
             .inner
             .profile
             .upsert_browser_login_meta(UpsertBrowserLoginMetaInput {
@@ -11806,9 +11916,14 @@ impl C1CoreDaemon {
                 has_saved_credential: true,
                 updated_at_ms: Some(now_ms),
             })
-            .await;
+            .await
+        {
+            return Err(format!(
+                "Saved login to C1 Keychain for {orig}, but updating profile index failed: {err}"
+            ));
+        }
         self.note_mutation();
-        Some(orig)
+        Ok(Some(orig))
     }
 
     async fn rpc_browser_navigate(
@@ -12102,7 +12217,11 @@ impl C1CoreDaemon {
                     Ok(pair) => pair,
                     Err(err) => return error_resp("handoff_error", err),
                 };
-                let saved_from_release = self.maybe_persist_captured_login(captured_login).await;
+                let (saved_from_release, warn_from_release) =
+                    match self.maybe_persist_captured_login(captured_login).await {
+                        Ok(origin) => (origin, None),
+                        Err(w) => (None, Some(w)),
+                    };
                 let resolved_origin = canonical_vault_origin(&resolved_handoff.url).ok();
                 self.wake_sibling_handoffs(
                     &project_id,
@@ -12117,11 +12236,16 @@ impl C1CoreDaemon {
                     .await;
                 if let C1Response::BrowserFrameOk {
                     ref mut saved_login_origin,
+                    ref mut vault_warning,
                     ..
                 } = frame_resp
-                    && saved_login_origin.is_none()
                 {
-                    *saved_login_origin = saved_from_release;
+                    if saved_login_origin.is_none() {
+                        *saved_login_origin = saved_from_release;
+                    }
+                    if vault_warning.is_none() {
+                        *vault_warning = warn_from_release;
+                    }
                 }
                 return frame_resp;
             }
@@ -12159,7 +12283,11 @@ impl C1CoreDaemon {
                 frame_height,
                 captured_login,
             })) => {
-                let saved_login_origin = self.maybe_persist_captured_login(captured_login).await;
+                let (saved_login_origin, vault_warning) =
+                    match self.maybe_persist_captured_login(captured_login).await {
+                        Ok(origin) => (origin, None),
+                        Err(w) => (None, Some(w)),
+                    };
                 if !handoff_active {
                     let resolved_origin = canonical_vault_origin(&url).ok();
                     self.wake_sibling_handoffs(
@@ -12256,6 +12384,7 @@ impl C1CoreDaemon {
                     frame_width,
                     frame_height,
                     saved_login_origin,
+                    vault_warning,
                 }
             }
             Ok(_) => error_resp("protocol_error", "Unexpected browser handoff response"),
@@ -12308,7 +12437,11 @@ impl C1CoreDaemon {
                 frame_height,
                 captured_login,
             })) => {
-                let saved_login_origin = self.maybe_persist_captured_login(captured_login).await;
+                let (saved_login_origin, vault_warning) =
+                    match self.maybe_persist_captured_login(captured_login).await {
+                        Ok(origin) => (origin, None),
+                        Err(w) => (None, Some(w)),
+                    };
                 C1Response::BrowserFrameOk {
                     profile_id,
                     tab_id,
@@ -12322,6 +12455,7 @@ impl C1CoreDaemon {
                     frame_width,
                     frame_height,
                     saved_login_origin,
+                    vault_warning,
                 }
             }
             Ok(_) => error_resp("protocol_error", "Unexpected screencast poll response"),
@@ -12374,7 +12508,11 @@ impl C1CoreDaemon {
                 frame_height,
                 captured_login,
             })) => {
-                let saved_login_origin = self.maybe_persist_captured_login(captured_login).await;
+                let (saved_login_origin, vault_warning) =
+                    match self.maybe_persist_captured_login(captured_login).await {
+                        Ok(origin) => (origin, None),
+                        Err(w) => (None, Some(w)),
+                    };
                 self.persist_browser_tab_meta(
                     &slot,
                     BrowserTabView {
@@ -12402,6 +12540,7 @@ impl C1CoreDaemon {
                     frame_width,
                     frame_height,
                     saved_login_origin,
+                    vault_warning,
                 }
             }
             Ok(_) => error_resp("protocol_error", "Unexpected browser input response"),
@@ -12435,7 +12574,12 @@ impl C1CoreDaemon {
             Ok(o) => o,
             Err(e) => return error_resp("invalid_origin", e),
         };
-        let _ = self.inner.browser_vault.delete_credential(&prof, &orig).await;
+        if let Err(err) = self.inner.browser_vault.delete_credential(&prof, &orig).await {
+            return error_resp(
+                "vault_error",
+                format!("Failed removing website credential from C1 Keychain: {err}"),
+            );
+        }
         match self
             .inner
             .profile

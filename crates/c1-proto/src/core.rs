@@ -2084,6 +2084,8 @@ pub enum C1Response {
         frame_height: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         saved_login_origin: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vault_warning: Option<String>,
     },
     #[serde(rename = "browser.logins_list.ok", rename_all = "camelCase")]
     BrowserLoginsListOk {

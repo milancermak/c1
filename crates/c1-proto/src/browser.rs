@@ -431,6 +431,12 @@ pub enum BrowserOpRequest {
         credential: AutofillCredentialPayload,
         #[serde(default = "default_true")]
         submit: bool,
+        #[serde(default)]
+        allow_private_network: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allowed_origins: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        blocked_origins: Vec<String>,
     },
     CheckProfileState {
         #[serde(default = "default_profile_id")]

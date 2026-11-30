@@ -1105,9 +1105,30 @@ async fn spawn_stdio_transport_session(
                     allowed_hosts: secret_hosts.clone(),
                 });
             } else if let Some(ref oauth) = bundle.oauth
-                && let Some(ref access_token) = oauth.access_token
                 && !has_explicit_auth_header
             {
+                let Some(access_token) = oauth
+                    .access_token
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Err(McpClientError::Transport(format!(
+                        "Refusing stdio MCP OAuth proxy binding for {}: missing access token",
+                        config.server_id
+                    )));
+                };
+                if let Some(exp_ms) = oauth.expires_at_ms {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+                    if exp_ms <= now_ms.saturating_add(30_000) {
+                        return Err(McpClientError::Transport(format!(
+                            "Refusing stdio MCP OAuth proxy binding for {}: short-lived access token is expired or expiring",
+                            config.server_id
+                        )));
+                    }
+                }
                 let token_type = oauth
                     .token_type
                     .as_deref()
@@ -1136,9 +1157,10 @@ async fn spawn_stdio_transport_session(
                 }
             }
         } else {
-            if bundle.bearer_token.is_some() || !bundle.headers.is_empty() {
+            if bundle.bearer_token.is_some() || bundle.oauth.is_some() || !bundle.headers.is_empty()
+            {
                 return Err(McpClientError::Transport(format!(
-                    "Refusing stdio MCP bearer/header secrets for {} without explicit allowedHosts",
+                    "Refusing stdio MCP bearer/OAuth/header secrets for {} without explicit allowedHosts",
                     config.server_id
                 )));
             }
@@ -2097,5 +2119,75 @@ impl McpClientManager {
             return 0;
         }
         rx.await.unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod stdio_oauth_guard_tests {
+    use super::*;
+    use crate::mcp_secrets::McpOAuthCredentials;
+
+    struct RejectSpawner;
+    impl StdioMcpSpawner for RejectSpawner {
+        fn start_stdio_mcp(
+            &self,
+            _request: StdioMcpStartRequest,
+        ) -> BoxFuture<'_, Result<crate::shared::StdioMcpSessionHandle, String>> {
+            Box::pin(async { Err("spawner should not be reached".to_owned()) })
+        }
+    }
+
+    fn sample_stdio_config() -> McpConnectConfig {
+        McpConnectConfig {
+            project_id: "proj-1".to_owned(),
+            epoch: 1,
+            server_id: "srv-stdio".to_owned(),
+            name: "Stdio Server".to_owned(),
+            transport: McpTransportKind::Stdio,
+            auth_mode: McpAuthMode::Static,
+            url: None,
+            headers: BTreeMap::new(),
+            allow_private_network: false,
+            command: Some("echo".to_owned()),
+            args: vec!["hi".to_owned()],
+            env: BTreeMap::new(),
+            sandbox: SandboxTier::WorkspaceWrite,
+            cwd: None,
+            allowed_hosts: Vec::new(),
+            egress_allowed_hosts: Vec::new(),
+            config_digest: "cfg-1".to_owned(),
+            secret_revision: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn stdio_oauth_proxy_binding_fails_closed_without_hosts_or_when_expired() {
+        let cfg = sample_stdio_config();
+        let spawner: Arc<dyn StdioMcpSpawner> = Arc::new(RejectSpawner);
+
+        let mut oauth = McpOAuthCredentials::default();
+        oauth.access_token = Some("tok-123".to_owned());
+        oauth.expires_at_ms = Some(u64::MAX);
+        let mut bundle_no_hosts = McpSecretBundle::default();
+        bundle_no_hosts.oauth = Some(oauth.clone());
+        let err_no_hosts =
+            spawn_stdio_transport_session(&cfg, Some(&bundle_no_hosts), &spawner, None)
+                .await
+                .err()
+                .expect("stdio oauth without allowedHosts must fail closed");
+        assert!(err_no_hosts.to_string().contains("allowedHosts"));
+
+        let mut expired_oauth = oauth;
+        expired_oauth.expires_at_ms = Some(1_000);
+        let mut bundle_expired = McpSecretBundle::default();
+        bundle_expired.allowed_hosts = vec!["api.example.com".to_owned()];
+        bundle_expired.oauth = Some(expired_oauth);
+        let err_expired =
+            spawn_stdio_transport_session(&cfg, Some(&bundle_expired), &spawner, None)
+                .await
+                .err()
+                .expect("expired stdio oauth token must fail closed");
+        assert!(err_expired.to_string().contains("expired"));
     }
 }

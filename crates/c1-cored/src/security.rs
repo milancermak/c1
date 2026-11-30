@@ -1745,6 +1745,13 @@ pub enum McpGateResolution {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrowserProfileAttachCheck {
+    NotRequired,
+    Required { saved_origins: Vec<String> },
+    ExecutorUnavailable(String),
+}
+
 pub trait SecurityPolicyContext: Send + Sync + 'static {
     fn project_id(&self) -> &str;
 
@@ -1767,14 +1774,15 @@ pub trait SecurityPolicyContext: Send + Sync + 'static {
         self.project_id().to_owned()
     }
 
-    /// Returns `Some(saved_origins)` when `profile_id` already holds saved website logins or
-    /// existing browser cookies/sessions on this host and therefore requires a one-time
-    /// `(projectId, profileId)` attachment before an agent in an unattached project can use it.
+    /// Checks whether `profile_id` already holds saved website logins or existing browser
+    /// cookies/sessions on this host and therefore requires a one-time `(projectId, profileId)`
+    /// attachment before an agent in an unattached project can use it. Fails closed with
+    /// `BrowserProfileAttachCheck::ExecutorUnavailable` if the Executor probe fails or times out.
     fn check_browser_profile_requires_attachment<'a>(
         &'a self,
         _profile_id: &'a str,
-    ) -> BoxFuture<'a, Option<Vec<String>>> {
-        Box::pin(async move { None })
+    ) -> BoxFuture<'a, BrowserProfileAttachCheck> {
+        Box::pin(async move { BrowserProfileAttachCheck::NotRequired })
     }
 }
 
@@ -2123,10 +2131,24 @@ impl MandatoryToolGateway for C1SecurityGate {
                         .as_ref()
                         .is_some_and(|st| st.attached_profiles.contains(profile_id));
                     if !is_attached {
-                        let existing_origins = self
+                        let attach_check = self
                             .policy
                             .check_browser_profile_requires_attachment(profile_id)
                             .await;
+                        let existing_origins = match attach_check {
+                            BrowserProfileAttachCheck::NotRequired => None,
+                            BrowserProfileAttachCheck::Required { saved_origins } => {
+                                Some(saved_origins)
+                            }
+                            BrowserProfileAttachCheck::ExecutorUnavailable(err) => {
+                                return Ok(GatewayDecision::Deny {
+                                    message: format!(
+                                        "Executor unavailable while verifying browser profile \"{profile_id}\": {err}"
+                                    ),
+                                    capability_violation: None,
+                                });
+                            }
+                        };
                         if existing_origins.is_some() || profile_id != "default" {
                             requires_profile_attach = true;
                             let origins_label = existing_origins
@@ -3129,5 +3151,72 @@ mod egress_security_tests {
         assert!(is_approval_exempt_tool(Some("c1.mcp"), "tool_search"));
         assert!(is_approval_exempt_tool(Some("c1-os"), "c1_memory_search"));
         assert!(!is_approval_exempt_tool(Some("other"), "codemode"));
+    }
+
+    #[tokio::test]
+    async fn browser_profile_attach_probe_failure_fails_closed() {
+        struct UnreachableAttachPolicy;
+        impl SecurityPolicyContext for UnreachableAttachPolicy {
+            fn project_id(&self) -> &str {
+                "proj-attach-fail-closed"
+            }
+            fn get_epoch(&self) -> u64 {
+                1
+            }
+            fn get_executor_identity(
+                &self,
+            ) -> BoxFuture<'_, Result<ExecutorIdentitySnapshot, String>> {
+                Box::pin(async {
+                    Ok(ExecutorIdentitySnapshot {
+                        executor_id: "exec-1".to_owned(),
+                        executor_generation: "gen-1".to_owned(),
+                        workspace_root: "/ws".to_owned(),
+                    })
+                })
+            }
+            fn check_browser_profile_requires_attachment<'a>(
+                &'a self,
+                _profile_id: &'a str,
+            ) -> BoxFuture<'a, BrowserProfileAttachCheck> {
+                Box::pin(async {
+                    BrowserProfileAttachCheck::ExecutorUnavailable("probe timed out".to_owned())
+                })
+            }
+        }
+
+        let storage = rpi_durable::SqliteStorage::open_in_memory().await.unwrap();
+        let bg = rpi_foundation::background_context();
+        let harness = rpi_durable::Harness::open(
+            storage,
+            rpi_durable::HarnessOptions {
+                start_paused: true,
+                ..rpi_durable::HarnessOptions::default()
+            },
+            &bg,
+        )
+        .await
+        .unwrap();
+        let _ = harness.root_conversation(&bg).await.unwrap();
+        let gate = C1SecurityGate::new(Arc::new(UnreachableAttachPolicy))
+            .with_registry(harness.registry().reader());
+
+        let decision = gate
+            .authorize(ToolGatewayContext {
+                session: harness.session().clone(),
+                conversation_id: ROOT_CONVERSATION_ID,
+                task_id: 1,
+                call_id: "call-attach-timeout".to_owned(),
+                tool_name: "browser_snapshot".to_owned(),
+                arguments: serde_json::json!({ "profileId": "default" }),
+                source: rpi_durable::ToolCallSource::Model,
+                context: bg.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(decision, GatewayDecision::Deny { ref message, .. } if message.contains("Executor unavailable while verifying browser profile")),
+            "expected fail-closed Deny on CheckProfileState failure, got {decision:?}"
+        );
+        let _ = harness.close(&bg).await;
     }
 }

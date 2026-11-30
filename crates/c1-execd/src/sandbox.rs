@@ -65,6 +65,7 @@ const C1_DIR_ENV_VARS: &[&str] = &[
     "C1_RUNTIME_DIR",
     "C1_RUN_DIR",
     "C1_CACHE_DIR",
+    "C1_KEYCHAIN_DIR",
 ];
 
 const DISALLOWED_INJECTED_ENV_VARS: &[&str] = &[
@@ -73,6 +74,8 @@ const DISALLOWED_INJECTED_ENV_VARS: &[&str] = &[
     "C1_CORE_KEY",
     "C1_CORE_SEED",
     "C1_WEB_PAIR_TOKEN",
+    "C1_KEYCHAIN_DIR",
+    "C1_ALLOW_HEADLESS_SEALED_VAULT",
     "TMPDIR",
     "BASH_ENV",
     "ENV",
