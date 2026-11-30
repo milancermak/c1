@@ -57,6 +57,7 @@ CREATE TABLE IF NOT EXISTS browser_saved_logins (
     auto_save_disabled INTEGER NOT NULL DEFAULT 0,
     has_saved_credential INTEGER NOT NULL DEFAULT 1,
     updated_at_ms INTEGER NOT NULL,
+    CHECK (NOT (auto_save_disabled != 0 AND has_saved_credential != 0)),
     PRIMARY KEY (profile_id, origin)
 );
 ";
@@ -347,6 +348,34 @@ pub struct UpsertBrowserLoginMetaInput {
     pub has_saved_credential: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub updated_at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrowserLoginMetaState {
+    Saved {
+        username_hint: String,
+        has_totp: bool,
+    },
+    AutoSaveDisabled,
+}
+
+impl UpsertBrowserLoginMetaInput {
+    pub fn validate_state(&self) -> Result<BrowserLoginMetaState, String> {
+        if self.auto_save_disabled && self.has_saved_credential {
+            return Err(
+                "Invalid browser_saved_logins state: auto_save_disabled and has_saved_credential cannot both be true"
+                    .to_owned(),
+            );
+        }
+        if self.auto_save_disabled {
+            Ok(BrowserLoginMetaState::AutoSaveDisabled)
+        } else {
+            Ok(BrowserLoginMetaState::Saved {
+                username_hint: self.username_hint.clone(),
+                has_totp: self.has_totp,
+            })
+        }
+    }
 }
 
 struct ProfileDbWorker {
@@ -959,6 +988,7 @@ impl ProfileDbWorker {
         &self,
         input: &UpsertBrowserLoginMetaInput,
     ) -> Result<BrowserSavedLoginView, String> {
+        let _state = input.validate_state()?;
         let updated_at_ms = input.updated_at_ms.unwrap_or_else(now_unix_ms);
         let updated_i64 = i64::try_from(updated_at_ms).unwrap_or(i64::MAX);
         self.conn

@@ -32,13 +32,37 @@ pub struct ResolvedJobRlimits {
 
 /// Safe parent-side handles for a Chromium child launched with `--remote-debugging-pipe`
 /// (child fd 3 = read from `cdp_writer`, child fd 4 = write to `cdp_reader`) plus a kernel-enforced
-/// `SIGKILL`-proof PGID watchdog lifeline (`_watchdog_lifeline`).
+/// `SIGKILL`-proof PGID watchdog lifeline (`watchdog_lifeline`).
 pub struct CdpPipeSpawn {
     pub child: Child,
     pub pid: u32,
     pub cdp_writer: PipeWriter,
     pub cdp_reader: PipeReader,
     pub watchdog_lifeline: PipeWriter,
+}
+
+/// Post-attach Chromium process handle after the CDP pipes have been transferred to `CdpClient`,
+/// keeping the child handle, PID, and PGID watchdog lifeline alive without extra dummy FDs.
+pub struct AttachedBrowserProcess {
+    pub child: Child,
+    pub pid: u32,
+    pub watchdog_lifeline: PipeWriter,
+}
+
+impl CdpPipeSpawn {
+    /// Consumes the raw spawn bundle and splits off the CDP reader/writer pipes, returning
+    /// an [`AttachedBrowserProcess`] typestate that owns only the process and watchdog lifeline.
+    pub fn split_pipes(self) -> (AttachedBrowserProcess, PipeReader, PipeWriter) {
+        (
+            AttachedBrowserProcess {
+                child: self.child,
+                pid: self.pid,
+                watchdog_lifeline: self.watchdog_lifeline,
+            },
+            self.cdp_reader,
+            self.cdp_writer,
+        )
+    }
 }
 
 #[cfg(target_os = "macos")]

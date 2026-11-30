@@ -1240,45 +1240,150 @@ impl Drop for PendingMcpOAuthExchange {
     }
 }
 
+/// Explicit lifecycle phase for an MCP OAuth 2.1 authorization flow.
+/// Eliminates the implicit `"pending"` + `pending == None` sub-state and guarantees that
+/// opportunistic TTL expiration only touches `Pending` flows (never an in-flight `Exchanging` flow).
+enum McpOAuthFlowPhase {
+    Pending {
+        exchange: Box<PendingMcpOAuthExchange>,
+        prompt_message: Option<String>,
+    },
+    Exchanging {
+        expected_gen: u64,
+    },
+    Completed,
+    Failed {
+        error: String,
+    },
+    Cancelled,
+}
+
+/// Pure, I/O-free flow phase tag shared with Stateright Model #5.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OAuthFlowPhaseTag {
+    Pending,
+    Exchanging { expected_gen: u64 },
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+/// Pure commit decision for an in-flight OAuth token exchange (shared by `McpOAuthManager`
+/// and Stateright Model #5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OAuthSubmitCommitDecision {
+    PersistAndComplete,
+    MarkFailed,
+    RejectFencedStale,
+}
+
+pub fn decide_oauth_submit_commit(
+    phase: OAuthFlowPhaseTag,
+    current_gen: u64,
+    expected_gen: u64,
+    exchange_succeeded: bool,
+) -> OAuthSubmitCommitDecision {
+    match phase {
+        OAuthFlowPhaseTag::Exchanging {
+            expected_gen: phase_gen,
+        } if phase_gen == expected_gen && current_gen == expected_gen => {
+            if exchange_succeeded {
+                OAuthSubmitCommitDecision::PersistAndComplete
+            } else {
+                OAuthSubmitCommitDecision::MarkFailed
+            }
+        }
+        _ => OAuthSubmitCommitDecision::RejectFencedStale,
+    }
+}
+
+/// Pure commit decision for an in-flight OAuth token refresh (shared by `McpOAuthManager`
+/// and Stateright Model #5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OAuthRefreshCommitDecision {
+    FencedReadLatestOrAuthRequired,
+    ApplyOutcome,
+}
+
+pub fn decide_oauth_refresh_commit(
+    current_gen: u64,
+    expected_gen: u64,
+) -> OAuthRefreshCommitDecision {
+    if current_gen != expected_gen {
+        OAuthRefreshCommitDecision::FencedReadLatestOrAuthRequired
+    } else {
+        OAuthRefreshCommitDecision::ApplyOutcome
+    }
+}
+
+impl McpOAuthFlowPhase {
+    fn tag(&self) -> OAuthFlowPhaseTag {
+        match self {
+            Self::Pending { .. } => OAuthFlowPhaseTag::Pending,
+            Self::Exchanging { expected_gen } => OAuthFlowPhaseTag::Exchanging {
+                expected_gen: *expected_gen,
+            },
+            Self::Completed => OAuthFlowPhaseTag::Completed,
+            Self::Failed { .. } => OAuthFlowPhaseTag::Failed,
+            Self::Cancelled => OAuthFlowPhaseTag::Cancelled,
+        }
+    }
+
+    fn status_str(&self) -> &'static str {
+        match self {
+            Self::Pending { .. } | Self::Exchanging { .. } => "pending",
+            Self::Completed => "completed",
+            Self::Failed { .. } => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    fn is_cancellable(&self) -> bool {
+        matches!(self, Self::Pending { .. } | Self::Exchanging { .. })
+    }
+}
+
 struct ActiveMcpOAuthFlow {
     flow_id: String,
     project_id: String,
     server_id: String,
-    status: String,
     auth_url: Option<String>,
     redirect_uri: Option<String>,
     issuer: Option<String>,
     resource: Option<String>,
     scope: Option<String>,
     instructions: Option<String>,
-    prompt_message: Option<String>,
-    error: Option<String>,
     created_at_ms: u64,
-    pending: Option<PendingMcpOAuthExchange>,
+    phase: McpOAuthFlowPhase,
 }
 
 impl ActiveMcpOAuthFlow {
     fn to_view(&self) -> McpOAuthFlowView {
+        let (prompt_message, error) = match &self.phase {
+            McpOAuthFlowPhase::Pending { prompt_message, .. } => (prompt_message.clone(), None),
+            McpOAuthFlowPhase::Failed { error } => (None, Some(error.clone())),
+            McpOAuthFlowPhase::Exchanging { .. }
+            | McpOAuthFlowPhase::Completed
+            | McpOAuthFlowPhase::Cancelled => (None, None),
+        };
         McpOAuthFlowView {
             flow_id: self.flow_id.clone(),
             project_id: self.project_id.clone(),
             server_id: self.server_id.clone(),
-            status: self.status.clone(),
+            status: self.phase.status_str().to_owned(),
             auth_url: self.auth_url.clone(),
             redirect_uri: self.redirect_uri.clone(),
             issuer: self.issuer.clone(),
             resource: self.resource.clone(),
             scope: self.scope.clone(),
             instructions: self.instructions.clone(),
-            prompt_message: self.prompt_message.clone(),
-            error: self.error.clone(),
+            prompt_message,
+            error,
         }
     }
 
     fn cancel_in_place(&mut self) {
-        self.status = "cancelled".to_owned();
-        self.prompt_message = None;
-        self.pending = None;
+        self.phase = McpOAuthFlowPhase::Cancelled;
     }
 }
 
@@ -1409,16 +1514,15 @@ impl McpOAuthManager {
             let mut server_gens: BTreeMap<(String, String), u64> = BTreeMap::new();
 
             while let Some(cmd) = rx.recv().await {
-                // Prune expired pending flows opportunistically.
+                // Prune expired `Pending` flows opportunistically without clobbering in-flight `Exchanging` flows.
                 let now = now_unix_ms();
                 for flow in flows.values_mut() {
-                    if flow.status == "pending"
+                    if matches!(flow.phase, McpOAuthFlowPhase::Pending { .. })
                         && now.saturating_sub(flow.created_at_ms) > MCP_OAUTH_FLOW_TTL_MS
                     {
-                        flow.status = "failed".to_owned();
-                        flow.error = Some("OAuth authorization flow expired".to_owned());
-                        flow.prompt_message = None;
-                        flow.pending = None;
+                        flow.phase = McpOAuthFlowPhase::Failed {
+                            error: "OAuth authorization flow expired".to_owned(),
+                        };
                     }
                 }
 
@@ -1427,7 +1531,7 @@ impl McpOAuthManager {
                         for existing in flows.values_mut() {
                             if existing.project_id == flow.project_id
                                 && existing.server_id == flow.server_id
-                                && existing.status == "pending"
+                                && existing.phase.is_cancellable()
                             {
                                 existing.cancel_in_place();
                             }
@@ -1462,19 +1566,31 @@ impl McpOAuthManager {
                                 reply.send(Err(Err(format!("Unknown MCP OAuth flow {flow_id}"))));
                             continue;
                         }
-                        if flow.status != "pending" {
-                            let _ = reply.send(Err(Ok(flow.to_view())));
-                            continue;
+                        match &flow.phase {
+                            McpOAuthFlowPhase::Pending { .. } => {
+                                let key = (flow.project_id.clone(), flow.server_id.clone());
+                                let start_gen = server_gens.get(&key).copied().unwrap_or(0);
+                                let prev = std::mem::replace(
+                                    &mut flow.phase,
+                                    McpOAuthFlowPhase::Exchanging {
+                                        expected_gen: start_gen,
+                                    },
+                                );
+                                if let McpOAuthFlowPhase::Pending { exchange, .. } = prev {
+                                    let _ = reply.send(Ok((*exchange, start_gen)));
+                                }
+                            }
+                            McpOAuthFlowPhase::Exchanging { .. } => {
+                                let _ = reply.send(Err(Err(format!(
+                                    "MCP OAuth flow {flow_id} is already completing"
+                                ))));
+                            }
+                            McpOAuthFlowPhase::Completed
+                            | McpOAuthFlowPhase::Failed { .. }
+                            | McpOAuthFlowPhase::Cancelled => {
+                                let _ = reply.send(Err(Ok(flow.to_view())));
+                            }
                         }
-                        let Some(pending) = flow.pending.take() else {
-                            let _ = reply.send(Err(Err(format!(
-                                "MCP OAuth flow {flow_id} is already completing"
-                            ))));
-                            continue;
-                        };
-                        let key = (pending.project_id.clone(), pending.server_id.clone());
-                        let start_gen = server_gens.get(&key).copied().unwrap_or(0);
-                        let _ = reply.send(Ok((pending, start_gen)));
                     }
                     McpOAuthActorCmd::CommitSubmit {
                         flow_id,
@@ -1488,17 +1604,31 @@ impl McpOAuthManager {
                             continue;
                         };
                         let current_gen = server_gens.get(&key).copied().unwrap_or(0);
-                        if flow.status != "pending" || current_gen != expected_gen {
-                            // Flow was cancelled or server credentials were reset/deleted while HTTP
-                            // token exchange was in flight: refuse to write stale tokens to Keychain!
-                            if flow.status == "pending" {
-                                flow.cancel_in_place();
+                        match decide_oauth_submit_commit(
+                            flow.phase.tag(),
+                            current_gen,
+                            expected_gen,
+                            outcome.is_ok(),
+                        ) {
+                            OAuthSubmitCommitDecision::RejectFencedStale => {
+                                if flow.phase.is_cancellable() {
+                                    flow.cancel_in_place();
+                                }
+                                let _ = reply.send(Ok(Err(flow.to_view())));
+                                continue;
                             }
-                            let _ = reply.send(Ok(Err(flow.to_view())));
-                            continue;
-                        }
-                        match outcome {
-                            Ok(exchanged) => {
+                            OAuthSubmitCommitDecision::MarkFailed => {
+                                let msg = outcome
+                                    .err()
+                                    .unwrap_or_else(|| "OAuth token exchange failed".to_owned());
+                                flow.phase = McpOAuthFlowPhase::Failed { error: msg };
+                                let _ = reply.send(Ok(Err(flow.to_view())));
+                                continue;
+                            }
+                            OAuthSubmitCommitDecision::PersistAndComplete => {
+                                let Ok(exchanged) = outcome else {
+                                    continue;
+                                };
                                 let existing = secrets_for_actor
                                     .get_secret(&key.0, &key.1)
                                     .await
@@ -1523,18 +1653,12 @@ impl McpOAuthManager {
                                     .set_secret(&key.0, &key.1, bundle)
                                     .await
                                 {
-                                    flow.status = "failed".to_owned();
-                                    flow.prompt_message = None;
-                                    flow.error = Some(err);
-                                    flow.pending = None;
+                                    flow.phase = McpOAuthFlowPhase::Failed { error: err };
                                     let _ = reply.send(Ok(Err(flow.to_view())));
                                     continue;
                                 }
                                 bump_server_gen(&mut server_gens, &key);
-                                flow.status = "completed".to_owned();
-                                flow.prompt_message = None;
-                                flow.error = None;
-                                flow.pending = None;
+                                flow.phase = McpOAuthFlowPhase::Completed;
                                 let meta = McpOAuthCompletedMeta {
                                     project_id: key.0,
                                     server_id: key.1,
@@ -1545,13 +1669,6 @@ impl McpOAuthManager {
                                     flow: flow.to_view(),
                                 };
                                 let _ = reply.send(Ok(Ok(meta)));
-                            }
-                            Err(msg) => {
-                                flow.status = "failed".to_owned();
-                                flow.prompt_message = None;
-                                flow.error = Some(msg);
-                                flow.pending = None;
-                                let _ = reply.send(Ok(Err(flow.to_view())));
                             }
                         }
                     }
@@ -1577,7 +1694,7 @@ impl McpOAuthManager {
                         for flow in flows.values_mut() {
                             if flow.project_id == project_id
                                 && flow.server_id == server_id
-                                && flow.status == "pending"
+                                && flow.phase.is_cancellable()
                             {
                                 flow.cancel_in_place();
                             }
@@ -1595,7 +1712,7 @@ impl McpOAuthManager {
                         for flow in flows.values_mut() {
                             if flow.project_id == project_id
                                 && flow.server_id == server_id
-                                && flow.status == "pending"
+                                && flow.phase.is_cancellable()
                             {
                                 flow.cancel_in_place();
                             }
@@ -1643,7 +1760,7 @@ impl McpOAuthManager {
                         for flow in flows.values_mut() {
                             if flow.project_id == project_id
                                 && flow.server_id == server_id
-                                && flow.status == "pending"
+                                && flow.phase.is_cancellable()
                             {
                                 flow.cancel_in_place();
                             }
@@ -1655,7 +1772,7 @@ impl McpOAuthManager {
                     }
                     McpOAuthActorCmd::CancelAll { reply } => {
                         for flow in flows.values_mut() {
-                            if flow.status == "pending" {
+                            if flow.phase.is_cancellable() {
                                 flow.cancel_in_place();
                             }
                         }
@@ -1710,44 +1827,45 @@ impl McpOAuthManager {
                         };
                         let current_gen = server_gens.get(&key).copied().unwrap_or(0);
                         let res: Result<McpOAuthRefreshOutcome, McpOAuthRefreshError> =
-                            if current_gen != expected_gen {
-                                // Server credentials were disconnected, deleted, reset, or freshly
-                                // re-authorized while this refresh was in flight. Never write or
-                                // delete Keychain from this stale refresh!
-                                match secrets_for_actor.get_secret(&key.0, &key.1).await {
-                                    Ok(Some(bundle))
-                                        if bundle.oauth.as_ref().is_some_and(|o| {
-                                            o.has_access_token()
-                                                && failed_access_token
-                                                    .as_deref()
-                                                    .is_none_or(|f| {
-                                                        o.access_token.as_deref() != Some(f)
-                                                    })
-                                                && !is_token_expiring_soon(
-                                                    o.expires_at_ms,
-                                                    now_unix_ms(),
-                                                )
-                                        }) =>
-                                    {
-                                        let expires_at_ms =
-                                            bundle.oauth.as_ref().and_then(|o| o.expires_at_ms);
-                                        let scope =
-                                            bundle.oauth.as_ref().and_then(|o| o.scope.clone());
-                                        Ok(McpOAuthRefreshOutcome {
-                                            bundle,
-                                            refreshed: true,
-                                            expires_at_ms,
-                                            scope,
-                                        })
+                            match decide_oauth_refresh_commit(current_gen, expected_gen) {
+                                OAuthRefreshCommitDecision::FencedReadLatestOrAuthRequired => {
+                                    // Server credentials were disconnected, deleted, reset, or freshly
+                                    // re-authorized while this refresh was in flight. Never write or
+                                    // delete Keychain from this stale refresh!
+                                    match secrets_for_actor.get_secret(&key.0, &key.1).await {
+                                        Ok(Some(bundle))
+                                            if bundle.oauth.as_ref().is_some_and(|o| {
+                                                o.has_access_token()
+                                                    && failed_access_token
+                                                        .as_deref()
+                                                        .is_none_or(|f| {
+                                                            o.access_token.as_deref() != Some(f)
+                                                        })
+                                                    && !is_token_expiring_soon(
+                                                        o.expires_at_ms,
+                                                        now_unix_ms(),
+                                                    )
+                                            }) =>
+                                        {
+                                            let expires_at_ms =
+                                                bundle.oauth.as_ref().and_then(|o| o.expires_at_ms);
+                                            let scope =
+                                                bundle.oauth.as_ref().and_then(|o| o.scope.clone());
+                                            Ok(McpOAuthRefreshOutcome {
+                                                bundle,
+                                                refreshed: true,
+                                                expires_at_ms,
+                                                scope,
+                                            })
+                                        }
+                                        Ok(_) => Err(McpOAuthRefreshError::AuthRequired(format!(
+                                            "MCP server \"{}\" OAuth credentials were disconnected or reset; reconnect OAuth",
+                                            key.1
+                                        ))),
+                                        Err(err) => Err(McpOAuthRefreshError::Transient(err)),
                                     }
-                                    Ok(_) => Err(McpOAuthRefreshError::AuthRequired(format!(
-                                        "MCP server \"{}\" OAuth credentials were disconnected or reset; reconnect OAuth",
-                                        key.1
-                                    ))),
-                                    Err(err) => Err(McpOAuthRefreshError::Transient(err)),
                                 }
-                            } else {
-                                match *outcome {
+                                OAuthRefreshCommitDecision::ApplyOutcome => match *outcome {
                                     RefreshFetchOutcome::AlreadyFresh(out) => Ok(out),
                                     RefreshFetchOutcome::Refreshed {
                                         bundle,
@@ -1801,7 +1919,7 @@ impl McpOAuthManager {
                                     RefreshFetchOutcome::Transient(msg) => {
                                         Err(McpOAuthRefreshError::Transient(msg))
                                     }
-                                }
+                                },
                             };
                         for w in inflight.waiters {
                             let _ = w.send(res.clone());
@@ -1993,33 +2111,33 @@ impl McpOAuthManager {
             flow_id: flow_id.clone(),
             project_id: input.project_id.clone(),
             server_id: input.server_id.clone(),
-            status: "pending".to_owned(),
             auth_url: Some(auth_url.to_string()),
             redirect_uri: Some(redirect_uri.clone()),
             issuer: Some(discovered.issuer.clone()),
             resource: Some(discovered.resource.clone()),
             scope: requested_scope.clone(),
             instructions: Some(instructions),
-            prompt_message: Some("Paste redirect URL".to_owned()),
-            error: None,
             created_at_ms: now_unix_ms(),
-            pending: Some(PendingMcpOAuthExchange {
-                project_id: input.project_id,
-                server_id: input.server_id,
-                server_url: input.server_url,
-                allow_private_network: input.allow_private_network,
-                issuer: discovered.issuer,
-                token_endpoint: discovered.token_endpoint,
-                resource: discovered.resource,
-                redirect_uri,
-                client_id,
-                client_secret,
-                token_endpoint_auth_method: auth_method,
-                code_verifier: pkce.verifier,
-                state,
-                require_iss_param: discovered.authorization_response_iss_parameter_supported,
-                requested_scope,
-            }),
+            phase: McpOAuthFlowPhase::Pending {
+                prompt_message: Some("Paste redirect URL".to_owned()),
+                exchange: Box::new(PendingMcpOAuthExchange {
+                    project_id: input.project_id,
+                    server_id: input.server_id,
+                    server_url: input.server_url,
+                    allow_private_network: input.allow_private_network,
+                    issuer: discovered.issuer,
+                    token_endpoint: discovered.token_endpoint,
+                    resource: discovered.resource,
+                    redirect_uri,
+                    client_id,
+                    client_secret,
+                    token_endpoint_auth_method: auth_method,
+                    code_verifier: pkce.verifier,
+                    state,
+                    require_iss_param: discovered.authorization_response_iss_parameter_supported,
+                    requested_scope,
+                }),
+            },
         };
 
         let (reply_tx, reply_rx) = oneshot::channel();

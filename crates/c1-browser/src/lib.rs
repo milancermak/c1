@@ -23,7 +23,7 @@ use c1_proto::browser::{
     WebMcpToolSummary,
 };
 use c1_proto::exec::{CapabilityDenied, CapabilityKind};
-use c1_sys::{CdpPipeSpawn, spawn_with_cdp_pipes};
+use c1_sys::{AttachedBrowserProcess, spawn_with_cdp_pipes};
 use serde_json::{Value as JsonValue, json};
 use tokio::sync::{mpsc, oneshot};
 
@@ -84,6 +84,20 @@ impl BrowserFailure {
     }
 }
 
+/// Explicit tab control mode making illegal combinations unrepresentable:
+/// - `AgentControlled` owns `@eN` refs and optional media/font blocking.
+/// - `HumanStepIn` cannot hold stale agent `@eN` refs or blocked images and owns the screencast flag.
+enum TabControlMode {
+    AgentControlled {
+        refs: BTreeMap<String, SnapshotRefTarget>,
+        images_blocked: bool,
+    },
+    HumanStepIn {
+        reason: Option<String>,
+        screencast_running: bool,
+    },
+}
+
 struct TabState {
     tab_id: String,
     target_id: String,
@@ -93,20 +107,68 @@ struct TabState {
     last_status_code: Option<u16>,
     last_headers: BTreeMap<String, String>,
     snapshot_epoch: u64,
-    refs: BTreeMap<String, SnapshotRefTarget>,
     last_reads: BTreeMap<String, String>,
-    handoff_active: bool,
-    handoff_reason: Option<String>,
-    screencast_running: bool,
+    control: TabControlMode,
     latest_screencast_jpeg: Option<(String, u32, u32)>,
-    images_blocked: bool,
     vault_capture: TabVaultCaptureState,
+}
+
+impl TabState {
+    fn is_handoff_active(&self) -> bool {
+        matches!(self.control, TabControlMode::HumanStepIn { .. })
+    }
+
+    fn handoff_reason(&self) -> Option<&str> {
+        match &self.control {
+            TabControlMode::HumanStepIn { reason, .. } => reason.as_deref(),
+            TabControlMode::AgentControlled { .. } => None,
+        }
+    }
+
+    fn is_images_blocked(&self) -> bool {
+        matches!(
+            self.control,
+            TabControlMode::AgentControlled {
+                images_blocked: true,
+                ..
+            }
+        )
+    }
+
+    fn clear_images_blocked(&mut self) {
+        if let TabControlMode::AgentControlled {
+            ref mut images_blocked,
+            ..
+        } = self.control
+        {
+            *images_blocked = false;
+        }
+    }
+
+    fn clear_refs(&mut self) {
+        if let TabControlMode::AgentControlled { ref mut refs, .. } = self.control {
+            refs.clear();
+        }
+    }
+
+    fn set_refs(&mut self, next_refs: BTreeMap<String, SnapshotRefTarget>) {
+        if let TabControlMode::AgentControlled { ref mut refs, .. } = self.control {
+            *refs = next_refs;
+        }
+    }
+
+    fn get_ref(&self, key: &str) -> Option<&SnapshotRefTarget> {
+        match &self.control {
+            TabControlMode::AgentControlled { refs, .. } => refs.get(key),
+            TabControlMode::HumanStepIn { .. } => None,
+        }
+    }
 }
 
 struct ProfileInstance {
     profile_id: String,
     cdp: CdpClient,
-    spawn: CdpPipeSpawn,
+    process: AttachedBrowserProcess,
     tabs: BTreeMap<String, TabState>,
     active_tab_id: Option<String>,
     next_tab_seq: u64,
@@ -115,8 +177,8 @@ struct ProfileInstance {
 
 impl ProfileInstance {
     fn terminate(&mut self) {
-        let _ = self.spawn.child.kill();
-        let _ = self.spawn.child.wait();
+        let _ = self.process.child.kill();
+        let _ = self.process.child.wait();
     }
 }
 
@@ -186,7 +248,7 @@ impl BrowserManager {
                                 let _ = reply.send(res);
                             }
                             Some(ManagerCmd::ActivePids { reply }) => {
-                                let pids = instances.values().map(|i| i.spawn.pid).collect();
+                                let pids = instances.values().map(|i| i.process.pid).collect();
                                 let _ = reply.send(pids);
                             }
                             Some(ManagerCmd::Shutdown { reply }) => {
@@ -292,7 +354,7 @@ async fn handle_cdp_event(inst: &mut ProfileInstance, ev: CdpEvent) {
                 let clean = redact_url_query_secrets(u);
                 if tab.url != clean {
                     tab.url = clean;
-                    tab.refs.clear();
+                    tab.clear_refs();
                 }
             }
         }
@@ -372,7 +434,7 @@ async fn ensure_profile_instance<'a>(
     validate_profile_id(profile_id).map_err(|m| BrowserFailure::plain("invalid_profile", m))?;
 
     if let Some(existing) = instances.get_mut(profile_id) {
-        if existing.spawn.child.try_wait().ok().flatten().is_none() {
+        if existing.process.child.try_wait().ok().flatten().is_none() {
             enforce_sign_out_always_wins(state_dir, existing).await;
             return instances
                 .get_mut(profile_id)
@@ -402,11 +464,10 @@ async fn ensure_profile_instance<'a>(
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
 
-    let spawn = spawn_with_cdp_pipes(cmd)
-        .map_err(|m| BrowserFailure::plain("browser_launch_failed", m))?;
-    let (cdp, mut ev_rx) = CdpClient::spawn(spawn.cdp_reader, spawn.cdp_writer);
-    // Reconstruct a CdpPipeSpawn-compatible holder? Wait: CdpClient::spawn consumed cdp_reader/writer!
-    // Let's hold child + pid + watchdog_lifeline directly in ProfileInstance:
+    let (process, cdp_reader, cdp_writer) = spawn_with_cdp_pipes(cmd)
+        .map_err(|m| BrowserFailure::plain("browser_launch_failed", m))?
+        .split_pipes();
+    let (cdp, mut ev_rx) = CdpClient::spawn(cdp_reader, cdp_writer);
     let prof_owned = profile_id.to_owned();
     let fwd = ev_forward_tx.clone();
     tokio::spawn(async move {
@@ -417,20 +478,10 @@ async fn ensure_profile_instance<'a>(
         }
     });
 
-    // Dummy pipe pair ONLY to keep field type simple, or store child + pid + lifeline directly.
-    // Let's initialize initial page target via Target.getTargets / Target.createTarget.
-    let (dummy_r, dummy_w) = std::io::pipe()
-        .map_err(|e| BrowserFailure::plain("internal", format!("pipe init failed: {e}")))?;
     let mut inst = ProfileInstance {
         profile_id: profile_id.to_owned(),
         cdp,
-        spawn: CdpPipeSpawn {
-            child: spawn.child,
-            pid: spawn.pid,
-            cdp_writer: dummy_w,
-            cdp_reader: dummy_r,
-            watchdog_lifeline: spawn.watchdog_lifeline,
-        },
+        process,
         tabs: BTreeMap::new(),
         active_tab_id: None,
         next_tab_seq: 1,
@@ -604,13 +655,12 @@ async fn attach_and_enable_tab(
             last_status_code: None,
             last_headers: BTreeMap::new(),
             snapshot_epoch: 1,
-            refs: BTreeMap::new(),
             last_reads: BTreeMap::new(),
-            handoff_active: false,
-            handoff_reason: None,
-            screencast_running: false,
+            control: TabControlMode::AgentControlled {
+                refs: BTreeMap::new(),
+                images_blocked: true,
+            },
             latest_screencast_jpeg: None,
-            images_blocked: true,
             vault_capture: TabVaultCaptureState::default(),
         },
     );
@@ -670,10 +720,9 @@ fn resolve_tab_id(
 }
 
 fn check_agent_not_locked_by_handoff(tab: &TabState) -> Result<(), BrowserFailure> {
-    if tab.handoff_active {
+    if tab.is_handoff_active() {
         let reason = tab
-            .handoff_reason
-            .as_deref()
+            .handoff_reason()
             .unwrap_or("operator is interacting with this tab");
         return Err(BrowserFailure::plain(
             "handoff_locked",
@@ -825,7 +874,7 @@ async fn capture_page_response(
             .await;
         if let Some(tab) = inst.tabs.get_mut(tab_id) {
             tab.url = "about:blank".to_owned();
-            tab.refs.clear();
+            tab.clear_refs();
         }
         return Err(BrowserFailure::from_nav_policy(policy_err, &live_url));
     }
@@ -876,7 +925,7 @@ async fn capture_page_response(
     tab.url = redact_url_query_secrets(&live_url);
     tab.title = title.clone();
     tab.snapshot_epoch = tab.snapshot_epoch.saturating_add(1);
-    tab.refs = compressed.refs;
+    tab.set_refs(compressed.refs);
     tab.latest_screencast_jpeg = None;
 
     let challenge: Option<BrowserChallengeInfo> =
@@ -903,8 +952,8 @@ async fn capture_page_response(
         title: tab.title.clone(),
         status_code: tab.last_status_code,
         snapshot_epoch: tab.snapshot_epoch,
-        handoff_active: tab.handoff_active,
-        handoff_reason: tab.handoff_reason.clone(),
+        handoff_active: tab.is_handoff_active(),
+        handoff_reason: tab.handoff_reason().map(ToOwned::to_owned),
         content,
         unchanged_since_last,
         challenge,
@@ -934,7 +983,7 @@ async fn resolve_actionable_point(
             && ref_lookup[1..].bytes().all(|b| b.is_ascii_digit()));
 
     let (backend_node_id, selector_expr) = if looks_like_ref {
-        let Some(entry) = tab.refs.get(ref_lookup) else {
+        let Some(entry) = tab.get_ref(ref_lookup) else {
             return Err(BrowserFailure::plain(
                 "stale_ref",
                 format!(
@@ -1482,8 +1531,8 @@ async fn execute_op(
                     tab.url.clone(),
                     tab.title.clone(),
                     tab.snapshot_epoch,
-                    tab.handoff_active,
-                    tab.images_blocked,
+                    tab.is_handoff_active(),
+                    tab.is_images_blocked(),
                 )
             };
 
@@ -1799,8 +1848,8 @@ async fn execute_op(
                     url: t.url.clone(),
                     title: t.title.clone(),
                     active: active.as_deref() == Some(t.tab_id.as_str()),
-                    handoff_active: t.handoff_active,
-                    handoff_reason: t.handoff_reason.clone(),
+                    handoff_active: t.is_handoff_active(),
+                    handoff_reason: t.handoff_reason().map(ToOwned::to_owned),
                     snapshot_epoch: t.snapshot_epoch,
                 })
                 .collect();
@@ -1823,8 +1872,8 @@ async fn execute_op(
                     url: t.url.clone(),
                     title: t.title.clone(),
                     active: active.as_deref() == Some(t.tab_id.as_str()),
-                    handoff_active: t.handoff_active,
-                    handoff_reason: t.handoff_reason.clone(),
+                    handoff_active: t.is_handoff_active(),
+                    handoff_reason: t.handoff_reason().map(ToOwned::to_owned),
                     snapshot_epoch: t.snapshot_epoch,
                 })
                 .collect();
@@ -1865,8 +1914,8 @@ async fn execute_op(
                     url: t.url.clone(),
                     title: t.title.clone(),
                     active: active.as_deref() == Some(t.tab_id.as_str()),
-                    handoff_active: t.handoff_active,
-                    handoff_reason: t.handoff_reason.clone(),
+                    handoff_active: t.is_handoff_active(),
+                    handoff_reason: t.handoff_reason().map(ToOwned::to_owned),
                     snapshot_epoch: t.snapshot_epoch,
                 })
                 .collect();
@@ -1931,13 +1980,17 @@ async fn execute_op(
                 .ok_or_else(|| BrowserFailure::plain("tab_not_found", "missing tab"))?;
 
             if active {
-                tab.handoff_active = true;
-                tab.handoff_reason = reason;
-                if tab.images_blocked {
+                if tab.is_images_blocked() {
                     let _ = set_tab_resource_blocking(&cdp, &tab.session_id, false).await;
-                    tab.images_blocked = false;
                 }
-                if !tab.screencast_running {
+                let already_screencasting = matches!(
+                    tab.control,
+                    TabControlMode::HumanStepIn {
+                        screencast_running: true,
+                        ..
+                    }
+                );
+                if !already_screencasting {
                     let _ = cdp
                         .call(
                             Some(&tab.session_id),
@@ -1951,8 +2004,11 @@ async fn execute_op(
                             }),
                         )
                         .await;
-                    tab.screencast_running = true;
                 }
+                tab.control = TabControlMode::HumanStepIn {
+                    reason,
+                    screencast_running: true,
+                };
             } else {
                 check_and_promote_login_success(
                     &cdp,
@@ -1961,32 +2017,38 @@ async fn execute_op(
                     &mut tab.vault_capture,
                 )
                 .await;
-                tab.vault_capture.pending_login = None;
-                tab.vault_capture.pending_usernames.clear();
+                tab.vault_capture.clear_unpromoted();
 
+                let was_screencasting = matches!(
+                    tab.control,
+                    TabControlMode::HumanStepIn {
+                        screencast_running: true,
+                        ..
+                    }
+                );
                 // Ghost handoff resume invariant (`oxibrowser` pattern): invalidate all pre-handoff
                 // `@eN` refs and bump `snapshot_epoch` so the agent MUST take a fresh observation!
-                tab.handoff_active = false;
-                tab.handoff_reason = None;
-                tab.refs.clear();
+                tab.control = TabControlMode::AgentControlled {
+                    refs: BTreeMap::new(),
+                    images_blocked: false,
+                };
                 tab.snapshot_epoch = tab.snapshot_epoch.saturating_add(1);
-                if tab.screencast_running {
+                if was_screencasting {
                     let _ = cdp
                         .call(Some(&tab.session_id), "Page.stopScreencast", json!({}))
                         .await;
-                    tab.screencast_running = false;
                 }
             }
 
-            let captured_login = tab.vault_capture.ready_captured_login.take();
+            let captured_login = tab.vault_capture.take_ready();
             let frame = capture_or_cached_jpeg(&cdp, tab, Some(1280), Some(800)).await;
             Ok(BrowserOpResponse::HandoffState {
                 profile_id: prof_id,
                 tab_id: tab.tab_id.clone(),
                 url: tab.url.clone(),
                 title: tab.title.clone(),
-                handoff_active: tab.handoff_active,
-                handoff_reason: tab.handoff_reason.clone(),
+                handoff_active: tab.is_handoff_active(),
+                handoff_reason: tab.handoff_reason().map(ToOwned::to_owned),
                 snapshot_epoch: tab.snapshot_epoch,
                 frame_jpeg_base64: frame.as_ref().map(|(d, _, _)| d.clone()),
                 frame_width: frame.as_ref().map_or(1280, |(_, w, _)| *w),
@@ -2007,11 +2069,11 @@ async fn execute_op(
                 .tabs
                 .get_mut(&tid)
                 .ok_or_else(|| BrowserFailure::plain("tab_not_found", "missing tab"))?;
-            if tab.images_blocked {
+            if tab.is_images_blocked() {
                 let _ = set_tab_resource_blocking(&cdp, &tab.session_id, false).await;
-                tab.images_blocked = false;
+                tab.clear_images_blocked();
             }
-            if tab.vault_capture.pending_login.is_some() {
+            if tab.vault_capture.has_pending_password() {
                 check_and_promote_login_success(
                     &cdp,
                     &tab.session_id,
@@ -2020,15 +2082,15 @@ async fn execute_op(
                 )
                 .await;
             }
-            let captured_login = tab.vault_capture.ready_captured_login.take();
+            let captured_login = tab.vault_capture.take_ready();
             let frame = capture_or_cached_jpeg(&cdp, tab, max_width, max_height).await;
             Ok(BrowserOpResponse::HandoffState {
                 profile_id: prof_id,
                 tab_id: tab.tab_id.clone(),
                 url: tab.url.clone(),
                 title: tab.title.clone(),
-                handoff_active: tab.handoff_active,
-                handoff_reason: tab.handoff_reason.clone(),
+                handoff_active: tab.is_handoff_active(),
+                handoff_reason: tab.handoff_reason().map(ToOwned::to_owned),
                 snapshot_epoch: tab.snapshot_epoch,
                 frame_jpeg_base64: frame.as_ref().map(|(d, _, _)| d.clone()),
                 frame_width: frame.as_ref().map_or(1280, |(_, w, _)| *w),
@@ -2071,7 +2133,7 @@ async fn execute_op(
                 .await;
             } else if is_submit_like {
                 tokio::time::sleep(Duration::from_millis(120)).await;
-                if tab.vault_capture.pending_login.is_some() {
+                if tab.vault_capture.has_pending_password() {
                     check_and_promote_login_success(
                         &cdp,
                         &tab.session_id,
@@ -2102,7 +2164,7 @@ async fn execute_op(
                     tab.title = t.to_owned();
                 }
             }
-            let captured_login = tab.vault_capture.ready_captured_login.take();
+            let captured_login = tab.vault_capture.take_ready();
             tab.latest_screencast_jpeg = None;
             let frame = capture_or_cached_jpeg(&cdp, tab, Some(1280), Some(800)).await;
             Ok(BrowserOpResponse::HandoffState {
@@ -2110,8 +2172,8 @@ async fn execute_op(
                 tab_id: tab.tab_id.clone(),
                 url: tab.url.clone(),
                 title: tab.title.clone(),
-                handoff_active: tab.handoff_active,
-                handoff_reason: tab.handoff_reason.clone(),
+                handoff_active: tab.is_handoff_active(),
+                handoff_reason: tab.handoff_reason().map(ToOwned::to_owned),
                 snapshot_epoch: tab.snapshot_epoch,
                 frame_jpeg_base64: frame.as_ref().map(|(d, _, _)| d.clone()),
                 frame_width: frame.as_ref().map_or(1280, |(_, w, _)| *w),

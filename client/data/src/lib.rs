@@ -568,12 +568,20 @@ fn format_auth_posture(
     }
 }
 
+fn map_proto_auth_posture(posture: c1_proto::core::AuthPosture) -> AuthPosture {
+    match posture {
+        c1_proto::core::AuthPosture::OAuth => AuthPosture::Oauth,
+        c1_proto::core::AuthPosture::StaticSecret => AuthPosture::StaticSecret,
+        c1_proto::core::AuthPosture::None => AuthPosture::None,
+    }
+}
+
 fn mcp_server_view_to_row(s: McpServerView) -> McpServerRow {
     let secret_summary = format_secret_summary(&s);
     let oauth_status_label = format_oauth_status_label(&s);
     let transport: McpTransport = s.transport.parse().unwrap_or(McpTransport::StreamableHttp);
     let auth_mode: McpAuthMode = s.auth_mode.parse().unwrap_or(McpAuthMode::Static);
-    let auth_posture: AuthPosture = s.auth_posture.parse().unwrap_or(AuthPosture::None);
+    let auth_posture = map_proto_auth_posture(s.auth_posture);
     let (auth_posture_label, auth_posture_tone) = format_auth_posture(
         auth_posture,
         s.secret_updated_at_ms,
@@ -973,8 +981,7 @@ pub(crate) fn assemble_workspace_from_responses(
         Some(C1Response::CredentialsListOk { providers }) => providers
             .into_iter()
             .map(|p| {
-                let auth_posture: AuthPosture =
-                    p.auth_posture.parse().unwrap_or(AuthPosture::None);
+                let auth_posture = map_proto_auth_posture(p.auth_posture);
                 let (auth_posture_label, auth_posture_tone) = if p.credential_type.as_deref()
                     == Some("builtin")
                 {

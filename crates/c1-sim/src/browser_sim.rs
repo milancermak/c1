@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use c1_cored::browser::{
-    BrowserExecutorPlacement, BrowserProfilePolicy, C1BrowserExtensionDeps,
-    C1BrowserSessionsState, StoredBrowserHandoff, c1_browser_sessions_doc,
+    BrowserExecutorPlacement, BrowserHandoffOrigin, BrowserHandoffPhase, BrowserProfilePolicy,
+    C1BrowserExtensionDeps, C1BrowserSessionsState, StoredBrowserHandoff, c1_browser_sessions_doc,
     create_c1_browser_extension, is_account_safety_guardrail_url, route_browser_executor,
 };
 use c1_cored::browser_vault::InMemoryBrowserVaultStore;
@@ -275,18 +275,18 @@ pub async fn run_browser_state_simulation(
                                     "bh:sim".to_owned(),
                                     StoredBrowserHandoff {
                                         handoff_id: "bh:sim".to_owned(),
-                                        call_id: "c-sim".to_owned(),
-                                        task_id: "1".to_owned(),
-                                        raw_task_id: 1,
-                                        conversation_id: ROOT_CONVERSATION_ID,
+                                        origin: BrowserHandoffOrigin::AgentParked {
+                                            call_id: "c-sim".to_owned(),
+                                            task_id: "1".to_owned(),
+                                            raw_task_id: 1,
+                                            conversation_id: ROOT_CONVERSATION_ID,
+                                        },
                                         profile_id: "default".to_owned(),
                                         tab_id: "t1".to_owned(),
                                         url: "https://x.com/i/flow/login".to_owned(),
                                         reason: "2FA code".to_owned(),
-                                        status: "pending".to_owned(),
-                                        snapshot_epoch_after: None,
+                                        phase: BrowserHandoffPhase::Pending,
                                         created_at_ms: 1,
-                                        resolved_at_ms: None,
                                     },
                                 );
                             }

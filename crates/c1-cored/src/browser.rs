@@ -363,22 +363,197 @@ pub struct BrowserProfilePolicy {
     pub has_dedicated_sticky_ip: bool,
 }
 
+pub const MAX_RETAINED_RESOLVED_HANDOFFS: usize = 64;
+
+/// Explicit origin of a browser Step-In handoff — eliminates `raw_task_id == 0` and empty
+/// `call_id` / `task_id` magic sentinels.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(tag = "originKind", rename_all = "snake_case")]
+pub enum BrowserHandoffOrigin {
+    Manual,
+    AgentParked {
+        call_id: String,
+        task_id: String,
+        raw_task_id: TaskId,
+        conversation_id: i64,
+    },
+}
+
+/// Explicit lifecycle phase of a browser Step-In handoff — `snapshot_epoch_after` and
+/// `resolved_at_ms` exist if and only if the handoff is `Resumed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum BrowserHandoffPhase {
+    Pending,
+    Resumed {
+        snapshot_epoch_after: u64,
+        resolved_at_ms: u64,
+    },
+}
+
+impl BrowserHandoffPhase {
+    pub fn as_status_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Resumed { .. } => "resumed",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "StoredBrowserHandoffWire", into = "StoredBrowserHandoffWire")]
 pub struct StoredBrowserHandoff {
     pub handoff_id: String,
-    pub call_id: String,
-    pub task_id: String,
-    pub raw_task_id: TaskId,
-    pub conversation_id: i64,
+    pub origin: BrowserHandoffOrigin,
     pub profile_id: String,
     pub tab_id: String,
     pub url: String,
     pub reason: String,
-    pub status: String,
-    pub snapshot_epoch_after: Option<u64>,
+    pub phase: BrowserHandoffPhase,
     pub created_at_ms: u64,
-    pub resolved_at_ms: Option<u64>,
+}
+
+impl StoredBrowserHandoff {
+    pub fn is_pending(&self) -> bool {
+        matches!(self.phase, BrowserHandoffPhase::Pending)
+    }
+
+    pub fn is_resumed(&self) -> bool {
+        matches!(self.phase, BrowserHandoffPhase::Resumed { .. })
+    }
+
+    pub fn status_str(&self) -> &'static str {
+        self.phase.as_status_str()
+    }
+
+    pub fn snapshot_epoch_after(&self) -> Option<u64> {
+        match self.phase {
+            BrowserHandoffPhase::Pending => None,
+            BrowserHandoffPhase::Resumed {
+                snapshot_epoch_after,
+                ..
+            } => Some(snapshot_epoch_after),
+        }
+    }
+
+    pub fn parked_task_id(&self) -> Option<TaskId> {
+        match self.origin {
+            BrowserHandoffOrigin::Manual => None,
+            BrowserHandoffOrigin::AgentParked { raw_task_id, .. } if raw_task_id > 0 => {
+                Some(raw_task_id)
+            }
+            BrowserHandoffOrigin::AgentParked { .. } => None,
+        }
+    }
+
+    pub fn conversation_id(&self) -> i64 {
+        match self.origin {
+            BrowserHandoffOrigin::Manual => ROOT_CONVERSATION_ID,
+            BrowserHandoffOrigin::AgentParked {
+                conversation_id, ..
+            } => conversation_id,
+        }
+    }
+}
+
+/// Wire/persistence representation supporting both structured and legacy flat JSON formats.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredBrowserHandoffWire {
+    handoff_id: String,
+    #[serde(default)]
+    call_id: String,
+    #[serde(default)]
+    task_id: String,
+    #[serde(default)]
+    raw_task_id: TaskId,
+    #[serde(default)]
+    conversation_id: i64,
+    profile_id: String,
+    tab_id: String,
+    url: String,
+    reason: String,
+    status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    snapshot_epoch_after: Option<u64>,
+    created_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resolved_at_ms: Option<u64>,
+}
+
+impl From<StoredBrowserHandoffWire> for StoredBrowserHandoff {
+    fn from(w: StoredBrowserHandoffWire) -> Self {
+        let origin = if w.raw_task_id > 0 || !w.call_id.is_empty() {
+            BrowserHandoffOrigin::AgentParked {
+                call_id: w.call_id,
+                task_id: w.task_id,
+                raw_task_id: w.raw_task_id,
+                conversation_id: w.conversation_id,
+            }
+        } else {
+            BrowserHandoffOrigin::Manual
+        };
+        let phase = if w.status == "resumed" {
+            BrowserHandoffPhase::Resumed {
+                snapshot_epoch_after: w.snapshot_epoch_after.unwrap_or(1),
+                resolved_at_ms: w.resolved_at_ms.unwrap_or(w.created_at_ms),
+            }
+        } else {
+            BrowserHandoffPhase::Pending
+        };
+        Self {
+            handoff_id: w.handoff_id,
+            origin,
+            profile_id: w.profile_id,
+            tab_id: w.tab_id,
+            url: w.url,
+            reason: w.reason,
+            phase,
+            created_at_ms: w.created_at_ms,
+        }
+    }
+}
+
+impl From<StoredBrowserHandoff> for StoredBrowserHandoffWire {
+    fn from(h: StoredBrowserHandoff) -> Self {
+        let (call_id, task_id, raw_task_id, conversation_id) = match h.origin {
+            BrowserHandoffOrigin::Manual => {
+                (String::new(), String::new(), 0, ROOT_CONVERSATION_ID)
+            }
+            BrowserHandoffOrigin::AgentParked {
+                call_id,
+                task_id,
+                raw_task_id,
+                conversation_id,
+            } => (call_id, task_id, raw_task_id, conversation_id),
+        };
+        let (status, snapshot_epoch_after, resolved_at_ms) = match h.phase {
+            BrowserHandoffPhase::Pending => ("pending".to_owned(), None, None),
+            BrowserHandoffPhase::Resumed {
+                snapshot_epoch_after,
+                resolved_at_ms,
+            } => (
+                "resumed".to_owned(),
+                Some(snapshot_epoch_after),
+                Some(resolved_at_ms),
+            ),
+        };
+        Self {
+            handoff_id: h.handoff_id,
+            call_id,
+            task_id,
+            raw_task_id,
+            conversation_id,
+            profile_id: h.profile_id,
+            tab_id: h.tab_id,
+            url: h.url,
+            reason: h.reason,
+            status,
+            snapshot_epoch_after,
+            created_at_ms: h.created_at_ms,
+            resolved_at_ms,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -424,9 +599,13 @@ pub fn c1_browser_sessions_doc() -> &'static DocToken<C1BrowserSessionsState> {
 }
 
 impl C1BrowserSessionsState {
-    pub fn is_tab_locked_by_handoff(&self, profile_id: &str, tab_id: Option<&str>) -> Option<&StoredBrowserHandoff> {
+    pub fn is_tab_locked_by_handoff(
+        &self,
+        profile_id: &str,
+        tab_id: Option<&str>,
+    ) -> Option<&StoredBrowserHandoff> {
         self.active_handoffs.values().find(|h| {
-            h.status == "pending"
+            h.is_pending()
                 && h.profile_id == profile_id
                 && tab_id.is_none_or(|tid| h.tab_id == tid)
         })
@@ -441,6 +620,141 @@ impl C1BrowserSessionsState {
             .get(profile_id)
             .is_some_and(|p| p.allow_in_multiplayer)
     }
+}
+
+fn prune_resolved_handoffs(doc: &mut C1BrowserSessionsState) {
+    let mut resolved: Vec<(u64, String)> = doc
+        .active_handoffs
+        .iter()
+        .filter_map(|(k, h)| match h.phase {
+            BrowserHandoffPhase::Resumed { resolved_at_ms, .. } => Some((resolved_at_ms, k.clone())),
+            BrowserHandoffPhase::Pending => None,
+        })
+        .collect();
+    if resolved.len() <= MAX_RETAINED_RESOLVED_HANDOFFS {
+        return;
+    }
+    resolved.sort();
+    let evict = resolved.len() - MAX_RETAINED_RESOLVED_HANDOFFS;
+    for (_, key) in resolved.into_iter().take(evict) {
+        doc.active_handoffs.remove(&key);
+    }
+}
+
+/// Pure handoff-start state transition shared by `browser.rs`, `server.rs`, and Stateright Model #4.
+pub fn apply_start_browser_handoff(
+    doc: &mut C1BrowserSessionsState,
+    handoff: StoredBrowserHandoff,
+    tab_title: String,
+    snapshot_epoch: u64,
+) {
+    let tab_key = format!("{}:{}", handoff.profile_id, handoff.tab_id);
+    doc.tabs.insert(
+        tab_key,
+        BrowserTabView {
+            tab_id: handoff.tab_id.clone(),
+            profile_id: handoff.profile_id.clone(),
+            url: handoff.url.clone(),
+            title: tab_title,
+            active: true,
+            handoff_active: true,
+            handoff_reason: Some(handoff.reason.clone()),
+            snapshot_epoch,
+        },
+    );
+    doc.active_handoffs
+        .insert(handoff.handoff_id.clone(), handoff);
+}
+
+/// Pure handoff-release state transition shared by `resolve_browser_handoff` and Stateright Model #4.
+pub fn apply_resolve_browser_handoff(
+    doc: &mut C1BrowserSessionsState,
+    handoff_id: &str,
+    live_url: Option<&str>,
+    next_snapshot_epoch: u64,
+    now_ms: u64,
+) -> Result<StoredBrowserHandoff, String> {
+    let Some(mut rec) = doc.active_handoffs.get(handoff_id).cloned() else {
+        return Err(format!("Unknown handoff_id {handoff_id}"));
+    };
+    if let Some(u) = live_url
+        && !u.is_empty()
+    {
+        rec.url = u.to_owned();
+    }
+    rec.phase = BrowserHandoffPhase::Resumed {
+        snapshot_epoch_after: next_snapshot_epoch,
+        resolved_at_ms: now_ms,
+    };
+    let tab_key = format!("{}:{}", rec.profile_id, rec.tab_id);
+    let still_locked = doc.active_handoffs.iter().any(|(id, h)| {
+        id != handoff_id
+            && h.is_pending()
+            && h.profile_id == rec.profile_id
+            && h.tab_id == rec.tab_id
+    });
+    if let Some(tab_meta) = doc.tabs.get_mut(&tab_key) {
+        tab_meta.handoff_active = still_locked;
+        if !still_locked {
+            tab_meta.handoff_reason = None;
+        }
+        tab_meta.snapshot_epoch = next_snapshot_epoch;
+        if let Some(u) = live_url
+            && !u.is_empty()
+        {
+            tab_meta.url = u.to_owned();
+        }
+    }
+    doc.attached_profiles.insert(rec.profile_id.clone());
+    match rec.origin {
+        BrowserHandoffOrigin::Manual => {
+            doc.active_handoffs.remove(handoff_id);
+        }
+        BrowserHandoffOrigin::AgentParked { .. } => {
+            doc.active_handoffs
+                .insert(handoff_id.to_owned(), rec.clone());
+            prune_resolved_handoffs(doc);
+        }
+    }
+    Ok(rec)
+}
+
+/// Pure sibling-project reauth wake-up transition shared by `resolve_matching_handoffs_on_slot`
+/// and Stateright Model #4.
+pub fn apply_resolve_matching_sibling_handoffs(
+    doc: &mut C1BrowserSessionsState,
+    profile_id: &str,
+    canonical_origin: Option<&str>,
+    next_snapshot_epoch: u64,
+    now_ms: u64,
+) -> Vec<StoredBrowserHandoff> {
+    let matching_ids: Vec<String> = doc
+        .active_handoffs
+        .values()
+        .filter(|h| {
+            if !h.is_pending() || h.profile_id != profile_id {
+                return false;
+            }
+            match canonical_origin {
+                None => true,
+                Some(expected) => match canonical_vault_origin(&h.url) {
+                    Ok(actual) => actual == expected,
+                    Err(_) => h.url.is_empty() || h.url == "about:blank",
+                },
+            }
+        })
+        .map(|h| h.handoff_id.clone())
+        .collect();
+
+    let mut resolved = Vec::with_capacity(matching_ids.len());
+    for hid in matching_ids {
+        if let Ok(rec) =
+            apply_resolve_browser_handoff(doc, &hid, None, next_snapshot_epoch, now_ms)
+        {
+            resolved.push(rec);
+        }
+    }
+    resolved
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -595,17 +909,20 @@ pub async fn resolve_browser_handoff(
                     let mut doc = tx
                         .conversation_doc(c1_browser_sessions_doc(), ROOT_CONVERSATION_ID)
                         .await?;
-                    let Some(mut rec) = doc.active_handoffs.get(&hid).cloned() else {
-                        return Err(SessionError::Transaction(format!(
-                            "Unknown handoff_id {hid}"
-                        )));
-                    };
-                    if rec.raw_task_id > 0 {
+                    let rec = apply_resolve_browser_handoff(
+                        &mut doc,
+                        &hid,
+                        live_url.as_deref(),
+                        next_snapshot_epoch,
+                        now_ms,
+                    )
+                    .map_err(SessionError::Transaction)?;
+                    if let Some(raw_task_id) = rec.parked_task_id() {
                         let sig_tok = browser_handoff_resumed_signal()
                             .map_err(SessionError::Transaction)?;
                         let sig_res = tx
                             .signal(
-                                rec.raw_task_id,
+                                raw_task_id,
                                 sig_tok,
                                 &hid,
                                 BrowserHandoffResumedSignal {
@@ -621,27 +938,6 @@ pub async fn resolve_browser_handoff(
                             ));
                         }
                     }
-                    if let Some(ref u) = live_url
-                        && !u.is_empty()
-                    {
-                        rec.url = u.clone();
-                    }
-                    rec.status = "resumed".to_owned();
-                    rec.snapshot_epoch_after = Some(next_snapshot_epoch);
-                    rec.resolved_at_ms = Some(now_ms);
-                    let tab_key = format!("{}:{}", rec.profile_id, rec.tab_id);
-                    if let Some(tab_meta) = doc.tabs.get_mut(&tab_key) {
-                        tab_meta.handoff_active = false;
-                        tab_meta.handoff_reason = None;
-                        tab_meta.snapshot_epoch = next_snapshot_epoch;
-                        if let Some(u) = live_url
-                            && !u.is_empty()
-                        {
-                            tab_meta.url = u;
-                        }
-                    }
-                    doc.attached_profiles.insert(rec.profile_id.clone());
-                    doc.active_handoffs.insert(hid, rec.clone());
                     doc.flush()?;
                     Ok(rec)
                 }
@@ -666,88 +962,61 @@ pub async fn resolve_matching_handoffs_on_slot(
     next_snapshot_epoch: u64,
     context: &Context,
 ) -> Result<usize, String> {
-    let sessions = harness
-        .session()
-        .snapshot_conversation(c1_browser_sessions_doc(), ROOT_CONVERSATION_ID, context)
-        .await
-        .map_err(|e| e.to_string())?
-        .unwrap_or_default();
-
-    let matching_ids: Vec<String> = sessions
-        .active_handoffs
-        .values()
-        .filter(|h| {
-            if h.status != "pending" || h.profile_id != profile_id {
-                return false;
-            }
-            match canonical_origin {
-                None => true,
-                Some(expected) => match canonical_vault_origin(&h.url) {
-                    Ok(actual) => actual == expected,
-                    Err(_) => h.url.is_empty() || h.url == "about:blank",
-                },
-            }
-        })
-        .map(|h| h.handoff_id.clone())
-        .collect();
-
-    if matching_ids.is_empty() {
-        return Ok(0);
-    }
-
     let now_ms = now_unix_ms();
-    let count = matching_ids.len();
-    harness
+    let prof_owned = profile_id.to_owned();
+    let orig_owned = canonical_origin.map(ToOwned::to_owned);
+    let count = harness
         .session()
         .commit(
             move |tx| {
-                let matching_ids = matching_ids.clone();
+                let prof_owned = prof_owned.clone();
+                let orig_owned = orig_owned.clone();
                 async move {
+                    if tx.conversation(ROOT_CONVERSATION_ID).await?.is_none() {
+                        return Ok(0usize);
+                    }
                     let mut doc = tx
                         .conversation_doc(c1_browser_sessions_doc(), ROOT_CONVERSATION_ID)
                         .await?;
-                    for hid in matching_ids {
-                        let Some(mut rec) = doc.active_handoffs.get(&hid).cloned() else {
-                            continue;
-                        };
-                        if rec.status != "pending" {
-                            continue;
-                        }
-                        if rec.raw_task_id > 0
+                    let resolved = apply_resolve_matching_sibling_handoffs(
+                        &mut doc,
+                        &prof_owned,
+                        orig_owned.as_deref(),
+                        next_snapshot_epoch,
+                        now_ms,
+                    );
+                    if resolved.is_empty() {
+                        return Ok(0usize);
+                    }
+                    for rec in &resolved {
+                        if let Some(raw_task_id) = rec.parked_task_id()
                             && let Ok(sig_tok) = browser_handoff_resumed_signal()
                         {
                             let _ = tx
                                 .signal(
-                                    rec.raw_task_id,
+                                    raw_task_id,
                                     sig_tok,
-                                    &hid,
+                                    &rec.handoff_id,
                                     BrowserHandoffResumedSignal {
-                                        handoff_id: hid.clone(),
+                                        handoff_id: rec.handoff_id.clone(),
                                         note: "Operator completed re-authentication on shared browser profile.".to_owned(),
                                         snapshot_epoch: next_snapshot_epoch,
                                     },
                                 )
                                 .await;
                         }
-                        rec.status = "resumed".to_owned();
-                        rec.snapshot_epoch_after = Some(next_snapshot_epoch);
-                        rec.resolved_at_ms = Some(now_ms);
-                        let tab_key = format!("{}:{}", rec.profile_id, rec.tab_id);
-                        if let Some(tab_meta) = doc.tabs.get_mut(&tab_key) {
-                            tab_meta.handoff_active = false;
-                            tab_meta.handoff_reason = None;
-                            tab_meta.snapshot_epoch = next_snapshot_epoch;
-                        }
-                        doc.active_handoffs.insert(hid, rec);
                     }
                     doc.flush()?;
-                    Ok(())
+                    Ok(resolved.len())
                 }
             },
             context,
         )
         .await
         .map_err(|e| e.to_string())?;
+    if count == 0 {
+        return Ok(0);
+    }
 
     harness.scheduler().resume();
     harness.scheduler().wake();
@@ -1629,21 +1898,25 @@ pub fn create_c1_browser_extension(deps: C1BrowserExtensionDeps) -> Extension {
                     .unwrap_or_default();
 
                 if let Some(existing) = sessions.active_handoffs.get(&handoff_id) {
-                    if existing.status == "resumed" {
+                    if let BrowserHandoffPhase::Resumed {
+                        snapshot_epoch_after,
+                        ..
+                    } = existing.phase
+                    {
                         return Ok(ToolExecutionOutcome::Completed(ToolExecutionResult::text(
                             format!(
-                                "Operator completed browser Step-In for '{}' (snapshot_epoch={}); call browser_snapshot to inspect the updated page.",
+                                "Operator completed browser Step-In for '{}' (snapshot_epoch={snapshot_epoch_after}); call browser_snapshot to inspect the updated page.",
                                 existing.url,
-                                existing.snapshot_epoch_after.unwrap_or(1)
                             ),
                         )));
                     }
-                    if let Some(wait_rec) = ctx
-                        .session
-                        .storage()
-                        .task(existing.raw_task_id, &ctx.context)
-                        .await
-                        .map_err(DurableError::from)?
+                    if let Some(raw_task_id) = existing.parked_task_id()
+                        && let Some(wait_rec) = ctx
+                            .session
+                            .storage()
+                            .task(raw_task_id, &ctx.context)
+                            .await
+                            .map_err(DurableError::from)?
                     {
                         if let Ok(sig_tok) = browser_handoff_resumed_signal()
                             && let Ok(Some(SignalState::Value(sig_val))) = read_signal(
@@ -1660,9 +1933,7 @@ pub fn create_c1_browser_extension(deps: C1BrowserExtensionDeps) -> Extension {
                             )));
                         }
                         if !matches!(wait_rec.state, TaskState::Terminal { .. }) {
-                            return Ok(ToolExecutionOutcome::WaitOnChildren(vec![
-                                existing.raw_task_id,
-                            ]));
+                            return Ok(ToolExecutionOutcome::WaitOnChildren(vec![raw_task_id]));
                         }
                     }
                 }
@@ -1794,36 +2065,25 @@ pub fn create_c1_browser_extension(deps: C1BrowserExtensionDeps) -> Extension {
                                 let mut doc = tx
                                     .conversation_doc(c1_browser_sessions_doc(), ROOT_CONVERSATION_ID)
                                     .await?;
-                                doc.tabs.insert(
-                                    format!("{profile_id}:{tab_id}"),
-                                    BrowserTabView {
-                                        tab_id: tab_id.clone(),
-                                        profile_id: profile_id.clone(),
-                                        url: url.clone(),
-                                        title,
-                                        active: true,
-                                        handoff_active: true,
-                                        handoff_reason: Some(reason_clean.clone()),
-                                        snapshot_epoch,
-                                    },
-                                );
-                                doc.active_handoffs.insert(
-                                    hid.clone(),
+                                apply_start_browser_handoff(
+                                    &mut doc,
                                     StoredBrowserHandoff {
                                         handoff_id: hid,
-                                        call_id,
-                                        task_id: w_tid.to_string(),
-                                        raw_task_id: w_tid,
-                                        conversation_id: conv_id,
+                                        origin: BrowserHandoffOrigin::AgentParked {
+                                            call_id,
+                                            task_id: w_tid.to_string(),
+                                            raw_task_id: w_tid,
+                                            conversation_id: conv_id,
+                                        },
                                         profile_id,
                                         tab_id,
                                         url,
                                         reason: reason_clean,
-                                        status: "pending".to_owned(),
-                                        snapshot_epoch_after: None,
+                                        phase: BrowserHandoffPhase::Pending,
                                         created_at_ms: now_ms,
-                                        resolved_at_ms: None,
                                     },
+                                    title,
+                                    snapshot_epoch,
                                 );
                                 doc.flush()?;
                                 Ok::<TaskId, SessionError>(w_tid)
@@ -1871,21 +2131,25 @@ pub fn create_c1_browser_extension(deps: C1BrowserExtensionDeps) -> Extension {
 
                 // Replay path if `browser_fill_credential` previously parked for 2FA Step-In!
                 if let Some(existing) = sessions.active_handoffs.get(&handoff_id) {
-                    if existing.status == "resumed" {
+                    if let BrowserHandoffPhase::Resumed {
+                        snapshot_epoch_after,
+                        ..
+                    } = existing.phase
+                    {
                         return Ok(ToolExecutionOutcome::Completed(ToolExecutionResult::text(
                             format!(
-                                "Autofilled saved login and operator completed 2FA Step-In for '{}' (snapshot_epoch={}); call browser_snapshot to inspect the authenticated page.",
+                                "Autofilled saved login and operator completed 2FA Step-In for '{}' (snapshot_epoch={snapshot_epoch_after}); call browser_snapshot to inspect the authenticated page.",
                                 existing.url,
-                                existing.snapshot_epoch_after.unwrap_or(1)
                             ),
                         )));
                     }
-                    if let Some(wait_rec) = ctx
-                        .session
-                        .storage()
-                        .task(existing.raw_task_id, &ctx.context)
-                        .await
-                        .map_err(DurableError::from)?
+                    if let Some(raw_task_id) = existing.parked_task_id()
+                        && let Some(wait_rec) = ctx
+                            .session
+                            .storage()
+                            .task(raw_task_id, &ctx.context)
+                            .await
+                            .map_err(DurableError::from)?
                     {
                         if let Ok(sig_tok) = browser_handoff_resumed_signal()
                             && let Ok(Some(SignalState::Value(sig_val))) = read_signal(
@@ -1902,7 +2166,7 @@ pub fn create_c1_browser_extension(deps: C1BrowserExtensionDeps) -> Extension {
                             )));
                         }
                         if !matches!(wait_rec.state, TaskState::Terminal { .. }) {
-                            return Ok(ToolExecutionOutcome::WaitOnChildren(vec![existing.raw_task_id]));
+                            return Ok(ToolExecutionOutcome::WaitOnChildren(vec![raw_task_id]));
                         }
                     }
                 }
@@ -2129,36 +2393,25 @@ pub fn create_c1_browser_extension(deps: C1BrowserExtensionDeps) -> Extension {
                                             ROOT_CONVERSATION_ID,
                                         )
                                         .await?;
-                                    doc.tabs.insert(
-                                        format!("{out_prof}:{out_tab}"),
-                                        BrowserTabView {
-                                            tab_id: out_tab.clone(),
-                                            profile_id: out_prof.clone(),
-                                            url: out_url.clone(),
-                                            title: out_title,
-                                            active: true,
-                                            handoff_active: true,
-                                            handoff_reason: Some(reason.clone()),
-                                            snapshot_epoch,
-                                        },
-                                    );
-                                    doc.active_handoffs.insert(
-                                        hid.clone(),
+                                    apply_start_browser_handoff(
+                                        &mut doc,
                                         StoredBrowserHandoff {
                                             handoff_id: hid,
-                                            call_id,
-                                            task_id: w_tid.to_string(),
-                                            raw_task_id: w_tid,
-                                            conversation_id: conv_id,
+                                            origin: BrowserHandoffOrigin::AgentParked {
+                                                call_id,
+                                                task_id: w_tid.to_string(),
+                                                raw_task_id: w_tid,
+                                                conversation_id: conv_id,
+                                            },
                                             profile_id: out_prof,
                                             tab_id: out_tab,
                                             url: out_url,
                                             reason,
-                                            status: "pending".to_owned(),
-                                            snapshot_epoch_after: None,
+                                            phase: BrowserHandoffPhase::Pending,
                                             created_at_ms: now_ms,
-                                            resolved_at_ms: None,
                                         },
+                                        out_title,
+                                        snapshot_epoch,
                                     );
                                     doc.flush()?;
                                     Ok::<TaskId, SessionError>(w_tid)

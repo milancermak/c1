@@ -59,8 +59,24 @@ pub struct ModelCatalogEntry {
     pub configured: bool,
 }
 
-fn default_auth_posture() -> String {
-    "none".to_owned()
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthPosture {
+    #[default]
+    None,
+    StaticSecret,
+    #[serde(rename = "oauth")]
+    OAuth,
+}
+
+impl AuthPosture {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::StaticSecret => "static_secret",
+            Self::OAuth => "oauth",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,8 +86,8 @@ pub struct CredentialStatusEntry {
     pub configured: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_type: Option<String>,
-    #[serde(default = "default_auth_posture")]
-    pub auth_posture: String,
+    #[serde(default)]
+    pub auth_posture: AuthPosture,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token_expires_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1090,8 +1106,8 @@ pub struct McpServerView {
     pub allow_private_network: bool,
     #[serde(default = "default_mcp_auth_mode")]
     pub auth_mode: String,
-    #[serde(default = "default_auth_posture")]
-    pub auth_posture: String,
+    #[serde(default)]
+    pub auth_posture: AuthPosture,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_updated_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

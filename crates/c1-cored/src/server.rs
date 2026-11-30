@@ -73,9 +73,10 @@ use crate::backups::{
     read_verified_backup_bytes_sync, verify_project_backup_sync,
 };
 use crate::browser::{
-    C1BrowserExtensionDeps, OnBrowserReauthFn, StoredBrowserHandoff, c1_browser_sessions_doc,
-    create_browser_codemode_globals, create_c1_browser_extension, resolve_browser_handoff,
-    resolve_matching_handoffs_on_slot, secondary_browser_catalog_tools,
+    BrowserHandoffOrigin, BrowserHandoffPhase, C1BrowserExtensionDeps, OnBrowserReauthFn,
+    StoredBrowserHandoff, apply_resolve_browser_handoff, apply_start_browser_handoff,
+    c1_browser_sessions_doc, create_browser_codemode_globals, create_c1_browser_extension,
+    resolve_browser_handoff, resolve_matching_handoffs_on_slot, secondary_browser_catalog_tools,
 };
 use crate::browser_vault::{
     BrowserVaultStore, BrowserWebsiteCredential, InMemoryBrowserVaultStore,
@@ -5819,12 +5820,12 @@ impl C1CoreDaemon {
                 })
             };
             let auth_posture = if is_faux {
-                "none"
+                c1_proto::core::AuthPosture::None
             } else {
                 match kind {
-                    Some(CredentialKind::OAuth) => "oauth",
-                    Some(CredentialKind::ApiKey) => "static_secret",
-                    None => "none",
+                    Some(CredentialKind::OAuth) => c1_proto::core::AuthPosture::OAuth,
+                    Some(CredentialKind::ApiKey) => c1_proto::core::AuthPosture::StaticSecret,
+                    None => c1_proto::core::AuthPosture::None,
                 }
             };
             let (token_expires_at_ms, secret_updated_at_ms) = if !is_faux && kind.is_some() {
@@ -5852,15 +5853,16 @@ impl C1CoreDaemon {
                 (None, None)
             };
             let can_oauth = supports_oauth(&pid);
-            let oauth_available_hint = if can_oauth && auth_posture == "static_secret" {
-                Some(true)
-            } else {
-                None
-            };
+            let oauth_available_hint =
+                if can_oauth && auth_posture == c1_proto::core::AuthPosture::StaticSecret {
+                    Some(true)
+                } else {
+                    None
+                };
             providers.push(CredentialStatusEntry {
                 configured,
                 credential_type: cred_type,
-                auth_posture: auth_posture.to_owned(),
+                auth_posture,
                 token_expires_at_ms,
                 secret_updated_at_ms,
                 oauth_available_hint,
@@ -6521,14 +6523,14 @@ impl C1CoreDaemon {
             .map(|d| {
                 d.active_handoffs
                     .values()
-                    .filter(|h| h.status == "pending")
+                    .filter(|h| h.is_pending())
                     .map(|h| BrowserHandoffView {
                         handoff_id: h.handoff_id.clone(),
                         profile_id: h.profile_id.clone(),
                         tab_id: h.tab_id.clone(),
                         url: h.url.clone(),
                         reason: h.reason.clone(),
-                        status: h.status.clone(),
+                        status: h.status_str().to_owned(),
                     })
                     .collect()
             })
@@ -7656,7 +7658,7 @@ impl C1CoreDaemon {
                     for h in browser_doc
                         .active_handoffs
                         .values()
-                        .filter(|h| h.status == "pending")
+                        .filter(|h| h.is_pending())
                     {
                         let origin_key = canonical_vault_origin(&h.url)
                             .unwrap_or_else(|_| h.url.trim().to_ascii_lowercase());
@@ -7667,7 +7669,7 @@ impl C1CoreDaemon {
                                 project_name: proj.name.clone(),
                                 owner_id: proj.owner_id.clone(),
                                 owner_socket: proj.owner_socket.clone(),
-                                conversation_id: Some(h.conversation_id.to_string()),
+                                conversation_id: Some(h.conversation_id().to_string()),
                                 chat_title: Some("Main".to_owned()),
                                 kind: "browser_handoff".to_owned(),
                                 title: format!(
@@ -12227,7 +12229,7 @@ impl C1CoreDaemon {
                     &project_id,
                     &resolved_handoff.profile_id,
                     resolved_origin.as_deref(),
-                    resolved_handoff.snapshot_epoch_after.unwrap_or(1),
+                    resolved_handoff.snapshot_epoch_after().unwrap_or(1),
                 )
                 .await;
                 self.note_mutation();
@@ -12327,41 +12329,45 @@ impl C1CoreDaemon {
                                     .await?;
                                 doc.attached_profiles.insert(p.clone());
                                 let tab_key = format!("{p}:{t}");
-                                doc.tabs.insert(
-                                    tab_key.clone(),
-                                    BrowserTabView {
-                                        tab_id: t.clone(),
-                                        profile_id: p.clone(),
-                                        url: u.clone(),
-                                        title,
-                                        active: true,
-                                        handoff_active,
-                                        handoff_reason: hr,
-                                        snapshot_epoch,
-                                    },
-                                );
                                 let manual_hid = format!("manual:{tab_key}");
                                 if handoff_active {
-                                    doc.active_handoffs.insert(
-                                        manual_hid.clone(),
+                                    apply_start_browser_handoff(
+                                        &mut doc,
                                         StoredBrowserHandoff {
                                             handoff_id: manual_hid,
-                                            call_id: String::new(),
-                                            task_id: String::new(),
-                                            raw_task_id: 0,
-                                            conversation_id: ROOT_CONVERSATION_ID,
+                                            origin: BrowserHandoffOrigin::Manual,
                                             profile_id: p,
                                             tab_id: t,
                                             url: u,
                                             reason: reason_str,
-                                            status: "pending".to_owned(),
-                                            snapshot_epoch_after: None,
+                                            phase: BrowserHandoffPhase::Pending,
                                             created_at_ms: now_ms,
-                                            resolved_at_ms: None,
                                         },
+                                        title,
+                                        snapshot_epoch,
+                                    );
+                                } else if doc.active_handoffs.contains_key(&manual_hid) {
+                                    let _ = apply_resolve_browser_handoff(
+                                        &mut doc,
+                                        &manual_hid,
+                                        Some(&u),
+                                        snapshot_epoch,
+                                        now_ms,
                                     );
                                 } else {
-                                    doc.active_handoffs.remove(&manual_hid);
+                                    doc.tabs.insert(
+                                        tab_key,
+                                        BrowserTabView {
+                                            tab_id: t,
+                                            profile_id: p,
+                                            url: u,
+                                            title,
+                                            active: true,
+                                            handoff_active: false,
+                                            handoff_reason: hr,
+                                            snapshot_epoch,
+                                        },
+                                    );
                                 }
                                 doc.flush()?;
                                 Ok(())

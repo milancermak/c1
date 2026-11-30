@@ -1,7 +1,6 @@
 //! Real-page `Step In` credential capture (`ZeroizeOnDrop` in `c1-execd` RAM) and
 //! frame-origin-verified blind autofill (`AutofillCredential`) for `c1-browser`.
 
-use std::collections::BTreeMap;
 use std::time::Duration;
 
 use c1_proto::browser::{AutofillCredentialPayload, CapturedBrowserLogin};
@@ -30,13 +29,127 @@ impl Drop for PendingLoginCandidate {
     }
 }
 
-/// Per-tab RAM-only vault state inside `c1-execd` (never written to disk).
+/// Explicit RAM-only login capture state machine inside `c1-execd` (never written to disk).
+/// Makes invalid concurrent combinations (e.g. an unpromoted candidate coexisting with a stale
+/// ready login from another origin) unrepresentable.
 #[derive(Default)]
-pub struct TabVaultCaptureState {
-    pub pending_usernames: BTreeMap<String, (Zeroizing<String>, u64)>,
-    pub pending_login: Option<PendingLoginCandidate>,
-    pub ready_captured_login: Option<CapturedBrowserLogin>,
+pub enum VaultCapturePhase {
+    #[default]
+    Idle,
+    UsernameBuffered {
+        origin: String,
+        username: Zeroizing<String>,
+        captured_at_ms: u64,
+    },
+    PasswordCandidate(PendingLoginCandidate),
+    CapturedReady(CapturedBrowserLogin),
 }
+
+impl VaultCapturePhase {
+    pub fn has_pending_password(&self) -> bool {
+        matches!(self, Self::PasswordCandidate(_))
+    }
+
+    pub fn record_probe(
+        &mut self,
+        origin: String,
+        username: Zeroizing<String>,
+        password: Zeroizing<String>,
+        now_ms: u64,
+    ) {
+        if matches!(self, Self::CapturedReady(_)) {
+            return;
+        }
+        // Expire stale buffered state before recording a new probe.
+        match self {
+            Self::UsernameBuffered { captured_at_ms, .. }
+                if now_ms.saturating_sub(*captured_at_ms) > USERNAME_BUFFER_TTL_MS =>
+            {
+                *self = Self::Idle;
+            }
+            Self::PasswordCandidate(cand)
+                if now_ms.saturating_sub(cand.captured_at_ms) > USERNAME_BUFFER_TTL_MS =>
+            {
+                *self = Self::Idle;
+            }
+            _ => {}
+        }
+
+        if !password.is_empty() {
+            let effective_user = if !username.is_empty() {
+                username
+            } else {
+                match self {
+                    Self::UsernameBuffered {
+                        origin: prev_origin,
+                        username: prev_user,
+                        ..
+                    } if *prev_origin == origin => prev_user.clone(),
+                    Self::PasswordCandidate(prev) if prev.origin == origin => prev.username.clone(),
+                    _ => Zeroizing::new(String::new()),
+                }
+            };
+            *self = Self::PasswordCandidate(PendingLoginCandidate {
+                origin,
+                username: effective_user,
+                password,
+                captured_at_ms: now_ms,
+            });
+        } else if !username.is_empty() {
+            *self = Self::UsernameBuffered {
+                origin,
+                username,
+                captured_at_ms: now_ms,
+            };
+        }
+    }
+
+    pub fn promote_if_succeeded(
+        &mut self,
+        profile_id: &str,
+        pw_present: bool,
+        has_auth_error: bool,
+        now_ms: u64,
+    ) {
+        let is_expired = matches!(
+            self,
+            Self::PasswordCandidate(cand)
+                if now_ms.saturating_sub(cand.captured_at_ms) > USERNAME_BUFFER_TTL_MS
+        );
+        if is_expired {
+            *self = Self::Idle;
+            return;
+        }
+        if !pw_present && !has_auth_error && matches!(self, Self::PasswordCandidate(_)) {
+            let prev = std::mem::replace(self, Self::Idle);
+            if let Self::PasswordCandidate(taken) = prev {
+                *self = Self::CapturedReady(CapturedBrowserLogin {
+                    profile_id: profile_id.to_owned(),
+                    origin: taken.origin.clone(),
+                    username: taken.username.as_str().to_owned(),
+                    password: taken.password.as_str().to_owned(),
+                });
+            }
+        }
+    }
+
+    pub fn clear_unpromoted(&mut self) {
+        if !matches!(self, Self::CapturedReady(_)) {
+            *self = Self::Idle;
+        }
+    }
+
+    pub fn take_ready(&mut self) -> Option<CapturedBrowserLogin> {
+        if matches!(self, Self::CapturedReady(_))
+            && let Self::CapturedReady(login) = std::mem::replace(self, Self::Idle)
+        {
+            return Some(login);
+        }
+        None
+    }
+}
+
+pub type TabVaultCaptureState = VaultCapturePhase;
 
 /// Canonicalizes an origin eligible for Website Vault capture or autofill:
 /// `https://host[:port]`, or loopback `http://127.0.0.1[:port]` / `http://localhost[:port]` /
@@ -192,10 +305,6 @@ pub async fn sample_operator_inputs_before_submit(
         return;
     };
     let now_ms = now_unix_ms();
-    state
-        .pending_usernames
-        .retain(|_, (_, ts)| now_ms.saturating_sub(*ts) <= USERNAME_BUFFER_TTL_MS);
-
     let uname = Zeroizing::new(
         val.get("username")
             .and_then(JsonValue::as_str)
@@ -210,28 +319,7 @@ pub async fn sample_operator_inputs_before_submit(
     );
     zeroize_probe_json(&mut val);
 
-    if !uname.is_empty() {
-        state
-            .pending_usernames
-            .insert(origin.clone(), (uname.clone(), now_ms));
-    }
-    if !pw.is_empty() {
-        let effective_user = if !uname.is_empty() {
-            uname
-        } else {
-            state
-                .pending_usernames
-                .get(&origin)
-                .map(|(u, _)| u.clone())
-                .unwrap_or_else(|| Zeroizing::new(String::new()))
-        };
-        state.pending_login = Some(PendingLoginCandidate {
-            origin,
-            username: effective_user,
-            password: pw,
-            captured_at_ms: now_ms,
-        });
-    }
+    state.record_probe(origin, uname, pw, now_ms);
 }
 
 /// Checks whether a buffered `PendingLoginCandidate` has succeeded (the `<input type="password">`
@@ -242,14 +330,10 @@ pub async fn check_and_promote_login_success(
     profile_id: &str,
     state: &mut TabVaultCaptureState,
 ) {
-    let Some(ref cand) = state.pending_login else {
-        return;
-    };
-    let now_ms = now_unix_ms();
-    if now_ms.saturating_sub(cand.captured_at_ms) > USERNAME_BUFFER_TTL_MS {
-        state.pending_login = None;
+    if !state.has_pending_password() {
         return;
     }
+    let now_ms = now_unix_ms();
     let Ok(mut val) = eval_in_isolated_world(cdp, session_id, PROBE_OPERATOR_LOGIN_SCRIPT).await
     else {
         return;
@@ -264,17 +348,7 @@ pub async fn check_and_promote_login_success(
         .unwrap_or(false);
     zeroize_probe_json(&mut val);
 
-    if !pw_present && !has_auth_error
-        && let Some(taken) = state.pending_login.take()
-    {
-        state.pending_usernames.remove(&taken.origin);
-        state.ready_captured_login = Some(CapturedBrowserLogin {
-            profile_id: profile_id.to_owned(),
-            origin: taken.origin.clone(),
-            username: taken.username.as_str().to_owned(),
-            password: taken.password.as_str().to_owned(),
-        });
-    }
+    state.promote_if_succeeded(profile_id, pw_present, has_auth_error, now_ms);
 }
 
 fn zeroize_probe_json(val: &mut JsonValue) {

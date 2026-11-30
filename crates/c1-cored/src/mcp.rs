@@ -701,11 +701,11 @@ pub fn apply_sync_diff_to_server(
 
 pub fn mcp_server_to_view(server: &StoredMcpServerConfig) -> McpServerView {
     let auth_posture = if server.auth_mode == McpAuthMode::OAuth && server.oauth_connected {
-        "oauth"
+        c1_proto::core::AuthPosture::OAuth
     } else if server.has_secret {
-        "static_secret"
+        c1_proto::core::AuthPosture::StaticSecret
     } else {
-        "none"
+        c1_proto::core::AuthPosture::None
     };
     McpServerView {
         server_id: server.server_id.clone(),
@@ -716,7 +716,7 @@ pub fn mcp_server_to_view(server: &StoredMcpServerConfig) -> McpServerView {
         headers: server.headers.clone(),
         allow_private_network: server.allow_private_network,
         auth_mode: server.auth_mode.as_str().to_owned(),
-        auth_posture: auth_posture.to_owned(),
+        auth_posture,
         secret_updated_at_ms: server.secret_updated_at_ms,
         oauth_available_hint: server.oauth_available_hint,
         oauth_client_id: server.oauth_client_id.clone(),
