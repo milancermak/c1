@@ -77,9 +77,9 @@ pub fn extract_message_text(message: &Message) -> String {
             UserContent::Text(s) => s.clone(),
             UserContent::Blocks(blocks) => blocks
                 .iter()
-                .filter_map(|b| match b {
-                    UserContentBlock::Text(t) => Some(t.text.as_str()),
-                    UserContentBlock::Image(_) => None,
+                .map(|b| match b {
+                    UserContentBlock::Text(t) => t.text.clone(),
+                    UserContentBlock::Image(img) => format!("[image: {}]", img.mime_type),
                 })
                 .collect::<Vec<_>>()
                 .join("\n"),

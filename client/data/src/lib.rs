@@ -8,6 +8,7 @@
     clippy::unimplemented
 )]
 
+mod attachments;
 #[cfg(not(target_arch = "wasm32"))]
 mod feedback;
 #[cfg(not(target_arch = "wasm32"))]
@@ -34,9 +35,7 @@ use c1_proto::exec::CapabilityKind;
 use c1_proto::oauth_loopback::{
     OAuthLoopbackCancelHandle, OAuthLoopbackListener, extract_query_param_from_url,
 };
-#[cfg(target_arch = "wasm32")]
-use exact_runner::Outcome;
-use exact_runner::{Answer, DataError, DataSource, Native, Store, Value};
+use exact_runner::{Answer, DataError, DataSource, Native, Outcome, Store, Value};
 
 use crate::shapes::McpAuthDiscoveryReply;
 
@@ -48,13 +47,14 @@ pub(crate) mod shapes {
 #[cfg(not(target_arch = "wasm32"))]
 use shapes::FeedbackAttachmentRow;
 use shapes::{
-    Ack, ApprovalItem, BackupRow, BlockedEgressItem, BrowserFrameReply, BrowserHandoffItem,
-    BrowserSavedLoginRow, BrowserTabRow, ChatRow, ContractValue, CouncilRow, EgressPackRow,
-    ExplainReply, GlossaryCandidateRow, HostRow, JobItem, LiveToolItem, McpCatalogToolRow,
-    McpOAuthFlowReply, McpServerRow, McpSyncReply, MemoryRow, MessageItem, ModelRow, ModuleRow,
+    Ack, ApprovalItem, AuthPosture, AuthorityStateKind, BackupRow, BlockedEgressItem,
+    BrowserFrameReply, BrowserHandoffItem, BrowserSavedLoginRow, BrowserTabRow, ChatRow,
+    ContractValue, CouncilRow, EgressPackRow, ExplainReply, GlossaryCandidateRow, HostKind,
+    HostRow, JobItem, LiveToolItem, McpAuthMode, McpCatalogToolRow, McpOAuthFlowReply,
+    McpServerRow, McpSyncReply, McpTransport, MemoryRow, MessageItem, ModelRow, ModuleRow,
     MoveProjectReply, MoveSecretService, OAuthFlowReply, PolicyRuleRow, PreferenceRow, PresetRow,
-    ProjectRow, ProviderRow, QuestionItem, QuestionOption, RecoveryItem, ScheduleRow, TimelineRow,
-    VerificationRow, VerifyReply, WorkspaceSnapshot,
+    ProjectRow, ProviderRow, QuestionItem, QuestionOption, RecoveryItem, ScheduleRow, StatusTone,
+    TimelineRow, VerificationRow, VerifyReply, WorkspaceSnapshot,
 };
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -110,6 +110,9 @@ pub struct C1Client {
     #[cfg(not(target_arch = "wasm32"))]
     last_completed_mcp_oauth_error: String,
     request_seq: u64,
+    pub(crate) staged_attachments: Vec<attachments::StagedAttachment>,
+    pub(crate) drop_stage: attachments::DropStageState,
+    attachment_seq: u64,
     #[allow(dead_code)]
     pub(crate) web: web::WebState,
 }
@@ -145,7 +148,7 @@ pub(crate) fn empty_snapshot() -> WorkspaceSnapshot {
         project_id: String::new(),
         project_name: "C1".to_owned(),
         owner_id: String::new(),
-        authority_state: "disconnected".to_owned(),
+        authority_state: AuthorityStateKind::Disconnected,
         epoch: 0.0,
         moved_to_label: String::new(),
         moved_to_owner: String::new(),
@@ -201,7 +204,7 @@ pub(crate) fn empty_snapshot() -> WorkspaceSnapshot {
     }
 }
 
-fn format_bytes(size: u64) -> String {
+pub(crate) fn format_bytes(size: u64) -> String {
     if size >= 1024 * 1024 {
         format!("{:.1} MB", size as f64 / (1024.0 * 1024.0))
     } else if size >= 1024 {
@@ -211,12 +214,12 @@ fn format_bytes(size: u64) -> String {
     }
 }
 
-fn format_authority_state(state: &AuthorityState) -> String {
+fn format_authority_state(state: &AuthorityState) -> AuthorityStateKind {
     match state {
-        AuthorityState::Active => "active".to_owned(),
-        AuthorityState::Freezing => "freezing".to_owned(),
-        AuthorityState::Fenced => "fenced".to_owned(),
-        AuthorityState::Staging => "staging".to_owned(),
+        AuthorityState::Active => AuthorityStateKind::Active,
+        AuthorityState::Freezing => AuthorityStateKind::Freezing,
+        AuthorityState::Fenced => AuthorityStateKind::Fenced,
+        AuthorityState::Staging => AuthorityStateKind::Staging,
     }
 }
 
@@ -541,63 +544,66 @@ fn current_epoch_ms_opt() -> Option<u64> {
 }
 
 fn format_auth_posture(
-    posture: &str,
+    posture: AuthPosture,
     secret_updated_at_ms: Option<u64>,
     ref_now_ms: Option<u64>,
     static_label: &str,
     none_label: &str,
-) -> (String, String) {
+) -> (String, StatusTone) {
     match posture {
-        "oauth" => ("OAuth".to_owned(), "success".to_owned()),
-        "static_secret" => {
+        AuthPosture::Oauth => ("OAuth".to_owned(), StatusTone::Success),
+        AuthPosture::StaticSecret => {
             let now_ms = current_epoch_ms_opt().or(ref_now_ms);
             let is_stale = match (secret_updated_at_ms, now_ms) {
                 (Some(updated), Some(now)) => now.saturating_sub(updated) >= STATIC_KEY_STALE_MS,
                 _ => false,
             };
             if is_stale {
-                (format!("{static_label} · stale"), "warning".to_owned())
+                (format!("{static_label} · stale"), StatusTone::Warning)
             } else {
-                (static_label.to_owned(), "secondary".to_owned())
+                (static_label.to_owned(), StatusTone::Secondary)
             }
         }
-        _ => (none_label.to_owned(), "muted".to_owned()),
+        AuthPosture::None => (none_label.to_owned(), StatusTone::Muted),
     }
 }
 
 fn mcp_server_view_to_row(s: McpServerView) -> McpServerRow {
     let secret_summary = format_secret_summary(&s);
     let oauth_status_label = format_oauth_status_label(&s);
+    let transport: McpTransport = s.transport.parse().unwrap_or(McpTransport::StreamableHttp);
+    let auth_mode: McpAuthMode = s.auth_mode.parse().unwrap_or(McpAuthMode::Static);
+    let auth_posture: AuthPosture = s.auth_posture.parse().unwrap_or(AuthPosture::None);
     let (auth_posture_label, auth_posture_tone) = format_auth_posture(
-        &s.auth_posture,
+        auth_posture,
         s.secret_updated_at_ms,
         Some(s.updated_at_ms),
         "Static key",
         "",
     );
     let (status_label, status_tone) = if !s.enabled {
-        ("Disabled".to_owned(), "muted".to_owned())
+        ("Disabled".to_owned(), StatusTone::Muted)
     } else if s
         .oauth_required_scope
         .as_deref()
         .is_some_and(|sc| !sc.trim().is_empty())
     {
-        ("Scope required".to_owned(), "warning".to_owned())
+        ("Scope required".to_owned(), StatusTone::Warning)
     } else if s.auth_required {
-        ("Auth required".to_owned(), "danger".to_owned())
+        ("Auth required".to_owned(), StatusTone::Danger)
     } else if s.schema_change_pending {
-        ("Schema changed".to_owned(), "warning".to_owned())
+        ("Schema changed".to_owned(), StatusTone::Warning)
     } else if s.last_error.as_deref().is_some_and(|e| !e.is_empty()) {
-        ("Sync error".to_owned(), "danger".to_owned())
+        ("Sync error".to_owned(), StatusTone::Danger)
     } else if s.last_synced_at_ms.is_some() {
         (
             format!("Synced · {} tool(s)", s.tool_count),
-            "success".to_owned(),
+            StatusTone::Success,
         )
-    } else if s.auth_mode == "oauth" && s.oauth_connected {
-        ("OAuth connected".to_owned(), "success".to_owned())
+    } else if auth_mode == McpAuthMode::Oauth && s.oauth_connected {
+        ("OAuth connected".to_owned(), StatusTone::Success)
     } else {
-        ("Not synced".to_owned(), "muted".to_owned())
+        ("Not synced".to_owned(), StatusTone::Muted)
     };
 
     let args_text = format_mcp_args(&s.args);
@@ -625,12 +631,12 @@ fn mcp_server_view_to_row(s: McpServerView) -> McpServerRow {
         server_id: s.server_id,
         name: s.name,
         enabled: s.enabled,
-        transport: s.transport,
+        transport,
         url: s.url.unwrap_or_default(),
         headers_text: format_header_lines(&s.headers),
         allow_private_network: s.allow_private_network,
-        auth_mode: s.auth_mode,
-        auth_posture: s.auth_posture,
+        auth_mode,
+        auth_posture,
         auth_posture_label,
         auth_posture_tone,
         oauth_available_hint: s.oauth_available_hint.unwrap_or(false),
@@ -681,11 +687,11 @@ fn compact_ts_signature(raw: &str) -> String {
 
 pub(crate) fn mcp_catalog_tool_to_row(t: McpCatalogToolView) -> McpCatalogToolRow {
     let (safety_label, safety_tone) = if t.destructive_hint {
-        ("destructive".to_owned(), "danger".to_owned())
+        ("destructive".to_owned(), StatusTone::Danger)
     } else if t.read_only_hint {
-        ("read-only".to_owned(), "success".to_owned())
+        ("read-only".to_owned(), StatusTone::Success)
     } else {
-        ("write".to_owned(), "warning".to_owned())
+        ("write".to_owned(), StatusTone::Warning)
     };
     McpCatalogToolRow {
         key: format!("{}::{}", t.server_id, t.tool_name),
@@ -956,7 +962,7 @@ pub(crate) fn assemble_workspace_from_responses(
             .map(|h| HostRow {
                 host_id: h.host_id,
                 name: h.name,
-                kind: h.kind,
+                kind: h.kind.parse().unwrap_or(HostKind::Core),
                 endpoint: h.endpoint,
             })
             .collect(),
@@ -967,13 +973,15 @@ pub(crate) fn assemble_workspace_from_responses(
         Some(C1Response::CredentialsListOk { providers }) => providers
             .into_iter()
             .map(|p| {
+                let auth_posture: AuthPosture =
+                    p.auth_posture.parse().unwrap_or(AuthPosture::None);
                 let (auth_posture_label, auth_posture_tone) = if p.credential_type.as_deref()
                     == Some("builtin")
                 {
-                    ("Built-in".to_owned(), "success".to_owned())
+                    ("Built-in".to_owned(), StatusTone::Success)
                 } else {
                     format_auth_posture(
-                        &p.auth_posture,
+                        auth_posture,
                         p.secret_updated_at_ms,
                         None,
                         "API Key",
@@ -984,7 +992,7 @@ pub(crate) fn assemble_workspace_from_responses(
                     provider_id: p.provider_id,
                     configured: p.configured,
                     credential_type: p.credential_type.unwrap_or_default(),
-                    auth_posture: p.auth_posture,
+                    auth_posture,
                     auth_posture_label,
                     auth_posture_tone,
                     oauth_available_hint: p.oauth_available_hint.unwrap_or(false),
@@ -1509,7 +1517,7 @@ pub(crate) fn assemble_workspace_from_responses(
             snap.moved_to_socket = t.socket;
         }
     } else {
-        snap.authority_state = "standby".to_owned();
+        snap.authority_state = AuthorityStateKind::Standby;
     }
 
     snap
@@ -1535,7 +1543,7 @@ fn unreachable_moved_snapshot(
     snap.project_id = project_id;
     snap.project_name = project_name;
     snap.owner_id = owner_id;
-    snap.authority_state = "unreachable".to_owned();
+    snap.authority_state = AuthorityStateKind::Unreachable;
     snap.epoch = moved_to.epoch as f64;
     snap.moved_to_label = format!("{} (e{})", moved_to.owner_id, moved_to.epoch);
     snap.moved_to_owner = moved_to.owner_id;
@@ -2038,11 +2046,17 @@ impl C1Client {
                 let content = arg_str(args, 1, source)?.to_owned();
                 let expected = arg_str(args, 2, source)?.to_owned();
                 let request_id = self.mint_request_id();
+                let attachments = self
+                    .staged_attachments
+                    .iter()
+                    .map(attachments::StagedAttachment::to_work_attachment)
+                    .collect();
                 C1Request::WorkSubmit {
                     project_id,
                     conversation_id: active_conv,
                     request_id,
                     content,
+                    attachments,
                     expected_draft: Some(expected),
                     local_time_iso,
                     timezone,
@@ -2554,6 +2568,7 @@ impl C1Client {
         self.mcp_catalog_tools.clear();
         self.mcp_catalog_last_query = None;
         self.move_secret_services.clear();
+        self.staged_attachments.clear();
         #[cfg(not(target_arch = "wasm32"))]
         {
             if let Some(prev) = self.active_mcp_oauth_loopback.take() {
@@ -2636,7 +2651,9 @@ impl C1Client {
     ) -> Value {
         match response {
             Ok(C1Response::Ok { data }) => {
-                if source == "createProject" {
+                if source == "submitMessage" {
+                    self.staged_attachments.clear();
+                } else if source == "createProject" {
                     if let Some(new_id) = data
                         .as_ref()
                         .and_then(|d| d.get("project"))
@@ -4210,7 +4227,7 @@ impl DataSource for C1Client {
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
-            ""
+            "fs.read doc:/"
         }
     }
 
@@ -4218,6 +4235,7 @@ impl DataSource for C1Client {
         match source {
             "loadWorkspace" => Ok(empty_snapshot().to_value()),
             "watchEvents" => Ok(web::live_event_value(0)),
+            "loadStagedAttachments" => Ok(Value::list(Vec::new())),
             _ => Err(DataError::Unavailable(format!(
                 "{source} is unavailable during build-time bake"
             ))),
@@ -4230,6 +4248,26 @@ impl DataSource for C1Client {
         source: &str,
         args: &[Value],
     ) -> Result<Answer, DataError> {
+        match source {
+            "loadStagedAttachments" => {
+                return Ok(Answer::Now(attachments::list_rows_value(
+                    &self.staged_attachments,
+                )));
+            }
+            "stageDroppedFiles" => {
+                return Ok(attachments::start_stage_dropped_files(
+                    &mut self.drop_stage,
+                    &self.staged_attachments,
+                    args,
+                ));
+            }
+            "removeStagedAttachment" => {
+                let id = arg_str(args, 0, source)?;
+                self.staged_attachments.retain(|a| a.id != id);
+                return Ok(Answer::Now(ok_ack()));
+            }
+            _ => {}
+        }
         #[cfg(target_arch = "wasm32")]
         {
             web::answer_web(self, source, args)
@@ -4252,15 +4290,31 @@ impl DataSource for C1Client {
         }
     }
 
-    #[cfg(target_arch = "wasm32")]
     fn parse(
         &mut self,
-        _store: &mut Store,
+        #[allow(unused_variables)] _store: &mut Store,
         source: &str,
-        args: &[Value],
+        #[allow(unused_variables)] args: &[Value],
         outcome: Outcome,
     ) -> Result<Answer, DataError> {
-        web::parse_web(self, source, args, outcome)
+        if source == "stageDroppedFiles" {
+            return Ok(attachments::handle_stage_outcome(
+                &mut self.drop_stage,
+                &mut self.staged_attachments,
+                &mut self.attachment_seq,
+                outcome,
+            ));
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            web::parse_web(self, source, args, outcome)
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            Err(DataError::Unavailable(format!(
+                "unexpected async outcome for native source {source}"
+            )))
+        }
     }
 
     fn native(&self) -> Option<Native> {
@@ -5148,12 +5202,12 @@ mod tests {
         assert_eq!(snap.mcp_servers.len(), 2);
         let w = &snap.mcp_servers[0];
         assert_eq!(w.status_label, "Schema changed");
-        assert_eq!(w.status_tone, "warning");
+        assert_eq!(w.status_tone, StatusTone::Warning);
         assert!(w.schema_change_pending);
         assert_eq!(w.secret_summary, "Bearer token · Headers (X-Api-Key)");
         let c = &snap.mcp_servers[1];
         assert_eq!(c.status_label, "Auth required");
-        assert_eq!(c.status_tone, "danger");
+        assert_eq!(c.status_tone, StatusTone::Danger);
         assert!(c.auth_required);
         assert_eq!(c.secret_summary, "Env (CRM_TOKEN)");
     }
@@ -5676,7 +5730,7 @@ mod tests {
             description: String::new(),
             ts_signature: String::new(),
             safety_label: "read-only".to_owned(),
-            safety_tone: "success".to_owned(),
+            safety_tone: StatusTone::Success,
         });
         assert!(
             Ack::from_value(
@@ -6503,5 +6557,164 @@ mod tests {
             p100 <= limit_ms,
             "client_data 5x projection p100 ({p100:.2}ms) exceeded {limit_ms:.1}ms budget"
         );
+    }
+
+    #[test]
+    fn named_contract_enums_roundtrip_wire_values() {
+        use shapes::{AttachmentKind, ThemeScheme};
+        assert_eq!("warning".parse::<StatusTone>().unwrap(), StatusTone::Warning);
+        assert_eq!(StatusTone::Danger.as_str(), "danger");
+        assert_eq!(
+            "static_secret".parse::<AuthPosture>().unwrap(),
+            AuthPosture::StaticSecret
+        );
+        assert_eq!(
+            "unauthenticated".parse::<AuthorityStateKind>().unwrap(),
+            AuthorityStateKind::Unauthenticated
+        );
+        assert_eq!(
+            "system".parse::<ThemeScheme>().unwrap(),
+            ThemeScheme::System
+        );
+        assert_eq!(
+            "streamable_http".parse::<McpTransport>().unwrap(),
+            McpTransport::StreamableHttp
+        );
+        assert_eq!("oauth".parse::<McpAuthMode>().unwrap(), McpAuthMode::Oauth);
+        assert_eq!("executor".parse::<HostKind>().unwrap(), HostKind::Executor);
+        assert_eq!(
+            "image".parse::<AttachmentKind>().unwrap(),
+            AttachmentKind::Image
+        );
+        let val = StatusTone::Success.to_value();
+        assert_eq!(StatusTone::from_value(&val).unwrap(), StatusTone::Success);
+    }
+
+    #[test]
+    fn dropped_files_stage_validate_submit_and_clear() {
+        let mut client = C1Client::default();
+        let mut store = Store::new("", std::iter::empty::<(String, Vec<u8>)>());
+        assert!(client.grants().contains("fs.read doc:/"));
+
+        // 1. Drop one UTF-8 text file, one 1x1 PNG image, one traversal handle, and one binary file.
+        let files = Value::list(vec![
+            Value::str("doc:/1/notes.md"),
+            Value::str("doc:/2/shot.png"),
+            Value::str("doc:/3/../escape.txt"),
+            Value::str("doc:/4/raw.bin"),
+        ]);
+        let ans = client
+            .answer(&mut store, "stageDroppedFiles", &[files])
+            .unwrap();
+        let Answer::Later(_) = ans else {
+            panic!("expected fs.stat for notes.md");
+        };
+
+        // notes.md stat -> readFile
+        let ans = client
+            .parse(
+                &mut store,
+                "stageDroppedFiles",
+                &[],
+                Outcome::Storage(br#"{"size":11,"isDirectory":false}"#.to_vec()),
+            )
+            .unwrap();
+        assert!(matches!(ans, Answer::Later(_)));
+        // "hello world" in base64 = aGVsbG8gd29ybGQ=
+        let ans = client
+            .parse(
+                &mut store,
+                "stageDroppedFiles",
+                &[],
+                Outcome::Storage(br#"{"base64":"aGVsbG8gd29ybGQ="}"#.to_vec()),
+            )
+            .unwrap();
+        assert!(matches!(ans, Answer::Later(_)), "should advance to shot.png");
+
+        // shot.png stat -> readFile
+        let ans = client
+            .parse(
+                &mut store,
+                "stageDroppedFiles",
+                &[],
+                Outcome::Storage(br#"{"size":67,"isDirectory":false}"#.to_vec()),
+            )
+            .unwrap();
+        assert!(matches!(ans, Answer::Later(_)));
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let ans = client
+            .parse(
+                &mut store,
+                "stageDroppedFiles",
+                &[],
+                Outcome::Storage(format!(r#"{{"base64":"{png_b64}"}}"#).into_bytes()),
+            )
+            .unwrap();
+        assert!(matches!(ans, Answer::Later(_)), "should advance to raw.bin");
+
+        // raw.bin stat -> readFile with NUL byte -> refused
+        let ans = client
+            .parse(
+                &mut store,
+                "stageDroppedFiles",
+                &[],
+                Outcome::Storage(br#"{"size":4,"isDirectory":false}"#.to_vec()),
+            )
+            .unwrap();
+        assert!(matches!(ans, Answer::Later(_)));
+        // [0x00, 0xff, 0x01, 0x02] in base64 = AP8BAg==
+        let ans = client
+            .parse(
+                &mut store,
+                "stageDroppedFiles",
+                &[],
+                Outcome::Storage(br#"{"base64":"AP8BAg=="}"#.to_vec()),
+            )
+            .unwrap();
+        let Answer::Now(val) = ans else {
+            panic!("expected final Ack");
+        };
+        let ack = Ack::from_value(&val).unwrap();
+        assert!(!ack.ok);
+        assert!(ack.error.contains("Refused invalid file handle"));
+        assert!(ack.error.contains("Unsupported binary file: raw.bin"));
+
+        // Both valid files ARE staged despite the skipped invalid ones.
+        assert_eq!(client.staged_attachments.len(), 2);
+        assert_eq!(client.staged_attachments[0].name, "notes.md");
+        assert_eq!(
+            client.staged_attachments[0].text.as_deref(),
+            Some("hello world")
+        );
+        assert_eq!(client.staged_attachments[1].name, "shot.png");
+        assert_eq!(
+            client.staged_attachments[1].data_base64.as_deref(),
+            Some(png_b64)
+        );
+
+        // 2. submitMessage packages attachments into C1Request::WorkSubmit and clears on Ok.
+        let req = client
+            .build_standard_rpc_request(
+                "submitMessage",
+                &[Value::str("p1"), Value::str("review these"), Value::str("review these")],
+                None,
+                None,
+            )
+            .unwrap();
+        match req {
+            C1Request::WorkSubmit { attachments, .. } => {
+                assert_eq!(attachments.len(), 2);
+                assert_eq!(attachments[0].name, "notes.md");
+                assert_eq!(attachments[1].mime_type, "image/png");
+            }
+            other => panic!("expected WorkSubmit, got {other:?}"),
+        }
+
+        let ack_val = client.apply_standard_rpc_response(
+            "submitMessage",
+            Ok(C1Response::Ok { data: None }),
+        );
+        assert!(Ack::from_value(&ack_val).unwrap().ok);
+        assert!(client.staged_attachments.is_empty());
     }
 }

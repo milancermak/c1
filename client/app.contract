@@ -11,6 +11,56 @@ routes nav
     feedback "/feedback"
     browser "/browser"
 
+enum StatusTone
+  "muted"
+  "secondary"
+  "success"
+  "warning"
+  "danger"
+
+enum AuthPosture
+  "none"
+  "static_secret"
+  "oauth"
+
+enum AuthorityStateKind
+  "disconnected"
+  "unauthenticated"
+  "unreachable"
+  "standby"
+  "active"
+  "freezing"
+  "fenced"
+  "staging"
+
+enum ThemeScheme
+  "system"
+  "light"
+  "dark"
+
+enum McpTransport
+  "streamable_http"
+  "stdio"
+
+enum McpAuthMode
+  "static"
+  "oauth"
+
+enum HostKind
+  "core"
+  "executor"
+
+enum AttachmentKind
+  "image"
+  "text"
+
+shape StagedAttachmentRow
+  id: string
+  name: string
+  kind: AttachmentKind
+  mimeType: string
+  sizeLabel: string
+
 shape ProjectRow
   id: string
   name: string
@@ -92,16 +142,16 @@ shape JobItem
 shape HostRow
   hostId: string
   name: string
-  kind: string
+  kind: HostKind
   endpoint: string
 
 shape ProviderRow
   providerId: string
   configured: bool
   credentialType: string
-  authPosture: string
+  authPosture: AuthPosture
   authPostureLabel: string
-  authPostureTone: string
+  authPostureTone: StatusTone
   oauthAvailableHint: bool
   supportsApiKey: bool
   supportsOAuth: bool
@@ -219,14 +269,14 @@ shape McpServerRow
   serverId: string
   name: string
   enabled: bool
-  transport: string
+  transport: McpTransport
   url: string
   headersText: string
   allowPrivateNetwork: bool
-  authMode: string
-  authPosture: string
+  authMode: McpAuthMode
+  authPosture: AuthPosture
   authPostureLabel: string
-  authPostureTone: string
+  authPostureTone: StatusTone
   oauthAvailableHint: bool
   oauthClientId: string
   oauthClientMetadataUrl: string
@@ -250,7 +300,7 @@ shape McpServerRow
   schemaChangedSummary: string
   toolCount: number
   statusLabel: string
-  statusTone: string
+  statusTone: StatusTone
   detailLabel: string
   lastError: string
 
@@ -261,7 +311,7 @@ shape McpCatalogToolRow
   description: string
   tsSignature: string
   safetyLabel: string
-  safetyTone: string
+  safetyTone: StatusTone
 
 shape MoveSecretService
   serverId: string
@@ -320,7 +370,7 @@ shape WorkspaceSnapshot
   projectId: string
   projectName: string
   ownerId: string
-  authorityState: string
+  authorityState: AuthorityStateKind
   epoch: number
   movedToLabel: string
   movedToOwner: string
@@ -429,7 +479,7 @@ shape McpOAuthFlowReply
   promptMessage: string
 
 component C1App
-  state themeScheme = "system" persist
+  state themeScheme: ThemeScheme = "system" persist
   state lightTheme = "c1-paper" persist
   state darkTheme = "c1-graphite" persist
   state browserOpen = false persist
@@ -571,15 +621,20 @@ component C1App
   state oauthPromptMessage = ""
   state oauthCodeInput = ""
   state authEpoch = 0
+  state attachmentsEpoch = 0
+  state composerDragOver = false
   state pairTokenInput = ""
   state actionError = ""
 
   resource liveEvents = watchEvents(authEpoch) as shape LiveEvent else empty()
   resource workspace = loadWorkspace(liveEvents.seq) as shape WorkspaceSnapshot else empty()
+  resource stagedAttachments = loadStagedAttachments(attachmentsEpoch) as shape StagedAttachmentRow[] else empty()
 
   mutation webPaired as shape Ack refreshes workspace then afterWebPair
   mutation webLoggedOut as shape Ack refreshes workspace then afterWebLogout
   mutation sent as shape Ack refreshes workspace then afterSubmit
+  mutation dropStaged as shape Ack queue refreshes stagedAttachments then afterAttachmentsChanged
+  mutation attachmentRemoved as shape Ack queue refreshes stagedAttachments then afterAttachmentRemoved
   mutation draftSaved as shape Ack
   mutation decided as shape Ack refreshes workspace then afterDecide
   mutation policyRevoked as shape Ack refreshes workspace then afterPolicyRevoke
@@ -650,7 +705,7 @@ component C1App
   derive lastMessageId = match workspace.messages.at(-1) { case some(m) => m.id, case none => "" }
   derive assistantMessages = workspace.messages.filter(m => not m.mine)
   derive lastAssistantText = match assistantMessages.at(-1) { case some(m) => m.text, case none => "" }
-  derive canSend = activeDraft.trim() == "/feedback" or (workspace.connected and not workspace.readOnly and not pending(sent) and activeDraft.trim() != "")
+  derive canSend = activeDraft.trim() == "/feedback" or (workspace.connected and not workspace.readOnly and not pending(sent) and (activeDraft.trim() != "" or stagedAttachments.length > 0))
   derive selectedRemoveLabel = pendingRemoveProvider == "" ? "Remove stored credential?" : `Remove ${pendingRemoveProvider} credential?`
   derive confirmRemovePrefLabel = pendingRemovePrefKey == "" ? "Remove communication preference?" : `Remove preference "${pendingRemovePrefKey}"?`
   derive confirmMoveLabel = pendingMoveHostName == "" ? "Move project?" : `Move ${workspace.projectName} to ${pendingMoveHostName}?`
@@ -717,8 +772,48 @@ component C1App
     if err != ""
       actionError = err
     else
+      attachmentsEpoch = attachmentsEpoch + 1
       if lastMessageId != ""
         scrollIntoView("transcript", lastMessageId, block="end")
+
+  action onComposerDragEnter
+    composerDragOver = true
+
+  action onComposerDragLeave
+    composerDragOver = false
+
+  action onComposerDrop(e: DragEvent)
+    composerDragOver = false
+    if e.files.length > 0
+      actionError = ""
+      send dropStaged = stageDroppedFiles(e.files)
+    else if e.url.trim() != ""
+      let droppedUrl = e.url.trim()
+      if droppedUrl.startsWith("https://") or droppedUrl.startsWith("http://")
+        actionError = ""
+        let nextDraft = activeDraft.trim() == "" ? droppedUrl : `${activeDraft}\n${droppedUrl}`
+        editDraft(nextDraft)
+      else
+        actionError = "Only http:// and https:// links can be dropped into the composer."
+    else if e.text.trim() != ""
+      actionError = ""
+      let droppedText = e.text.trim()
+      let nextDraft = activeDraft.trim() == "" ? droppedText : `${activeDraft}\n${droppedText}`
+      editDraft(nextDraft)
+
+  action removeComposerAttachment(id: string)
+    actionError = ""
+    send attachmentRemoved = removeStagedAttachment(id)
+
+  action afterAttachmentsChanged
+    let err = match dropStaged { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
+
+  action afterAttachmentRemoved
+    let err = match attachmentRemoved { case some(r) => r.error, case none => "" }
+    if err != ""
+      actionError = err
 
   action afterDecide
     let err = match decided { case some(r) => r.error, case none => "" }
@@ -790,6 +885,8 @@ component C1App
     let err = match projectSelected { case some(r) => r.error, case none => "" }
     if err != ""
       actionError = err
+    else
+      attachmentsEpoch = attachmentsEpoch + 1
 
   action pickChat(chatId: string)
     actionError = ""
@@ -1714,6 +1811,7 @@ component C1App
     if err != ""
       actionError = err
     else
+      attachmentsEpoch = attachmentsEpoch + 1
       nav = back(nav)
 
   action editExplainInput(v: string)
@@ -2041,7 +2139,7 @@ component C1App
       authEpoch = authEpoch + 1
       nav = back(nav)
 
-  action pickThemeScheme(mode: string)
+  action pickThemeScheme(mode: ThemeScheme)
     themeScheme = mode
     setScheme(mode)
 
@@ -2530,16 +2628,27 @@ component C1App
                                 text "Reply" font="-exact-subheadline" color="text.on-accent"
 
                   column align-items="center" padding="8px 24px 16px 24px"
-                    row width="100%" max-width="48rem" box-sizing="border-box" align-items="center" padding="6px 6px 6px 14px" border-radius=20
-                      background-color="surface.input" border="1px solid border.subtle" gap=8
-                      textarea id="composer" value=activeDraft input=editDraft key=composerKey rows=1 field-sizing="content" max-height=140
-                        placeholder="Message" aria-label="Message" testId="composer" flex=1 min-width=0 padding="6px 0"
-                        appearance="none" outline="none" border="none" background-color="transparent"
-                        readonly=workspace.readOnly
-                      button press=submitWork disabled=(not canSend) appearance="none" padding="6px 14px" border-radius=14
-                        background-color="accent.fill" opacity=(canSend ? 1 : 0.35)
-                        retainFocus=true aria-label="Send" title="Send" testId="send"
-                        text "Send" font="-exact-subheadline" color="text.on-accent"
+                    column width="100%" max-width="48rem" box-sizing="border-box" gap=6 testId="composer-drop-zone" drop=onComposerDrop dragenter=onComposerDragEnter dragleave=onComposerDragLeave
+                      if stagedAttachments.length > 0
+                        row gap=6 flex-wrap="wrap" align-items="center" testId="staged-attachments"
+                          for att in stagedAttachments key=att.id
+                            row align-items="center" gap=6 padding="4px 8px" border-radius=10 background-color="surface.elevated" border="1px solid border.subtle" testId=`staged-attachment-${att.id}`
+                              text (att.kind == "image" ? "IMG" : "FILE") font="-exact-caption2" color="accent.text"
+                              text att.name font="-exact-caption1" color="text.primary" line-clamp=1 max-width="14rem" testId=`staged-attachment-name-${att.id}`
+                              text att.sizeLabel font="-exact-caption2" color="text.secondary" testId=`staged-attachment-size-${att.id}`
+                              button press=removeComposerAttachment(att.id) appearance="none" padding="0 2px" background-color="transparent" aria-label=`Remove ${att.name}` testId=`staged-attachment-remove-${att.id}`
+                                text "×" font="-exact-caption1" color="text.secondary"
+                      row width="100%" box-sizing="border-box" align-items="center" padding="6px 6px 6px 14px" border-radius=20
+                        background-color=(composerDragOver ? "accent.soft" : "surface.input") border=(composerDragOver ? "1px solid accent.fill" : "1px solid border.subtle") gap=8
+                        textarea id="composer" value=activeDraft input=editDraft key=composerKey rows=1 field-sizing="content" max-height=140
+                          placeholder="Message" aria-label="Message" testId="composer" flex=1 min-width=0 padding="6px 0"
+                          appearance="none" outline="none" border="none" background-color="transparent"
+                          drop=onComposerDrop dragenter=onComposerDragEnter dragleave=onComposerDragLeave
+                          readonly=workspace.readOnly
+                        button press=submitWork disabled=(not canSend) appearance="none" padding="6px 14px" border-radius=14
+                          background-color="accent.fill" opacity=(canSend ? 1 : 0.35)
+                          retainFocus=true aria-label="Send" title="Send" testId="send"
+                          text "Send" font="-exact-subheadline" color="text.on-accent"
 
                 if browserOpen and (viewportWidth == 0 or viewportWidth >= 640)
                   column width="44%" min-width="22rem" max-width="44rem" min-height=0 border-left="1px solid border.subtle" background-color="surface.chrome" display="flex" flex-direction="column" testId="browser-pane"

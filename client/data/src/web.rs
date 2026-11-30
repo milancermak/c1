@@ -102,7 +102,7 @@ struct EventPayload {
 }
 
 pub(crate) fn web_grants() -> &'static str {
-    "net.fetch https:\nnet.fetch http:"
+    "net.fetch https:\nnet.fetch http:\nfs.read doc:/"
 }
 
 pub(crate) fn live_event_value(seq: u64) -> Value {
@@ -114,7 +114,7 @@ pub(crate) fn needs_auth_snapshot(client: &C1Client) -> shapes::WorkspaceSnapsho
     snap.is_web = true;
     snap.can_capture_screen = false;
     snap.needs_auth = true;
-    snap.authority_state = "unauthenticated".to_owned();
+    snap.authority_state = shapes::AuthorityStateKind::Unauthenticated;
     snap.glossary_candidates = client.glossary_candidates.clone();
     snap.mcp_catalog_tools = client.mcp_catalog_tools.clone();
     snap.move_secret_services = client.move_secret_services.clone();

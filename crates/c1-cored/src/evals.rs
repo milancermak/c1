@@ -1308,6 +1308,7 @@ async fn run_turn_and_handle_approvals(
             conversation_id: None,
             request_id: request_id.clone(),
             content: prompt,
+            attachments: Vec::new(),
             expected_draft: None,
             local_time_iso: None,
             timezone: None,

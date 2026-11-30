@@ -1235,6 +1235,18 @@ pub struct McpMoveSecretServiceView {
     pub secret_kinds: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkAttachment {
+    pub name: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_base64: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum C1Request {
@@ -1313,6 +1325,8 @@ pub enum C1Request {
         conversation_id: Option<String>,
         request_id: String,
         content: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<WorkAttachment>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_draft: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

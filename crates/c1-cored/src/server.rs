@@ -24,8 +24,8 @@ use c1_proto::core::{
     PendingQuestionView, PolicyRuleView, ProjectExecutorView, ProjectModuleHookSpec,
     ProjectModuleToolSpec, ProjectModuleView, ProjectStatusPayload, ProjectSummary,
     RecoveryItemView, RunFailureView, ScheduleView, StandbyPeerView, SubmissionView,
-    TimelineEventView, TrackedJobView, VerificationView, curated_egress_pack_views,
-    find_curated_egress_pack, normalize_egress_host_pattern,
+    TimelineEventView, TrackedJobView, VerificationView, WorkAttachment,
+    curated_egress_pack_views, find_curated_egress_pack, normalize_egress_host_pattern,
 };
 use c1_proto::identity::ComponentKeypair;
 use c1_proto::transport::{
@@ -33,8 +33,9 @@ use c1_proto::transport::{
     UnixRpcConnector, UnixRpcListener,
 };
 use rpi_ai::{
-    AssistantContentBlock, Credential, CredentialKind, Message, StopReason, ToolResultContentBlock,
-    UserContent, UserMessage, default_allowed_hosts_for_provider,
+    AssistantContentBlock, Credential, CredentialKind, ImageContent, Message, StopReason,
+    TextContent, ToolResultContentBlock, UserContent, UserContentBlock, UserMessage,
+    default_allowed_hosts_for_provider,
 };
 use rpi_codemode::{CodemodeSandbox, CodemodeSandboxOptions};
 use rpi_durable::{
@@ -4737,6 +4738,7 @@ impl C1CoreDaemon {
                 conversation_id,
                 request_id,
                 content,
+                attachments,
                 expected_draft,
                 local_time_iso,
                 timezone,
@@ -4746,6 +4748,7 @@ impl C1CoreDaemon {
                     conversation_id,
                     request_id,
                     content,
+                    attachments,
                     expected_draft,
                     local_time_iso,
                     timezone,
@@ -6605,8 +6608,15 @@ impl C1CoreDaemon {
         if clean_req_id.is_empty() {
             return error_resp("invalid_argument", "requestId must not be empty");
         }
-        if params.content.trim().is_empty() {
-            return error_resp("invalid_argument", "content must not be empty");
+        let validated_attachments = match validate_work_attachments(&params.attachments) {
+            Ok(v) => v,
+            Err(msg) => return error_resp("invalid_argument", msg),
+        };
+        if params.content.trim().is_empty() && validated_attachments.is_empty() {
+            return error_resp(
+                "invalid_argument",
+                "content or at least one attachment is required",
+            );
         }
 
         let conv_id = parse_conversation_id(params.conversation_id.as_deref());
@@ -6631,6 +6641,7 @@ impl C1CoreDaemon {
                 move |tx| {
                     let expected_draft = expected_draft.clone();
                     let content_raw = content_raw.clone();
+                    let validated_attachments = validated_attachments.clone();
                     let req_id = req_id_tx.clone();
                     let conv = conv_tx.clone();
                     let ctx = bg_tx.clone();
@@ -6666,17 +6677,14 @@ impl C1CoreDaemon {
                             &modules_map,
                             &mcp_servers_map,
                         );
-                        let final_text = if tail.is_empty() {
-                            content_raw
-                        } else {
-                            format!("{content_raw}\n\n{tail}")
-                        };
+                        let user_content =
+                            build_work_user_content(&content_raw, &validated_attachments, &tail);
 
                         let outcome = conv
                             .submit_in_tx(
                                 &tx,
                                 SubmitInputOptions {
-                                    content: UserContent::Text(final_text),
+                                    content: user_content,
                                     request_id: Some(req_id),
                                     when_busy: WhenBusy::FollowUp,
                                     when_idle: WhenIdle::Run,
@@ -11243,11 +11251,162 @@ impl WebGatewayDaemon for C1CoreDaemon {
 
 // ─── Parameter Structs (Enforcing <= 7 Arguments) ────────────────────────────
 
+const MAX_WORK_ATTACHMENTS: usize = 5;
+const MAX_WORK_TEXT_ATTACHMENT_BYTES: usize = 256 * 1024;
+const MAX_WORK_IMAGE_ATTACHMENT_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Clone)]
+enum ValidatedWorkAttachment {
+    Text {
+        name: String,
+        mime_type: String,
+        text: String,
+    },
+    Image {
+        name: String,
+        mime_type: String,
+        data_base64: String,
+    },
+}
+
+fn sanitize_attachment_name(raw: &str) -> Result<String, String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control() && *c != '<' && *c != '>' && *c != '"')
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return Err("attachment name must not be empty".to_owned());
+    }
+    Ok(trimmed.chars().take(160).collect())
+}
+
+fn validate_work_attachments(
+    attachments: &[WorkAttachment],
+) -> Result<Vec<ValidatedWorkAttachment>, String> {
+    if attachments.len() > MAX_WORK_ATTACHMENTS {
+        return Err(format!(
+            "at most {MAX_WORK_ATTACHMENTS} attachments are allowed per message"
+        ));
+    }
+    let mut out = Vec::with_capacity(attachments.len());
+    for att in attachments {
+        let name = sanitize_attachment_name(&att.name)?;
+        match (&att.text, &att.data_base64) {
+            (Some(text), None) => {
+                if text.len() > MAX_WORK_TEXT_ATTACHMENT_BYTES {
+                    return Err(format!(
+                        "text attachment '{name}' exceeds {} KiB limit",
+                        MAX_WORK_TEXT_ATTACHMENT_BYTES / 1024
+                    ));
+                }
+                let mime = if att.mime_type.trim().is_empty() {
+                    "text/plain".to_owned()
+                } else {
+                    att.mime_type.trim().chars().take(80).collect()
+                };
+                out.push(ValidatedWorkAttachment::Text {
+                    name,
+                    mime_type: mime,
+                    text: text.clone(),
+                });
+            }
+            (None, Some(b64)) => {
+                let mime = att.mime_type.trim().to_ascii_lowercase();
+                if !matches!(
+                    mime.as_str(),
+                    "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+                ) {
+                    return Err(format!(
+                        "unsupported image MIME type '{mime}' for attachment '{name}'"
+                    ));
+                }
+                let decoded = BASE64_STANDARD
+                    .decode(b64.as_bytes())
+                    .map_err(|_| format!("invalid base64 data for image attachment '{name}'"))?;
+                if decoded.is_empty() || decoded.len() > MAX_WORK_IMAGE_ATTACHMENT_BYTES {
+                    return Err(format!(
+                        "image attachment '{name}' must be between 1 B and {} MiB",
+                        MAX_WORK_IMAGE_ATTACHMENT_BYTES / (1024 * 1024)
+                    ));
+                }
+                out.push(ValidatedWorkAttachment::Image {
+                    name,
+                    mime_type: mime,
+                    data_base64: b64.clone(),
+                });
+            }
+            _ => {
+                return Err(format!(
+                    "attachment '{name}' must specify exactly one of text or dataBase64"
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn build_work_user_content(
+    content_raw: &str,
+    attachments: &[ValidatedWorkAttachment],
+    tail: &str,
+) -> UserContent {
+    let mut text_parts: Vec<String> = Vec::new();
+    let trimmed = content_raw.trim();
+    if !trimmed.is_empty() {
+        text_parts.push(content_raw.to_owned());
+    }
+    let mut image_blocks: Vec<UserContentBlock> = Vec::new();
+    let mut image_names: Vec<String> = Vec::new();
+    for att in attachments {
+        match att {
+            ValidatedWorkAttachment::Text {
+                name,
+                mime_type,
+                text,
+            } => {
+                text_parts.push(format!(
+                    "<attachment name=\"{name}\" mime=\"{mime_type}\">\n{text}\n</attachment>"
+                ));
+            }
+            ValidatedWorkAttachment::Image {
+                name,
+                mime_type,
+                data_base64,
+            } => {
+                image_names.push(name.clone());
+                image_blocks.push(UserContentBlock::Image(ImageContent {
+                    data: data_base64.clone(),
+                    mime_type: mime_type.clone(),
+                }));
+            }
+        }
+    }
+    if text_parts.is_empty() && !image_names.is_empty() {
+        text_parts.push(format!("Attached image(s): {}", image_names.join(", ")));
+    }
+    if !tail.is_empty() {
+        text_parts.push(tail.to_owned());
+    }
+    let full_text = text_parts.join("\n\n");
+    if image_blocks.is_empty() {
+        UserContent::Text(full_text)
+    } else {
+        let mut blocks = Vec::with_capacity(image_blocks.len() + 1);
+        if !full_text.is_empty() {
+            blocks.push(UserContentBlock::Text(TextContent::new(full_text)));
+        }
+        blocks.extend(image_blocks);
+        UserContent::Blocks(blocks)
+    }
+}
+
 struct WorkSubmitRpcParams {
     project_id: String,
     conversation_id: Option<String>,
     request_id: String,
     content: String,
+    attachments: Vec<WorkAttachment>,
     expected_draft: Option<String>,
     local_time_iso: Option<String>,
     timezone: Option<String>,
@@ -12413,5 +12572,74 @@ impl C1CoreDaemon {
         }
         self.note_mutation();
         C1Response::Ok { data: None }
+    }
+}
+
+#[cfg(test)]
+mod work_attachment_tests {
+    use super::*;
+
+    #[test]
+    fn validates_and_builds_multimodal_user_content_and_rejects_abuse() {
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let validated = validate_work_attachments(&[
+            WorkAttachment {
+                name: "notes.md".to_owned(),
+                mime_type: "text/markdown".to_owned(),
+                size_bytes: 5,
+                text: Some("hello".to_owned()),
+                data_base64: None,
+            },
+            WorkAttachment {
+                name: "shot.png".to_owned(),
+                mime_type: "image/png".to_owned(),
+                size_bytes: 67,
+                text: None,
+                data_base64: Some(png_b64.to_owned()),
+            },
+        ])
+        .unwrap();
+
+        let content = build_work_user_content("Check this", &validated, "");
+        assert!(matches!(content, UserContent::Blocks(_)));
+        if let UserContent::Blocks(blocks) = content {
+            assert_eq!(blocks.len(), 2);
+            assert!(matches!(&blocks[0], UserContentBlock::Text(_)));
+            if let UserContentBlock::Text(t) = &blocks[0] {
+                assert!(t.text.contains("Check this"));
+                assert!(
+                    t.text
+                        .contains("<attachment name=\"notes.md\" mime=\"text/markdown\">")
+                );
+                assert!(t.text.contains("hello"));
+            }
+            assert!(matches!(&blocks[1], UserContentBlock::Image(_)));
+            if let UserContentBlock::Image(img) = &blocks[1] {
+                assert_eq!(img.mime_type, "image/png");
+                assert_eq!(img.data, png_b64);
+            }
+        }
+
+        // Reject unsupported image MIME (SVG XSS vector).
+        let svg_err = validate_work_attachments(&[WorkAttachment {
+            name: "bad.svg".to_owned(),
+            mime_type: "image/svg+xml".to_owned(),
+            size_bytes: 10,
+            text: None,
+            data_base64: Some("PHN2Zz48L3N2Zz4=".to_owned()),
+        }]);
+        assert!(svg_err.is_err());
+
+        // Reject > MAX_WORK_ATTACHMENTS.
+        let too_many: Vec<WorkAttachment> = (0..=MAX_WORK_ATTACHMENTS)
+            .map(|i| WorkAttachment {
+                name: format!("f{i}.txt"),
+                mime_type: "text/plain".to_owned(),
+                size_bytes: 1,
+                text: Some("a".to_owned()),
+                data_base64: None,
+            })
+            .collect();
+        assert!(validate_work_attachments(&too_many).is_err());
     }
 }

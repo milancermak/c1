@@ -65,3 +65,27 @@ test "browser pane opens mobile sheet on narrow viewport and split pane on deskt
   tap "browser-pane-toggle"
   clock settle
   expect state browserOpen == false
+
+test "composer stages dropped files and images, inserts safe links, and removes attachments"
+  clock data
+  expect tree has "composer-drop-zone"
+  expect tree missing "staged-attachments"
+  tap "composer-drop-zone" drop file "fixtures/drop-note.txt" file "fixtures/drop-pixel.png"
+  clock settle
+  expect tree has "staged-attachments"
+  expect text "staged-attachment-name-att-1" == "drop-note.txt"
+  expect text "staged-attachment-name-att-2" == "drop-pixel.png"
+  tap "staged-attachment-remove-att-1"
+  clock settle
+  expect tree missing "staged-attachment-att-1"
+  expect text "staged-attachment-name-att-2" == "drop-pixel.png"
+  tap "staged-attachment-remove-att-2"
+  clock settle
+  expect tree missing "staged-attachments"
+  tap "composer-drop-zone" drop url "https://example.com/spec"
+  clock settle
+  expect state draft == "https://example.com/spec"
+  tap "composer-drop-zone" drop url "javascript:alert(1)"
+  clock settle
+  expect state draft == "https://example.com/spec"
+  expect state actionError == "Only http:// and https:// links can be dropped into the composer."
