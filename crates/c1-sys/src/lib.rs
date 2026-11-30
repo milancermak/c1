@@ -82,6 +82,8 @@ unsafe extern "C" {
     ) -> libc::c_int;
 }
 
+// RLIM_INFINITY equals rlim_t::MAX on Linux but is smaller (i64::MAX) on macOS.
+#[allow(clippy::unnecessary_min_or_max)]
 fn clamp_rlim_value(desired: u64, current: libc::rlim_t) -> libc::rlim_t {
     let desired_rlim =
         libc::rlim_t::try_from(desired).map_or(libc::RLIM_INFINITY, |v| v.min(libc::RLIM_INFINITY));
