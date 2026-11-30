@@ -137,6 +137,7 @@ fuzz_target!(|input: FrameFuzzInput| {
         action: "fs.read",
         idempotency_key: "README.md",
         payload_digest: "00",
+        expires_at_ms: 4_102_444_800_000,
         capabilities_digest: None,
     };
     let verify_res = fixed_verifier().verify_claims(&input.ticket_str, &claims);
