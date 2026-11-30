@@ -13,6 +13,7 @@ pub mod durable_sim;
 pub mod execd;
 pub mod fs_crash_sim;
 pub mod network;
+pub mod oauth_sim;
 pub mod rng;
 pub mod shrink;
 

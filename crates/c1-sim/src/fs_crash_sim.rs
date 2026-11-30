@@ -21,6 +21,9 @@ use c1_cored::authority::{
     sha256_bytes, stage_snapshot_sync, update_authority_sync,
 };
 use c1_cored::profile::{ProfileStore, UpsertPreferenceInput, UpsertProjectInput};
+use c1_cored::records::{
+    ProjectRecordsStore, RecordQueryOptions, RecordRetentionPolicy, RecordUpsertInput,
+};
 use c1_execd::jobs::RegistryActor;
 use c1_proto::core::{AuthorityState, MovedTarget};
 use c1_proto::exec::{JobRecord, JobState, SandboxTier};
@@ -36,6 +39,7 @@ pub struct FsCrashSimReport {
     pub execd_tmp_cleanups: usize,
     pub execd_corrupt_fail_closed: usize,
     pub readonly_dir_faults_handled: usize,
+    pub records_pinned_survivals: usize,
 }
 
 /// Runs a seeded filesystem & SQLite crash-fault simulation covering `c1-cored` authority
@@ -55,6 +59,7 @@ pub async fn run_fs_crash_simulation(seed: u64) -> Result<FsCrashSimReport, Stri
     let mut execd_tmp_cleanups = 0usize;
     let mut execd_corrupt_fail_closed = 0usize;
     let mut readonly_dir_faults_handled = 0usize;
+    let mut records_pinned_survivals = 0usize;
 
     // 1. Seed a valid project DB at epoch 1 and produce a verified snapshot at epoch 1.
     let initial = init_or_read_authority_sync(&db_path, project_id, "mac-core", 1)?;
@@ -395,6 +400,127 @@ pub async fn run_fs_crash_simulation(seed: u64) -> Result<FsCrashSimReport, Stri
         ));
     }
 
+    // 7. `c1_records` FTS5 durability, anti-bloat rejection, rolling retention prune, and
+    //    4-phase snapshot move survival (pinned = 1 records MUST survive both pruning and moves!).
+    let rec_dir = tmp.path().join("records-data");
+    std::fs::create_dir_all(&rec_dir).map_err(|e| format!("mkdir records-data: {e}"))?;
+    let rec_src_db = project_db_path(&rec_dir, "proj-records-src");
+    let _ = init_or_read_authority_sync(&rec_src_db, "proj-records-src", "mac-core", 1)?;
+    let rec_store = ProjectRecordsStore::open_lazy(&rec_src_db, false)?;
+    rec_store.ensure_schema().await?;
+
+    // Anti-bloat invariant: inline data-URI binary payloads MUST be rejected fail-closed!
+    let bloat_res = rec_store
+        .upsert(RecordUpsertInput {
+            module_id: "feed".to_owned(),
+            collection: "items".to_owned(),
+            external_id: "bloat-1".to_owned(),
+            title: "Bloat".to_owned(),
+            body: "data:image/png;base64,iVBORw0KGgo=".to_owned(),
+            author: "bot".to_owned(),
+            url: None,
+            attributes: serde_json::json!({}),
+            media: Vec::new(),
+            pinned: Some(false),
+            published_at_ms: None,
+        })
+        .await;
+    if bloat_res.is_ok() {
+        return Err(format!(
+            "seed {seed}: c1_records accepted disallowed inline data:image/ payload!"
+        ));
+    }
+
+    let pinned_token = format!("pinanchor{seed}");
+    let mut inputs = Vec::new();
+    let total_unpinned = 4 + rng.gen_range(4);
+    for idx in 0..total_unpinned {
+        inputs.push(RecordUpsertInput {
+            module_id: "feed".to_owned(),
+            collection: "items".to_owned(),
+            external_id: format!("unpinned-{idx}"),
+            title: format!("Ephemeral item {idx}"),
+            body: format!("transient feed body {idx}"),
+            author: "sim".to_owned(),
+            url: None,
+            attributes: serde_json::json!({ "idx": idx }),
+            media: Vec::new(),
+            pinned: Some(false),
+            published_at_ms: Some(1_000 + u64::try_from(idx).unwrap_or(0)),
+        });
+    }
+    inputs.push(RecordUpsertInput {
+        module_id: "feed".to_owned(),
+        collection: "items".to_owned(),
+        external_id: "pinned-keep".to_owned(),
+        title: format!("Pinned milestone {pinned_token}"),
+        body: format!("Must survive aggressive retention prune and project move ({pinned_token})"),
+        author: "operator".to_owned(),
+        url: None,
+        attributes: serde_json::json!({ "important": true }),
+        media: Vec::new(),
+        pinned: Some(true),
+        published_at_ms: Some(500),
+    });
+
+    // Aggressive retention policy (`max_unpinned_per_feed = 2`): must prune excess unpinned items
+    // while keeping `pinned-keep` intact!
+    let _ = rec_store
+        .upsert_batch(
+            inputs,
+            None,
+            RecordRetentionPolicy {
+                max_unpinned_per_feed: 2,
+                max_age_ms: 10_000,
+            },
+            Some(5_000),
+        )
+        .await?;
+    rec_store.close().await?;
+
+    // Checkpoint & stage `rec_src_db` onto a destination DB (simulating 4-phase project move)
+    // and verify FTS5 search still returns the pinned record and unpinned cap held!
+    let rec_snap = checkpoint_and_read_snapshot_sync(&rec_src_db)?;
+    let rec_dst_db = project_db_path(&rec_dir, "proj-records-dst");
+    let _ = stage_snapshot_sync(
+        &rec_dst_db,
+        "proj-records-src",
+        2,
+        "linux-core",
+        &rec_snap.bytes,
+        &rec_snap.sha256,
+    )?;
+    let dst_rec_store = ProjectRecordsStore::open_lazy(&rec_dst_db, true)?;
+    let fts_hits = dst_rec_store
+        .search(
+            &pinned_token,
+            RecordQueryOptions {
+                module_id: Some("feed".to_owned()),
+                collection: Some("items".to_owned()),
+                pinned_only: true,
+                limit: Some(10),
+            },
+        )
+        .await?;
+    let all_rows = dst_rec_store
+        .list(RecordQueryOptions {
+            module_id: Some("feed".to_owned()),
+            collection: Some("items".to_owned()),
+            pinned_only: false,
+            limit: Some(50),
+        })
+        .await?;
+    dst_rec_store.close().await?;
+
+    let unpinned_remaining = all_rows.iter().filter(|r| !r.pinned).count();
+    if fts_hits.len() != 1 || fts_hits[0].external_id != "pinned-keep" || unpinned_remaining > 2 {
+        return Err(format!(
+            "seed {seed}: c1_records FTS5/retention invariant failed after move (fts_hits={}, unpinned_remaining={unpinned_remaining})",
+            fts_hits.len()
+        ));
+    }
+    records_pinned_survivals += 1;
+
     Ok(FsCrashSimReport {
         seed,
         corrupt_stages_rejected,
@@ -403,5 +529,6 @@ pub async fn run_fs_crash_simulation(seed: u64) -> Result<FsCrashSimReport, Stri
         execd_tmp_cleanups,
         execd_corrupt_fail_closed,
         readonly_dir_faults_handled,
+        records_pinned_survivals,
     })
 }

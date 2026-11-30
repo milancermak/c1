@@ -21,6 +21,7 @@ use c1_sim::durable_sim::run_durable_simulation;
 use c1_sim::execd::{SimExecdNode, SimJobScript};
 use c1_sim::fs_crash_sim::run_fs_crash_simulation;
 use c1_sim::network::{FaultProfile, SimNetwork};
+use c1_sim::oauth_sim::run_oauth_and_proxy_simulation;
 use c1_sim::rng::SimRng;
 use c1_sim::shrink::shrink_trace;
 
@@ -361,6 +362,7 @@ async fn dst_filesystem_and_sqlite_crash_fault_recovery() {
     let mut total_torn_wal = 0usize;
     let mut total_execd_tmp = 0usize;
     let mut total_ro_faults = 0usize;
+    let mut total_records_pinned = 0usize;
 
     let seed_count = seeds.len();
     for seed in seeds {
@@ -372,6 +374,7 @@ async fn dst_filesystem_and_sqlite_crash_fault_recovery() {
         total_torn_wal += report.torn_wal_recoveries;
         total_execd_tmp += report.execd_tmp_cleanups;
         total_ro_faults += report.readonly_dir_faults_handled;
+        total_records_pinned += report.records_pinned_survivals;
     }
 
     if seed_count >= 10 {
@@ -380,7 +383,42 @@ async fn dst_filesystem_and_sqlite_crash_fault_recovery() {
         assert!(total_torn_wal > 0, "must exercise torn WAL recovery");
         assert!(total_execd_tmp > 0, "must exercise execd tmp cleanup & 0600 durability");
         assert!(total_ro_faults > 0, "must exercise EACCES read-only directory faults");
+        assert!(
+            total_records_pinned > 0,
+            "must exercise c1_records FTS5 pinned survival & rolling retention across move"
+        );
     }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dst_mcp_oauth_step_up_fencing_and_proxy_leases() {
+    let seeds = configured_seeds(40);
+    let mut total_ssrf = 0usize;
+    let mut total_step_ups = 0usize;
+    let mut total_valid_leases = 0usize;
+    let mut total_expired_rejected = 0usize;
+    let mut total_disconnect_fences = 0usize;
+
+    for seed in seeds {
+        let r1 = run_oauth_and_proxy_simulation(seed, 48)
+            .await
+            .unwrap_or_else(|err| panic!("DST OAuth failure on seed {seed}: {err}"));
+        let r2 = run_oauth_and_proxy_simulation(seed, 48)
+            .await
+            .unwrap_or_else(|err| panic!("DST OAuth replay failure on seed {seed}: {err}"));
+        assert_eq!(r1, r2, "OAuth DST must be 100% deterministic for seed {seed}");
+        total_ssrf += r1.ssrf_discoveries_blocked;
+        total_step_ups += r1.step_ups_verified;
+        total_valid_leases += r1.valid_leases_bound;
+        total_expired_rejected += r1.expired_leases_rejected;
+        total_disconnect_fences += r1.disconnect_fences_verified;
+    }
+
+    assert!(total_ssrf > 0);
+    assert!(total_step_ups > 0);
+    assert!(total_valid_leases > 0);
+    assert!(total_expired_rejected > 0);
+    assert!(total_disconnect_fences > 0);
 }
 
 #[test]
