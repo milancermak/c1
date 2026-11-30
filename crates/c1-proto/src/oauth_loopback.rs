@@ -172,22 +172,17 @@ impl OAuthLoopbackListener {
             .name("c1-oauth-loopback".to_owned())
             .spawn(move || {
                 let deadline = Instant::now() + timeout;
-                loop {
+                let outcome = loop {
                     if cancelled.load(Ordering::Acquire) {
-                        let _ = tx.send(Err("OAuth loopback listener cancelled".to_owned()));
-                        return;
+                        break Err("OAuth loopback listener cancelled".to_owned());
                     }
                     if Instant::now() >= deadline {
-                        let _ = tx.send(Err(
-                            "Timed out waiting for OAuth browser callback".to_owned(),
-                        ));
-                        return;
+                        break Err("Timed out waiting for OAuth browser callback".to_owned());
                     }
                     match listener.accept() {
                         Ok((stream, _peer)) => {
                             if cancelled.load(Ordering::Acquire) {
-                                let _ = tx.send(Err("OAuth loopback listener cancelled".to_owned()));
-                                return;
+                                break Err("OAuth loopback listener cancelled".to_owned());
                             }
                             if let Some(callback) = handle_connection(
                                 stream,
@@ -198,21 +193,19 @@ impl OAuthLoopbackListener {
                                 &cancelled,
                                 deadline,
                             ) {
-                                let _ = tx.send(Ok(callback));
-                                return;
+                                break Ok(callback);
                             }
                         }
                         Err(err) if err.kind() == ErrorKind::WouldBlock => {
                             thread::sleep(ACCEPT_POLL_INTERVAL);
                         }
                         Err(err) => {
-                            let _ = tx.send(Err(format!(
-                                "OAuth loopback listener accept error: {err}"
-                            )));
-                            return;
+                            break Err(format!("OAuth loopback listener accept error: {err}"));
                         }
                     }
-                }
+                };
+                drop(listener);
+                let _ = tx.send(outcome);
             })
             .map_err(|err| format!("Failed spawning OAuth loopback listener thread: {err}"))?;
 
