@@ -23,6 +23,7 @@ pub mod module_share;
 pub mod oauth;
 pub mod paths;
 pub mod profile;
+pub mod project_db;
 pub mod records;
 pub mod remote_job;
 pub mod security;

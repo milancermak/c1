@@ -406,7 +406,9 @@ pub async fn run_fs_crash_simulation(seed: u64) -> Result<FsCrashSimReport, Stri
     std::fs::create_dir_all(&rec_dir).map_err(|e| format!("mkdir records-data: {e}"))?;
     let rec_src_db = project_db_path(&rec_dir, "proj-records-src");
     let _ = init_or_read_authority_sync(&rec_src_db, "proj-records-src", "mac-core", 1)?;
-    let rec_store = ProjectRecordsStore::open_lazy(&rec_src_db, false)?;
+    let rec_store = ProjectRecordsStore::from_shared_db(
+        c1_cored::project_db::ProjectDb::open_lazy(&rec_src_db, false)?,
+    );
     rec_store.ensure_schema().await?;
 
     // Anti-bloat invariant: inline data-URI binary payloads MUST be rejected fail-closed!
@@ -490,7 +492,9 @@ pub async fn run_fs_crash_simulation(seed: u64) -> Result<FsCrashSimReport, Stri
         &rec_snap.bytes,
         &rec_snap.sha256,
     )?;
-    let dst_rec_store = ProjectRecordsStore::open_lazy(&rec_dst_db, true)?;
+    let dst_rec_store = ProjectRecordsStore::from_shared_db(
+        c1_cored::project_db::ProjectDb::open_lazy(&rec_dst_db, true)?,
+    );
     let fts_hits = dst_rec_store
         .search(
             &pinned_token,

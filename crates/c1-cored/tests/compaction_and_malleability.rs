@@ -830,7 +830,10 @@ async fn warm_prefix_fork_tool_call_falls_back_cleanly_to_cold_serialized_and_kv
 async fn project_memory_store_sqlite_fts5_bm25_ranking_filtering_triggers_and_delete() {
     let dir = tempfile::tempdir().unwrap();
     let sqlite_path = dir.path().join("project.sqlite");
-    let store = ProjectMemoryStore::open(&sqlite_path).unwrap();
+    let store = ProjectMemoryStore::from_shared_db(
+        c1_cored::project_db::ProjectDb::open(&sqlite_path).unwrap(),
+    );
+    store.ensure_schema().await.unwrap();
 
     let n1 = store
         .upsert(MemoryUpsertInput {
@@ -1156,7 +1159,10 @@ async fn malleability_harness_ask_questions_park_resume_council_verifier_and_exe
     let db_path = dir.path().join("malleability.sqlite");
     let mem_path = dir.path().join("memory.sqlite");
 
-    let memory = ProjectMemoryStore::open(&mem_path).unwrap();
+    let memory = ProjectMemoryStore::from_shared_db(
+        c1_cored::project_db::ProjectDb::open(&mem_path).unwrap(),
+    );
+    memory.ensure_schema().await.unwrap();
     let (faux, models, model_ref) = setup_plain_faux_models();
 
     let (exec_tx, mut exec_rx) = mpsc::unbounded_channel::<MockExecRecord>();

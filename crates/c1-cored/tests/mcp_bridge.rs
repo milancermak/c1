@@ -559,7 +559,10 @@ async fn streamable_http_mcp_server_catalog_fts5_invoke_and_rug_pull_detection()
 
     let tmp_dir = tempfile::tempdir().unwrap();
     let db_path = tmp_dir.path().join("project.sqlite");
-    let catalog = McpCatalogStore::open(&db_path).unwrap();
+    let catalog = McpCatalogStore::from_shared_db(
+        c1_cored::project_db::ProjectDb::open(&db_path).unwrap(),
+    );
+    catalog.ensure_schema().await.unwrap();
     let secrets: Arc<dyn McpSecretStore> = Arc::new(InMemoryMcpSecretStore::new());
     let clients = McpClientManager::new(McpClientManagerOptions::default());
 

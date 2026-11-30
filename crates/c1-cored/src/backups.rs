@@ -259,6 +259,7 @@ pub fn verify_project_backup_sync(
     let actual_sha = sha256_bytes(&bytes);
     let sha256_ok = actual_sha == meta.sha256;
 
+    #[allow(clippy::disallowed_methods)]
     let (integrity_ok, integrity_msg) = match Connection::open_with_flags(
         &sqlite_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,

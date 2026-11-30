@@ -2002,7 +2002,10 @@ async fn compaction_configure_overrides_and_codemode_model_only_callers() {
 
     let cm_db = tmp.path().join("cm-callers.sqlite");
     let mem_db = tmp.path().join("cm-mem.sqlite");
-    let memory = c1_cored::memory::ProjectMemoryStore::open(&mem_db).expect("open mem");
+    let memory = c1_cored::memory::ProjectMemoryStore::from_shared_db(
+        c1_cored::project_db::ProjectDb::open(&mem_db).expect("open mem"),
+    );
+    memory.ensure_schema().await.expect("ensure mem schema");
     let deps = c1_cored::malleability::ModuleRuntimeDeps::new(
         "proj-cm",
         memory,

@@ -383,6 +383,7 @@ struct ProfileDbWorker {
 }
 
 impl ProfileDbWorker {
+    #[allow(clippy::disallowed_methods)]
     fn open(db_path: &Path) -> Result<Self, String> {
         if let Some(parent) = db_path.parent()
             && !parent.as_os_str().is_empty()

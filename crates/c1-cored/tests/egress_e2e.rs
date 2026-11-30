@@ -1611,6 +1611,7 @@ done
             .join("projects")
             .join("proj-kv")
             .join("project.sqlite");
+        #[allow(clippy::disallowed_methods)]
         let conn = rusqlite::Connection::open_with_flags(
             &db_path,
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,

@@ -1,8 +1,8 @@
-//! Per-project SQLite FTS5 MCP tool catalog with deterministic rug-pull digesting on a dedicated worker thread.
+//! Per-project SQLite FTS5 MCP tool catalog with deterministic rug-pull digesting on [`ProjectDb`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rpi_codemode::{RenderToolOptions, ToolDeclaration, render_tool_sample};
 use rpi_durable::canonicalize_json_value;
@@ -10,7 +10,8 @@ use rusqlite::{Connection, types::Value as SqlValue};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value as JsonValue};
 use sha2::{Digest, Sha256};
-use tokio::sync::{mpsc, oneshot};
+
+use crate::project_db::{ProjectDb, ProjectSchemaSlot};
 
 const MCP_CATALOG_SCHEMA_SQL: &str = "
 CREATE TABLE IF NOT EXISTS c1_mcp_tools (
@@ -921,208 +922,54 @@ fn search_on_conn(
     Ok(rows)
 }
 
-// ─── Dedicated Worker-Thread Actor ───────────────────────────────────────────
+// ─── Shared ProjectDb Handle ─────────────────────────────────────────────────
 
-enum CatalogCmd {
-    EnsureSchema {
-        reply: oneshot::Sender<Result<(), String>>,
-    },
-    SyncServerTools {
-        server_id: String,
-        server_name: String,
-        tools: Vec<McpRawTool>,
-        reply: oneshot::Sender<Result<ServerCatalogDiff, String>>,
-    },
-    DeleteServerTools {
-        server_id: String,
-        reply: oneshot::Sender<Result<usize, String>>,
-    },
-    GetTool {
-        server_id: String,
-        tool_name: String,
-        reply: oneshot::Sender<Result<Option<CatalogToolRecord>, String>>,
-    },
-    FindToolsByName {
-        tool_name: String,
-        enabled_server_ids: Vec<String>,
-        limit: usize,
-        reply: oneshot::Sender<Result<Vec<CatalogToolRecord>, String>>,
-    },
-    ListServerTools {
-        server_id: String,
-        limit: usize,
-        reply: oneshot::Sender<Result<Vec<CatalogToolRecord>, String>>,
-    },
-    Search {
-        query: String,
-        options: CatalogSearchOptions,
-        reply: oneshot::Sender<Result<Vec<CatalogToolRecord>, String>>,
-    },
-    Close {
-        reply: oneshot::Sender<Result<(), String>>,
-    },
+fn ensure_catalog_schema_on_conn(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(MCP_CATALOG_SCHEMA_SQL)
+        .map_err(|err| format!("Failed initializing MCP catalog schema: {err}"))
 }
 
-enum CatalogDbTarget {
-    File(PathBuf),
-    Memory,
-}
-
-/// Per-project SQLite FTS5 MCP tool catalog owning a `rusqlite::Connection` on a dedicated
-/// background worker thread (`WAL` + `synchronous = FULL`), keeping MCP tool schemas out of
-/// static LLM prompt prefixes and detecting schema mutations ("rug pulls") deterministically.
-#[derive(Clone)]
+/// Per-project SQLite FTS5 MCP tool catalog backed by [`ProjectDb`] (`WAL` + `synchronous = FULL`),
+/// keeping MCP tool schemas out of static LLM prompt prefixes and detecting schema mutations
+/// ("rug pulls") deterministically.
+#[derive(Clone, Debug)]
 pub struct McpCatalogStore {
-    cmd_tx: mpsc::UnboundedSender<CatalogCmd>,
+    db: ProjectDb,
 }
 
 impl McpCatalogStore {
+    /// Attaches to a project's shared [`ProjectDb`] connection (preferred for production slots).
+    pub fn from_shared_db(db: ProjectDb) -> Self {
+        Self { db }
+    }
+
     pub fn open(db_path: impl Into<PathBuf>) -> Result<Self, String> {
-        Self::spawn_worker(CatalogDbTarget::File(db_path.into()))
+        let db = ProjectDb::open_with_init(
+            db_path.into(),
+            ProjectSchemaSlot::McpCatalog,
+            ensure_catalog_schema_on_conn,
+        )?;
+        Ok(Self { db })
     }
 
     pub fn in_memory() -> Result<Self, String> {
-        Self::spawn_worker(CatalogDbTarget::Memory)
-    }
-
-    fn spawn_worker(target: CatalogDbTarget) -> Result<Self, String> {
-        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<CatalogCmd>();
-        let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
-
-        std::thread::Builder::new()
-            .name("c1-mcp-catalog".to_owned())
-            .spawn(move || {
-                let open_res: Result<Connection, String> = (|| {
-                    let conn = match target {
-                        CatalogDbTarget::File(ref path) => {
-                            if let Some(parent) = path.parent()
-                                && !parent.as_os_str().is_empty()
-                            {
-                                std::fs::create_dir_all(parent).map_err(|err| {
-                                    format!(
-                                        "Failed creating parent directory for {:?}: {err}",
-                                        path
-                                    )
-                                })?;
-                            }
-                            Connection::open(path).map_err(|err| {
-                                format!("Failed opening MCP catalog SQLite DB {:?}: {err}", path)
-                            })?
-                        }
-                        CatalogDbTarget::Memory => Connection::open_in_memory().map_err(|err| {
-                            format!("Failed opening in-memory MCP catalog DB: {err}")
-                        })?,
-                    };
-                    conn.busy_timeout(Duration::from_millis(5000))
-                        .map_err(|err| format!("Failed configuring SQLite busy_timeout: {err}"))?;
-                    if matches!(target, CatalogDbTarget::File(_)) {
-                        conn.pragma_update(None, "journal_mode", "WAL")
-                            .map_err(|err| format!("Failed enabling WAL mode: {err}"))?;
-                        conn.pragma_update(None, "synchronous", "FULL")
-                            .map_err(|err| format!("Failed setting synchronous=FULL: {err}"))?;
-                    }
-                    conn.execute_batch(MCP_CATALOG_SCHEMA_SQL)
-                        .map_err(|err| format!("Failed initializing MCP catalog schema: {err}"))?;
-                    Ok(conn)
-                })();
-
-                let conn = match open_res {
-                    Ok(c) => {
-                        let _ = init_tx.send(Ok(()));
-                        c
-                    }
-                    Err(err) => {
-                        let _ = init_tx.send(Err(err));
-                        return;
-                    }
-                };
-
-                while let Some(cmd) = cmd_rx.blocking_recv() {
-                    match cmd {
-                        CatalogCmd::EnsureSchema { reply } => {
-                            let res = conn
-                                .execute_batch(MCP_CATALOG_SCHEMA_SQL)
-                                .map_err(|err| format!("Failed ensuring catalog schema: {err}"));
-                            let _ = reply.send(res);
-                        }
-                        CatalogCmd::SyncServerTools {
-                            server_id,
-                            server_name,
-                            tools,
-                            reply,
-                        } => {
-                            let res =
-                                sync_server_tools_on_conn(&conn, &server_id, &server_name, tools);
-                            let _ = reply.send(res);
-                        }
-                        CatalogCmd::DeleteServerTools { server_id, reply } => {
-                            let res = delete_server_tools_on_conn(&conn, &server_id);
-                            let _ = reply.send(res);
-                        }
-                        CatalogCmd::GetTool {
-                            server_id,
-                            tool_name,
-                            reply,
-                        } => {
-                            let res = get_tool_on_conn(&conn, &server_id, &tool_name);
-                            let _ = reply.send(res);
-                        }
-                        CatalogCmd::FindToolsByName {
-                            tool_name,
-                            enabled_server_ids,
-                            limit,
-                            reply,
-                        } => {
-                            let res = find_tools_by_name_on_conn(
-                                &conn,
-                                &tool_name,
-                                &enabled_server_ids,
-                                limit,
-                            );
-                            let _ = reply.send(res);
-                        }
-                        CatalogCmd::ListServerTools {
-                            server_id,
-                            limit,
-                            reply,
-                        } => {
-                            let res = list_server_tools_on_conn(&conn, &server_id, limit);
-                            let _ = reply.send(res);
-                        }
-                        CatalogCmd::Search {
-                            query,
-                            options,
-                            reply,
-                        } => {
-                            let res = search_on_conn(&conn, &query, &options);
-                            let _ = reply.send(res);
-                        }
-                        CatalogCmd::Close { reply } => {
-                            let close_res = conn
-                                .close()
-                                .map_err(|(_, err)| format!("Failed closing catalog DB: {err}"));
-                            let _ = reply.send(close_res);
-                            return;
-                        }
-                    }
-                }
-            })
-            .map_err(|err| format!("Failed spawning MCP catalog worker thread: {err}"))?;
-
-        init_rx
-            .recv()
-            .map_err(|_| "MCP catalog worker thread exited during initialization".to_owned())??;
-
-        Ok(Self { cmd_tx })
+        let db = ProjectDb::open_in_memory_with_init(
+            ProjectSchemaSlot::McpCatalog,
+            ensure_catalog_schema_on_conn,
+        )?;
+        Ok(Self { db })
     }
 
     pub async fn ensure_schema(&self) -> Result<(), String> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(CatalogCmd::EnsureSchema { reply: tx })
-            .map_err(|_| "McpCatalogStore worker closed".to_owned())?;
-        rx.await
-            .map_err(|_| "McpCatalogStore worker dropped reply".to_owned())?
+        self.db
+            .run(|state| {
+                let _ = state.ensure_writable(
+                    ProjectSchemaSlot::McpCatalog,
+                    ensure_catalog_schema_on_conn,
+                )?;
+                Ok(())
+            })
+            .await
     }
 
     pub async fn sync_server_tools(
@@ -1131,17 +978,17 @@ impl McpCatalogStore {
         server_name: &str,
         tools: Vec<McpRawTool>,
     ) -> Result<ServerCatalogDiff, String> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(CatalogCmd::SyncServerTools {
-                server_id: server_id.to_owned(),
-                server_name: server_name.to_owned(),
-                tools,
-                reply: tx,
+        let server_id = server_id.to_owned();
+        let server_name = server_name.to_owned();
+        self.db
+            .run(move |state| {
+                let conn = state.ensure_writable(
+                    ProjectSchemaSlot::McpCatalog,
+                    ensure_catalog_schema_on_conn,
+                )?;
+                sync_server_tools_on_conn(conn, &server_id, &server_name, tools)
             })
-            .map_err(|_| "McpCatalogStore worker closed".to_owned())?;
-        rx.await
-            .map_err(|_| "McpCatalogStore worker dropped reply".to_owned())?
+            .await
     }
 
     pub async fn replace_server_tools(
@@ -1154,15 +1001,16 @@ impl McpCatalogStore {
     }
 
     pub async fn delete_server_tools(&self, server_id: &str) -> Result<usize, String> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(CatalogCmd::DeleteServerTools {
-                server_id: server_id.to_owned(),
-                reply: tx,
+        let server_id = server_id.to_owned();
+        self.db
+            .run(move |state| {
+                let conn = state.ensure_writable(
+                    ProjectSchemaSlot::McpCatalog,
+                    ensure_catalog_schema_on_conn,
+                )?;
+                delete_server_tools_on_conn(conn, &server_id)
             })
-            .map_err(|_| "McpCatalogStore worker closed".to_owned())?;
-        rx.await
-            .map_err(|_| "McpCatalogStore worker dropped reply".to_owned())?
+            .await
     }
 
     pub async fn get_tool(
@@ -1170,16 +1018,21 @@ impl McpCatalogStore {
         server_id: &str,
         tool_name: &str,
     ) -> Result<Option<CatalogToolRecord>, String> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(CatalogCmd::GetTool {
-                server_id: server_id.to_owned(),
-                tool_name: tool_name.to_owned(),
-                reply: tx,
+        let server_id = server_id.to_owned();
+        let tool_name = tool_name.to_owned();
+        self.db
+            .run(move |state| {
+                let Some(conn) = state.ensure_readable(
+                    ProjectSchemaSlot::McpCatalog,
+                    "c1_mcp_tools",
+                    ensure_catalog_schema_on_conn,
+                )?
+                else {
+                    return Ok(None);
+                };
+                get_tool_on_conn(conn, &server_id, &tool_name)
             })
-            .map_err(|_| "McpCatalogStore worker closed".to_owned())?;
-        rx.await
-            .map_err(|_| "McpCatalogStore worker dropped reply".to_owned())?
+            .await
     }
 
     pub async fn find_tools_by_name(
@@ -1188,17 +1041,21 @@ impl McpCatalogStore {
         enabled_server_ids: &[String],
         limit: usize,
     ) -> Result<Vec<CatalogToolRecord>, String> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(CatalogCmd::FindToolsByName {
-                tool_name: tool_name.to_owned(),
-                enabled_server_ids: enabled_server_ids.to_vec(),
-                limit,
-                reply: tx,
+        let tool_name = tool_name.to_owned();
+        let enabled_server_ids = enabled_server_ids.to_vec();
+        self.db
+            .run(move |state| {
+                let Some(conn) = state.ensure_readable(
+                    ProjectSchemaSlot::McpCatalog,
+                    "c1_mcp_tools",
+                    ensure_catalog_schema_on_conn,
+                )?
+                else {
+                    return Ok(Vec::new());
+                };
+                find_tools_by_name_on_conn(conn, &tool_name, &enabled_server_ids, limit)
             })
-            .map_err(|_| "McpCatalogStore worker closed".to_owned())?;
-        rx.await
-            .map_err(|_| "McpCatalogStore worker dropped reply".to_owned())?
+            .await
     }
 
     pub async fn list_server_tools(
@@ -1206,16 +1063,20 @@ impl McpCatalogStore {
         server_id: &str,
         limit: usize,
     ) -> Result<Vec<CatalogToolRecord>, String> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(CatalogCmd::ListServerTools {
-                server_id: server_id.to_owned(),
-                limit,
-                reply: tx,
+        let server_id = server_id.to_owned();
+        self.db
+            .run(move |state| {
+                let Some(conn) = state.ensure_readable(
+                    ProjectSchemaSlot::McpCatalog,
+                    "c1_mcp_tools",
+                    ensure_catalog_schema_on_conn,
+                )?
+                else {
+                    return Ok(Vec::new());
+                };
+                list_server_tools_on_conn(conn, &server_id, limit)
             })
-            .map_err(|_| "McpCatalogStore worker closed".to_owned())?;
-        rx.await
-            .map_err(|_| "McpCatalogStore worker dropped reply".to_owned())?
+            .await
     }
 
     pub async fn search(
@@ -1223,16 +1084,20 @@ impl McpCatalogStore {
         query: &str,
         options: CatalogSearchOptions,
     ) -> Result<Vec<CatalogToolRecord>, String> {
-        let (tx, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(CatalogCmd::Search {
-                query: query.to_owned(),
-                options,
-                reply: tx,
+        let query = query.to_owned();
+        self.db
+            .run(move |state| {
+                let Some(conn) = state.ensure_readable(
+                    ProjectSchemaSlot::McpCatalog,
+                    "c1_mcp_tools",
+                    ensure_catalog_schema_on_conn,
+                )?
+                else {
+                    return Ok(Vec::new());
+                };
+                search_on_conn(conn, &query, &options)
             })
-            .map_err(|_| "McpCatalogStore worker closed".to_owned())?;
-        rx.await
-            .map_err(|_| "McpCatalogStore worker dropped reply".to_owned())?
+            .await
     }
 
     /// 4-parameter FTS5 BM25 catalog search (`query`, `server_id`, `include_schema`, `limit`)
@@ -1263,10 +1128,6 @@ impl McpCatalogStore {
     }
 
     pub async fn close(&self) -> Result<(), String> {
-        let (tx, rx) = oneshot::channel();
-        if self.cmd_tx.send(CatalogCmd::Close { reply: tx }).is_err() {
-            return Ok(());
-        }
-        rx.await.unwrap_or(Ok(()))
+        self.db.close().await
     }
 }

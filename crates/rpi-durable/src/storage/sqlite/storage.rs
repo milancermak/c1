@@ -67,6 +67,7 @@ fn scan_sql(start: ScanStart) -> (&'static str, i64, &'static str) {
 }
 
 impl SqliteWorker {
+    #[allow(clippy::disallowed_methods)]
     fn open(
         path: &str,
         options: &SqliteOpenOptions,

@@ -1472,26 +1472,15 @@ async fn open_project_slot_inner(
     let sqlite_storage = open_hardened_project_storage(&db_path, read_only).await?;
     let gated_storage = GatedStorage::new(sqlite_storage);
 
-    let memory = ProjectMemoryStore::open_lazy(&db_path, read_only)?;
+    // At most 2 persistent SQLite connections per project: rpi-durable above + one shared ProjectDb.
+    let project_db = crate::project_db::ProjectDb::open_lazy(&db_path, read_only)?;
+    let memory = ProjectMemoryStore::from_shared_db(project_db.clone());
+    let records = ProjectRecordsStore::from_shared_db(project_db.clone());
+    let mcp_catalog = McpCatalogStore::from_shared_db(project_db);
     if !read_only {
         memory.ensure_schema().await?;
-    }
-
-    let records = ProjectRecordsStore::open_lazy(&db_path, read_only)?;
-    if !read_only {
         records.ensure_schema().await?;
-    }
-
-    let mcp_catalog = if read_only && !db_path.exists() {
-        McpCatalogStore::in_memory()?
-    } else {
-        match McpCatalogStore::open(&db_path) {
-            Ok(store) => store,
-            Err(_) if read_only => McpCatalogStore::in_memory()?,
-            Err(err) => return Err(err),
-        }
-    };
-    if !read_only {
+        mcp_catalog.ensure_schema().await?;
         let _ = mcp_catalog
             .replace_server_tools(
                 "c1.browser",

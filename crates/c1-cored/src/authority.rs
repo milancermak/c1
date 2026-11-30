@@ -287,6 +287,7 @@ fn query_singleton_authority(conn: &Connection) -> Result<Option<AuthorityRecord
     raw.map(decode_authority_row).transpose()
 }
 
+#[allow(clippy::disallowed_methods)]
 fn open_rw_conn(db_path: &Path) -> Result<Connection, String> {
     if let Some(parent) = db_path.parent()
         && !parent.as_os_str().is_empty()
@@ -336,6 +337,7 @@ pub async fn open_hardened_project_storage(
     .map_err(|e| e.to_string())
 }
 
+#[allow(clippy::disallowed_methods)]
 pub fn read_authority_sync(db_path: &Path) -> Result<Option<AuthorityRecord>, String> {
     if !db_path.exists() {
         return Ok(None);
@@ -473,6 +475,7 @@ pub fn read_live_snapshot_copy_sync(db_path: &Path) -> Result<SnapshotBytes, Str
         .ok_or_else(|| format!("non-UTF-8 temp snapshot path: {}", temp_copy.display()))?
         .to_owned();
 
+    #[allow(clippy::disallowed_methods)]
     let conn = Connection::open_with_flags(
         db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,

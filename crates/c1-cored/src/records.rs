@@ -1,20 +1,21 @@
 //! Shared per-project structured feed & curation store (`c1_records` + `c1_records_fts` FTS5).
 //!
-//! Modeled on `memory.rs`: runs on a dedicated OS worker thread owning `rusqlite::Connection`
-//! via lock-free `mpsc`/`oneshot` channels (zero `Mutex`/`RwLock`), enforces strict anti-bloat
-//! payload hygiene (rejecting inline base64/data-URI media and raw HTML dumps), optionally
-//! validates `attributes_json` against an `rpi_schema::Schema`, and runs automatic rolling
-//! retention pruning for unpinned feed items while preserving `pinned = 1` items forever.
+//! Shares the project's single C1 SQLite connection actor (`ProjectDb`, `WAL` + `synchronous = FULL`,
+//! zero `Mutex`/`RwLock`), enforces strict anti-bloat payload hygiene (rejecting inline base64/data-URI
+//! media and raw HTML dumps), optionally validates `attributes_json` against an `rpi_schema::Schema`,
+//! and runs automatic rolling retention pruning for unpinned feed items while preserving `pinned = 1`
+//! items forever.
 
-use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rpi_schema::{CompileOptions, JsonSchema, ParseResult, compile, format_validation_path};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
-use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
+
+use crate::project_db::{ProjectDb, ProjectSchemaSlot};
 
 pub const DEFAULT_MAX_UNPINNED_PER_FEED: usize = 5_000;
 pub const DEFAULT_UNPINNED_RETENTION_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
@@ -168,52 +169,6 @@ impl Default for RecordRetentionPolicy {
     }
 }
 
-enum RecordsBackendTarget {
-    InMemory,
-    File { path: PathBuf, read_only: bool },
-}
-
-enum RecordsCmd {
-    EnsureSchema {
-        reply: oneshot::Sender<Result<(), String>>,
-    },
-    UpsertBatch {
-        inputs: Vec<RecordUpsertInput>,
-        attributes_schema: Option<Box<JsonSchema>>,
-        retention: RecordRetentionPolicy,
-        now_override_ms: Option<u64>,
-        reply: oneshot::Sender<Result<Vec<ProjectRecordView>, String>>,
-    },
-    SetPinned {
-        record_id: String,
-        pinned: bool,
-        reply: oneshot::Sender<Result<Option<ProjectRecordView>, String>>,
-    },
-    Delete {
-        record_id: String,
-        reply: oneshot::Sender<Result<bool, String>>,
-    },
-    List {
-        options: RecordQueryOptions,
-        reply: oneshot::Sender<Result<Vec<ProjectRecordView>, String>>,
-    },
-    Search {
-        query: String,
-        options: RecordQueryOptions,
-        reply: oneshot::Sender<Result<Vec<ProjectRecordView>, String>>,
-    },
-    Prune {
-        module_id: String,
-        collection: String,
-        policy: RecordRetentionPolicy,
-        now_ms: u64,
-        reply: oneshot::Sender<Result<usize, String>>,
-    },
-    Close {
-        reply: oneshot::Sender<Result<(), String>>,
-    },
-}
-
 fn current_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -340,46 +295,9 @@ fn sanitize_fts_query(input: &str) -> Option<String> {
     }
 }
 
-fn open_connection(target: &RecordsBackendTarget) -> Result<(Connection, bool), String> {
-    match target {
-        RecordsBackendTarget::InMemory => {
-            let conn = Connection::open_in_memory()
-                .map_err(|e| format!("in-memory records open: {e}"))?;
-            conn.execute_batch(RECORDS_SCHEMA_SQL)
-                .map_err(|e| format!("in-memory records schema: {e}"))?;
-            Ok((conn, false))
-        }
-        RecordsBackendTarget::File { path, read_only } => {
-            if *read_only {
-                let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-                let conn = Connection::open_with_flags(path, flags)
-                    .map_err(|e| format!("read-only records open: {e}"))?;
-                let _ = conn.busy_timeout(Duration::from_millis(5_000));
-                Ok((conn, true))
-            } else {
-                let conn =
-                    Connection::open(path).map_err(|e| format!("records sqlite open: {e}"))?;
-                let _ = conn.busy_timeout(Duration::from_millis(5_000));
-                let _ = conn.pragma_update(None, "journal_mode", "WAL");
-                let _ = conn.pragma_update(None, "synchronous", "NORMAL");
-                conn.execute_batch(RECORDS_SCHEMA_SQL)
-                    .map_err(|e| format!("records schema init: {e}"))?;
-                Ok((conn, false))
-            }
-        }
-    }
-}
-
-fn table_exists(conn: &Connection, name: &str) -> bool {
-    conn.query_row(
-        "SELECT 1 FROM sqlite_master WHERE type IN ('table', 'view') AND name = ?1 LIMIT 1",
-        params![name],
-        |_| Ok(()),
-    )
-    .optional()
-    .ok()
-    .flatten()
-    .is_some()
+fn ensure_records_schema_on_conn(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(RECORDS_SCHEMA_SQL)
+        .map_err(|e| format!("records schema init: {e}"))
 }
 
 fn row_to_view(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectRecordView> {
@@ -443,353 +361,40 @@ fn prune_feed_in_tx(
     Ok(deleted)
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct ProjectRecordsStore {
-    tx: mpsc::UnboundedSender<RecordsCmd>,
-}
-
-impl std::fmt::Debug for ProjectRecordsStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ProjectRecordsStore")
-            .finish_non_exhaustive()
-    }
+    db: ProjectDb,
 }
 
 impl ProjectRecordsStore {
+    /// Attaches to a project's shared [`ProjectDb`] connection (preferred for production slots).
+    pub fn from_shared_db(db: ProjectDb) -> Self {
+        Self { db }
+    }
+
     pub fn in_memory() -> Result<Self, String> {
-        Ok(Self::spawn_worker(RecordsBackendTarget::InMemory))
+        let db = ProjectDb::open_in_memory_with_init(
+            ProjectSchemaSlot::Records,
+            ensure_records_schema_on_conn,
+        )?;
+        Ok(Self { db })
     }
 
     pub fn open_lazy(path: impl AsRef<Path>, read_only: bool) -> Result<Self, String> {
-        Ok(Self::spawn_worker(RecordsBackendTarget::File {
-            path: path.as_ref().to_path_buf(),
-            read_only,
-        }))
-    }
-
-    fn spawn_worker(target: RecordsBackendTarget) -> Self {
-        let (tx, mut rx) = mpsc::unbounded_channel::<RecordsCmd>();
-        std::thread::spawn(move || {
-            let mut lazy_conn: Option<(Connection, bool)> = None;
-
-            fn ensure_conn<'a>(
-                slot: &'a mut Option<(Connection, bool)>,
-                target: &RecordsBackendTarget,
-            ) -> Result<&'a mut (Connection, bool), String> {
-                if slot.is_none() {
-                    *slot = Some(open_connection(target)?);
-                }
-                slot.as_mut()
-                    .ok_or_else(|| "records sqlite connection unavailable".to_owned())
-            }
-
-            while let Some(cmd) = rx.blocking_recv() {
-                match cmd {
-                    RecordsCmd::EnsureSchema { reply } => {
-                        let res = ensure_conn(&mut lazy_conn, &target).map(|_| ());
-                        let _ = reply.send(res);
-                    }
-                    RecordsCmd::UpsertBatch {
-                        inputs,
-                        attributes_schema,
-                        retention,
-                        now_override_ms,
-                        reply,
-                    } => {
-                        let res = (|| -> Result<Vec<ProjectRecordView>, String> {
-                            let (conn, ro) = ensure_conn(&mut lazy_conn, &target)?;
-                            if *ro {
-                                return Err("project records store is read-only".to_owned());
-                            }
-                            let now_ms = now_override_ms.unwrap_or_else(current_unix_ms);
-                            let now_i64 = i64::try_from(now_ms).unwrap_or(i64::MAX);
-                            let mut validated = Vec::with_capacity(inputs.len());
-                            for item in &inputs {
-                                let (attrs_raw, media_raw) =
-                                    validate_record_input(item, attributes_schema.as_deref())?;
-                                validated.push((attrs_raw, media_raw));
-                            }
-
-                            let tx_db = conn
-                                .transaction_with_behavior(TransactionBehavior::Immediate)
-                                .map_err(|e| format!("records tx begin: {e}"))?;
-                            let mut out = Vec::with_capacity(inputs.len());
-                            let mut touched_feeds: std::collections::BTreeSet<(String, String)> =
-                                std::collections::BTreeSet::new();
-
-                            for (item, (attrs_raw, media_raw)) in inputs.into_iter().zip(validated)
-                            {
-                                let mod_id = item.module_id.trim().to_owned();
-                                let coll = item.collection.trim().to_owned();
-                                let ext_id = item.external_id.trim().to_owned();
-                                touched_feeds.insert((mod_id.clone(), coll.clone()));
-
-                                let existing: Option<(String, i64, i64)> = tx_db
-                                    .query_row(
-                                        "SELECT record_id, pinned, ingested_at_ms
-                                         FROM c1_records
-                                         WHERE module_id = ?1 AND collection = ?2 AND external_id = ?3",
-                                        params![mod_id, coll, ext_id],
-                                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                                    )
-                                    .optional()
-                                    .map_err(|e| format!("records lookup: {e}"))?;
-
-                                let (rec_id, pinned_flag, ingested_i64) = match existing {
-                                    Some((rid, prev_pin, prev_ing)) => {
-                                        let next_pin = match item.pinned {
-                                            Some(true) => 1_i64,
-                                            Some(false) => 0_i64,
-                                            None => prev_pin,
-                                        };
-                                        (rid, next_pin, prev_ing)
-                                    }
-                                    None => (
-                                        short_record_id(),
-                                        i64::from(item.pinned.unwrap_or(false)),
-                                        now_i64,
-                                    ),
-                                };
-                                let pub_i64 =
-                                    item.published_at_ms.and_then(|v| i64::try_from(v).ok());
-
-                                tx_db
-                                    .execute(
-                                        "INSERT INTO c1_records (
-                                            record_id, module_id, collection, external_id,
-                                            title, body, author, url, attributes_json, media_json,
-                                            pinned, published_at_ms, ingested_at_ms, updated_at_ms
-                                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
-                                         ON CONFLICT(module_id, collection, external_id) DO UPDATE SET
-                                            title = excluded.title,
-                                            body = excluded.body,
-                                            author = excluded.author,
-                                            url = excluded.url,
-                                            attributes_json = excluded.attributes_json,
-                                            media_json = excluded.media_json,
-                                            pinned = excluded.pinned,
-                                            published_at_ms = excluded.published_at_ms,
-                                            updated_at_ms = excluded.updated_at_ms",
-                                        params![
-                                            rec_id,
-                                            mod_id,
-                                            coll,
-                                            ext_id,
-                                            item.title,
-                                            item.body,
-                                            item.author,
-                                            item.url,
-                                            attrs_raw,
-                                            media_raw,
-                                            pinned_flag,
-                                            pub_i64,
-                                            ingested_i64,
-                                            now_i64
-                                        ],
-                                    )
-                                    .map_err(|e| format!("records upsert: {e}"))?;
-
-                                out.push(ProjectRecordView {
-                                    record_id: rec_id,
-                                    module_id: mod_id,
-                                    collection: coll,
-                                    external_id: ext_id,
-                                    title: item.title,
-                                    body: item.body,
-                                    author: item.author,
-                                    url: item.url,
-                                    attributes: item.attributes,
-                                    media: item.media,
-                                    pinned: pinned_flag != 0,
-                                    published_at_ms: item.published_at_ms,
-                                    ingested_at_ms: u64::try_from(ingested_i64).unwrap_or(now_ms),
-                                    updated_at_ms: now_ms,
-                                });
-                            }
-
-                            for (m_id, c_id) in touched_feeds {
-                                prune_feed_in_tx(&tx_db, &m_id, &c_id, retention, now_ms)?;
-                            }
-
-                            tx_db
-                                .commit()
-                                .map_err(|e| format!("records tx commit: {e}"))?;
-                            Ok(out)
-                        })();
-                        let _ = reply.send(res);
-                    }
-                    RecordsCmd::SetPinned {
-                        record_id,
-                        pinned,
-                        reply,
-                    } => {
-                        let res = (|| -> Result<Option<ProjectRecordView>, String> {
-                            let (conn, ro) = ensure_conn(&mut lazy_conn, &target)?;
-                            if *ro {
-                                return Err("project records store is read-only".to_owned());
-                            }
-                            let now_i64 = i64::try_from(current_unix_ms()).unwrap_or(i64::MAX);
-                            conn.execute(
-                                "UPDATE c1_records SET pinned = ?1, updated_at_ms = ?2 WHERE record_id = ?3",
-                                params![i64::from(pinned), now_i64, record_id],
-                            )
-                            .map_err(|e| format!("records set_pinned: {e}"))?;
-                            conn.query_row(
-                                "SELECT record_id, module_id, collection, external_id, title, body,
-                                        author, url, attributes_json, media_json, pinned,
-                                        published_at_ms, ingested_at_ms, updated_at_ms
-                                 FROM c1_records WHERE record_id = ?1",
-                                params![record_id],
-                                row_to_view,
-                            )
-                            .optional()
-                            .map_err(|e| format!("records fetch after pin: {e}"))
-                        })();
-                        let _ = reply.send(res);
-                    }
-                    RecordsCmd::Delete { record_id, reply } => {
-                        let res = (|| -> Result<bool, String> {
-                            let (conn, ro) = ensure_conn(&mut lazy_conn, &target)?;
-                            if *ro {
-                                return Err("project records store is read-only".to_owned());
-                            }
-                            let n = conn
-                                .execute(
-                                    "DELETE FROM c1_records WHERE record_id = ?1",
-                                    params![record_id],
-                                )
-                                .map_err(|e| format!("records delete: {e}"))?;
-                            Ok(n > 0)
-                        })();
-                        let _ = reply.send(res);
-                    }
-                    RecordsCmd::List { options, reply } => {
-                        let res = (|| -> Result<Vec<ProjectRecordView>, String> {
-                            let (conn, ro) = ensure_conn(&mut lazy_conn, &target)?;
-                            if *ro && !table_exists(conn, "c1_records") {
-                                return Ok(Vec::new());
-                            }
-                            let lim = i64::try_from(options.limit.unwrap_or(50).clamp(1, 500))
-                                .unwrap_or(50);
-                            let mut stmt = conn
-                                .prepare(
-                                    "SELECT record_id, module_id, collection, external_id, title, body,
-                                            author, url, attributes_json, media_json, pinned,
-                                            published_at_ms, ingested_at_ms, updated_at_ms
-                                     FROM c1_records
-                                     WHERE (?1 IS NULL OR module_id = ?1)
-                                       AND (?2 IS NULL OR collection = ?2)
-                                       AND (?3 = 0 OR pinned = 1)
-                                     ORDER BY ingested_at_ms DESC, record_id DESC
-                                     LIMIT ?4",
-                                )
-                                .map_err(|e| format!("records list prepare: {e}"))?;
-                            let rows = stmt
-                                .query_map(
-                                    params![
-                                        options.module_id,
-                                        options.collection,
-                                        i64::from(options.pinned_only),
-                                        lim
-                                    ],
-                                    row_to_view,
-                                )
-                                .map_err(|e| format!("records list query: {e}"))?;
-                            rows.collect::<Result<Vec<_>, _>>()
-                                .map_err(|e| format!("records list row: {e}"))
-                        })();
-                        let _ = reply.send(res);
-                    }
-                    RecordsCmd::Search {
-                        query,
-                        options,
-                        reply,
-                    } => {
-                        let res = (|| -> Result<Vec<ProjectRecordView>, String> {
-                            let (conn, ro) = ensure_conn(&mut lazy_conn, &target)?;
-                            if *ro && !table_exists(conn, "c1_records_fts") {
-                                return Ok(Vec::new());
-                            }
-                            let Some(fts_expr) = sanitize_fts_query(&query) else {
-                                return Ok(Vec::new());
-                            };
-                            let lim = i64::try_from(options.limit.unwrap_or(25).clamp(1, 200))
-                                .unwrap_or(25);
-                            let mut stmt = conn
-                                .prepare(
-                                    "SELECT r.record_id, r.module_id, r.collection, r.external_id,
-                                            r.title, r.body, r.author, r.url, r.attributes_json,
-                                            r.media_json, r.pinned, r.published_at_ms,
-                                            r.ingested_at_ms, r.updated_at_ms
-                                     FROM c1_records_fts f
-                                     JOIN c1_records r ON r.rowid = f.rowid
-                                     WHERE c1_records_fts MATCH ?1
-                                       AND (?2 IS NULL OR r.module_id = ?2)
-                                       AND (?3 IS NULL OR r.collection = ?3)
-                                       AND (?4 = 0 OR r.pinned = 1)
-                                     ORDER BY bm25(c1_records_fts), r.ingested_at_ms DESC
-                                     LIMIT ?5",
-                                )
-                                .map_err(|e| format!("records search prepare: {e}"))?;
-                            let rows = stmt
-                                .query_map(
-                                    params![
-                                        fts_expr,
-                                        options.module_id,
-                                        options.collection,
-                                        i64::from(options.pinned_only),
-                                        lim
-                                    ],
-                                    row_to_view,
-                                )
-                                .map_err(|e| format!("records search query: {e}"))?;
-                            rows.collect::<Result<Vec<_>, _>>()
-                                .map_err(|e| format!("records search row: {e}"))
-                        })();
-                        let _ = reply.send(res);
-                    }
-                    RecordsCmd::Prune {
-                        module_id,
-                        collection,
-                        policy,
-                        now_ms,
-                        reply,
-                    } => {
-                        let res = (|| -> Result<usize, String> {
-                            let (conn, ro) = ensure_conn(&mut lazy_conn, &target)?;
-                            if *ro {
-                                return Err("project records store is read-only".to_owned());
-                            }
-                            let tx_db = conn
-                                .transaction_with_behavior(TransactionBehavior::Immediate)
-                                .map_err(|e| format!("records prune tx: {e}"))?;
-                            let deleted =
-                                prune_feed_in_tx(&tx_db, &module_id, &collection, policy, now_ms)?;
-                            tx_db
-                                .commit()
-                                .map_err(|e| format!("records prune commit: {e}"))?;
-                            Ok(deleted)
-                        })();
-                        let _ = reply.send(res);
-                    }
-                    RecordsCmd::Close { reply } => {
-                        drop(lazy_conn.take());
-                        let _ = reply.send(Ok(()));
-                        break;
-                    }
-                }
-            }
-        });
-        Self { tx }
+        let db = ProjectDb::open_lazy(path, read_only)?;
+        Ok(Self { db })
     }
 
     pub async fn ensure_schema(&self) -> Result<(), String> {
-        let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(RecordsCmd::EnsureSchema { reply: tx })
-            .map_err(|_| "records worker closed".to_owned())?;
-        rx.await
-            .map_err(|_| "records worker dropped reply".to_owned())?
+        self.db
+            .run(|state| {
+                let _ = state.ensure_writable(
+                    ProjectSchemaSlot::Records,
+                    ensure_records_schema_on_conn,
+                )?;
+                Ok(())
+            })
+            .await
     }
 
     pub async fn upsert(&self, input: RecordUpsertInput) -> Result<ProjectRecordView, String> {
@@ -808,18 +413,126 @@ impl ProjectRecordsStore {
         retention: RecordRetentionPolicy,
         now_override_ms: Option<u64>,
     ) -> Result<Vec<ProjectRecordView>, String> {
-        let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(RecordsCmd::UpsertBatch {
-                inputs,
-                attributes_schema: attributes_schema.map(Box::new),
-                retention,
-                now_override_ms,
-                reply: tx,
+        self.db
+            .run(move |state| {
+                let conn = state.ensure_writable(
+                    ProjectSchemaSlot::Records,
+                    ensure_records_schema_on_conn,
+                )?;
+                let now_ms = now_override_ms.unwrap_or_else(current_unix_ms);
+                let now_i64 = i64::try_from(now_ms).unwrap_or(i64::MAX);
+                let mut validated = Vec::with_capacity(inputs.len());
+                for item in &inputs {
+                    let (attrs_raw, media_raw) =
+                        validate_record_input(item, attributes_schema.as_ref())?;
+                    validated.push((attrs_raw, media_raw));
+                }
+
+                let tx_db = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|e| format!("records tx begin: {e}"))?;
+                let mut out = Vec::with_capacity(inputs.len());
+                let mut touched_feeds: std::collections::BTreeSet<(String, String)> =
+                    std::collections::BTreeSet::new();
+
+                for (item, (attrs_raw, media_raw)) in inputs.into_iter().zip(validated) {
+                    let mod_id = item.module_id.trim().to_owned();
+                    let coll = item.collection.trim().to_owned();
+                    let ext_id = item.external_id.trim().to_owned();
+                    touched_feeds.insert((mod_id.clone(), coll.clone()));
+
+                    let existing: Option<(String, i64, i64)> = tx_db
+                        .query_row(
+                            "SELECT record_id, pinned, ingested_at_ms
+                             FROM c1_records
+                             WHERE module_id = ?1 AND collection = ?2 AND external_id = ?3",
+                            params![mod_id, coll, ext_id],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .optional()
+                        .map_err(|e| format!("records lookup: {e}"))?;
+
+                    let (rec_id, pinned_flag, ingested_i64) = match existing {
+                        Some((rid, prev_pin, prev_ing)) => {
+                            let next_pin = match item.pinned {
+                                Some(true) => 1_i64,
+                                Some(false) => 0_i64,
+                                None => prev_pin,
+                            };
+                            (rid, next_pin, prev_ing)
+                        }
+                        None => (
+                            short_record_id(),
+                            i64::from(item.pinned.unwrap_or(false)),
+                            now_i64,
+                        ),
+                    };
+                    let pub_i64 = item.published_at_ms.and_then(|v| i64::try_from(v).ok());
+
+                    tx_db
+                        .execute(
+                            "INSERT INTO c1_records (
+                                record_id, module_id, collection, external_id,
+                                title, body, author, url, attributes_json, media_json,
+                                pinned, published_at_ms, ingested_at_ms, updated_at_ms
+                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                             ON CONFLICT(module_id, collection, external_id) DO UPDATE SET
+                                title = excluded.title,
+                                body = excluded.body,
+                                author = excluded.author,
+                                url = excluded.url,
+                                attributes_json = excluded.attributes_json,
+                                media_json = excluded.media_json,
+                                pinned = excluded.pinned,
+                                published_at_ms = excluded.published_at_ms,
+                                updated_at_ms = excluded.updated_at_ms",
+                            params![
+                                rec_id,
+                                mod_id,
+                                coll,
+                                ext_id,
+                                item.title,
+                                item.body,
+                                item.author,
+                                item.url,
+                                attrs_raw,
+                                media_raw,
+                                pinned_flag,
+                                pub_i64,
+                                ingested_i64,
+                                now_i64
+                            ],
+                        )
+                        .map_err(|e| format!("records upsert: {e}"))?;
+
+                    out.push(ProjectRecordView {
+                        record_id: rec_id,
+                        module_id: mod_id,
+                        collection: coll,
+                        external_id: ext_id,
+                        title: item.title,
+                        body: item.body,
+                        author: item.author,
+                        url: item.url,
+                        attributes: item.attributes,
+                        media: item.media,
+                        pinned: pinned_flag != 0,
+                        published_at_ms: item.published_at_ms,
+                        ingested_at_ms: u64::try_from(ingested_i64).unwrap_or(now_ms),
+                        updated_at_ms: now_ms,
+                    });
+                }
+
+                for (m_id, c_id) in touched_feeds {
+                    prune_feed_in_tx(&tx_db, &m_id, &c_id, retention, now_ms)?;
+                }
+
+                tx_db
+                    .commit()
+                    .map_err(|e| format!("records tx commit: {e}"))?;
+                Ok(out)
             })
-            .map_err(|_| "records worker closed".to_owned())?;
-        rx.await
-            .map_err(|_| "records worker dropped reply".to_owned())?
+            .await
     }
 
     pub async fn set_pinned(
@@ -827,40 +540,95 @@ impl ProjectRecordsStore {
         record_id: &str,
         pinned: bool,
     ) -> Result<Option<ProjectRecordView>, String> {
-        let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(RecordsCmd::SetPinned {
-                record_id: record_id.to_owned(),
-                pinned,
-                reply: tx,
+        let record_id = record_id.to_owned();
+        self.db
+            .run(move |state| {
+                let conn = state.ensure_writable(
+                    ProjectSchemaSlot::Records,
+                    ensure_records_schema_on_conn,
+                )?;
+                let now_i64 = i64::try_from(current_unix_ms()).unwrap_or(i64::MAX);
+                conn.execute(
+                    "UPDATE c1_records SET pinned = ?1, updated_at_ms = ?2 WHERE record_id = ?3",
+                    params![i64::from(pinned), now_i64, record_id],
+                )
+                .map_err(|e| format!("records set_pinned: {e}"))?;
+                conn.query_row(
+                    "SELECT record_id, module_id, collection, external_id, title, body,
+                            author, url, attributes_json, media_json, pinned,
+                            published_at_ms, ingested_at_ms, updated_at_ms
+                     FROM c1_records WHERE record_id = ?1",
+                    params![record_id],
+                    row_to_view,
+                )
+                .optional()
+                .map_err(|e| format!("records fetch after pin: {e}"))
             })
-            .map_err(|_| "records worker closed".to_owned())?;
-        rx.await
-            .map_err(|_| "records worker dropped reply".to_owned())?
+            .await
     }
 
     pub async fn delete(&self, record_id: &str) -> Result<bool, String> {
-        let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(RecordsCmd::Delete {
-                record_id: record_id.to_owned(),
-                reply: tx,
+        let record_id = record_id.to_owned();
+        self.db
+            .run(move |state| {
+                let conn = state.ensure_writable(
+                    ProjectSchemaSlot::Records,
+                    ensure_records_schema_on_conn,
+                )?;
+                let n = conn
+                    .execute(
+                        "DELETE FROM c1_records WHERE record_id = ?1",
+                        params![record_id],
+                    )
+                    .map_err(|e| format!("records delete: {e}"))?;
+                Ok(n > 0)
             })
-            .map_err(|_| "records worker closed".to_owned())?;
-        rx.await
-            .map_err(|_| "records worker dropped reply".to_owned())?
+            .await
     }
 
     pub async fn list(
         &self,
         options: RecordQueryOptions,
     ) -> Result<Vec<ProjectRecordView>, String> {
-        let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(RecordsCmd::List { options, reply: tx })
-            .map_err(|_| "records worker closed".to_owned())?;
-        rx.await
-            .map_err(|_| "records worker dropped reply".to_owned())?
+        self.db
+            .run(move |state| {
+                let Some(conn) = state.ensure_readable(
+                    ProjectSchemaSlot::Records,
+                    "c1_records",
+                    ensure_records_schema_on_conn,
+                )?
+                else {
+                    return Ok(Vec::new());
+                };
+                let lim = i64::try_from(options.limit.unwrap_or(50).clamp(1, 500)).unwrap_or(50);
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT record_id, module_id, collection, external_id, title, body,
+                                author, url, attributes_json, media_json, pinned,
+                                published_at_ms, ingested_at_ms, updated_at_ms
+                         FROM c1_records
+                         WHERE (?1 IS NULL OR module_id = ?1)
+                           AND (?2 IS NULL OR collection = ?2)
+                           AND (?3 = 0 OR pinned = 1)
+                         ORDER BY ingested_at_ms DESC, record_id DESC
+                         LIMIT ?4",
+                    )
+                    .map_err(|e| format!("records list prepare: {e}"))?;
+                let rows = stmt
+                    .query_map(
+                        params![
+                            options.module_id,
+                            options.collection,
+                            i64::from(options.pinned_only),
+                            lim
+                        ],
+                        row_to_view,
+                    )
+                    .map_err(|e| format!("records list query: {e}"))?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| format!("records list row: {e}"))
+            })
+            .await
     }
 
     pub async fn search(
@@ -868,16 +636,53 @@ impl ProjectRecordsStore {
         query: &str,
         options: RecordQueryOptions,
     ) -> Result<Vec<ProjectRecordView>, String> {
-        let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(RecordsCmd::Search {
-                query: query.to_owned(),
-                options,
-                reply: tx,
+        let query = query.to_owned();
+        self.db
+            .run(move |state| {
+                let Some(conn) = state.ensure_readable(
+                    ProjectSchemaSlot::Records,
+                    "c1_records_fts",
+                    ensure_records_schema_on_conn,
+                )?
+                else {
+                    return Ok(Vec::new());
+                };
+                let Some(fts_expr) = sanitize_fts_query(&query) else {
+                    return Ok(Vec::new());
+                };
+                let lim = i64::try_from(options.limit.unwrap_or(25).clamp(1, 200)).unwrap_or(25);
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT r.record_id, r.module_id, r.collection, r.external_id,
+                                r.title, r.body, r.author, r.url, r.attributes_json,
+                                r.media_json, r.pinned, r.published_at_ms,
+                                r.ingested_at_ms, r.updated_at_ms
+                         FROM c1_records_fts f
+                         JOIN c1_records r ON r.rowid = f.rowid
+                         WHERE c1_records_fts MATCH ?1
+                           AND (?2 IS NULL OR r.module_id = ?2)
+                           AND (?3 IS NULL OR r.collection = ?3)
+                           AND (?4 = 0 OR r.pinned = 1)
+                         ORDER BY bm25(c1_records_fts), r.ingested_at_ms DESC
+                         LIMIT ?5",
+                    )
+                    .map_err(|e| format!("records search prepare: {e}"))?;
+                let rows = stmt
+                    .query_map(
+                        params![
+                            fts_expr,
+                            options.module_id,
+                            options.collection,
+                            i64::from(options.pinned_only),
+                            lim
+                        ],
+                        row_to_view,
+                    )
+                    .map_err(|e| format!("records search query: {e}"))?;
+                rows.collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| format!("records search row: {e}"))
             })
-            .map_err(|_| "records worker closed".to_owned())?;
-        rx.await
-            .map_err(|_| "records worker dropped reply".to_owned())?
+            .await
     }
 
     pub async fn prune(
@@ -887,26 +692,28 @@ impl ProjectRecordsStore {
         policy: RecordRetentionPolicy,
         now_ms: u64,
     ) -> Result<usize, String> {
-        let (tx, rx) = oneshot::channel();
-        self.tx
-            .send(RecordsCmd::Prune {
-                module_id: module_id.to_owned(),
-                collection: collection.to_owned(),
-                policy,
-                now_ms,
-                reply: tx,
+        let module_id = module_id.to_owned();
+        let collection = collection.to_owned();
+        self.db
+            .run(move |state| {
+                let conn = state.ensure_writable(
+                    ProjectSchemaSlot::Records,
+                    ensure_records_schema_on_conn,
+                )?;
+                let tx_db = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(|e| format!("records prune tx: {e}"))?;
+                let deleted = prune_feed_in_tx(&tx_db, &module_id, &collection, policy, now_ms)?;
+                tx_db
+                    .commit()
+                    .map_err(|e| format!("records prune commit: {e}"))?;
+                Ok(deleted)
             })
-            .map_err(|_| "records worker closed".to_owned())?;
-        rx.await
-            .map_err(|_| "records worker dropped reply".to_owned())?
+            .await
     }
 
     pub async fn close(&self) -> Result<(), String> {
-        let (tx, rx) = oneshot::channel();
-        if self.tx.send(RecordsCmd::Close { reply: tx }).is_err() {
-            return Ok(());
-        }
-        rx.await.unwrap_or(Ok(()))
+        self.db.close().await
     }
 }
 
