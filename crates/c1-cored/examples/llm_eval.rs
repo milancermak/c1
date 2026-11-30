@@ -33,7 +33,8 @@ fn print_usage() {
 
 OPTIONS:
   --mode <faux|live>            Provider mode (default: live if OPENROUTER_API_KEY is set, else faux)
-  --suite <smoke|full>          Task suite (default: smoke; smoke=4 tasks, full=8 tasks)
+  --suite <smoke|compaction|compaction_stress|full>
+                                Task suite (default: smoke; smoke=4, compaction=3, compaction_stress=4, full=11)
   --model <openrouter-slug>     Single OpenRouter model (default: {DEFAULT_OPENROUTER_MODEL})
   --models <slug1,slug2,...>    Comma-separated OpenRouter models to benchmark sequentially
   --tasks <id1,id2,...>         Run only specific task IDs
@@ -60,10 +61,13 @@ fn print_report(report: &EvalReport) {
         report.total_cost_usd
     );
     for m in &report.models {
-        let kv_str = match m.kv_multiturn_steady_hit_rate {
-            Some(rate) if m.kv_cache_observed_tasks > 0 => format!("{:.1}%", rate * 100.0),
-            Some(_) => "n/a (not observed)".to_owned(),
-            None => "n/a".to_owned(),
+        let kv_str = if m.kv_cache_observed_tasks > 0 {
+            let rate = m
+                .kv_multiturn_steady_hit_rate
+                .unwrap_or(m.aggregate_steady_hit_rate);
+            format!("{:.1}%", rate * 100.0)
+        } else {
+            "n/a".to_owned()
         };
         println!(
             "\nModel: {}/{} | pass={}/{} ({:.0}%) | KV-steady={} (alerts={}) | tools={} (err={:.1}%, fs_edit={}/{}) | turn p50/p95/p100={}ms/{}ms/{}ms | cost=${:.4}{}",
@@ -100,14 +104,30 @@ fn print_report(report: &EvalReport) {
             } else {
                 "kv=n/a".to_owned()
             };
+            let comp_note = match t.compaction.as_ref().filter(|c| c.checkpoint_count > 0) {
+                Some(c) => {
+                    let strat = c.last_strategy.as_deref().unwrap_or("?");
+                    let hr = c
+                        .last_decision
+                        .as_ref()
+                        .and_then(|d| d.compaction_hit_rate)
+                        .map_or_else(
+                            || "n/a".to_owned(),
+                            |r| format!("{:.1}%", r * 100.0),
+                        );
+                    format!(" | cp={} ({strat}, comp_kv={hr})", c.checkpoint_count)
+                }
+                None => String::new(),
+            };
             println!(
-                "  [{status}] {:<25} {:>6}ms | turns={} | tools={}/{} err | {} | ${:.4}",
+                "  [{status}] {:<26} {:>6}ms | turns={} | tools={}/{} err | {}{} | ${:.4}",
                 t.task_id,
                 t.duration_ms,
                 t.assistant_turns,
                 t.tool_errors_total,
                 t.tool_calls_total,
                 cache_note,
+                comp_note,
                 t.total_cost_usd
             );
             if let Some(ref err) = t.error {
@@ -184,6 +204,14 @@ async fn main() {
             "--list-tasks" => {
                 println!("Smoke suite tasks:");
                 for id in task_ids_for_suite(EvalSuiteKind::Smoke) {
+                    println!("  {id}");
+                }
+                println!("\nCompaction suite tasks:");
+                for id in task_ids_for_suite(EvalSuiteKind::Compaction) {
+                    println!("  {id}");
+                }
+                println!("\nCompaction stress suite tasks:");
+                for id in task_ids_for_suite(EvalSuiteKind::CompactionStress) {
                     println!("  {id}");
                 }
                 println!("\nFull suite tasks:");

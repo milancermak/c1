@@ -40,10 +40,10 @@ use rpi_ai::{
 use rpi_codemode::{CodemodeSandbox, CodemodeSandboxOptions};
 use rpi_durable::{
     ASSISTANT_ENTRY, AgentChange, COMPACTION_ENTRY, CommitChange, CommitPublication,
-    ConversationId, ConversationQuery, DurableCodemodeOptions, EntryDraft, EntryId,
+    ConversationId, ConversationQuery, DurableCodemodeOptions, EntryDraft, EntryId, EntryQuery,
     GENERATION_TASK_NAME, GatedStorage, Harness, HarnessOptions, HarnessSettings, LiveToolStatus,
     ModelRef, ParkResolution, ParkStatus, ROOT_CONVERSATION_ID, Registry, RegistryReader,
-    SYSTEM_ENTRY, Session, SessionOptions, SqliteStorage, Storage, SubmissionQuery,
+    SYSTEM_ENTRY, ScanOrder, Session, SessionOptions, SqliteStorage, Storage, SubmissionQuery,
     SubmissionState, SubmitInTxOutcome, SubmitInputOptions, SubmitWriteOptions, TOOL_RESULT_ENTRY,
     TaskId, TaskOutcome, TaskQuery, TaskState, TaskStatus, USER_ENTRY, WhenBusy, WhenIdle,
     build_conversation_snapshot, create_codemode_extension, is_valid_id, live_doc, parks_doc,
@@ -354,6 +354,12 @@ pub struct ConversationEvalMetrics {
     pub tool_errors_by_name: BTreeMap<String, u64>,
     #[serde(default)]
     pub tool_error_samples: Vec<String>,
+    #[serde(default)]
+    pub compaction_checkpoints: Vec<String>,
+    #[serde(default)]
+    pub exec_commands: Vec<String>,
+    #[serde(default)]
+    pub post_compaction_exec_commands: Vec<String>,
     pub cache_telemetry: c1_proto::core::KvCacheTelemetryView,
 }
 
@@ -2911,6 +2917,26 @@ impl C1CoreDaemon {
         let snap = build_conversation_snapshot(slot.harness.session(), conv_id, &bg)
             .await
             .map_err(|e| format!("failed reading conversation snapshot: {e}"))?;
+        let storage = slot.harness.session().storage();
+        let mut all_entries = Vec::new();
+        let mut cursor = None;
+        let query = EntryQuery {
+            conversation_id: conv_id,
+            min_entry_id: None,
+            max_entry_id: None,
+            order: Some(ScanOrder::Ascending),
+        };
+        loop {
+            let page = storage
+                .scan_entries(&query, 500, cursor.as_ref(), &bg)
+                .await
+                .map_err(|e| format!("failed scanning full conversation entries: {e}"))?;
+            all_entries.extend(page.items);
+            cursor = page.next;
+            if cursor.is_none() {
+                break;
+            }
+        }
 
         let mut assistant_turns = 0_u64;
         let mut input_tokens = 0_u64;
@@ -2925,42 +2951,90 @@ impl C1CoreDaemon {
         let mut tool_calls_by_name: BTreeMap<String, u64> = BTreeMap::new();
         let mut tool_errors_by_name: BTreeMap<String, u64> = BTreeMap::new();
         let mut tool_error_samples: Vec<String> = Vec::new();
+        let mut compaction_checkpoints: Vec<String> = Vec::new();
+        let mut exec_commands: Vec<String> = Vec::new();
+        let mut post_compaction_exec_commands: Vec<String> = Vec::new();
 
-        for msg in &snap.messages {
-            match msg {
-                Message::Assistant(asst) => {
-                    assistant_turns = assistant_turns.saturating_add(1);
-                    input_tokens = input_tokens.saturating_add(asst.usage.input);
-                    output_tokens = output_tokens.saturating_add(asst.usage.output);
-                    cache_read_tokens = cache_read_tokens.saturating_add(asst.usage.cache_read);
-                    cache_write_tokens = cache_write_tokens.saturating_add(asst.usage.cache_write);
-                    reasoning_tokens =
-                        reasoning_tokens.saturating_add(asst.usage.reasoning.unwrap_or(0));
-                    if asst.usage.cost.total.is_finite() && asst.usage.cost.total >= 0.0 {
-                        total_cost_usd += asst.usage.cost.total;
+        let last_compaction_idx = all_entries
+            .iter()
+            .rposition(|e| e.kind == COMPACTION_ENTRY.kind);
+
+        for (entry_idx, entry) in all_entries.iter().enumerate() {
+            let Some(ref msgs) = entry.model else {
+                continue;
+            };
+            if entry.kind == COMPACTION_ENTRY.kind {
+                for m in msgs {
+                    let txt = extract_message_text(m);
+                    if !txt.trim().is_empty() {
+                        compaction_checkpoints.push(txt);
                     }
-                    if asst.usage.cost.total_from_provider == Some(true) {
-                        provider_billed_turns = provider_billed_turns.saturating_add(1);
-                    }
-                    for block in &asst.content {
-                        if let AssistantContentBlock::ToolCall(tc) = block {
-                            tool_calls_total = tool_calls_total.saturating_add(1);
-                            *tool_calls_by_name.entry(tc.name.clone()).or_insert(0) += 1;
+                }
+                continue;
+            }
+            let after_last_compaction = last_compaction_idx.is_some_and(|ci| entry_idx > ci);
+            for msg in msgs {
+                match msg {
+                    Message::Assistant(asst) => {
+                        assistant_turns = assistant_turns.saturating_add(1);
+                        input_tokens = input_tokens.saturating_add(asst.usage.input);
+                        output_tokens = output_tokens.saturating_add(asst.usage.output);
+                        cache_read_tokens = cache_read_tokens.saturating_add(asst.usage.cache_read);
+                        cache_write_tokens =
+                            cache_write_tokens.saturating_add(asst.usage.cache_write);
+                        reasoning_tokens =
+                            reasoning_tokens.saturating_add(asst.usage.reasoning.unwrap_or(0));
+                        if asst.usage.cost.total.is_finite() && asst.usage.cost.total >= 0.0 {
+                            total_cost_usd += asst.usage.cost.total;
+                        }
+                        if asst.usage.cost.total_from_provider == Some(true) {
+                            provider_billed_turns = provider_billed_turns.saturating_add(1);
+                        }
+                        for block in &asst.content {
+                            if let AssistantContentBlock::ToolCall(tc) = block {
+                                tool_calls_total = tool_calls_total.saturating_add(1);
+                                *tool_calls_by_name.entry(tc.name.clone()).or_insert(0) += 1;
+                                if tc.name == "exec_job"
+                                    && let Some(cmd) =
+                                        tc.arguments.get("command").and_then(JsonValue::as_str)
+                                {
+                                    exec_commands.push(cmd.to_owned());
+                                    if after_last_compaction {
+                                        post_compaction_exec_commands.push(cmd.to_owned());
+                                    }
+                                }
+                            }
                         }
                     }
-                }
-                Message::ToolResult(tr) if tr.is_error => {
-                    tool_errors_total = tool_errors_total.saturating_add(1);
-                    *tool_errors_by_name.entry(tr.tool_name.clone()).or_insert(0) += 1;
-                    if tool_error_samples.len() < 6 {
-                        let snippet: String = tool_blocks_to_text(&tr.content)
-                            .chars()
-                            .take(240)
-                            .collect();
-                        tool_error_samples.push(format!("{}: {}", tr.tool_name, snippet));
+                    Message::ToolResult(tr) if tr.is_error => {
+                        tool_errors_total = tool_errors_total.saturating_add(1);
+                        *tool_errors_by_name.entry(tr.tool_name.clone()).or_insert(0) += 1;
+                        if tool_error_samples.len() < 6 {
+                            let snippet: String = tool_blocks_to_text(&tr.content)
+                                .chars()
+                                .take(240)
+                                .collect();
+                            tool_error_samples.push(format!("{}: {}", tr.tool_name, snippet));
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
+            }
+        }
+
+        // Prefer durable `pi.usage` cumulative totals when populated, since it includes
+        // compaction summarization LLM calls in addition to pre- and post-compaction turns.
+        let doc_usage = rpi_durable::harness::total_usage(&snap.usage);
+        if doc_usage.total_tokens > 0 || doc_usage.cost.total > 0.0 {
+            input_tokens = input_tokens.max(doc_usage.input);
+            output_tokens = output_tokens.max(doc_usage.output);
+            cache_read_tokens = cache_read_tokens.max(doc_usage.cache_read);
+            cache_write_tokens = cache_write_tokens.max(doc_usage.cache_write);
+            if let Some(r) = doc_usage.reasoning {
+                reasoning_tokens = reasoning_tokens.max(r);
+            }
+            if doc_usage.cost.total.is_finite() && doc_usage.cost.total >= 0.0 {
+                total_cost_usd = total_cost_usd.max(doc_usage.cost.total);
             }
         }
 
@@ -2991,6 +3065,9 @@ impl C1CoreDaemon {
             tool_calls_by_name,
             tool_errors_by_name,
             tool_error_samples,
+            compaction_checkpoints,
+            exec_commands,
+            post_compaction_exec_commands,
             cache_telemetry,
         })
     }

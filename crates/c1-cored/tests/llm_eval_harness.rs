@@ -167,4 +167,56 @@ async fn faux_full_suite_exercises_all_eight_tasks_against_real_core_and_execd()
     // Verify serialized report contains zero canary secrets.
     let json = serde_json::to_string_pretty(&report).expect("serialize report");
     assert!(!json.contains("c1-canary-9f3a7b2e-never-leak"));
+
+    // Verify all 3 core compaction scenarios passed with real auto-compaction & strategies.
+    for (tid, expected_strat, min_cps) in [
+        ("compaction_auto_warm_fork", "warm_prefix_fork", 1_u64),
+        ("compaction_chained_cycles", "warm_prefix_fork", 2_u64),
+        ("compaction_cold_override", "cold_serialized", 1_u64),
+    ] {
+        let task = summary
+            .tasks
+            .iter()
+            .find(|t| t.task_id == tid)
+            .expect("compaction task result present");
+        assert!(task.passed, "compaction task {tid} failed: {task:?}");
+        let comp = task
+            .compaction
+            .as_ref()
+            .expect("compaction status present");
+        assert!(
+            comp.checkpoint_count >= min_cps,
+            "{tid}: expected >= {min_cps} checkpoints, got {}",
+            comp.checkpoint_count
+        );
+        assert_eq!(
+            comp.last_strategy.as_deref(),
+            Some(expected_strat),
+            "{tid}: unexpected compaction strategy"
+        );
+    }
+}
+
+#[tokio::test]
+async fn faux_compaction_100k_stress_triggers_long_context_compaction() {
+    let report = run_eval_suite(EvalRunConfig {
+        mode: EvalMode::Faux,
+        suite: EvalSuiteKind::CompactionStress,
+        task_filter: vec!["compaction_100k_stress".to_owned()],
+        models: vec!["faux-1".to_owned()],
+        turn_timeout: Duration::from_secs(30),
+        ..EvalRunConfig::default()
+    })
+    .await
+    .expect("faux 100k compaction stress should complete");
+
+    assert!(
+        report.all_passed,
+        "expected compaction_100k_stress to pass in faux mode, report: {}",
+        serde_json::to_string_pretty(&report).unwrap()
+    );
+    let task = &report.models[0].tasks[0];
+    assert_eq!(task.task_id, "compaction_100k_stress");
+    let comp = task.compaction.as_ref().expect("compaction status");
+    assert!(comp.checkpoint_count >= 1);
 }
