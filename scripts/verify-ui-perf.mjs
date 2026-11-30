@@ -1,15 +1,15 @@
 #!/usr/bin/env bun
 /**
- * Phase 2A — Exact UI Heavy-Fixture Performance & Layout Verification (Web + macOS).
+ * Phase 2A/2B — Exact UI Heavy-Fixture Performance & Layout Verification (Web + macOS + Linux).
  *
  * Seeds an isolated 5x heavy project (250 chats, 50,000 total messages / 10,160 active,
  * 2,500 FTS5 memories + 5,000 edges, 1,000 timeline events) using `seed_scale_fixture`,
- * boots real release `c1-cored` + `c1-execd`, drives the real Exact Client on Web and/or
- * macOS via Exact's `agent-session.mjs`, and reports p50 / p95 / p100 timings, Exact
- * frame/site perf metrics, and layout/check diagnostics.
+ * boots real release `c1-cored` + `c1-execd`, drives the real Exact Client on Web, macOS,
+ * and/or Linux via Exact's `agent-session.mjs`, and reports p50 / p95 / p100 timings,
+ * Exact frame/site perf metrics, and layout/check diagnostics.
  *
  * Usage:
- *   ~/.bun-1.4.2/bin/bun scripts/verify-ui-perf.mjs [--host web,macos] [--mult 5] [--out perf.json]
+ *   bun scripts/verify-ui-perf.mjs [--host web,macos|web,linux] [--mult 5] [--out perf.json]
  */
 
 import { execFileSync, spawn } from "node:child_process";
@@ -23,16 +23,32 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const CLIENT_DIR = resolve(REPO_ROOT, "client");
 const WEB_DIST = resolve(CLIENT_DIR, "dist");
-const EXACT_DIR =
-	process.env.EXACT_DIR ??
-	resolve(
-		homedir(),
-		".gemini/antigravity/brain/937a3b01-0ed4-454a-b347-df4e6e95d8c5/scratch/exact",
-	);
+function resolveExactDir() {
+	if (process.env.EXACT_DIR) return resolve(process.env.EXACT_DIR);
+	const candidates = [
+		resolve(homedir(), "projects/exact"),
+		resolve(
+			homedir(),
+			".gemini/antigravity/brain/937a3b01-0ed4-454a-b347-df4e6e95d8c5/scratch/exact",
+		),
+	];
+	for (const c of candidates) {
+		if (existsSync(c)) return c;
+	}
+	return candidates[0];
+}
+
+const EXACT_DIR = resolveExactDir();
+
+function defaultHosts() {
+	if (process.platform === "darwin") return ["web", "macos"];
+	if (process.platform === "linux") return ["web", "linux"];
+	return ["web"];
+}
 
 function parseArgs(argv) {
 	const opts = {
-		hosts: ["web", "macos"],
+		hosts: defaultHosts(),
 		mult: 5,
 		out: process.env.C1_PERF_OUT ?? null,
 	};
@@ -52,12 +68,16 @@ function parseArgs(argv) {
 	return opts;
 }
 
-function resolveBin(relRelease, relDebug) {
-	const r = resolve(REPO_ROOT, relRelease);
+function resolveBin(relFromTargetRelease, relFromTargetDebug) {
+	const envTarget = process.env.C1_TARGET_DIR || process.env.CARGO_TARGET_DIR;
+	const targetRoot = envTarget ? resolve(envTarget) : resolve(REPO_ROOT, "target");
+	const r = resolve(targetRoot, "release", relFromTargetRelease);
 	if (existsSync(r)) return r;
-	const d = resolve(REPO_ROOT, relDebug);
+	const d = resolve(targetRoot, "debug", relFromTargetDebug ?? relFromTargetRelease);
 	if (existsSync(d)) return d;
-	throw new Error(`Missing binary ${relRelease} (build with cargo build --release)`);
+	throw new Error(
+		`Missing binary ${r} (build with cargo build --release)`,
+	);
 }
 
 function sleep(ms) {
@@ -170,7 +190,19 @@ async function runWebHostPerf({ coreInfo, seedMeta, tmpRoot }) {
 		resolve(EXACT_DIR, "node_modules/playwright-core/index.mjs"),
 	).href;
 	const { chromium } = await import(pwModUrl);
-	const browser = await chromium.launch({ headless: true });
+	let browser;
+	try {
+		browser = await chromium.launch({ headless: true });
+	} catch (launchErr) {
+		const fallbackBins = [
+			process.env.CHROME_PATH,
+			"/usr/bin/chromium",
+			"/usr/bin/chromium-browser",
+			"/usr/bin/google-chrome",
+		].filter((p) => p && existsSync(p));
+		if (!fallbackBins.length) throw launchErr;
+		browser = await chromium.launch({ headless: true, executablePath: fallbackBins[0] });
+	}
 	try {
 		const context = await browser.newContext({ viewport: { width: 1280, height: 840 } });
 		const page = await context.newPage();
@@ -377,9 +409,10 @@ async function runHostPerf({ host, exactMod, checkMod, coreInfo, seedMeta, tmpRo
 	if (host === "web") {
 		openOpts.url = coreInfo.webOrigin;
 		openOpts.webDist = WEB_DIST;
-	} else if (host === "macos") {
+	} else if (host === "macos" || host === "linux") {
 		openOpts.env = {
 			C1_CORE_SOCKET: coreInfo.coreSock,
+			C1_EXECD_SOCKET: coreInfo.execdSock,
 			C1_RUN_DIR: coreInfo.runDir,
 			C1_DATA_DIR: coreInfo.dataDir,
 			C1_CONFIG_DIR: coreInfo.configDir,
@@ -559,12 +592,9 @@ async function main() {
 	if (!existsSync(EXACT_DIR)) {
 		throw new Error(`Exact checkout not found at ${EXACT_DIR} (set EXACT_DIR)`);
 	}
-	const seederBin = resolveBin(
-		"target/release/examples/seed_scale_fixture",
-		"target/debug/examples/seed_scale_fixture",
-	);
-	const execdBin = resolveBin("target/release/c1-execd", "target/debug/c1-execd");
-	const coreBin = resolveBin("target/release/c1-cored", "target/debug/c1-cored");
+	const seederBin = resolveBin("examples/seed_scale_fixture");
+	const execdBin = resolveBin("c1-execd");
+	const coreBin = resolveBin("c1-cored");
 
 	const shortId = Date.now().toString(36).slice(-6);
 	const tmpRoot = `/tmp/c1-uiperf-${shortId}`;
@@ -668,6 +698,7 @@ async function main() {
 
 		const coreInfo = {
 			coreSock,
+			execdSock,
 			runDir,
 			dataDir,
 			configDir,

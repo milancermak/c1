@@ -2,6 +2,7 @@ use std::fs::{DirBuilder, OpenOptions, Permissions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -114,25 +115,25 @@ pub fn capture_screenshot(root: &Path) -> Result<CapturedAttachment, String> {
                 "Screenshot capture failed (check macOS Screen Recording permission)".to_owned(),
             );
         }
+        let _ = std::fs::set_permissions(&dest, Permissions::from_mode(0o600));
+        let size_bytes = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
+        if size_bytes == 0 {
+            let _ = std::fs::remove_file(&dest);
+            return Err("Screenshot capture produced an empty image".to_owned());
+        }
+
+        Ok(CapturedAttachment {
+            id,
+            file_name,
+            path: dest.to_string_lossy().into_owned(),
+            size_bytes,
+        })
     }
     #[cfg(not(target_os = "macos"))]
     {
-        return Err("Interactive screenshot capture is not configured on this platform".to_owned());
+        let _ = (id, file_name, dest);
+        Err("Interactive screenshot capture is not configured on this platform".to_owned())
     }
-
-    let _ = std::fs::set_permissions(&dest, Permissions::from_mode(0o600));
-    let size_bytes = std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0);
-    if size_bytes == 0 {
-        let _ = std::fs::remove_file(&dest);
-        return Err("Screenshot capture produced an empty image".to_owned());
-    }
-
-    Ok(CapturedAttachment {
-        id,
-        file_name,
-        path: dest.to_string_lossy().into_owned(),
-        size_bytes,
-    })
 }
 
 /// Removes a previously captured screenshot strictly inside `<root>/captures/`.
