@@ -65,7 +65,13 @@ impl ApiCacheRules {
     }
 
     pub fn for_model(model: &Model) -> Self {
-        Self::for_api(&model.api)
+        let mut rules = Self::for_api(&model.api);
+        // DeepSeek's OpenAI-compatible chat template drops/rewrites the tools section when
+        // `tool_choice: "none"` is sent, busting the KV prefix right after the system prompt.
+        if is_deepseek_family(model) {
+            rules.tool_choice_none_cache_safe = false;
+        }
+        rules
     }
 
     pub fn is_tool_choice_none_cache_safe(&self) -> bool {
@@ -91,10 +97,26 @@ impl ApiCacheRules {
     }
 }
 
-/// Returns true only on APIs where `tool_choice: None` keeps `tools` intact and preserves
+/// Returns true only on models/APIs where `tool_choice: None` keeps `tools` intact and preserves
 /// the message-level KV prefix cache.
 pub fn is_tool_choice_none_cache_safe(model: &Model) -> bool {
-    ApiCacheRules::for_api(&model.api).tool_choice_none_cache_safe
+    ApiCacheRules::for_model(model).tool_choice_none_cache_safe
+}
+
+fn is_deepseek_family(model: &Model) -> bool {
+    let provider = model.provider.trim().to_ascii_lowercase();
+    if provider == "deepseek" {
+        return true;
+    }
+    let id = model.id.trim().to_ascii_lowercase();
+    if id.starts_with("deepseek/") || id.starts_with("~deepseek/") || id.starts_with("deepseek") {
+        return true;
+    }
+    model
+        .compat
+        .as_ref()
+        .and_then(|c| c.thinking_format.as_deref())
+        == Some("deepseek")
 }
 
 fn is_google_family(model: &Model) -> bool {
@@ -353,4 +375,69 @@ pub fn should_warm_cache(
 ) -> bool {
     is_cache_warming_replayable(model, reasoning)
         && evaluate_cache_warming(model, prompt_tokens, phase).action == CacheWarmingAction::Warm
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{ModelCompat, ModelCost, ModelInputModality};
+
+    fn sample_model(provider: &str, id: &str, api: Api, thinking_format: Option<&str>) -> Model {
+        Model {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            api,
+            provider: provider.to_owned(),
+            base_url: "https://example.invalid/v1".to_owned(),
+            reasoning: true,
+            input: vec![ModelInputModality::Text],
+            input_limits: None,
+            cost: ModelCost::default(),
+            headers: None,
+            thinking_level_map: None,
+            prompt_cache: None,
+            context_window: 128_000,
+            max_tokens: 16_384,
+            sampling_params: None,
+            sampling_params_by_thinking_level: None,
+            compat: thinking_format.map(|fmt| ModelCompat {
+                thinking_format: Some(fmt.to_owned()),
+                ..ModelCompat::default()
+            }),
+        }
+    }
+
+    #[test]
+    fn deepseek_models_disable_tool_choice_none_to_preserve_kv_prefix() {
+        let or_deepseek = sample_model(
+            "openrouter",
+            "deepseek/deepseek-v4.1-flash",
+            Api::OpenAiCompletions,
+            Some("openrouter"),
+        );
+        let direct_deepseek = sample_model(
+            "deepseek",
+            "deepseek-chat",
+            Api::OpenAiCompletions,
+            Some("deepseek"),
+        );
+        let or_openai = sample_model(
+            "openrouter",
+            "openai/gpt-6-luna",
+            Api::OpenAiCompletions,
+            Some("openrouter"),
+        );
+        let anthropic = sample_model(
+            "openrouter",
+            "anthropic/claude-haiku-5.5",
+            Api::AnthropicMessages,
+            None,
+        );
+
+        assert!(!is_tool_choice_none_cache_safe(&or_deepseek));
+        assert!(!ApiCacheRules::for_model(&or_deepseek).is_tool_choice_none_cache_safe());
+        assert!(!is_tool_choice_none_cache_safe(&direct_deepseek));
+        assert!(is_tool_choice_none_cache_safe(&or_openai));
+        assert!(!is_tool_choice_none_cache_safe(&anthropic));
+    }
 }
