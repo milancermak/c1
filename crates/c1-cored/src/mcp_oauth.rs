@@ -925,7 +925,7 @@ fn select_client_auth_method(
     }
 }
 
-fn merge_scope_list(
+pub fn merge_scope_list(
     extra_scopes: &[String],
     required_scope: Option<&str>,
     granted_scope: Option<&str>,
@@ -934,37 +934,34 @@ fn merge_scope_list(
 ) -> Option<String> {
     let mut ordered: Vec<String> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
-    {
-        let mut push_tokens = |raw: &str| {
-            for tok in raw.split_whitespace() {
-                if !tok.is_empty() && seen.insert(tok.to_owned()) {
-                    ordered.push(tok.to_owned());
-                }
-            }
-        };
-
-        for s in configured_scopes {
-            push_tokens(s);
-        }
-        if let Some(granted) = granted_scope {
-            push_tokens(granted);
-        }
-        if let Some(req) = required_scope {
-            push_tokens(req);
-        }
-        for s in extra_scopes {
-            push_tokens(s);
-        }
-    }
-
-    if ordered.is_empty()
-        && let Some(disc) = discovered_scope
-    {
-        for tok in disc.split_whitespace() {
+    let push_tokens = |raw: &str, ordered: &mut Vec<String>, seen: &mut BTreeSet<String>| {
+        for tok in raw.split_whitespace() {
             if !tok.is_empty() && seen.insert(tok.to_owned()) {
                 ordered.push(tok.to_owned());
             }
         }
+    };
+
+    for s in configured_scopes {
+        push_tokens(s, &mut ordered, &mut seen);
+    }
+    if let Some(granted) = granted_scope {
+        push_tokens(granted, &mut ordered, &mut seen);
+    }
+    // If neither operator-configured scopes nor previously granted scopes provide a baseline
+    // (for instance after `invalid_grant` cleared `granted_scope` while a step-up
+    // `required_scope` remained pending), seed the minimal discovered baseline first so
+    // step-up re-authorization never drops read scopes.
+    if ordered.is_empty()
+        && let Some(disc) = discovered_scope
+    {
+        push_tokens(disc, &mut ordered, &mut seen);
+    }
+    if let Some(req) = required_scope {
+        push_tokens(req, &mut ordered, &mut seen);
+    }
+    for s in extra_scopes {
+        push_tokens(s, &mut ordered, &mut seen);
     }
 
     if ordered.is_empty() {

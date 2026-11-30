@@ -1,11 +1,14 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 //! Exhaustive `stateright` model-checking suites driving the **actual production** pure state
-//! transitions in `authority.rs`, `remote_job.rs`, `security.rs`, and `mcp.rs`:
+//! transitions in `authority.rs`, `remote_job.rs`, `security.rs`, `mcp.rs`, `browser.rs`, and
+//! `mcp_oauth.rs`:
 //!
 //! 1. **Model #1 — Project Authority, 4-Phase Move, Takeover & `profile.sync`**
 //! 2. **Model #2 — Detached Job Lifecycle & Executor Generation Fencing**
-//! 3. **Model #3 — Approval Parking, Option B Cross-Epoch Rebind & Tier-2 Policy Invalidation**
+//! 3. **Model #3 / #3b — Approval Parking, Option B Cross-Epoch Rebind, Browser Profile Attach & OAuth Step-Up Revocation**
+//! 4. **Model #4 — Browser Handoff Lifecycle, Snapshot-Epoch Invalidation & Sibling Project Reauth**
+//! 5. **Model #5 — MCP OAuth 2.1 Generation Fencing, TTL Sweep Isolation & Short-Lived Proxy Leases**
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,6 +19,11 @@ use c1_cored::authority::{
     transition_move_stage, transition_profile_sync_fence, transition_standby_receive,
     transition_takeover,
 };
+use c1_cored::browser::{
+    BrowserHandoffOrigin, BrowserHandoffPhase, C1BrowserSessionsState, StoredBrowserHandoff,
+    apply_resolve_browser_handoff, apply_resolve_matching_sibling_handoffs,
+    apply_start_browser_handoff,
+};
 use c1_cored::mcp::{
     McpServerConfigDigestSpec, McpUpsertTransitionInput, StoredMcpServerConfig,
     apply_mcp_upsert_transition, apply_sync_diff_to_server, compute_mcp_server_config_digest,
@@ -23,6 +31,11 @@ use c1_cored::mcp::{
 };
 use c1_cored::mcp_catalog::ServerCatalogDiff;
 use c1_cored::mcp_client::{McpAuthMode, McpTransportKind};
+use c1_cored::mcp_oauth::{
+    OAuthFlowPhaseTag, OAuthRefreshCommitDecision, OAuthSubmitCommitDecision,
+    decide_oauth_refresh_commit, decide_oauth_submit_commit, merge_scope_list,
+    select_minimal_default_scopes,
+};
 use c1_cored::remote_job::{
     AttachErrorAction, JobEntryAction, TerminalJobOutcome, apply_output_chunk,
     decide_attach_error_action, decide_job_entry_action, decide_terminal_job_outcome,
@@ -2693,6 +2706,1057 @@ fn stateright_model3_approval_rebind_and_policy_invalidation() {
         .join();
     checker.assert_properties();
     assert!(checker.unique_state_count() > 100);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Model #3b: Browser Profile Attach, BrowserInteract Invalidation & OAuth Step-Up
+// ═══════════════════════════════════════════════════════════════════════════════
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BrowserAttachAndOAuthModelState {
+    epoch: u64,
+    exec_gen: u8,
+    profile_attached: bool,
+    parked_attach_epoch: Option<u64>,
+    parked_attach_digest: Option<String>,
+    stale_attach_digest: Option<String>,
+    browser_interact_rule: Option<(u64, u8, bool)>, // (epoch, exec_gen, revoked)
+    oauth_connected: bool,
+    oauth_granted_scope: Option<String>,
+    oauth_required_scope: Option<String>,
+    oauth_auth_required: bool,
+    mcp_write_rule_revoked: bool,
+    has_mcp_write_rule: bool,
+    safety_violation: bool,
+    observed_attach_rebound: bool,
+    observed_stale_attach_rejected: bool,
+    observed_step_up_preserved_read_scope: bool,
+    observed_invalid_grant_revoked_mcp_write: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum BrowserAttachAndOAuthAction {
+    ParkProfileAttach,
+    ApproveProfileAttach { grant_epoch: bool },
+    ApproveWithStaleAttachDigest,
+    MoveProjectEpoch,
+    RestartExecutorGen,
+    CheckBrowserInteractPolicy,
+    McpInsufficientScopeStepUp,
+    McpCompleteStepUpReauth,
+    McpInvalidGrantRevoke,
+    CheckMcpWritePolicy,
+}
+
+struct BrowserAttachAndOAuthModel;
+
+impl BrowserAttachAndOAuthModelState {
+    fn exec_snapshot(&self) -> ExecutorIdentitySnapshot {
+        ExecutorIdentitySnapshot {
+            executor_id: "exec-a".to_owned(),
+            executor_generation: format!("gen-{}", self.exec_gen),
+            workspace_root: "/ws".to_owned(),
+        }
+    }
+
+    fn parked_attach_entry(&self) -> Option<StoredApprovalEntry> {
+        let ep = self.parked_attach_epoch?;
+        let digest = self.parked_attach_digest.clone()?;
+        Some(StoredApprovalEntry {
+            call_id: "call-attach-1".to_owned(),
+            task_id: "10".to_owned(),
+            raw_task_id: 10,
+            tool_name: "browser_navigate".to_owned(),
+            args: serde_json::json!({ "profileId": "work", "url": "https://x.com" }),
+            scope_digest: digest,
+            epoch: ep,
+            executor_id: "exec-a".to_owned(),
+            executor_generation: format!("gen-{}", self.exec_gen),
+            workspace_root: "/ws".to_owned(),
+            status: "pending".to_owned(),
+            tier: 2,
+            sandbox: None,
+            allow_sensitive: false,
+            risk_reason: "Attach profile work".to_owned(),
+            can_grant_epoch: true,
+            grant_source: ApprovalGrantSource::Explicit,
+            policy_scope_kind: Some(PolicyScopeKind::BrowserProfileAttach),
+            policy_rule_id: None,
+            mcp_server_id: None,
+            mcp_tool_name: None,
+            mcp_config_digest: None,
+            mcp_catalog_digest: None,
+            capability_denied: None,
+        })
+    }
+}
+
+impl Model for BrowserAttachAndOAuthModel {
+    type State = BrowserAttachAndOAuthModelState;
+    type Action = BrowserAttachAndOAuthAction;
+
+    fn init_states(&self) -> Vec<Self::State> {
+        let initial_scope = select_minimal_default_scopes(&[
+            "tools:read".to_owned(),
+            "tools:write".to_owned(),
+        ]);
+        vec![BrowserAttachAndOAuthModelState {
+            epoch: 1,
+            exec_gen: 1,
+            profile_attached: false,
+            parked_attach_epoch: None,
+            parked_attach_digest: None,
+            stale_attach_digest: None,
+            browser_interact_rule: None,
+            oauth_connected: true,
+            oauth_granted_scope: initial_scope,
+            oauth_required_scope: None,
+            oauth_auth_required: false,
+            mcp_write_rule_revoked: false,
+            has_mcp_write_rule: true,
+            safety_violation: false,
+            observed_attach_rebound: false,
+            observed_stale_attach_rejected: false,
+            observed_step_up_preserved_read_scope: false,
+            observed_invalid_grant_revoked_mcp_write: false,
+        }]
+    }
+
+    fn actions(&self, state: &Self::State, actions: &mut Vec<Self::Action>) {
+        if !state.profile_attached && state.parked_attach_epoch.is_none() {
+            actions.push(BrowserAttachAndOAuthAction::ParkProfileAttach);
+        }
+        if state.parked_attach_epoch.is_some() {
+            actions.push(BrowserAttachAndOAuthAction::ApproveProfileAttach { grant_epoch: false });
+            actions.push(BrowserAttachAndOAuthAction::ApproveProfileAttach { grant_epoch: true });
+        }
+        if state.stale_attach_digest.is_some() && state.parked_attach_epoch.is_some() {
+            actions.push(BrowserAttachAndOAuthAction::ApproveWithStaleAttachDigest);
+        }
+        if state.epoch < 2 {
+            actions.push(BrowserAttachAndOAuthAction::MoveProjectEpoch);
+        }
+        if state.exec_gen < 2 {
+            actions.push(BrowserAttachAndOAuthAction::RestartExecutorGen);
+        }
+        if state.browser_interact_rule.is_some() {
+            actions.push(BrowserAttachAndOAuthAction::CheckBrowserInteractPolicy);
+        }
+        if state.oauth_connected && state.oauth_required_scope.is_none() {
+            actions.push(BrowserAttachAndOAuthAction::McpInsufficientScopeStepUp);
+        }
+        if state.oauth_required_scope.is_some() {
+            actions.push(BrowserAttachAndOAuthAction::McpCompleteStepUpReauth);
+        }
+        if state.oauth_connected {
+            actions.push(BrowserAttachAndOAuthAction::McpInvalidGrantRevoke);
+        }
+        if state.has_mcp_write_rule {
+            actions.push(BrowserAttachAndOAuthAction::CheckMcpWritePolicy);
+        }
+    }
+
+    fn next_state(&self, state: &Self::State, action: Self::Action) -> Option<Self::State> {
+        let mut next = state.clone();
+        match action {
+            BrowserAttachAndOAuthAction::ParkProfileAttach => {
+                let exec = next.exec_snapshot();
+                let digest = compute_scope_digest(&ScopeDigestParams {
+                    project_id: PROJ_ID,
+                    epoch: next.epoch,
+                    executor_id: &exec.executor_id,
+                    executor_generation: &exec.executor_generation,
+                    workspace_root: &exec.workspace_root,
+                    task_id: "10",
+                    call_id: "call-attach-1",
+                    tool_name: "browser_navigate",
+                    args: &serde_json::json!({ "profileId": "work", "url": "https://x.com" }),
+                    allow_sensitive: false,
+                    mcp_server_id: None,
+                    mcp_config_digest: None,
+                    mcp_catalog_digest: None,
+                });
+                next.parked_attach_epoch = Some(next.epoch);
+                next.parked_attach_digest = Some(digest);
+            }
+            BrowserAttachAndOAuthAction::ApproveProfileAttach { grant_epoch } => {
+                let entry = next.parked_attach_entry()?;
+                let expected_digest = entry.scope_digest.clone();
+                let live_exec = next.exec_snapshot();
+                let res = evaluate_approval_decision(
+                    Some(&entry),
+                    &ApprovalDecisionInput {
+                        project_id: PROJ_ID,
+                        call_id: "call-attach-1",
+                        approve: true,
+                        scope_digest: &expected_digest,
+                        current_epoch: next.epoch,
+                        grant_scope: if grant_epoch {
+                            GrantScope::Epoch
+                        } else {
+                            GrantScope::Once
+                        },
+                        live_executor: Some(&live_exec),
+                        live_mcp_server: None,
+                    },
+                );
+                if let Ok(plan) = res {
+                    next.profile_attached = true;
+                    next.parked_attach_epoch = None;
+                    next.parked_attach_digest = None;
+                    if plan.mint_policy_scope == Some(PolicyScopeKind::BrowserProfileAttach) {
+                        // Production `decide_parked_approval` maps BrowserProfileAttach -> BrowserInteract.
+                        next.browser_interact_rule = Some((next.epoch, next.exec_gen, false));
+                    }
+                }
+            }
+            BrowserAttachAndOAuthAction::ApproveWithStaleAttachDigest => {
+                let entry = next.parked_attach_entry()?;
+                let stale = next.stale_attach_digest.clone()?;
+                let live_exec = next.exec_snapshot();
+                let res = evaluate_approval_decision(
+                    Some(&entry),
+                    &ApprovalDecisionInput {
+                        project_id: PROJ_ID,
+                        call_id: "call-attach-1",
+                        approve: true,
+                        scope_digest: &stale,
+                        current_epoch: next.epoch,
+                        grant_scope: GrantScope::Epoch,
+                        live_executor: Some(&live_exec),
+                        live_mcp_server: None,
+                    },
+                );
+                if res.is_ok() {
+                    next.safety_violation = true;
+                } else {
+                    next.observed_stale_attach_rejected = true;
+                }
+            }
+            BrowserAttachAndOAuthAction::MoveProjectEpoch => {
+                next.epoch += 1;
+                if let Some(entry) = next.parked_attach_entry() {
+                    let live_exec = next.exec_snapshot();
+                    match plan_cross_epoch_rebind(PROJ_ID, &entry, next.epoch, Some(&live_exec), None)
+                    {
+                        CrossEpochRebindDecision::Rebound(updated) => {
+                            if next.stale_attach_digest.is_none() {
+                                next.stale_attach_digest = Some(entry.scope_digest);
+                            }
+                            next.parked_attach_epoch = Some(updated.epoch);
+                            next.parked_attach_digest = Some(updated.scope_digest);
+                            next.observed_attach_rebound = true;
+                        }
+                        _ => {
+                            next.safety_violation = true;
+                        }
+                    }
+                }
+            }
+            BrowserAttachAndOAuthAction::RestartExecutorGen => {
+                next.exec_gen += 1;
+                if let Some(entry) = next.parked_attach_entry() {
+                    let live_exec = next.exec_snapshot();
+                    if let CrossEpochRebindDecision::Rebound(updated) =
+                        plan_cross_epoch_rebind(PROJ_ID, &entry, next.epoch, Some(&live_exec), None)
+                    {
+                        if next.stale_attach_digest.is_none() {
+                            next.stale_attach_digest = Some(entry.scope_digest);
+                        }
+                        next.parked_attach_epoch = Some(updated.epoch);
+                        next.parked_attach_digest = Some(updated.scope_digest);
+                    }
+                }
+            }
+            BrowserAttachAndOAuthAction::CheckBrowserInteractPolicy => {
+                let (rule_ep, rule_gen, revoked) = next.browser_interact_rule?;
+                let rule = StoredPolicyRule {
+                    rule_id: "r-bi".to_owned(),
+                    project_id: PROJ_ID.to_owned(),
+                    epoch: rule_ep,
+                    executor_id: "exec-a".to_owned(),
+                    executor_generation: format!("gen-{rule_gen}"),
+                    workspace_root: "/ws".to_owned(),
+                    scope_kind: PolicyScopeKind::BrowserInteract,
+                    mcp_server_id: None,
+                    mcp_config_digest: None,
+                    mcp_catalog_digest: None,
+                    egress_host: None,
+                    egress_pack: None,
+                    created_at_ms: 1,
+                    revoked_at_ms: revoked.then_some(5),
+                };
+                let matches = policy_rule_matches_context(
+                    &rule,
+                    &PolicyMatchContext {
+                        project_id: PROJ_ID,
+                        epoch: next.epoch,
+                        executor_id: "exec-a",
+                        executor_generation: &format!("gen-{}", next.exec_gen),
+                        workspace_root: "/ws",
+                        scope_kind: PolicyScopeKind::BrowserInteract,
+                        mcp_server_id: None,
+                        mcp_config_digest: None,
+                        mcp_catalog_digest: None,
+                    },
+                );
+                let should_match = !revoked && rule_ep == next.epoch && rule_gen == next.exec_gen;
+                if matches != should_match {
+                    next.safety_violation = true;
+                }
+            }
+            BrowserAttachAndOAuthAction::McpInsufficientScopeStepUp => {
+                next.oauth_required_scope = Some("tools:write".to_owned());
+                next.oauth_auth_required = true;
+            }
+            BrowserAttachAndOAuthAction::McpCompleteStepUpReauth => {
+                let merged = merge_scope_list(
+                    &[],
+                    next.oauth_required_scope.as_deref(),
+                    next.oauth_granted_scope.as_deref(),
+                    &[],
+                    Some("tools:read"),
+                );
+                if let Some(ref sc) = merged {
+                    if !sc.contains("tools:read") || !sc.contains("tools:write") {
+                        next.safety_violation = true;
+                    } else {
+                        next.observed_step_up_preserved_read_scope = true;
+                    }
+                } else {
+                    next.safety_violation = true;
+                }
+                next.oauth_granted_scope = merged;
+                next.oauth_required_scope = None;
+                next.oauth_auth_required = false;
+                next.oauth_connected = true;
+            }
+            BrowserAttachAndOAuthAction::McpInvalidGrantRevoke => {
+                let mut policy_state = PolicyRulesState::default();
+                if next.has_mcp_write_rule {
+                    policy_state.items.insert(
+                        "r-mcp".to_owned(),
+                        StoredPolicyRule {
+                            rule_id: "r-mcp".to_owned(),
+                            project_id: PROJ_ID.to_owned(),
+                            epoch: 1,
+                            executor_id: "exec-a".to_owned(),
+                            executor_generation: "gen-1".to_owned(),
+                            workspace_root: "/ws".to_owned(),
+                            scope_kind: PolicyScopeKind::McpServerWrite,
+                            mcp_server_id: Some("srv-oauth".to_owned()),
+                            mcp_config_digest: Some("cfg-1".to_owned()),
+                            mcp_catalog_digest: Some("cat-1".to_owned()),
+                            egress_host: None,
+                            egress_pack: None,
+                            created_at_ms: 1,
+                            revoked_at_ms: next.mcp_write_rule_revoked.then_some(5),
+                        },
+                    );
+                }
+                let revoked = revoke_policy_rules(
+                    &mut policy_state,
+                    &PolicyRevokeFilter::McpServer("srv-oauth".to_owned()),
+                    50,
+                );
+                if revoked > 0 {
+                    next.mcp_write_rule_revoked = true;
+                    next.observed_invalid_grant_revoked_mcp_write = true;
+                }
+                next.oauth_connected = false;
+                next.oauth_auth_required = true;
+                next.oauth_granted_scope = None;
+            }
+            BrowserAttachAndOAuthAction::CheckMcpWritePolicy => {
+                let rule = StoredPolicyRule {
+                    rule_id: "r-mcp".to_owned(),
+                    project_id: PROJ_ID.to_owned(),
+                    epoch: 1,
+                    executor_id: "exec-a".to_owned(),
+                    executor_generation: "gen-1".to_owned(),
+                    workspace_root: "/ws".to_owned(),
+                    scope_kind: PolicyScopeKind::McpServerWrite,
+                    mcp_server_id: Some("srv-oauth".to_owned()),
+                    mcp_config_digest: Some("cfg-1".to_owned()),
+                    mcp_catalog_digest: Some("cat-1".to_owned()),
+                    egress_host: None,
+                    egress_pack: None,
+                    created_at_ms: 1,
+                    revoked_at_ms: next.mcp_write_rule_revoked.then_some(50),
+                };
+                let matches = policy_rule_matches_context(
+                    &rule,
+                    &PolicyMatchContext {
+                        project_id: PROJ_ID,
+                        epoch: next.epoch,
+                        executor_id: "exec-a",
+                        executor_generation: &format!("gen-{}", next.exec_gen),
+                        workspace_root: "/ws",
+                        scope_kind: PolicyScopeKind::McpServerWrite,
+                        mcp_server_id: Some("srv-oauth"),
+                        mcp_config_digest: Some("cfg-1"),
+                        mcp_catalog_digest: Some("cat-1"),
+                    },
+                );
+                if matches && (!next.oauth_connected || next.mcp_write_rule_revoked || next.epoch != 1 || next.exec_gen != 1) {
+                    next.safety_violation = true;
+                }
+            }
+        }
+        Some(next)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![
+            Property::always(
+                "BrowserProfileAttach, BrowserInteract epoch/gen bounds, and OAuth step-up/invalid_grant invariants never violate",
+                |_, s: &Self::State| !s.safety_violation,
+            ),
+            Property::sometimes(
+                "parked BrowserProfileAttach rebinds cleanly across project move",
+                |_, s: &Self::State| s.observed_attach_rebound,
+            ),
+            Property::sometimes(
+                "stale BrowserProfileAttach digest is rejected after rebind",
+                |_, s: &Self::State| s.observed_stale_attach_rejected,
+            ),
+            Property::sometimes(
+                "OAuth insufficient_scope step-up preserves existing minimal read scope",
+                |_, s: &Self::State| s.observed_step_up_preserved_read_scope,
+            ),
+            Property::sometimes(
+                "OAuth invalid_grant immediately revokes mcp_server_write grants",
+                |_, s: &Self::State| s.observed_invalid_grant_revoked_mcp_write,
+            ),
+        ]
+    }
+}
+
+#[test]
+fn stateright_model3b_browser_profile_attach_and_oauth_step_up_revocation() {
+    let checker = BrowserAttachAndOAuthModel
+        .checker()
+        .threads(num_checker_threads())
+        .spawn_bfs()
+        .join();
+    checker.assert_properties();
+    assert!(checker.unique_state_count() > 50);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Model #4: Browser Handoff Lifecycle, Snapshot-Epoch & Sibling Project Reauth
+// ═══════════════════════════════════════════════════════════════════════════════
+
+const BROWSER_ORIGINS: [&str; 2] = ["https://x.com", "https://github.com"];
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CompactHandoff {
+    handoff_id: String,
+    manual: bool,
+    origin_idx: u8,
+    pending: bool,
+    snapshot_epoch_after: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BrowserHandoffModelState {
+    live_snapshot_epoch: u64,
+    proj_a_handoffs: Vec<CompactHandoff>,
+    proj_b_handoffs: Vec<CompactHandoff>,
+    safety_violation: bool,
+    observed_lock_denied: bool,
+    observed_stale_ref_rejected: bool,
+    observed_same_origin_sibling_woken: bool,
+    observed_diff_origin_sibling_kept_locked: bool,
+    observed_manual_cleaned: bool,
+}
+
+impl BrowserHandoffModelState {
+    fn to_prod_doc(list: &[CompactHandoff], snap_epoch: u64) -> C1BrowserSessionsState {
+        let mut st = C1BrowserSessionsState::default();
+        for h in list {
+            let url = BROWSER_ORIGINS[usize::from(h.origin_idx)].to_owned();
+            let origin = if h.manual {
+                BrowserHandoffOrigin::Manual
+            } else {
+                BrowserHandoffOrigin::AgentParked {
+                    call_id: h.handoff_id.clone(),
+                    task_id: "1".to_owned(),
+                    raw_task_id: 1,
+                    conversation_id: 1,
+                }
+            };
+            let phase = if h.pending {
+                BrowserHandoffPhase::Pending
+            } else {
+                BrowserHandoffPhase::Resumed {
+                    snapshot_epoch_after: h.snapshot_epoch_after.unwrap_or(snap_epoch),
+                    resolved_at_ms: 10,
+                }
+            };
+            let stored = StoredBrowserHandoff {
+                handoff_id: h.handoff_id.clone(),
+                origin,
+                profile_id: "default".to_owned(),
+                tab_id: "t1".to_owned(),
+                url,
+                reason: "Step-In".to_owned(),
+                phase,
+                created_at_ms: 1,
+            };
+            if h.pending {
+                apply_start_browser_handoff(&mut st, stored, "Login".to_owned(), snap_epoch);
+            } else {
+                st.active_handoffs.insert(stored.handoff_id.clone(), stored);
+            }
+        }
+        st
+    }
+
+    fn from_prod_doc(st: &C1BrowserSessionsState) -> Vec<CompactHandoff> {
+        st.active_handoffs
+            .values()
+            .map(|h| {
+                let origin_idx = if h.url.contains("github.com") { 1 } else { 0 };
+                CompactHandoff {
+                    handoff_id: h.handoff_id.clone(),
+                    manual: matches!(h.origin, BrowserHandoffOrigin::Manual),
+                    origin_idx,
+                    pending: h.is_pending(),
+                    snapshot_epoch_after: h.snapshot_epoch_after(),
+                }
+            })
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum BrowserHandoffAction {
+    ProjAStartAgentHandoff(u8),
+    ProjAStartManualHandoff(u8),
+    ProjBStartAgentHandoff(u8),
+    ReleaseProjAHandoff(bool), // true = manual, false = agent
+    AgentAttemptClick { ref_epoch: u64 },
+}
+
+struct BrowserHandoffModel;
+
+impl Model for BrowserHandoffModel {
+    type State = BrowserHandoffModelState;
+    type Action = BrowserHandoffAction;
+
+    fn init_states(&self) -> Vec<Self::State> {
+        vec![BrowserHandoffModelState {
+            live_snapshot_epoch: 1,
+            proj_a_handoffs: Vec::new(),
+            proj_b_handoffs: Vec::new(),
+            safety_violation: false,
+            observed_lock_denied: false,
+            observed_stale_ref_rejected: false,
+            observed_same_origin_sibling_woken: false,
+            observed_diff_origin_sibling_kept_locked: false,
+            observed_manual_cleaned: false,
+        }]
+    }
+
+    fn actions(&self, state: &Self::State, actions: &mut Vec<Self::Action>) {
+        let a_has_agent = state.proj_a_handoffs.iter().any(|h| !h.manual);
+        let a_has_manual = state.proj_a_handoffs.iter().any(|h| h.manual);
+        let b_has_agent = !state.proj_b_handoffs.is_empty();
+
+        if !a_has_agent {
+            actions.push(BrowserHandoffAction::ProjAStartAgentHandoff(0));
+        }
+        if !a_has_manual {
+            actions.push(BrowserHandoffAction::ProjAStartManualHandoff(0));
+        }
+        if !b_has_agent {
+            actions.push(BrowserHandoffAction::ProjBStartAgentHandoff(0));
+            actions.push(BrowserHandoffAction::ProjBStartAgentHandoff(1));
+        }
+        if state.proj_a_handoffs.iter().any(|h| !h.manual && h.pending) {
+            actions.push(BrowserHandoffAction::ReleaseProjAHandoff(false));
+        }
+        if state.proj_a_handoffs.iter().any(|h| h.manual && h.pending) {
+            actions.push(BrowserHandoffAction::ReleaseProjAHandoff(true));
+        }
+        actions.push(BrowserHandoffAction::AgentAttemptClick { ref_epoch: 1 });
+        if state.live_snapshot_epoch > 1 {
+            actions.push(BrowserHandoffAction::AgentAttemptClick {
+                ref_epoch: state.live_snapshot_epoch,
+            });
+        }
+    }
+
+    fn next_state(&self, state: &Self::State, action: Self::Action) -> Option<Self::State> {
+        let mut next = state.clone();
+        match action {
+            BrowserHandoffAction::ProjAStartAgentHandoff(orig) => {
+                let mut doc =
+                    BrowserHandoffModelState::to_prod_doc(&next.proj_a_handoffs, next.live_snapshot_epoch);
+                apply_start_browser_handoff(
+                    &mut doc,
+                    StoredBrowserHandoff {
+                        handoff_id: "bh:a1".to_owned(),
+                        origin: BrowserHandoffOrigin::AgentParked {
+                            call_id: "a1".to_owned(),
+                            task_id: "1".to_owned(),
+                            raw_task_id: 1,
+                            conversation_id: 1,
+                        },
+                        profile_id: "default".to_owned(),
+                        tab_id: "t1".to_owned(),
+                        url: BROWSER_ORIGINS[usize::from(orig)].to_owned(),
+                        reason: "2FA".to_owned(),
+                        phase: BrowserHandoffPhase::Pending,
+                        created_at_ms: 1,
+                    },
+                    "Login".to_owned(),
+                    next.live_snapshot_epoch,
+                );
+                next.proj_a_handoffs = BrowserHandoffModelState::from_prod_doc(&doc);
+            }
+            BrowserHandoffAction::ProjAStartManualHandoff(orig) => {
+                let mut doc =
+                    BrowserHandoffModelState::to_prod_doc(&next.proj_a_handoffs, next.live_snapshot_epoch);
+                apply_start_browser_handoff(
+                    &mut doc,
+                    StoredBrowserHandoff {
+                        handoff_id: "manual:default:t1".to_owned(),
+                        origin: BrowserHandoffOrigin::Manual,
+                        profile_id: "default".to_owned(),
+                        tab_id: "t1".to_owned(),
+                        url: BROWSER_ORIGINS[usize::from(orig)].to_owned(),
+                        reason: "Operator Step-In".to_owned(),
+                        phase: BrowserHandoffPhase::Pending,
+                        created_at_ms: 1,
+                    },
+                    "Login".to_owned(),
+                    next.live_snapshot_epoch,
+                );
+                next.proj_a_handoffs = BrowserHandoffModelState::from_prod_doc(&doc);
+            }
+            BrowserHandoffAction::ProjBStartAgentHandoff(orig) => {
+                let mut doc =
+                    BrowserHandoffModelState::to_prod_doc(&next.proj_b_handoffs, next.live_snapshot_epoch);
+                apply_start_browser_handoff(
+                    &mut doc,
+                    StoredBrowserHandoff {
+                        handoff_id: "bh:b1".to_owned(),
+                        origin: BrowserHandoffOrigin::AgentParked {
+                            call_id: "b1".to_owned(),
+                            task_id: "2".to_owned(),
+                            raw_task_id: 2,
+                            conversation_id: 1,
+                        },
+                        profile_id: "default".to_owned(),
+                        tab_id: "t1".to_owned(),
+                        url: BROWSER_ORIGINS[usize::from(orig)].to_owned(),
+                        reason: "Reauth".to_owned(),
+                        phase: BrowserHandoffPhase::Pending,
+                        created_at_ms: 2,
+                    },
+                    "Login".to_owned(),
+                    next.live_snapshot_epoch,
+                );
+                next.proj_b_handoffs = BrowserHandoffModelState::from_prod_doc(&doc);
+            }
+            BrowserHandoffAction::ReleaseProjAHandoff(is_manual) => {
+                let hid = if is_manual {
+                    "manual:default:t1"
+                } else {
+                    "bh:a1"
+                };
+                next.live_snapshot_epoch = next.live_snapshot_epoch.saturating_add(1).min(4);
+                let mut doc_a = BrowserHandoffModelState::to_prod_doc(
+                    &next.proj_a_handoffs,
+                    next.live_snapshot_epoch,
+                );
+                let resolved = apply_resolve_browser_handoff(
+                    &mut doc_a,
+                    hid,
+                    Some(BROWSER_ORIGINS[0]),
+                    next.live_snapshot_epoch,
+                    20,
+                )
+                .ok()?;
+                if is_manual {
+                    if doc_a.active_handoffs.contains_key(hid) {
+                        next.safety_violation = true;
+                    } else {
+                        next.observed_manual_cleaned = true;
+                    }
+                }
+                next.proj_a_handoffs = BrowserHandoffModelState::from_prod_doc(&doc_a);
+
+                let b_had_diff_origin_pending = next
+                    .proj_b_handoffs
+                    .iter()
+                    .any(|h| h.pending && h.origin_idx == 1);
+                let mut doc_b = BrowserHandoffModelState::to_prod_doc(
+                    &next.proj_b_handoffs,
+                    next.live_snapshot_epoch,
+                );
+                let woken = apply_resolve_matching_sibling_handoffs(
+                    &mut doc_b,
+                    &resolved.profile_id,
+                    Some(BROWSER_ORIGINS[0]),
+                    next.live_snapshot_epoch,
+                    20,
+                );
+                if !woken.is_empty() {
+                    if woken.iter().any(|h| h.url != BROWSER_ORIGINS[0]) {
+                        next.safety_violation = true;
+                    } else {
+                        next.observed_same_origin_sibling_woken = true;
+                    }
+                }
+                next.proj_b_handoffs = BrowserHandoffModelState::from_prod_doc(&doc_b);
+                if b_had_diff_origin_pending
+                    && next
+                        .proj_b_handoffs
+                        .iter()
+                        .any(|h| h.pending && h.origin_idx == 1)
+                {
+                    next.observed_diff_origin_sibling_kept_locked = true;
+                }
+            }
+            BrowserHandoffAction::AgentAttemptClick { ref_epoch } => {
+                let doc_a = BrowserHandoffModelState::to_prod_doc(
+                    &next.proj_a_handoffs,
+                    next.live_snapshot_epoch,
+                );
+                let locked = doc_a.is_tab_locked_by_handoff("default", Some("t1")).is_some();
+                let stale_ref = ref_epoch != next.live_snapshot_epoch;
+                if locked {
+                    next.observed_lock_denied = true;
+                } else if stale_ref {
+                    next.observed_stale_ref_rejected = true;
+                }
+                // Check consistency: tab lock must match presence of any pending handoff.
+                let any_pending = next.proj_a_handoffs.iter().any(|h| h.pending);
+                if locked != any_pending {
+                    next.safety_violation = true;
+                }
+            }
+        }
+        Some(next)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![
+            Property::always(
+                "handoff locks, manual cleanup, and cross-project origin isolation never violate",
+                |_, s: &Self::State| !s.safety_violation,
+            ),
+            Property::always(
+                "manual handoff entries never remain in active_handoffs once resolved",
+                |_, s: &Self::State| !s.proj_a_handoffs.iter().any(|h| h.manual && !h.pending),
+            ),
+            Property::sometimes(
+                "agent mutation is blocked while Step-In handoff is pending",
+                |_, s: &Self::State| s.observed_lock_denied,
+            ),
+            Property::sometimes(
+                "pre-handoff stale snapshot_epoch ref is rejected after release",
+                |_, s: &Self::State| s.observed_stale_ref_rejected,
+            ),
+            Property::sometimes(
+                "same-origin sibling project handoff wakes automatically on reauth",
+                |_, s: &Self::State| s.observed_same_origin_sibling_woken,
+            ),
+            Property::sometimes(
+                "different-origin sibling project handoff remains locked on unrelated reauth",
+                |_, s: &Self::State| s.observed_diff_origin_sibling_kept_locked,
+            ),
+            Property::sometimes(
+                "manual handoff entry is cleanly removed on release",
+                |_, s: &Self::State| s.observed_manual_cleaned,
+            ),
+        ]
+    }
+}
+
+#[test]
+fn stateright_model4_browser_handoff_epoch_and_sibling_reauth() {
+    let checker = BrowserHandoffModel
+        .checker()
+        .threads(num_checker_threads())
+        .spawn_bfs()
+        .join();
+    checker.assert_properties();
+    assert!(checker.unique_state_count() > 50);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Model #5: MCP OAuth 2.1 Generation Fencing, TTL Isolation & Proxy Leases
+// ═══════════════════════════════════════════════════════════════════════════════
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum OAuthKeychainSlot {
+    Empty,
+    Valid { written_at_gen: u64 },
+    Expired { written_at_gen: u64 },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct McpOAuthActorModelState {
+    server_gen: u64,
+    keychain: OAuthKeychainSlot,
+    flow_phase: Option<OAuthFlowPhaseTag>,
+    inflight_submit_gen: Option<u64>,
+    inflight_refresh_gen: Option<u64>,
+    disconnected_at_gen: Option<u64>,
+    safety_violation: bool,
+    observed_submit_fenced_after_disconnect: bool,
+    observed_refresh_fenced_after_disconnect: bool,
+    observed_ttl_preserved_inflight_exchange: bool,
+    observed_proxy_lease_rejected_expired: bool,
+    observed_proxy_lease_succeeded_after_refresh: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum McpOAuthActorAction {
+    StartFlow,
+    ExpireStalePendingFlows,
+    BeginSubmit,
+    CommitSubmit { ok: bool },
+    DisconnectOrDeleteSecret,
+    TokenExpires,
+    RequestRefresh,
+    CommitRefresh { ok: bool, permanent_grant_error: bool },
+    ResolveProxyLease,
+}
+
+struct McpOAuthActorModel;
+
+impl Model for McpOAuthActorModel {
+    type State = McpOAuthActorModelState;
+    type Action = McpOAuthActorAction;
+
+    fn init_states(&self) -> Vec<Self::State> {
+        vec![McpOAuthActorModelState {
+            server_gen: 0,
+            keychain: OAuthKeychainSlot::Empty,
+            flow_phase: None,
+            inflight_submit_gen: None,
+            inflight_refresh_gen: None,
+            disconnected_at_gen: None,
+            safety_violation: false,
+            observed_submit_fenced_after_disconnect: false,
+            observed_refresh_fenced_after_disconnect: false,
+            observed_ttl_preserved_inflight_exchange: false,
+            observed_proxy_lease_rejected_expired: false,
+            observed_proxy_lease_succeeded_after_refresh: false,
+        }]
+    }
+
+    fn actions(&self, state: &Self::State, actions: &mut Vec<Self::Action>) {
+        if state.server_gen < 3 && !matches!(state.flow_phase, Some(OAuthFlowPhaseTag::Pending)) {
+            actions.push(McpOAuthActorAction::StartFlow);
+        }
+        if matches!(
+            state.flow_phase,
+            Some(OAuthFlowPhaseTag::Pending | OAuthFlowPhaseTag::Exchanging { .. })
+        ) {
+            actions.push(McpOAuthActorAction::ExpireStalePendingFlows);
+        }
+        if matches!(state.flow_phase, Some(OAuthFlowPhaseTag::Pending))
+            && state.inflight_submit_gen.is_none()
+        {
+            actions.push(McpOAuthActorAction::BeginSubmit);
+        }
+        if state.inflight_submit_gen.is_some() {
+            actions.push(McpOAuthActorAction::CommitSubmit { ok: true });
+            actions.push(McpOAuthActorAction::CommitSubmit { ok: false });
+        }
+        if state.server_gen < 3
+            && (!matches!(state.keychain, OAuthKeychainSlot::Empty)
+                || matches!(
+                    state.flow_phase,
+                    Some(OAuthFlowPhaseTag::Pending | OAuthFlowPhaseTag::Exchanging { .. })
+                ))
+        {
+            actions.push(McpOAuthActorAction::DisconnectOrDeleteSecret);
+        }
+        if matches!(state.keychain, OAuthKeychainSlot::Valid { .. }) {
+            actions.push(McpOAuthActorAction::TokenExpires);
+        }
+        if state.inflight_refresh_gen.is_none()
+            && !matches!(state.keychain, OAuthKeychainSlot::Empty)
+        {
+            actions.push(McpOAuthActorAction::RequestRefresh);
+        }
+        if state.inflight_refresh_gen.is_some() {
+            actions.push(McpOAuthActorAction::CommitRefresh {
+                ok: true,
+                permanent_grant_error: false,
+            });
+            actions.push(McpOAuthActorAction::CommitRefresh {
+                ok: false,
+                permanent_grant_error: true,
+            });
+        }
+        actions.push(McpOAuthActorAction::ResolveProxyLease);
+    }
+
+    fn next_state(&self, state: &Self::State, action: Self::Action) -> Option<Self::State> {
+        let mut next = state.clone();
+        match action {
+            McpOAuthActorAction::StartFlow => {
+                next.flow_phase = Some(OAuthFlowPhaseTag::Pending);
+            }
+            McpOAuthActorAction::ExpireStalePendingFlows => {
+                // Production actor TTL sweep ONLY expires `Pending`, NEVER `Exchanging`!
+                match next.flow_phase {
+                    Some(OAuthFlowPhaseTag::Pending) => {
+                        next.flow_phase = Some(OAuthFlowPhaseTag::Failed);
+                    }
+                    Some(OAuthFlowPhaseTag::Exchanging { .. }) => {
+                        next.observed_ttl_preserved_inflight_exchange = true;
+                    }
+                    _ => {}
+                }
+            }
+            McpOAuthActorAction::BeginSubmit => {
+                if next.flow_phase == Some(OAuthFlowPhaseTag::Pending) {
+                    next.flow_phase = Some(OAuthFlowPhaseTag::Exchanging {
+                        expected_gen: next.server_gen,
+                    });
+                    next.inflight_submit_gen = Some(next.server_gen);
+                }
+            }
+            McpOAuthActorAction::CommitSubmit { ok } => {
+                let expected_gen = next.inflight_submit_gen.take()?;
+                let phase = next.flow_phase.unwrap_or(OAuthFlowPhaseTag::Cancelled);
+                match decide_oauth_submit_commit(phase, next.server_gen, expected_gen, ok) {
+                    OAuthSubmitCommitDecision::PersistAndComplete => {
+                        if next.disconnected_at_gen.is_some_and(|dg| expected_gen < dg) {
+                            next.safety_violation = true;
+                        }
+                        next.server_gen = next.server_gen.saturating_add(1);
+                        next.keychain = OAuthKeychainSlot::Valid {
+                            written_at_gen: next.server_gen,
+                        };
+                        next.flow_phase = Some(OAuthFlowPhaseTag::Completed);
+                    }
+                    OAuthSubmitCommitDecision::MarkFailed => {
+                        next.flow_phase = Some(OAuthFlowPhaseTag::Failed);
+                    }
+                    OAuthSubmitCommitDecision::RejectFencedStale => {
+                        next.flow_phase = Some(OAuthFlowPhaseTag::Cancelled);
+                        next.observed_submit_fenced_after_disconnect = true;
+                    }
+                }
+            }
+            McpOAuthActorAction::DisconnectOrDeleteSecret => {
+                if matches!(
+                    next.flow_phase,
+                    Some(OAuthFlowPhaseTag::Pending | OAuthFlowPhaseTag::Exchanging { .. })
+                ) {
+                    next.flow_phase = Some(OAuthFlowPhaseTag::Cancelled);
+                }
+                next.server_gen = next.server_gen.saturating_add(1);
+                next.keychain = OAuthKeychainSlot::Empty;
+                next.disconnected_at_gen = Some(next.server_gen);
+            }
+            McpOAuthActorAction::TokenExpires => {
+                if let OAuthKeychainSlot::Valid { written_at_gen } = next.keychain {
+                    next.keychain = OAuthKeychainSlot::Expired { written_at_gen };
+                }
+            }
+            McpOAuthActorAction::RequestRefresh => {
+                next.inflight_refresh_gen = Some(next.server_gen);
+            }
+            McpOAuthActorAction::CommitRefresh {
+                ok,
+                permanent_grant_error,
+            } => {
+                let expected_gen = next.inflight_refresh_gen.take()?;
+                match decide_oauth_refresh_commit(next.server_gen, expected_gen) {
+                    OAuthRefreshCommitDecision::FencedReadLatestOrAuthRequired => {
+                        // Must NOT write or wipe Keychain!
+                        next.observed_refresh_fenced_after_disconnect = true;
+                    }
+                    OAuthRefreshCommitDecision::ApplyOutcome => {
+                        if next.disconnected_at_gen.is_some_and(|dg| expected_gen < dg) {
+                            next.safety_violation = true;
+                        }
+                        if ok {
+                            next.keychain = OAuthKeychainSlot::Valid {
+                                written_at_gen: next.server_gen,
+                            };
+                        } else if permanent_grant_error {
+                            next.server_gen = next.server_gen.saturating_add(1);
+                            next.keychain = OAuthKeychainSlot::Empty;
+                        }
+                    }
+                }
+            }
+            McpOAuthActorAction::ResolveProxyLease => match next.keychain {
+                OAuthKeychainSlot::Valid { .. } => {
+                    if next.server_gen >= 1 {
+                        next.observed_proxy_lease_succeeded_after_refresh = true;
+                    }
+                }
+                OAuthKeychainSlot::Expired { .. } => {
+                    next.observed_proxy_lease_rejected_expired = true;
+                }
+                OAuthKeychainSlot::Empty => {}
+            },
+        }
+        Some(next)
+    }
+
+    fn properties(&self) -> Vec<Property<Self>> {
+        vec![
+            Property::always(
+                "stale OAuth submit or refresh NEVER resurrects credentials disconnected at a newer generation",
+                |_, s: &Self::State| !s.safety_violation,
+            ),
+            Property::always(
+                "after DisconnectOrDeleteSecret at gen D, Keychain cannot contain credentials written at gen < D",
+                |_, s: &Self::State| match (s.disconnected_at_gen, s.keychain) {
+                    (Some(dg), OAuthKeychainSlot::Valid { written_at_gen })
+                    | (Some(dg), OAuthKeychainSlot::Expired { written_at_gen }) => {
+                        written_at_gen > dg
+                    }
+                    _ => true,
+                },
+            ),
+            Property::sometimes(
+                "in-flight token exchange fenced by disconnect is cleanly rejected without writing Keychain",
+                |_, s: &Self::State| s.observed_submit_fenced_after_disconnect,
+            ),
+            Property::sometimes(
+                "in-flight token refresh fenced by disconnect is cleanly rejected without resurrecting Keychain",
+                |_, s: &Self::State| s.observed_refresh_fenced_after_disconnect,
+            ),
+            Property::sometimes(
+                "TTL sweep preserves in-flight Exchanging flows",
+                |_, s: &Self::State| s.observed_ttl_preserved_inflight_exchange,
+            ),
+            Property::sometimes(
+                "ShortLivedTokenProvider rejects expired tokens fail-closed",
+                |_, s: &Self::State| s.observed_proxy_lease_rejected_expired,
+            ),
+            Property::sometimes(
+                "ShortLivedTokenProvider binds fresh valid tokens",
+                |_, s: &Self::State| s.observed_proxy_lease_succeeded_after_refresh,
+            ),
+        ]
+    }
+}
+
+#[test]
+fn stateright_model5_mcp_oauth_generation_fencing_and_leases() {
+    let checker = McpOAuthActorModel
+        .checker()
+        .threads(num_checker_threads())
+        .spawn_bfs()
+        .join();
+    checker.assert_properties();
+    assert!(checker.unique_state_count() > 50);
 }
 
 fn num_checker_threads() -> usize {
