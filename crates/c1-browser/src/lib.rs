@@ -28,7 +28,9 @@ use serde_json::{Value as JsonValue, json};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::cdp::{CdpClient, CdpEvent};
-use crate::installer::{build_chrome_launch_args, discover_browser_executable};
+use crate::installer::{
+    build_chrome_launch_args, build_clean_user_agent_override, discover_browser_executable,
+};
 use crate::profiles::{
     canonical_origin, ensure_profile_user_data_dir, load_profile_meta, now_unix_ms,
     record_profile_sign_out, redact_url_query_secrets, validate_profile_id,
@@ -169,6 +171,7 @@ struct ProfileInstance {
     profile_id: String,
     cdp: CdpClient,
     process: AttachedBrowserProcess,
+    ua_override_params: Option<JsonValue>,
     tabs: BTreeMap<String, TabState>,
     active_tab_id: Option<String>,
     next_tab_seq: u64,
@@ -478,10 +481,13 @@ async fn ensure_profile_instance<'a>(
         }
     });
 
+    let ua_override_params = inst_user_agent_override(&cdp).await;
+
     let mut inst = ProfileInstance {
         profile_id: profile_id.to_owned(),
         cdp,
         process,
+        ua_override_params,
         tabs: BTreeMap::new(),
         active_tab_id: None,
         next_tab_seq: 1,
@@ -610,6 +616,46 @@ async fn open_new_tab(inst: &mut ProfileInstance) -> Result<String, BrowserFailu
         .map_err(|m| BrowserFailure::plain("cdp_error", m))
 }
 
+async fn inst_user_agent_override(cdp: &CdpClient) -> Option<JsonValue> {
+    let ver = cdp.call(None, "Browser.getVersion", json!({})).await.ok()?;
+    let raw_ua = ver.get("userAgent").and_then(JsonValue::as_str).unwrap_or("");
+    let raw_product = ver.get("product").and_then(JsonValue::as_str).unwrap_or("");
+    build_clean_user_agent_override(raw_ua, raw_product)
+}
+
+async fn navigate_history_delta(cdp: &CdpClient, session_id: &str, delta: isize) {
+    let Ok(hist) = cdp
+        .call(Some(session_id), "Page.getNavigationHistory", json!({}))
+        .await
+    else {
+        return;
+    };
+    let Some(cur) = hist.get("currentIndex").and_then(JsonValue::as_i64) else {
+        return;
+    };
+    let Some(entries) = hist.get("entries").and_then(JsonValue::as_array) else {
+        return;
+    };
+    let target_idx = cur.saturating_add(delta as i64);
+    if target_idx < 0 {
+        return;
+    }
+    if let Some(entry_id) = usize::try_from(target_idx)
+        .ok()
+        .and_then(|idx| entries.get(idx))
+        .and_then(|e| e.get("id"))
+        .and_then(JsonValue::as_i64)
+    {
+        let _ = cdp
+            .call(
+                Some(session_id),
+                "Page.navigateToHistoryEntry",
+                json!({ "entryId": entry_id }),
+            )
+            .await;
+    }
+}
+
 async fn attach_and_enable_tab(
     inst: &mut ProfileInstance,
     target_id: String,
@@ -628,14 +674,26 @@ async fn attach_and_enable_tab(
         .ok_or_else(|| "Target.attachToTarget returned no sessionId".to_owned())?
         .to_owned();
 
+    // Intentionally omit `Runtime.enable` so pages never observe active V8 inspector/console hooks;
+    // all helper scripts execute via `Page.createIsolatedWorld` (`CdpClient::eval_isolated`).
     let _ = inst.cdp.call(Some(&session_id), "Page.enable", json!({})).await?;
-    let _ = inst.cdp.call(Some(&session_id), "Runtime.enable", json!({})).await?;
     let _ = inst.cdp.call(Some(&session_id), "DOM.enable", json!({})).await?;
     let _ = inst.cdp.call(Some(&session_id), "Network.enable", json!({})).await?;
     let _ = inst
         .cdp
         .call(Some(&session_id), "Accessibility.enable", json!({}))
         .await?;
+
+    if let Some(ref ua_params) = inst.ua_override_params {
+        let _ = inst
+            .cdp
+            .call(
+                Some(&session_id),
+                "Emulation.setUserAgentOverride",
+                ua_params.clone(),
+            )
+            .await;
+    }
 
     // Block heavy images & fonts during default agent text reads while keeping CSS unblocked
     // (so `display:none` / `visibility:hidden` prompt-injection traps stay hidden!).
@@ -763,22 +821,15 @@ async fn settle_and_inspect_tab(
 
     while tokio::time::Instant::now() < deadline {
         let probe = cdp
-            .call(
-                Some(session_id),
-                "Runtime.evaluate",
-                json!({
-                    "expression": "({ rs: document.readyState || '', nodes: document.querySelectorAll('*').length, len: document.body ? (document.body.innerText || '').length : 0 })",
-                    "returnByValue": true,
-                }),
+            .eval_isolated(
+                session_id,
+                "({ rs: document.readyState || '', nodes: document.querySelectorAll('*').length, len: document.body ? (document.body.innerText || '').length : 0 })",
+                false,
             )
             .await
             .ok();
 
-        if let Some(val) = probe
-            .as_ref()
-            .and_then(|r| r.get("result"))
-            .and_then(|r| r.get("value"))
-        {
+        if let Some(val) = probe.as_ref() {
             let rs = val.get("rs").and_then(JsonValue::as_str).unwrap_or("").to_owned();
             let nodes = val.get("nodes").and_then(JsonValue::as_u64).unwrap_or(0);
             let len = val.get("len").and_then(JsonValue::as_u64).unwrap_or(0);
@@ -796,23 +847,10 @@ async fn settle_and_inspect_tab(
         tokio::time::sleep(Duration::from_millis(SETTLE_POLL_MS)).await;
     }
 
-    let inspect_resp = cdp
-        .call(
-            Some(session_id),
-            "Runtime.evaluate",
-            json!({
-                "expression": PAGE_INSPECT_SCRIPT,
-                "returnByValue": true,
-                "awaitPromise": false,
-            }),
-        )
+    let dom_inspect = cdp
+        .eval_isolated(session_id, PAGE_INSPECT_SCRIPT, false)
         .await
         .map_err(|m| BrowserFailure::plain("cdp_error", m))?;
-    let dom_inspect = inspect_resp
-        .get("result")
-        .and_then(|r| r.get("value"))
-        .cloned()
-        .unwrap_or_else(|| json!({}));
 
     let ax_resp = cdp
         .call(Some(session_id), "Accessibility.getFullAXTree", json!({}))
@@ -997,11 +1035,19 @@ async fn resolve_actionable_point(
         (None, Some(trimmed.to_owned()))
     };
 
+    let isolated_ctx_id = cdp
+        .isolated_world_context_id(&tab.session_id)
+        .await
+        .map_err(|m| BrowserFailure::plain("cdp_error", m))?;
+
     let object_id: Option<String> = if let Some(bnid) = backend_node_id {
         cdp.call(
             Some(&tab.session_id),
             "DOM.resolveNode",
-            json!({ "backendNodeId": bnid }),
+            json!({
+                "backendNodeId": bnid,
+                "executionContextId": isolated_ctx_id,
+            }),
         )
         .await
         .ok()
@@ -1091,6 +1137,7 @@ async fn resolve_actionable_point(
             "Runtime.evaluate",
             json!({
                 "expression": expr,
+                "contextId": isolated_ctx_id,
                 "returnByValue": true,
             }),
         )
@@ -1180,12 +1227,10 @@ async fn perform_type_field(
 
     if field.clear_first {
         let _ = cdp
-            .call(
-                Some(&tab.session_id),
-                "Runtime.evaluate",
-                json!({
-                    "expression": "(() => { const el = document.activeElement; if (el && ('value' in el)) { const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value')?.set; if (setter) setter.call(el, ''); else el.value = ''; el.dispatchEvent(new Event('input', { bubbles: true })); } })()",
-                }),
+            .eval_isolated(
+                &tab.session_id,
+                "(() => { const el = document.activeElement; if (el && ('value' in el)) { const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), 'value')?.set; if (setter) setter.call(el, ''); else el.value = ''; el.dispatchEvent(new Event('input', { bubbles: true })); } })()",
+                false,
             )
             .await;
     }
@@ -1199,12 +1244,10 @@ async fn perform_type_field(
         .await
         .map_err(|m| BrowserFailure::plain("cdp_error", m))?;
         let _ = cdp
-            .call(
-                Some(&tab.session_id),
-                "Runtime.evaluate",
-                json!({
-                    "expression": "(() => { const el = document.activeElement; if (el) { el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); } })()",
-                }),
+            .eval_isolated(
+                &tab.session_id,
+                "(() => { const el = document.activeElement; if (el) { el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); } })()",
+                false,
             )
             .await;
     }
@@ -1365,24 +1408,10 @@ async fn execute_op(
                         .await;
                 }
                 Some("__back") => {
-                    let _ = inst
-                        .cdp
-                        .call(
-                            Some(&session_id),
-                            "Runtime.evaluate",
-                            json!({ "expression": "history.back()" }),
-                        )
-                        .await;
+                    navigate_history_delta(&inst.cdp, &session_id, -1).await;
                 }
                 Some("__forward") => {
-                    let _ = inst
-                        .cdp
-                        .call(
-                            Some(&session_id),
-                            "Runtime.evaluate",
-                            json!({ "expression": "history.forward()" }),
-                        )
-                        .await;
+                    navigate_history_delta(&inst.cdp, &session_id, 1).await;
                 }
                 _ => {
                     inst.cdp
@@ -1646,15 +1675,7 @@ async fn execute_op(
             );
             let eval = inst
                 .cdp
-                .call(
-                    Some(&session_id),
-                    "Runtime.evaluate",
-                    json!({
-                        "expression": expr,
-                        "awaitPromise": true,
-                        "returnByValue": true,
-                    }),
-                )
+                .eval_isolated_raw(&session_id, &expr, true)
                 .await
                 .map_err(|m| BrowserFailure::plain("cdp_error", m))?;
             if let Some(exc) = eval.get("exceptionDetails") {
@@ -2145,17 +2166,13 @@ async fn execute_op(
             }
 
             // Refresh live URL/title after human click/key input and return updated JPEG frame.
-            if let Ok(meta) = cdp
-                .call(
-                    Some(&tab.session_id),
-                    "Runtime.evaluate",
-                    json!({
-                        "expression": "({ url: location.href, title: document.title || '' })",
-                        "returnByValue": true,
-                    }),
+            if let Ok(val) = cdp
+                .eval_isolated(
+                    &tab.session_id,
+                    "({ url: location.href, title: document.title || '' })",
+                    false,
                 )
                 .await
-                && let Some(val) = meta.get("result").and_then(|r| r.get("value"))
             {
                 if let Some(u) = val.get("url").and_then(JsonValue::as_str) {
                     tab.url = redact_url_query_secrets(u);
@@ -2412,18 +2429,8 @@ async fn wait_for_condition(
         }})()"#
     );
     while tokio::time::Instant::now() < deadline {
-        if let Ok(res) = cdp
-            .call(
-                Some(session_id),
-                "Runtime.evaluate",
-                json!({ "expression": expr, "returnByValue": true }),
-            )
-            .await
-            && res
-                .get("result")
-                .and_then(|r| r.get("value"))
-                .and_then(JsonValue::as_bool)
-                == Some(true)
+        if let Ok(val) = cdp.eval_isolated(session_id, &expr, false).await
+            && val.as_bool() == Some(true)
         {
             return Ok(());
         }

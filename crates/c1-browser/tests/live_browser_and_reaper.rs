@@ -1055,3 +1055,228 @@ async fn live_chromium_vault_autosave_totp_and_antiphishing_guards() {
     tokio::time::sleep(Duration::from_millis(50)).await;
     let _ = std::fs::remove_dir_all(&base_dir);
 }
+
+#[tokio::test]
+async fn live_cdp_hygiene_no_runtime_enable_clean_ua_and_webdriver_false() {
+    if discover_browser_executable(None).is_none() {
+        eprintln!("skipping live_cdp_hygiene test: no Chrome/Chromium binary installed on host");
+        return;
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let Ok(n) = sock.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+                let mut headers = serde_json::Map::new();
+                for line in req.lines().skip(1) {
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':') {
+                        headers.insert(
+                            k.trim().to_ascii_lowercase(),
+                            serde_json::Value::String(v.trim().to_owned()),
+                        );
+                    }
+                }
+
+                let (status, extra_headers, body) = if path == "/probe" {
+                    let nav_headers_json = serde_json::Value::Object(headers).to_string();
+                    let html = format!(
+                        r#"<!doctype html>
+<html>
+<head><title>CDP Hygiene Probe</title></head>
+<body>
+  <pre id="report">pending</pre>
+  <button id="probe-btn" onclick="document.getElementById('clicked').textContent = 'yes'">Verify Click</button>
+  <span id="clicked">no</span>
+  <script>
+    // Poison main-world CSS global to prove c1-browser snapshots/clicks run in an isolated world!
+    window.CSS = null;
+    (async () => {{
+      let runtimeEnableTripped = false;
+      const probeErr = new Error('cdp-check');
+      Object.defineProperty(probeErr, 'stack', {{
+        configurable: true,
+        get() {{
+          runtimeEnableTripped = true;
+          return '';
+        }}
+      }});
+      console.debug(probeErr);
+
+      let uaData = null;
+      if (navigator.userAgentData) {{
+        const high = await navigator.userAgentData.getHighEntropyValues(['fullVersionList', 'platform', 'architecture']);
+        uaData = {{
+          brands: navigator.userAgentData.brands,
+          mobile: navigator.userAgentData.mobile,
+          platform: navigator.userAgentData.platform,
+          fullVersionList: high.fullVersionList,
+          architecture: high.architecture,
+        }};
+      }}
+      const subResp = await fetch('/echo-headers');
+      const subHeaders = await subResp.json();
+      const out = {{
+        webdriver: navigator.webdriver,
+        webdriverInNavigator: 'webdriver' in navigator,
+        ownWebdriverDescriptor: Object.prototype.hasOwnProperty.call(navigator, 'webdriver'),
+        runtimeEnableTripped,
+        jsUserAgent: navigator.userAgent,
+        uaData,
+        navHeaders: {nav_headers_json},
+        fetchHeaders: subHeaders,
+      }};
+      document.getElementById('report').textContent = JSON.stringify(out);
+    }})();
+  </script>
+</body>
+</html>"#
+                    );
+                    (
+                        "200 OK",
+                        "Content-Type: text/html; charset=utf-8\r\nAccept-CH: Sec-CH-UA, Sec-CH-UA-Full-Version-List, Sec-CH-UA-Platform\r\n",
+                        html,
+                    )
+                } else if path == "/echo-headers" {
+                    (
+                        "200 OK",
+                        "Content-Type: application/json\r\n",
+                        serde_json::Value::Object(headers).to_string(),
+                    )
+                } else {
+                    ("404 Not Found", "Content-Type: text/plain\r\n", "404".to_owned())
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let base_dir = std::env::temp_dir().join(format!("c1-browser-hygiene-{}", Uuid::now_v7()));
+    let state_dir = base_dir.join("state");
+    let cache_dir = base_dir.join("cache");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    let mgr = BrowserManager::spawn(state_dir, cache_dir);
+
+    for is_new_tab in [false, true] {
+        let nav = mgr
+            .execute(BrowserOpRequest::Navigate {
+                profile_id: "hygiene-prof".to_owned(),
+                tab_id: None,
+                url: format!("http://{addr}/probe"),
+                mode: BrowserReadMode::Markdown,
+                section: None,
+                focus: None,
+                since_last: false,
+                allow_private_network: true,
+                allowed_origins: Vec::new(),
+                blocked_origins: Vec::new(),
+                new_tab: is_new_tab,
+                operator_initiated: false,
+            })
+            .await
+            .unwrap();
+
+        let (tab_id, content) = match nav {
+            BrowserOpResponse::Page {
+                tab_id, content, ..
+            } => (tab_id, content),
+            other => panic!("expected Page, got {other:?}"),
+        };
+
+        let json_start = content
+            .find("{\"webdriver\":")
+            .expect("probe JSON must be rendered in page markdown");
+        let json_end = content[json_start..]
+            .rfind('}')
+            .map(|i| json_start + i + 1)
+            .unwrap();
+        let report: serde_json::Value =
+            serde_json::from_str(&content[json_start..json_end]).unwrap();
+
+        assert_eq!(
+            report["webdriver"],
+            serde_json::Value::Bool(false),
+            "navigator.webdriver must be false (tab new_tab={is_new_tab}): {report}"
+        );
+        assert_eq!(report["webdriverInNavigator"], serde_json::Value::Bool(true));
+        assert_eq!(
+            report["ownWebdriverDescriptor"],
+            serde_json::Value::Bool(false),
+            "navigator.webdriver must come natively from Navigator.prototype, not instance monkeypatching"
+        );
+        assert_eq!(
+            report["runtimeEnableTripped"],
+            serde_json::Value::Bool(false),
+            "Runtime.enable console getter trap must NOT fire: {report}"
+        );
+
+        let js_ua = report["jsUserAgent"].as_str().unwrap_or("");
+        assert!(
+            js_ua.contains("Chrome/") && !js_ua.contains("Headless"),
+            "JS navigator.userAgent leaked Headless: {js_ua}"
+        );
+        let nav_ua = report["navHeaders"]["user-agent"].as_str().unwrap_or("");
+        assert!(
+            nav_ua.contains("Chrome/") && !nav_ua.contains("Headless"),
+            "HTTP navigation User-Agent leaked Headless: {nav_ua}"
+        );
+        let fetch_ua = report["fetchHeaders"]["user-agent"].as_str().unwrap_or("");
+        assert!(
+            fetch_ua.contains("Chrome/") && !fetch_ua.contains("Headless"),
+            "HTTP fetch User-Agent leaked Headless: {fetch_ua}"
+        );
+        let sec_ch_ua = report["fetchHeaders"]["sec-ch-ua"].as_str().unwrap_or("");
+        assert!(
+            !sec_ch_ua.contains("Headless"),
+            "Sec-CH-UA header leaked Headless: {sec_ch_ua}"
+        );
+        let ua_data_str = report["uaData"].to_string();
+        assert!(
+            !ua_data_str.contains("Headless"),
+            "navigator.userAgentData leaked Headless: {ua_data_str}"
+        );
+
+        // Even with `window.CSS = null` poisoned in the page's main world, isolated-world
+        // snapshot + click must succeed cleanly!
+        mgr.execute(BrowserOpRequest::Click {
+            profile_id: "hygiene-prof".to_owned(),
+            tab_id: Some(tab_id.clone()),
+            target: "#probe-btn".to_owned(),
+            button: BrowserMouseButton::Left,
+            double_click: false,
+            force: false,
+            snapshot_epoch: None,
+        })
+        .await
+        .expect("isolated-world click must succeed despite main-world window.CSS poisoning");
+    }
+
+    mgr.shutdown().await;
+    server_task.abort();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let _ = std::fs::remove_dir_all(&base_dir);
+}

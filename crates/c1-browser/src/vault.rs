@@ -244,44 +244,7 @@ async fn eval_in_isolated_world(
     session_id: &str,
     expression: &str,
 ) -> Result<JsonValue, String> {
-    let tree = cdp.call(Some(session_id), "Page.getFrameTree", json!({})).await?;
-    let frame_id = tree
-        .pointer("/frameTree/frame/id")
-        .and_then(JsonValue::as_str)
-        .ok_or_else(|| "missing main frame id".to_owned())?;
-    let world = cdp
-        .call(
-            Some(session_id),
-            "Page.createIsolatedWorld",
-            json!({
-                "frameId": frame_id,
-                "worldName": "c1-vault-isolated",
-            }),
-        )
-        .await?;
-    let ctx_id = world
-        .get("executionContextId")
-        .and_then(JsonValue::as_i64)
-        .ok_or_else(|| "missing isolated executionContextId".to_owned())?;
-    let eval = cdp
-        .call(
-            Some(session_id),
-            "Runtime.evaluate",
-            json!({
-                "expression": expression,
-                "contextId": ctx_id,
-                "returnByValue": true,
-                "awaitPromise": true,
-            }),
-        )
-        .await?;
-    if let Some(exc) = eval.get("exceptionDetails") {
-        return Err(format!("isolated eval exception: {exc}"));
-    }
-    Ok(eval
-        .pointer("/result/value")
-        .cloned()
-        .unwrap_or_else(|| json!({})))
+    cdp.eval_isolated(session_id, expression, true).await
 }
 
 /// Samples current form inputs in an isolated world BEFORE an operator click/Enter/submit so typed

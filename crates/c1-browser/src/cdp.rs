@@ -249,6 +249,74 @@ impl CdpClient {
         }
     }
 
+    /// Returns (creating on first use per document) a dedicated isolated V8 execution context ID
+    /// for the tab's main frame without calling `Runtime.enable`.
+    pub async fn isolated_world_context_id(&self, session_id: &str) -> Result<i64, String> {
+        let tree = self
+            .call(Some(session_id), "Page.getFrameTree", json!({}))
+            .await?;
+        let frame_id = tree
+            .pointer("/frameTree/frame/id")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| "missing main frame id".to_owned())?;
+        let world = self
+            .call(
+                Some(session_id),
+                "Page.createIsolatedWorld",
+                json!({
+                    "frameId": frame_id,
+                    "worldName": "c1-isolated",
+                }),
+            )
+            .await?;
+        world
+            .get("executionContextId")
+            .and_then(JsonValue::as_i64)
+            .ok_or_else(|| "missing isolated executionContextId".to_owned())
+    }
+
+    /// Evaluates `expression` inside the tab's isolated world without enabling the `Runtime`
+    /// domain, returning the raw `Runtime.evaluate` CDP result object.
+    pub async fn eval_isolated_raw(
+        &self,
+        session_id: &str,
+        expression: &str,
+        await_promise: bool,
+    ) -> Result<JsonValue, String> {
+        let ctx_id = self.isolated_world_context_id(session_id).await?;
+        self.call(
+            Some(session_id),
+            "Runtime.evaluate",
+            json!({
+                "expression": expression,
+                "contextId": ctx_id,
+                "returnByValue": true,
+                "awaitPromise": await_promise,
+            }),
+        )
+        .await
+    }
+
+    /// Evaluates `expression` inside the tab's isolated world and extracts `/result/value`,
+    /// failing if `exceptionDetails` is present.
+    pub async fn eval_isolated(
+        &self,
+        session_id: &str,
+        expression: &str,
+        await_promise: bool,
+    ) -> Result<JsonValue, String> {
+        let eval = self
+            .eval_isolated_raw(session_id, expression, await_promise)
+            .await?;
+        if let Some(exc) = eval.get("exceptionDetails") {
+            return Err(format!("isolated eval exception: {exc}"));
+        }
+        Ok(eval
+            .pointer("/result/value")
+            .cloned()
+            .unwrap_or_else(|| json!({})))
+    }
+
     pub async fn shutdown(&self) {
         let _ = self.cmd_tx.send(ActorCmd::Shutdown).await;
     }
