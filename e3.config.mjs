@@ -27,7 +27,7 @@ export default {
 		charterTimeoutMs: 180_000,
 	},
 	appContext:
-		"C1 is an Exact-based AI OS client with a project sidebar, chat transcript, composer, 12 semantic light/dark themes, settings/keys sheet, approvals, and detached executor jobs. Verify layout/contrast in light & dark, persistence across reload, and honest error/recovery UX.",
+		"C1 is an Exact-based AI OS client with a project sidebar, chat transcript, composer, 12 semantic light/dark themes, Settings & Website Vault (Saved Website Logins + TOTP 2FA + provider auth-posture badges), Project OS (Modules, MCP OAuth 2.1 Detect Auth / Grant Scope step-up / auth-posture badges, Egress allowlists, Memory), split/mobile Browser Pane with live JPEG viewport & 1-tap Step-In handoff, approvals, and detached executor jobs. Verify layout/contrast in light & dark, persistence across reload, and honest error/recovery UX.",
 	hostOptions: {
 		web: {
 			size: "1280x840",

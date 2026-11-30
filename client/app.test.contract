@@ -45,6 +45,8 @@ test "browser pane opens mobile sheet on narrow viewport and split pane on deskt
   clock settle
   expect tree has "browser-sheet"
   expect tree has "browser-sheet-url-input"
+  expect tree has "browser-sheet-handoff-btn"
+  expect tree has "browser-sheet-viewport"
   tap "browser-sheet-close"
   clock settle
   resize 1280x800
@@ -54,13 +56,38 @@ test "browser pane opens mobile sheet on narrow viewport and split pane on deskt
   clock settle
   expect state browserOpen == true
   expect tree has "browser-pane"
+  expect tree has "browser-tab-strip"
+  expect tree has "browser-profile-badge"
   expect tree has "browser-url-input"
   expect tree has "browser-handoff-btn"
+  expect tree has "browser-new-tab-btn"
+  expect tree has "browser-viewport"
   reload
   clock data
   resize 1280x800
   clock settle
   expect state browserOpen == true
+  expect tree has "browser-pane"
+  expect tree has "browser-handoff-btn"
+  tap "browser-pane-toggle"
+  clock settle
+  expect state browserOpen == false
+
+test "browser url input and settings website vault section remain interactive across toggles"
+  clock data
+  resize 1280x800
+  clock settle
+  tap "browser-pane-toggle"
+  clock settle
+  type "browser-url-input" "https://example.com"
+  clock settle
+  expect state browserUrlInput == "https://example.com"
+  tap "settings-btn"
+  clock settle
+  expect tree has "settings-list"
+  expect tree has "browser-logins-empty"
+  tap "settings-close"
+  clock settle
   expect tree has "browser-pane"
   tap "browser-pane-toggle"
   clock settle
