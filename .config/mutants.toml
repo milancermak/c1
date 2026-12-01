@@ -24,5 +24,6 @@ exclude_re = [
   "impl .*Display for",
 ]
 
+gitignore = true
 timeout_multiplier = 4.0
 minimum_test_timeout = 20.0
