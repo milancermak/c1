@@ -3217,4 +3217,48 @@ mod egress_security_tests {
         );
         let _ = harness.close(&bg).await;
     }
+
+    #[test]
+    fn compute_scope_digest_is_canonical_sha256_and_field_sensitive() {
+        let args_a = serde_json::json!({ "b": 2, "a": 1 });
+        let args_b = serde_json::json!({ "a": 1, "b": 2 });
+        let base = ScopeDigestParams {
+            project_id: "proj-1",
+            epoch: 3,
+            executor_id: "exec-1",
+            executor_generation: "gen-1",
+            workspace_root: "/ws",
+            task_id: "task-1",
+            call_id: "call-1",
+            tool_name: "shell",
+            args: &args_a,
+            allow_sensitive: false,
+            mcp_server_id: None,
+            mcp_config_digest: None,
+            mcp_catalog_digest: None,
+        };
+        let d1 = compute_scope_digest(&base);
+        let d2 = compute_scope_digest(&ScopeDigestParams {
+            args: &args_b,
+            ..base
+        });
+        assert_eq!(d1.len(), 64);
+        assert!(d1.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert_eq!(d1, d2, "key order in args must canonicalize identically");
+
+        let d_epoch = compute_scope_digest(&ScopeDigestParams { epoch: 4, ..base });
+        let d_sens = compute_scope_digest(&ScopeDigestParams {
+            allow_sensitive: true,
+            ..base
+        });
+        let d_mcp = compute_scope_digest(&ScopeDigestParams {
+            mcp_server_id: Some("srv-1"),
+            mcp_config_digest: Some("cfg-1"),
+            mcp_catalog_digest: Some("cat-1"),
+            ..base
+        });
+        assert_ne!(d1, d_epoch);
+        assert_ne!(d1, d_sens);
+        assert_ne!(d1, d_mcp);
+    }
 }
