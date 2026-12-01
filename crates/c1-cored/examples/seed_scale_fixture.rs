@@ -107,9 +107,9 @@ fn make_assistant_draft(idx: usize) -> EntryDraft {
     })])
 }
 
-fn bulk_seed_memory(db_path: &Path, node_count: usize, edge_count: usize) {
+async fn bulk_seed_memory(db_path: &Path, node_count: usize, edge_count: usize) {
     let store = ProjectMemoryStore::open(db_path).expect("init memory schema");
-    drop(store);
+    store.close().await.expect("close memory schema init");
 
     let mut conn = Connection::open(db_path).expect("open sqlite for memory bulk seed");
     let tx = conn.transaction().expect("begin memory seed tx");
@@ -356,7 +356,7 @@ async fn main() {
         .expect("persist chats and timeline docs");
 
     session.close(&bg).await.expect("close seed session");
-    bulk_seed_memory(&db_path, mem_nodes, mem_edges);
+    bulk_seed_memory(&db_path, mem_nodes, mem_edges).await;
     let _ = owner_id;
 
     let root_chat_id = created_chat_ids.first().cloned().unwrap_or_default();

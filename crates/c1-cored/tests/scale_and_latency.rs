@@ -156,9 +156,9 @@ fn make_assistant_draft(idx: usize) -> EntryDraft {
 
 /// Bulk-seeds `node_count` memory nodes + `edge_count` edges directly in one SQLite transaction
 /// (firing the real `trg_c1_memory_nodes_ai` FTS5 triggers so `c1_memory_fts` is authentically populated).
-fn bulk_seed_memory(db_path: &Path, node_count: usize, edge_count: usize) {
+async fn bulk_seed_memory(db_path: &Path, node_count: usize, edge_count: usize) {
     let store = ProjectMemoryStore::open(db_path).expect("init memory schema");
-    drop(store);
+    store.close().await.expect("close memory schema init");
 
     let mut conn = Connection::open(db_path).expect("open sqlite for memory bulk seed");
     let tx = conn.transaction().expect("begin memory seed tx");
@@ -415,7 +415,7 @@ async fn scale_5x_core_cold_start_project_status_and_kv_telemetry_p100() {
     let seed_t0 = Instant::now();
     seed_heavy_durable_project(&db_path, num_chats, root_messages, per_other, timeline_events)
         .await;
-    bulk_seed_memory(&db_path, mem_nodes, mem_edges);
+    bulk_seed_memory(&db_path, mem_nodes, mem_edges).await;
     let db_bytes = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
     eprintln!(
         "[scale] seeded {}x fixture in {:.2}s (chats={num_chats}, total_msgs={total_target}, root_msgs={root_messages}, memories={mem_nodes}, edges={mem_edges}, timeline={timeline_events}, db={:.2}MiB)",
@@ -603,7 +603,7 @@ async fn scale_5x_fts5_memory_search_and_edge_lookup_p100() {
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let db_path = tmp.path().join("memory_5x.sqlite");
-    bulk_seed_memory(&db_path, mem_nodes, mem_edges);
+    bulk_seed_memory(&db_path, mem_nodes, mem_edges).await;
 
     let store = ProjectMemoryStore::open(&db_path).expect("open ProjectMemoryStore");
 
@@ -759,12 +759,13 @@ fn scale_5x_execd_workspace_list_and_search_10k_files_p100() {
 async fn scale_5x_open_close_fd_leak_check() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let db_path = tmp.path().join("fd_churn.sqlite");
-    bulk_seed_memory(&db_path, 500, 1_000);
+    bulk_seed_memory(&db_path, 500, 1_000).await;
 
     // Warm up one cycle so thread-local / allocator FDs settle before baseline.
     {
         let warm = ProjectMemoryStore::open(&db_path).expect("warmup open");
         let _ = warm.search("compaction", MemoryQueryOptions::default()).await;
+        warm.close().await.expect("close warmup store");
     }
     tokio::time::sleep(Duration::from_millis(50)).await;
     let baseline_fds = open_fd_count();
@@ -778,7 +779,7 @@ async fn scale_5x_open_close_fd_leak_check() {
             .await
             .expect("search");
         assert!(!hits.is_empty());
-        drop(store);
+        store.close().await.expect("close store");
         open_samples.push(t0.elapsed());
     }
     // Give worker threads a moment to exit and close SQLite handles.
